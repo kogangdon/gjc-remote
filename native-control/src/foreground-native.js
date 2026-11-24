@@ -55,9 +55,15 @@ const buildSelection = typeof __GJC_FOREGROUND_BUILD__ === 'undefined'
   ? undefined : __GJC_FOREGROUND_BUILD__;
 const descriptorSelection = typeof __GJC_FOREGROUND_DESCRIPTOR__ === 'undefined'
   ? undefined : __GJC_FOREGROUND_DESCRIPTOR__;
+// Windows Bun 1.4.5 reports a virtual B:/~BUN/root/ entry and an encoded
+// file: URL; neither identifies the physical directory holding the payload.
+const windowsCompiledMain = process.platform === 'win32' &&
+  typeof Bun !== 'undefined' && typeof Bun.main === 'string' &&
+  /^B:\/~BUN\/root\/[^/\\]+\.exe$/i.test(Bun.main) &&
+  /^file:\/\/\/B:\/(?:%7E|~)BUN\/root\//i.test(import.meta.url);
 const compiledRuntime = /(?:^|[\\/])\$bunfs(?:[\\/]|$)/.test(import.meta.url) ||
   (typeof Bun !== 'undefined' && typeof Bun.main === 'string' &&
-    /(?:^|[\\/])\$bunfs(?:[\\/]|$)/.test(Bun.main));
+    /(?:^|[\\/])\$bunfs(?:[\\/]|$)/.test(Bun.main)) || windowsCompiledMain;
 const foregroundExecutable = /^gjc-remote-(?:bot|daemon)\.exe$/i.test(basename(process.execPath));
 
 function refuse(operation = 'load_native_control') {
