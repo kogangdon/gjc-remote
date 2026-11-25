@@ -44,6 +44,13 @@ verified handle. An EA name, matching hashes before and after, or a detached
 package signature alone does not supply the missing guarantee. Other files
 and all other verification steps retain strict snapshot checks.
 
+**Signing decision (foreground validation packages):** Do not generate a new
+detached package signature for either the bot or the daemon during development.
+This decision does not remove the existing native-addon signature check or
+authorize distributing unsigned builds. Package signing can be reconsidered
+for the final artifacts after runtime qualification. The checkout launchers
+and signed `rc.15` service artifacts are unchanged.
+
 ## Current tracked-input source contract — LOCAL qualified subset
 
 The issue #231 source integration uses official unpatched SDK 0.19.0's public
