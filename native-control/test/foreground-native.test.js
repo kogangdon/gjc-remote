@@ -20,6 +20,7 @@ import {
 import {
   admitForegroundNative,
   loadForegroundVerifiedAddon,
+  sameFacts,
   verifyForegroundNativeBytes,
 } from '../src/foreground-native.js';
 import { capabilities, capabilitySignatures, contractRevision } from '../src/capabilities.js';
@@ -30,6 +31,15 @@ const packageBytes = readFileSync(new URL('../package.json', import.meta.url));
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const jsonBytes = (value) => Buffer.from(JSON.stringify(value), 'utf8');
 const clone = (value) => JSON.parse(JSON.stringify(value));
+
+test('packaged loader snapshot: ChangeTime alone is not an authenticated mapping transition', () => {
+  const before = { dev: 1n, ino: 2n, mode: 3n, size: 4n, nlink: 1n, mtimeNs: 50n, ctimeNs: 60n };
+  assert.equal(sameFacts(before, { ...before }), true);
+  assert.equal(sameFacts(before, { ...before, ctimeNs: 61n }), false);
+  for (const field of ['dev', 'ino', 'mode', 'size', 'nlink', 'mtimeNs']) {
+    assert.equal(sameFacts(before, { ...before, [field]: before[field] + 1n }), false, field);
+  }
+});
 
 function signingKey(keyId, algorithm = 'ed25519') {
   const pair = algorithm === 'ed25519'

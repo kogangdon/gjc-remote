@@ -228,7 +228,7 @@ function objectFacts(path, kind) {
   return facts;
 }
 
-function sameFacts(left, right) {
+export function sameFacts(left, right) {
   return statFields.every((name) => left[name] === right[name]);
 }
 

@@ -27,6 +27,23 @@ to run separately without developer caches or Node/Bun on PATH, reject
 missing or modified native inputs, and open a real SDK session on the daemon.
 Registration alone does not exercise the lazy SDK load.
 
+**Windows addon qualification is on hold.** In the Bun 1.4.5 guest test,
+reading and verifying `native_control.node` left its NTFS ChangeTime unchanged.
+Loading it produced a kernel extended-attribute update (`$KERNEL.PURGE.ESBCACHE`)
+and a ChangeTime change, with unchanged SHA-256, file ID and last-write time.
+The current loader refuses that transition. It checks again after loading;
+this refusal withholds the exports but does not prove that initialization never ran.
+
+A ChangeTime-only difference could be recorded rather than rejected **only**
+for this addon's Windows image-loading step. Before native initialization,
+a trusted loader must bind the actual mapped image to the authenticated file,
+retain write/delete protection on that file, and protect its parent path from
+replacement. The file identity, digest, size, last-write time and access
+controls must remain intact. The current Bun call takes a path, not the
+verified handle. An EA name, matching hashes before and after, or a detached
+package signature alone does not supply the missing guarantee. Other files
+and all other verification steps retain strict snapshot checks.
+
 ## Current tracked-input source contract — LOCAL qualified subset
 
 The issue #231 source integration uses official unpatched SDK 0.19.0's public
