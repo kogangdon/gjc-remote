@@ -249,6 +249,7 @@ export class HostRegistry {
    *   gateAnswerTimeoutMs?: number,
    *   gatePresentationTimeoutMs?: number,
    *   workspaceServingEnabled?: boolean,
+   *   loopbackOnly?: boolean,
    *   timers?: typeof SYSTEM_TIMERS,
    *   now?: () => number,
    *   monotonicNow?: () => number,
@@ -270,6 +271,7 @@ export class HostRegistry {
     gateAnswerTimeoutMs = GATE_ANSWER_TIMEOUT_MS,
     gatePresentationTimeoutMs = GATE_PRESENTATION_TIMEOUT_MS,
     workspaceServingEnabled = false,
+    loopbackOnly = false,
     timers = SYSTEM_TIMERS,
     now = () => Date.now(),
     monotonicNow = () =>
@@ -280,6 +282,9 @@ export class HostRegistry {
     onObservabilityEvent,
     onConnectionStateChange,
   }) {
+    if (typeof loopbackOnly !== "boolean") {
+      throw new Error("loopbackOnly must be a boolean");
+    }
     if (!isPositiveDuration(heartbeatIntervalMs)) {
       throw new Error("heartbeatIntervalMs must be a positive duration");
     }
@@ -376,7 +381,11 @@ export class HostRegistry {
     this.closed = false;
     this.closePromise = undefined;
 
-    this.wss = new WebSocketServer({ port, maxPayload: MAX_WS_PAYLOAD_BYTES });
+    this.wss = new WebSocketServer({
+      port,
+      maxPayload: MAX_WS_PAYLOAD_BYTES,
+      ...(loopbackOnly ? { host: "127.0.0.1" } : {}),
+    });
     this.wss.on("connection", (socket) => this.#handleConnection(socket));
     this.onError = onError;
     this.onObservabilityEvent =
