@@ -118,8 +118,9 @@ function bytes(value) {
   return value instanceof Uint8Array && value.byteLength > 0;
 }
 
-export function assertFinalizedMappingSnapshot(snapshot) {
+export function assertFinalizedMappingSnapshot(snapshot, parseJsonBytes) {
   const ambiguous = 'NATIVE_SNAPSHOT_AMBIGUOUS';
+  const readerRequired = 'NATIVE_SNAPSHOT_READER_REQUIRED';
   requireCondition(record(snapshot) && snapshot.nativeVerified === true &&
     snapshot.controlRootAbsent !== true && snapshot.managementMarkerPresent !== true &&
     snapshot.bootstrapBlockerPresent !== true && snapshot.genesisProbePresent !== true &&
@@ -131,9 +132,19 @@ export function assertFinalizedMappingSnapshot(snapshot) {
     const bundle = snapshot.successorBundle;
     requireCondition(record(bundle) && record(bundle.head), ambiguous, 'BLOCKED');
     requireCondition(bundle.head.phase === 'terminal', 'NATIVE_SNAPSHOT_PENDING', 'BLOCKED');
-    requireCondition(record(bundle.finality) && record(bundle.receipt), ambiguous, 'BLOCKED');
+    requireCondition(record(bundle.request) && record(bundle.finality) && record(bundle.receipt), ambiguous, 'BLOCKED');
+    // Native verification binds these fields to the terminal authority graph;
+    // finality alone also admits the product's valid no-reader mode.
+    requireCondition(bundle.request.readerMode === 'bound-reader' && bundle.receipt.readerMode === 'bound-reader',
+      readerRequired, 'BLOCKED');
   } else {
-    requireCondition(bytes(snapshot.rvfBytes) && bytes(snapshot.receiptBytes), ambiguous, 'BLOCKED');
+    requireCondition(bytes(snapshot.genesisRequestBytes) && bytes(snapshot.rvfBytes) && bytes(snapshot.receiptBytes),
+      ambiguous, 'BLOCKED');
+    // Parse the request bytes already authenticated by native preflight.
+    let request;
+    try { request = parseJsonBytes(snapshot.genesisRequestBytes); } catch { throw refusal(ambiguous, 'BLOCKED'); }
+    requireCondition(record(request), ambiguous, 'BLOCKED');
+    requireCondition(request.requestedReaderMode === 'handshake', readerRequired, 'BLOCKED');
   }
 }
 
@@ -297,8 +308,8 @@ async function runChild(args) {
     }
     let preflight;
     if (mode === 'bot') {
-      // Never call the shipped auto-handshaking reader on pending/ambiguous
-      // authority. Actual operator-enforced exclusive access is required to
+      // Never call the shipped auto-handshaking reader on pending, ambiguous or
+      // no-reader authority. Actual operator-enforced exclusive access is required to
       // close the race; neither the assertion flag nor this read can do so.
       try {
         preflight = await native.readManagedMappingSnapshot();
@@ -306,7 +317,7 @@ async function runChild(args) {
         throw refusal(error?.code === 'MANAGED_HANDSHAKE_PENDING'
           ? 'NATIVE_SNAPSHOT_PENDING' : 'NATIVE_SNAPSHOT_AMBIGUOUS', 'BLOCKED');
       }
-      assertFinalizedMappingSnapshot(preflight);
+      assertFinalizedMappingSnapshot(preflight, parseStrictJsonBytes);
       failureCode = 'NATIVE_SNAPSHOT_AMBIGUOUS';
       let target;
       try {

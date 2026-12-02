@@ -61,9 +61,9 @@ const windowsCompiledMain = process.platform === 'win32' &&
   typeof Bun !== 'undefined' && typeof Bun.main === 'string' &&
   /^B:\/~BUN\/root\/[^/\\]+\.exe$/i.test(Bun.main) &&
   /^file:\/\/\/B:\/(?:%7E|~)BUN\/root\//i.test(import.meta.url);
-const compiledRuntime = /(?:^|[\\/])\$bunfs(?:[\\/]|$)/.test(import.meta.url) ||
+const compiledRuntime = /^file:\/\/\/(?:[A-Za-z]:\/)?(?:\$|%24)bunfs(?:\/|$)/.test(import.meta.url) ||
   (typeof Bun !== 'undefined' && typeof Bun.main === 'string' &&
-    /(?:^|[\\/])\$bunfs(?:[\\/]|$)/.test(Bun.main)) || windowsCompiledMain;
+    /^(?:[A-Za-z]:)?[\\/]\$bunfs(?:[\\/]|$)/.test(Bun.main)) || windowsCompiledMain;
 const foregroundExecutable = /^gjc-remote-(?:bot|daemon)\.exe$/i.test(basename(process.execPath));
 
 function refuse(operation = 'load_native_control') {
@@ -96,6 +96,9 @@ try {
 }
 let admission = null;
 let admissionPromise = null;
+// A rejected image may remain in the module cache; fresh snapshots cannot
+// turn its failed load-time verdict into a verified mapping on a later call.
+let nativeLoadFailed = false;
 
 export function isForegroundNativeInvocation() {
   return compiledRuntime || foregroundExecutable || buildSelection !== undefined || descriptorSelection !== undefined;
@@ -303,7 +306,7 @@ function readStableBytes(path, maximum, expected) {
 }
 
 export function loadForegroundVerifiedAddon() {
-  if (arguments.length !== 0) refuse();
+  if (arguments.length !== 0 || nativeLoadFailed) refuse();
   try {
     const executablePath = currentExecutablePath();
     if (admission === null || admission.descriptor !== embeddedDescriptor ||
@@ -338,6 +341,7 @@ export function loadForegroundVerifiedAddon() {
     assertSnapshots(snapshots);
     return addon;
   } catch {
+    nativeLoadFailed = true;
     refuse();
   }
 }

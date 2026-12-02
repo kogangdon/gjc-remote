@@ -45,6 +45,7 @@ const RUNTIME_PATH = 'runtime/bun.exe';
 const PINNED_TRUST_PATH = fileURLToPath(new URL('../native-control/release-keys/trusted.json', import.meta.url));
 const STAT_FIELDS = ['dev', 'ino', 'mode', 'size', 'nlink', 'mtimeNs', 'ctimeNs'];
 const ZERO_HASH = '0'.repeat(64);
+const WINDOWS_RESERVED_SEGMENT = /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/i;
 
 function fail(code) {
   const error = new Error(`PORTABLE_ADMISSION_${code}`);
@@ -82,8 +83,11 @@ function localAbsolutePath(value) {
   if (!isAbsolute(value) || resolve(value) !== value || /^[\\/]{2}/.test(value)) fail('PATH_INVALID');
   if (process.platform === 'win32' && (!/^[A-Za-z]:\\/.test(value) || value.includes('/'))) fail('PATH_INVALID');
   const tail = value.slice(parse(value).root.length);
-  if (!tail) fail('PATH_INVALID');
-  validatePaths([pathRecord(tail.split(sep).join('/'))]);
+  const segments = tail.split(sep);
+  // Host locations use Windows path syntax, not bundle-member reservations.
+  if (!tail || segments.length > LIMITS.pathSegments || segments.some((segment) =>
+    !segment || segment === '.' || segment === '..' || segment.length > 255 ||
+    /[\\<>:"|?*]/.test(segment) || /[. ]$/.test(segment) || WINDOWS_RESERVED_SEGMENT.test(segment))) fail('PATH_INVALID');
   return value;
 }
 

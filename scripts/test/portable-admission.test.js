@@ -226,12 +226,32 @@ test('canonical local paths reject relative, traversal, UNC, device, stream and 
     '', 'relative', ` ${value.root}`, `${value.root}${sep}`, `${value.root}${sep}..${sep}checkout`,
     '\\\\server\\share\\checkout', '\\\\?\\C:\\checkout', `${value.root}:stream`, join(value.directory, 'CON.txt'),
     join(value.directory, 'trailing.'), join(value.directory, 'space '),
+    join(value.directory, '.cache', 'bot.zip:stream'), join(value.directory, '.cache', 'COM¹.txt'),
+    join(value.directory, '.cache', 'CONIN$'), join(value.directory, '.cache', 'trailing.'),
+    join(value.directory, '.cache', 'space '), join(value.directory, '.cache', 'invalid?.zip'),
+    join(value.directory, '.cache', 'a'.repeat(256)),
+    `${join(value.directory, '.cache', 'a')}${sep === '\\' ? '/' : '\\'}b`,
   ]) {
     await assert.rejects(value.admitPortable({ ...value.input, root: path }), hasCode('PATH_INVALID'), path);
   }
   await assert.rejects(value.admitPortable({ ...value.input, archive: join(value.root, 'archive.zip') }), hasCode('PATH_INVALID'));
   await assert.rejects(value.admitPortable({ ...value.input, receipt: join(value.root, 'receipt.json') }), hasCode('PATH_INVALID'));
   await assert.rejects(value.admitPortable({ ...value.input, archive: value.input.receipt }), hasCode('PATH_INVALID'));
+});
+
+test('external storage locations do not inherit bundle-only member reservations', async (t) => {
+  const value = await fixture(t);
+  const storage = join(value.directory, '.cache');
+  await mkdir(storage);
+  const input = { ...value.input, root: join(storage, 'checkout'), archive: join(storage, 'bot.zip'),
+    receipt: join(value.directory, 'bundle-files.json') };
+  for (const key of ['root', 'archive', 'receipt']) await rename(value.input[key], input[key]);
+  const admitted = await value.admitPortable(input);
+  assert.equal(admitted.root, input.root);
+  assert.equal(admitted.archiveSha256, value.metadata.zipSha256);
+  assert.equal(admitted.files, value.files.size);
+  await assert.rejects(value.admitPortable({ ...input, archive: join(input.root, 'bundle-files.json') }), hasCode('PATH_INVALID'));
+  await assert.rejects(value.admitPortable({ ...input, receiptSha256: '0'.repeat(64) }), hasCode('HASH_INVALID'));
 });
 
 test('authenticates original receipt bytes before parsing and original ZIP bytes before tree admission', async (t) => {
@@ -310,6 +330,8 @@ test('Windows inventory paths reject aliases, unsafe components and tree-prefix 
     ['../outside'], ['./file'], ['/absolute'], ['C:/absolute'], ['a\\b'], ['a//b'], ['a/../b'], ['a/./b'],
     ['a:stream'], ['a/CON.txt'], ['a/COM¹.txt'], ['a/CONIN$'], ['a/LPT²'], ['a/trailing.'], ['a/space '],
     ['a/invalid?.js'], ['a/.git/config'], ['a/.env'], ['a/line\nfeed'], ['a/\ud800'],
+    ['a/.cache/payload'], ['a/.gjc/state'], ['a/.gjc-remote-session/state'],
+    ['bundle-files.json'], ['BUNDLE-FILES.JSON'], ['bundle-files.json/nested'],
     ['a'.repeat(256)], ['a/'.repeat(64) + 'b'], ['a'.repeat(4097)],
     ['a', 'a/b'], ['A/x', 'a/y'], ['I/x', 'ı/y'], ['file', 'FILE'],
   ];

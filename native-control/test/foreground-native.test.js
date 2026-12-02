@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, createPublicKey, generateKeyPairSync, sign } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
+import fs, { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import path, { dirname, join } from 'node:path';
 import test from 'node:test';
+import { compileFunction } from 'node:vm';
 import {
+  FOREGROUND_EXTERNAL_PREREQUISITES,
   FOREGROUND_INVENTORY_PATH,
   FOREGROUND_MANIFEST_PATH,
   FOREGROUND_NATIVE_PATHS,
@@ -13,10 +15,12 @@ import {
   buildForegroundInventory,
   buildForegroundManifest,
   buildForegroundNativePins,
+  foregroundDescriptorBytes,
   foregroundInventoryBytes,
   foregroundManifestBytes,
   verifyForegroundPackageFiles,
 } from '@gjc-remote/shared/foreground-package.js';
+import * as strictJson from '@gjc-remote/shared/strict-json';
 import {
   admitForegroundNative,
   loadForegroundVerifiedAddon,
@@ -24,6 +28,7 @@ import {
   verifyForegroundNativeBytes,
 } from '../src/foreground-native.js';
 import { capabilities, capabilitySignatures, contractRevision } from '../src/capabilities.js';
+import * as nativeProvenance from '../src/native-provenance.js';
 
 // These tests sign metadata over inert bytes with ephemeral test-only keys.
 // No replacement executable, DLL, addon or packaged JS is ever executed.
@@ -31,6 +36,50 @@ const packageBytes = readFileSync(new URL('../package.json', import.meta.url));
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const jsonBytes = (value) => Buffer.from(JSON.stringify(value), 'utf8');
 const clone = (value) => JSON.parse(JSON.stringify(value));
+const foregroundSourceUrl = new URL('../src/foreground-native.js', import.meta.url);
+
+// Evaluate only the checkout source in an isolated lexical scope. The require
+// boundary is always modeled, with no production injection seam or image load.
+function isolatedForegroundModule({
+  moduleUrl = foregroundSourceUrl.href,
+  runtime = { platform: 'win32', arch: 'x64', versions: {}, execPath: 'C:\\runtime\\node.exe' },
+  bunMain,
+  buildSelection,
+  descriptor,
+  receipt,
+  fsBindings = {},
+  load = () => assert.fail('unexpected modeled native load'),
+} = {}) {
+  const imports = {
+    'node:buffer': { Buffer },
+    'node:crypto': { createPublicKey },
+    'node:fs': { ...fs, ...fsBindings },
+    'node:module': { createRequire: () => load },
+    'node:path': path,
+    '@gjc-remote/shared/foreground-package.js': {
+      FOREGROUND_EXTERNAL_PREREQUISITES,
+      FOREGROUND_NATIVE_PATHS,
+      buildForegroundNativePins,
+      foregroundDescriptorBytes,
+      verifyForegroundPackage: async () => receipt,
+    },
+    '@gjc-remote/shared/strict-json': strictJson,
+    './capabilities.js': { capabilities, contractRevision },
+    './native-provenance.js': nativeProvenance,
+  };
+  const source = readFileSync(foregroundSourceUrl, 'utf8')
+    .replace(/^import \{([\s\S]*?)\} from '([^']+)';/gm, (_match, bindings, name) => {
+      assert.ok(Object.hasOwn(imports, name), `unmodeled import: ${name}`);
+      return `const {${bindings}} = imports[${JSON.stringify(name)}];`;
+    })
+    .replaceAll('import.meta.url', 'moduleUrl')
+    .replace(/^export /gm, '');
+  return compileFunction(`'use strict';\n${source}\nreturn {
+    admitForegroundNative, isForegroundNativeInvocation, loadForegroundVerifiedAddon,
+  };`, ['imports', 'moduleUrl', 'process', 'Bun', '__GJC_FOREGROUND_BUILD__', '__GJC_FOREGROUND_DESCRIPTOR__'])(
+    imports, moduleUrl, runtime, bunMain === undefined ? undefined : { main: bunMain }, buildSelection, descriptor,
+  );
+}
 
 test('packaged loader snapshot: ChangeTime alone is not an authenticated mapping transition', () => {
   const before = { dev: 1n, ino: 2n, mode: 3n, size: 4n, nlink: 1n, mtimeNs: 50n, ctimeNs: 60n };
@@ -117,9 +166,65 @@ function assertRefusal(action, operation = 'verify_foreground_native_bytes') {
 
 function withoutNativeLoading(action) {
   const previous = process.dlopen;
-  process.dlopen = () => assert.fail('data-only verification must not load an image');
-  try { return action(); } finally { process.dlopen = previous; }
+  let imageLoads = 0;
+  let result;
+  process.dlopen = () => { imageLoads += 1; assert.fail('data-only verification must not load an image'); };
+  try { result = action(); } finally { process.dlopen = previous; }
+  assert.equal(imageLoads, 0, 'data-only verification attempted to load an image');
+  return result;
 }
+
+test('the no-load guard detects an attempted load even when its error is swallowed', () => {
+  const previous = process.dlopen;
+  assert.throws(() => withoutNativeLoading(() => {
+    try { process.dlopen(); } catch { /* Model the verifier sanitizing an exception. */ }
+  }), /data-only verification attempted to load an image/);
+  assert.equal(process.dlopen, previous);
+});
+
+test('nested physical $bunfs directories stay in checkout mode under Node and stock Bun', () => {
+  for (const moduleUrl of [
+    'file:///C:/QA/$bunfs/bot/native-control/src/foreground-native.js',
+    'file:///C:/QA/%24bunfs/bot/native-control/src/foreground-native.js',
+    'file:///opt/QA/$bunfs/bot/native-control/src/foreground-native.js',
+  ]) {
+    for (const bunMain of [undefined, 'C:\\QA\\$bunfs\\bot\\src\\bot.js', '/opt/QA/$bunfs/bot/src/bot.js']) {
+      const native = isolatedForegroundModule({ moduleUrl, bunMain });
+      assert.equal(native.isForegroundNativeInvocation(), false, `${moduleUrl}; ${bunMain}`);
+    }
+  }
+});
+
+test('rooted Bun virtual locations remain foreground-only without a build binding', () => {
+  for (const selection of [
+    { moduleUrl: 'file:///$bunfs/root/gjc-remote-bot.exe' },
+    { moduleUrl: 'file:///%24bunfs/root/gjc-remote-bot.exe' },
+    { moduleUrl: 'file:///B:/$bunfs/root/gjc-remote-bot.exe' },
+    { bunMain: '/$bunfs/root/gjc-remote-bot.exe' },
+    { bunMain: 'B:\\$bunfs\\root\\gjc-remote-bot.exe' },
+    { bunMain: 'B:/$bunfs/root/gjc-remote-bot.exe' },
+    { moduleUrl: 'file:///B:/%7EBUN/root/gjc-remote-bot.exe', bunMain: 'B:/~BUN/root/gjc-remote-bot.exe' },
+    { moduleUrl: 'file:///B:/~BUN/root/gjc-remote-bot.exe', bunMain: 'B:/~BUN/root/gjc-remote-bot.exe' },
+  ]) {
+    const native = isolatedForegroundModule(selection);
+    assert.equal(native.isForegroundNativeInvocation(), true, JSON.stringify(selection));
+    withoutNativeLoading(() => assertRefusal(() => native.loadForegroundVerifiedAddon(), 'load_native_control'));
+  }
+});
+
+test('build markers and reserved role EXE names never fall back to checkout loading', () => {
+  for (const selection of [
+    { buildSelection: true }, { buildSelection: false }, { buildSelection: null },
+    { descriptor: null }, { descriptor: {} },
+    ...['gjc-remote-bot.exe', 'gjc-remote-daemon.exe', 'GJC-REMOTE-BOT.EXE'].map((name) => ({
+      runtime: { platform: 'win32', arch: 'x64', versions: {}, execPath: join('C:', 'QA', name) },
+    })),
+  ]) {
+    const native = isolatedForegroundModule(selection);
+    assert.equal(native.isForegroundNativeInvocation(), true, JSON.stringify(selection));
+    withoutNativeLoading(() => assertRefusal(() => native.loadForegroundVerifiedAddon(), 'load_native_control'));
+  }
+});
 
 for (const algorithm of ['ed25519', 'p256']) {
   test(`data verifier authenticates exact signed metadata and inert bytes with ${algorithm} pins`, () => {
@@ -350,8 +455,88 @@ test('payload integrity refuses each missing native resource and inert byte chan
     }
     await staged.put('libunwind.dll', Buffer.from('undeclared inert companion; not a DLL'));
     await assert.rejects(staged.verify());
-    assert.equal(imageLoads, 0);
   } finally {
     process.dlopen = previous;
   }
+  assert.equal(imageLoads, 0);
 });
+
+for (const outcome of [
+  'verified', 'load-error', 'changed-ctime', 'missing-export',
+  'invalid-contract', 'contract-error', 'changed-final-ctime',
+]) {
+  test(`packaged loader retries preserve the ${outcome} verdict without loading an image`, async (t) => {
+    const staged = await stageInertPackage(t, fixture());
+    const receipt = await staged.verify();
+    const addonPath = join(staged.packageRoot, ...FOREGROUND_NATIVE_PATHS.addon.split('/'));
+    const addonDescriptors = new Set();
+    let changed = false;
+    let loadCalls = 0;
+    let contractCalls = 0;
+    let readCalls = 0;
+    const factsAfterMapping = (facts, isAddon) => {
+      // Only the modeled ChangeTime changes. No fixture file is replaced or
+      // mutated, and both named/opened views observe the same stable new value.
+      if (changed && isAddon) facts.ctimeNs += 1n;
+      return facts;
+    };
+    const addon = Object.fromEntries(capabilities.map((name) => [name, () => assert.fail('inert native capability invoked')]));
+    addon.native_control_contract = () => {
+      contractCalls += 1;
+      if (outcome === 'contract-error') throw new Error('modeled unreadable contract');
+      if (outcome === 'invalid-contract') return {};
+      if (outcome === 'changed-final-ctime') changed = true;
+      return { contractVersion: 5, contractRevision, napi: 8, capabilities, capabilitySignatures };
+    };
+    if (outcome === 'missing-export') delete addon[capabilities[0]];
+    const native = isolatedForegroundModule({
+      bunMain: '/$bunfs/root/gjc-remote-bot.exe',
+      buildSelection: true,
+      descriptor: receipt.descriptor,
+      receipt,
+      runtime: { platform: 'win32', arch: 'x64', versions: { bun: '1.4.5' }, execPath: receipt.executablePath },
+      fsBindings: {
+        lstatSync: (path, options) => factsAfterMapping(fs.lstatSync(path, options), path === addonPath),
+        openSync: (path, flags) => {
+          const fd = fs.openSync(path, flags);
+          if (path === addonPath) addonDescriptors.add(fd);
+          return fd;
+        },
+        fstatSync: (fd, options) => factsAfterMapping(fs.fstatSync(fd, options), addonDescriptors.has(fd)),
+        readSync: (...args) => { readCalls += 1; return fs.readSync(...args); },
+        closeSync: (fd) => { addonDescriptors.delete(fd); fs.closeSync(fd); },
+      },
+      load: (path) => {
+        loadCalls += 1;
+        assert.equal(path, addonPath);
+        if (outcome === 'load-error') throw new Error('modeled image-load failure');
+        if (outcome === 'changed-ctime') changed = true;
+        return addon;
+      },
+    });
+    await native.admitForegroundNative();
+    if (outcome === 'verified') {
+      withoutNativeLoading(() => assert.equal(native.loadForegroundVerifiedAddon(), addon));
+      const readsAfterFirst = readCalls;
+      withoutNativeLoading(() => assert.equal(native.loadForegroundVerifiedAddon(), addon));
+      assert.equal(loadCalls, 2);
+      assert.equal(contractCalls, 2);
+      assert.ok(readCalls > readsAfterFirst);
+    } else {
+      withoutNativeLoading(() => assertRefusal(() => native.loadForegroundVerifiedAddon(), 'load_native_control'));
+      assert.equal(loadCalls, 1);
+      assert.ok(readCalls > 0);
+      if (outcome === 'changed-ctime') assert.equal(contractCalls, 0);
+      if (outcome === 'changed-final-ctime') assert.equal(contractCalls, 1);
+      const readsAfterFirst = readCalls;
+      const contractsAfterFirst = contractCalls;
+      // Re-awaiting an otherwise valid admission cannot clear a load refusal.
+      await native.admitForegroundNative();
+      withoutNativeLoading(() => assertRefusal(() => native.loadForegroundVerifiedAddon(), 'load_native_control'));
+      assert.equal(loadCalls, 1);
+      assert.equal(readCalls, readsAfterFirst);
+      assert.equal(contractCalls, contractsAfterFirst);
+    }
+    assert.equal(addonDescriptors.size, 0);
+  });
+}

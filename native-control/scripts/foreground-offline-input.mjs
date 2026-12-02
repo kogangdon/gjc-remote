@@ -228,6 +228,7 @@ function localAbsolutePath(value) {
   try { assertStrictText(value, 'offline catalog path', FOREGROUND_OFFLINE_LIMITS.pathBytes); } catch { fail('PATH_INVALID'); }
   if (typeof value !== 'string' || !isAbsolute(value) || /^[\\/]{2}/.test(value) ||
       Buffer.byteLength(value) > FOREGROUND_OFFLINE_LIMITS.pathBytes || /[\x00-\x1f\x7f]/.test(value)) fail('PATH_INVALID');
+  if (process.platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(value)) fail('PATH_INVALID');
   const parts = value.slice(parse(value).root.length).split(/[\\/]/);
   if (parts.length > FOREGROUND_OFFLINE_LIMITS.pathSegments || parts.some((part) =>
     part === '' || part === '.' || part === '..' || /[<>:"|?*]|[. ]$/.test(part) ||

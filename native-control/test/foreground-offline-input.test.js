@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, truncate, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { Header } from 'tar';
@@ -36,8 +36,9 @@ function tarball(name, version, metadata) {
   return gzipSync(Buffer.concat([...blocks, Buffer.alloc(1024)]));
 }
 
-async function fixture(t, { extraPackages = 0 } = {}) {
-  const root = await mkdtemp(join(tmpdir(), 'foreground-offline-input-'));
+async function fixture(t, { extraPackages = 0, tempRoot = tmpdir() } = {}) {
+  // Qualify fixture-only temp aliases without normalizing admission's caller-supplied paths.
+  const root = await realpath(await mkdtemp(join(tempRoot, 'foreground-offline-input-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const inputs = join(root, 'inputs');
   await mkdir(join(inputs, 'sha512'), { recursive: true });
@@ -299,6 +300,7 @@ test('catalog paths and tarball paths reject traversal, Windows aliases, streams
   const value = await fixture(t);
   for (const catalogPath of [
     'catalog.json', '//server.invalid/share/catalog.json', '\\\\server.invalid\\share\\catalog.json',
+    ...(process.platform === 'win32' ? [value.catalogPath.slice(2), value.catalogPath.slice(2).replaceAll('\\', '/')] : []),
     `${value.inputs}/../inputs/catalog.json`, `${value.inputs}/CON.json`, `${value.inputs}/catalog.json:stream`,
     `${value.inputs}/catalog.json.`, `${value.inputs}/catalog.json `, `${value.inputs}/catalog\u0001.json`,
   ]) {
@@ -312,6 +314,20 @@ test('catalog paths and tarball paths reject traversal, Windows aliases, streams
     await value.saveCatalog();
     await assert.rejects(admitForegroundOfflineInputs(value.input()), hasCode('PATH_INVALID'));
   }
+});
+
+test('fixtures qualify aliased temporary directories without permitting catalog ancestor links', async (t) => {
+  const container = await fixture(t);
+  const physical = join(container.root, 'physical-temp');
+  const alias = join(container.root, 'temp-alias');
+  await mkdir(physical);
+  await symlink(physical, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const value = await fixture(t, { tempRoot: alias });
+  assert.equal(value.root, join(physical, basename(value.root)));
+  assert.equal(value.catalogPath, await realpath(value.catalogPath));
+  assert.equal((await admitForegroundOfflineInputs(value.input())).packageCount, value.catalog.packages.length);
+  const catalogPath = join(alias, basename(value.root), 'inputs', 'catalog.json');
+  await assert.rejects(admitForegroundOfflineInputs({ ...value.input(), catalogPath }), hasCode('PATH_INVALID'));
 });
 
 test('catalog and tarball directory junctions or symbolic links cannot redirect admission', async (t) => {

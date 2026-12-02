@@ -2,6 +2,7 @@
 // execution evidence, or an alternative success path in the guest CLI.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { parseStrictJsonBytes } from '../../shared/strict-json.js';
 import {
   PORTABLE_MAPPING_RECEIPT_MAX_BYTES,
   assertExpectedMapping,
@@ -33,7 +34,11 @@ const target = () => ({ tokenConfigHostSetFingerprint: fingerprint, targetState:
 const finalized = () => ({ nativeVerified: true, controlRootName: 'control-root.json',
   wrapperName: 'managed-v1-wrapper.json', controlRootBytes: Buffer.from('inert'),
   wrapperBytes: Buffer.from('inert'), targetBytes: Buffer.from('inert'),
+  genesisRequestBytes: Buffer.from('{"requestedReaderMode":"handshake"}'),
   rvfBytes: Buffer.from('inert'), receiptBytes: Buffer.from('inert') });
+const successor = (readerMode = 'bound-reader') => ({ ...finalized(), successorBundle: {
+  head: { phase: 'terminal' }, request: { readerMode }, finality: {}, receipt: { readerMode },
+} });
 const mapped = () => ({ ok: true, map: { [expected.channelId]: route() },
   classification: { sourceKind: 'managed-v1', routeDisposition: 'no-route', dispatchClass: 'workspace-only' } });
 const noBindings = () => ({ nativeVerified: false, code: 'MANAGEMENT_ROLE_BINDING_REQUIRED',
@@ -134,20 +139,40 @@ test('self-test contract requires exact role, actual MST/BST booleans and native
 });
 
 test('native preflight blocks pending and ambiguous authority before an auto-handshaking reader', () => {
-  assertFinalizedMappingSnapshot(finalized());
-  assertFinalizedMappingSnapshot({ ...finalized(), successorBundle: {
-    head: { phase: 'terminal' }, finality: {}, receipt: {},
-  } });
+  assertFinalizedMappingSnapshot(finalized(), parseStrictJsonBytes);
+  assertFinalizedMappingSnapshot(successor(), parseStrictJsonBytes);
   for (const phase of ['reader-pending', 'prepared', 'replaced']) {
-    rejects(() => assertFinalizedMappingSnapshot({ ...finalized(), successorBundle: { head: { phase } } }),
-      'NATIVE_SNAPSHOT_PENDING');
+    rejects(() => assertFinalizedMappingSnapshot(
+      { ...finalized(), successorBundle: { head: { phase } } }, parseStrictJsonBytes), 'NATIVE_SNAPSHOT_PENDING');
   }
   for (const changed of [{ nativeVerified: false }, { controlRootAbsent: true }, { managementMarkerPresent: true },
     { bootstrapBlockerPresent: true }, { genesisProbePresent: true }, { recoveryBytes: Buffer.from('inert') },
     { manualCleanupBytes: Buffer.from('inert') }, { terminalCloseBytes: Buffer.from('inert') },
     { wrapperName: 'legacy-retained.json' }, { targetBytes: Buffer.alloc(0) }, { rvfBytes: undefined },
-    { receiptBytes: undefined }, { successorBundle: { head: { phase: 'terminal' }, finality: {} } }]) {
-    rejects(() => assertFinalizedMappingSnapshot({ ...finalized(), ...changed }), 'NATIVE_SNAPSHOT_AMBIGUOUS');
+    { receiptBytes: undefined }, { genesisRequestBytes: undefined }, { genesisRequestBytes: Buffer.from('{invalid') },
+    { genesisRequestBytes: Buffer.from('null') },
+    { genesisRequestBytes: Buffer.from('{"requestedReaderMode":"no-reader","requestedReaderMode":"handshake"}') },
+    { successorBundle: { head: { phase: 'terminal' }, finality: {} } }]) {
+    rejects(() => assertFinalizedMappingSnapshot({ ...finalized(), ...changed }, parseStrictJsonBytes),
+      'NATIVE_SNAPSHOT_AMBIGUOUS');
+  }
+});
+
+test('terminal finality cannot substitute for the authenticated bound-reader mode', () => {
+  const snapshots = [successor('no-reader')];
+  for (const requestedReaderMode of ['no-reader', 'bound-reader', '', null, true, undefined]) {
+    snapshots.push({ ...finalized(), genesisRequestBytes: Buffer.from(JSON.stringify({ requestedReaderMode })) });
+  }
+  for (const key of ['request', 'receipt']) {
+    for (const readerMode of ['no-reader', 'handshake', '', null, true, undefined]) {
+      const snapshot = successor();
+      snapshot.successorBundle[key] = { readerMode };
+      snapshots.push(snapshot);
+    }
+  }
+  for (const snapshot of snapshots) {
+    assert.throws(() => assertFinalizedMappingSnapshot(snapshot, parseStrictJsonBytes),
+      { code: 'NATIVE_SNAPSHOT_READER_REQUIRED', status: 'BLOCKED' });
   }
 });
 
