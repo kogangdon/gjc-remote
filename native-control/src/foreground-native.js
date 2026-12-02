@@ -61,9 +61,9 @@ const windowsCompiledMain = process.platform === 'win32' &&
   typeof Bun !== 'undefined' && typeof Bun.main === 'string' &&
   /^B:\/~BUN\/root\/[^/\\]+\.exe$/i.test(Bun.main) &&
   /^file:\/\/\/B:\/(?:%7E|~)BUN\/root\//i.test(import.meta.url);
-const compiledRuntime = /^file:\/\/\/(?:[A-Za-z]:\/)?(?:\$|%24)bunfs(?:\/|$)/.test(import.meta.url) ||
+const compiledRuntime = /^file:\/\/\/(?:B:\/)?(?:\$|%24)bunfs\/root\/[^/\\]+\.exe$/i.test(import.meta.url) ||
   (typeof Bun !== 'undefined' && typeof Bun.main === 'string' &&
-    /^(?:[A-Za-z]:)?[\\/]\$bunfs(?:[\\/]|$)/.test(Bun.main)) || windowsCompiledMain;
+    /^(?:B:)?[\\/]\$bunfs[\\/]root[\\/][^/\\]+\.exe$/i.test(Bun.main)) || windowsCompiledMain;
 const foregroundExecutable = /^gjc-remote-(?:bot|daemon)\.exe$/i.test(basename(process.execPath));
 
 function refuse(operation = 'load_native_control') {

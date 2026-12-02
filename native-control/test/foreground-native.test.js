@@ -182,13 +182,14 @@ test('the no-load guard detects an attempted load even when its error is swallow
   assert.equal(process.dlopen, previous);
 });
 
-test('nested physical $bunfs directories stay in checkout mode under Node and stock Bun', () => {
+test('physical $bunfs directories stay in checkout mode under Node and stock Bun', () => {
   for (const moduleUrl of [
+    'file:///C:/$bunfs/bot/native-control/src/foreground-native.js',
     'file:///C:/QA/$bunfs/bot/native-control/src/foreground-native.js',
     'file:///C:/QA/%24bunfs/bot/native-control/src/foreground-native.js',
     'file:///opt/QA/$bunfs/bot/native-control/src/foreground-native.js',
   ]) {
-    for (const bunMain of [undefined, 'C:\\QA\\$bunfs\\bot\\src\\bot.js', '/opt/QA/$bunfs/bot/src/bot.js']) {
+    for (const bunMain of [undefined, 'C:\\$bunfs\\bot\\src\\bot.js', 'C:\\QA\\$bunfs\\bot\\src\\bot.js', '/opt/QA/$bunfs/bot/src/bot.js']) {
       const native = isolatedForegroundModule({ moduleUrl, bunMain });
       assert.equal(native.isForegroundNativeInvocation(), false, `${moduleUrl}; ${bunMain}`);
     }
