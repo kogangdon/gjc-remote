@@ -183,6 +183,8 @@ public static class PortableDaemonConsole {
 // writer on helper/receipt/source, and no ability to replace them through an
 // ancestor. We do not change ACLs, compile, launch an arbitrary script, or elevate.
 const ACL_CHECK = String.raw`$ErrorActionPreference = 'Stop'
+# Windows PowerShell emits module-loading progress on stderr under -EncodedCommand.
+$ProgressPreference = 'SilentlyContinue'
 try {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
   $user = $identity.User.Value
@@ -490,6 +492,7 @@ async function prepareProfile(state, port) {
   for (const directory of ["home", "tmp", "profile", "workspace"]) await mkdir(join(state, directory));
   await mkdir(join(state, "home", "AppData", "Roaming"), { recursive: true });
   await mkdir(join(state, "home", "AppData", "Local"), { recursive: true });
+  await writeFile(join(state, "profile", "SYSTEM.md"), "X".repeat(107 * 1024), { flag: "wx" });
   await writeFile(join(state, "profile", "config.yml"), `configSchemaVersion: 2
 startup:
   networkPrewarm: false

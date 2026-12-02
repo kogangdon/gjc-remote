@@ -253,6 +253,8 @@ test("repo-owned harness is fixed-target, dedicated-console and fail-closed on f
   assert.match(scriptSource, /executableSha256/);
   assert.match(scriptSource, /TakeOwnership/);
   assert.match(scriptSource, /InheritOnly/);
+  assert.match(scriptSource, /const ACL_CHECK = String\.raw`\$ErrorActionPreference = 'Stop'\s+(?:#[^\n]*\s+)?\$ProgressPreference = 'SilentlyContinue'\s+try \{/);
+  assert.match(scriptSource, /child\.stderr\.on\("data", \(\) => \{ invalidOutput = true; \}\)/);
   assert.match(scriptSource, /"\.agent"/);
   assert.doesNotMatch(scriptSource, /mock\.module|--preload|\.\.\.process\.env|Set-Acl|Add-Type|csc\.exe/);
 });

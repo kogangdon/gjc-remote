@@ -65,6 +65,28 @@ parent directories against the test account and other writers. Establish NTFS
 ownership, DACL, reparse-point and alternate-stream policy outside the JS verifier.
 An adjacent checksum is not signing authority.
 
+### ACL checklist when changing the run account
+
+Windows permissions belong to SIDs, not account names. Recreating a test user
+with the same name does not transfer an earlier user's grants. Check effective
+access under the intended nonadministrator token, not the installer token.
+In the retained guest, `lstat` succeeded but `realpath` returned `EPERM` for
+`C:\ProgramData\gjc-remote\host-state` before the daemon opened its lock.
+The other locations below are places to check, not additional observed failures.
+
+| Location | Access to verify |
+|---|---|
+| `host-state`, its parent and existing `gjc-lifecycle.lock` | The designated daemon can resolve the path and use the lock; unrelated users cannot replace the directory or lock. Never delete the lock to fix an access denial. |
+| Managed `channels.json`, control records and bot reader state | Management publishes; the bot reads verified authority and writes only designated reader state. Keep private management credentials inaccessible to the bot. |
+| Extracted ZIP, native addon, signature and trust store | The role can traverse parents, read files and load its binaries, but cannot modify the payload or replace it through a parent. |
+| Verifier, console helper, request and digest receipts | The role can read the inputs and execute the helper without being able to replace either the helper or its expected digest. |
+| SDK profile, cache, temporary files, workspace and sessions | Use fresh role-writable test state outside the immutable package; check for files owned by a previous SID. Do not grant write access to the package as a substitute. |
+
+Record the role, path, operation and error code, not file contents or secrets.
+Distinguish an expected denial under an unrelated account from a failed
+positive test under the provisioned account. Neither running as administrator
+nor granting all users access demonstrates the positive case.
+
 Example **request shape** for the non-executing `admit` stage (replace the
 descriptive strings with the independently obtained lowercase digests):
 
@@ -111,6 +133,11 @@ requests. Run the following stages under the indicated **actual** identities:
 | `missing-roles` | Bot account, bot ZIP; omit `roles` | `MANAGEMENT_ROLE_BINDING_REQUIRED`, unverified, empty map |
 | `daemon-success` | Daemon account, daemon ZIP, prepared host state and console helper | One local text-only request, HTTP 200 at 192 KiB, exact `ZIP_LOOPBACK_OK`, completed terminal and normal Ctrl+C shutdown |
 | `daemon-oversize` | Same daemon setup, new scratch state | HTTP 413 at 128 KiB, no provider-handler call, failed terminal and normal shutdown |
+
+Both daemon stages write the same 107 KiB of ASCII text to `SYSTEM.md` in
+the fresh test profile. The SDK includes it in the HTTP body; the meter does
+not pad the request. The measured body must exceed 128 KiB and fit within
+192 KiB. These are fixed loopback test limits, not production prompt limits.
 
 All three mapping requests supply `configPath` (absolute managed `channels.json`),
 `expectedFile` (external JSON with exactly `channelId`, `hostId`, `workspaceId`,
