@@ -37,9 +37,14 @@ export const PORTABLE_DAEMON_CONSOLE_SOURCE = String.raw`using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 public static class PortableDaemonConsole {
+  const uint PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D;
+  const uint PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002;
+  const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000, CREATE_SUSPENDED = 0x00000004;
   delegate bool CtrlHandler(uint signal);
   static CtrlHandler keepAlive = signal => signal == 0;
   [DllImport("kernel32.dll")] static extern bool FreeConsole();
@@ -49,9 +54,33 @@ public static class PortableDaemonConsole {
   [DllImport("kernel32.dll")] static extern bool GenerateConsoleCtrlEvent(uint signal, uint group);
   [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] static extern IntPtr CreateJobObject(IntPtr attributes, string name);
   [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int kind, IntPtr info, uint size);
-  [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [DllImport("kernel32.dll")] static extern bool TerminateJobObject(IntPtr job, uint exitCode);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job, int kind, out BasicAccountingInformation info, uint size, out uint returned);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, uint flags, ref UIntPtr size);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, UIntPtr attribute, IntPtr value, UIntPtr size, IntPtr previous, IntPtr returned);
+  [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr list);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true, ExactSpelling=true)] static extern bool CreateProcessW(string application, StringBuilder command, IntPtr processSecurity, IntPtr threadSecurity, bool inheritHandles, uint flags, IntPtr environment, string directory, ref StartupInfoEx startup, out ProcessInformation process);
+  [DllImport("kernel32.dll")] static extern bool CreatePipe(out SafeFileHandle read, out SafeFileHandle write, ref SecurityAttributes attributes, uint size);
+  [DllImport("kernel32.dll")] static extern bool SetHandleInformation(SafeFileHandle handle, uint mask, uint flags);
+  [DllImport("kernel32.dll")] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool member);
+  [DllImport("kernel32.dll")] static extern uint ResumeThread(IntPtr thread);
+  [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+  [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes {
+    public int size; public IntPtr descriptor; public int inherit;
+  }
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct StartupInfo {
+    public int size; public string reserved, desktop, title;
+    public uint x, y, xSize, ySize, xChars, yChars, fill, flags;
+    public ushort showWindow, reservedSize; public IntPtr reservedBytes, input, output, error;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct StartupInfoEx {
+    public StartupInfo startup; public IntPtr attributes;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct ProcessInformation {
+    public IntPtr process, thread; public uint processId, threadId;
+  }
   [StructLayout(LayoutKind.Sequential)] struct BasicAccountingInformation {
     public long totalUserTime, totalKernelTime, periodUserTime, periodKernelTime;
     public uint totalPageFaults, totalProcesses, activeProcesses, totalTerminatedProcesses;
@@ -98,12 +127,26 @@ public static class PortableDaemonConsole {
       value.IndexOfAny(new [] { '"', '\r', '\n', '\0' }) < 0 &&
       String.Equals(value, Path.GetFullPath(value), StringComparison.OrdinalIgnoreCase);
   }
+  static bool EmptyJob(IntPtr job, IntPtr process, int milliseconds) {
+    Stopwatch deadline = Stopwatch.StartNew();
+    while (true) {
+      BasicAccountingInformation accounting; uint returned;
+      uint size = (uint)Marshal.SizeOf(typeof(BasicAccountingInformation));
+      if (!QueryInformationJobObject(job, 1, out accounting, size, out returned) || returned != size) return false;
+      if (accounting.activeProcesses == 0 && WaitForSingleObject(process, 0) == 0) return true;
+      if (deadline.ElapsedMilliseconds >= milliseconds) return false;
+      Thread.Sleep(25);
+    }
+  }
   public static int Main(string[] args) {
     TextReader input = Console.In; TextWriter output = Console.Out;
-    Process child = null; IntPtr job = IntPtr.Zero;
+    ProcessInformation child = new ProcessInformation(); IntPtr job = IntPtr.Zero;
+    IntPtr attributes = IntPtr.Zero, jobList = IntPtr.Zero, handleList = IntPtr.Zero;
+    SafeFileHandle inRead = null, inWrite = null, outRead = null, outWrite = null, errRead = null, errWrite = null;
+    StreamReader outReader = null, errReader = null;
     LogFacts stdout = new LogFacts(), stderr = new LogFacts();
     Task outTask = null, errTask = null;
-    bool forced = false, jobAssigned = false, jobDrained = false;
+    bool forced = false, attributesInitialized = false, jobDrained = false;
     try {
       if (args.Length != 2 || !LocalPath(args[0]) || !LocalPath(args[1])) return 2;
       string runtime = Path.Combine(args[0], @"runtime\bun.exe");
@@ -119,61 +162,96 @@ public static class PortableDaemonConsole {
         Marshal.StructureToPtr(limits, info, false);
         if (job == IntPtr.Zero || !SetInformationJobObject(job, 9, info, (uint)size)) return 5;
       } finally { Marshal.FreeHGlobal(info); }
-      ProcessStartInfo start = new ProcessStartInfo(runtime, "--no-install --no-env-file \"" + entry + "\"");
-      start.WorkingDirectory = work; start.UseShellExecute = false; start.CreateNoWindow = false;
-      start.RedirectStandardInput = true; start.RedirectStandardOutput = true; start.RedirectStandardError = true;
-      child = Process.Start(start);
-      if (!AssignProcessToJobObject(job, child.Handle)) return 6;
-      jobAssigned = true;
-      child.StandardInput.Close();
-      outTask = Drain(child.StandardOutput, stdout); errTask = Drain(child.StandardError, stderr);
+      SecurityAttributes security = new SecurityAttributes();
+      security.size = Marshal.SizeOf(typeof(SecurityAttributes)); security.inherit = 1;
+      if (!CreatePipe(out inRead, out inWrite, ref security, 0) ||
+          !CreatePipe(out outRead, out outWrite, ref security, 0) ||
+          !CreatePipe(out errRead, out errWrite, ref security, 0) ||
+          !SetHandleInformation(outRead, 1, 0) || !SetHandleInformation(errRead, 1, 0)) return 6;
+      inWrite.Dispose(); // The daemon receives EOF, never the helper's STOP channel.
+      UIntPtr attributeSize = UIntPtr.Zero;
+      if (InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref attributeSize) ||
+          Marshal.GetLastWin32Error() != 122 || attributeSize == UIntPtr.Zero) return 6;
+      attributes = Marshal.AllocHGlobal(checked((int)attributeSize.ToUInt64()));
+      if (!InitializeProcThreadAttributeList(attributes, 2, 0, ref attributeSize)) return 6;
+      attributesInitialized = true;
+      jobList = Marshal.AllocHGlobal(IntPtr.Size); Marshal.WriteIntPtr(jobList, job);
+      // The job handle is non-inheritable and deliberately absent from HANDLE_LIST.
+      // Helper loss at ANY point after CreateProcess therefore closes the last
+      // job handle and kills the already-contained root, even before it resumes.
+      if (!UpdateProcThreadAttribute(attributes, 0, new UIntPtr(PROC_THREAD_ATTRIBUTE_JOB_LIST), jobList,
+          new UIntPtr((uint)IntPtr.Size), IntPtr.Zero, IntPtr.Zero)) return 6;
+      handleList = Marshal.AllocHGlobal(3 * IntPtr.Size);
+      Marshal.WriteIntPtr(handleList, 0, inRead.DangerousGetHandle());
+      Marshal.WriteIntPtr(handleList, IntPtr.Size, outWrite.DangerousGetHandle());
+      Marshal.WriteIntPtr(handleList, 2 * IntPtr.Size, errWrite.DangerousGetHandle());
+      if (!UpdateProcThreadAttribute(attributes, 0, new UIntPtr(PROC_THREAD_ATTRIBUTE_HANDLE_LIST), handleList,
+          new UIntPtr((uint)(3 * IntPtr.Size)), IntPtr.Zero, IntPtr.Zero)) return 6;
+      StartupInfoEx start = new StartupInfoEx(); start.attributes = attributes;
+      start.startup.size = Marshal.SizeOf(typeof(StartupInfoEx)); start.startup.flags = 0x100;
+      start.startup.input = inRead.DangerousGetHandle(); start.startup.output = outWrite.DangerousGetHandle();
+      start.startup.error = errWrite.DangerousGetHandle();
+      StringBuilder command = new StringBuilder("\"" + runtime + "\" --no-install --no-env-file \"" + entry + "\"");
+      // No NEW_CONSOLE, NEW_PROCESS_GROUP, BREAKAWAY, or uncontained fallback.
+      if (!CreateProcessW(runtime, command, IntPtr.Zero, IntPtr.Zero, true,
+          EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, IntPtr.Zero, work, ref start, out child)) return 6;
+      inRead.Dispose(); outWrite.Dispose(); errWrite.Dispose();
+      bool member; BasicAccountingInformation initial; uint returned;
+      uint accountingSize = (uint)Marshal.SizeOf(typeof(BasicAccountingInformation));
+      if (!IsProcessInJob(child.process, job, out member) || !member ||
+          !QueryInformationJobObject(job, 1, out initial, accountingSize, out returned) || returned != accountingSize ||
+          initial.activeProcesses != 1 || initial.totalProcesses != 1 || WaitForSingleObject(child.process, 0) != 258) return 6;
+      outReader = new StreamReader(new FileStream(outRead, FileAccess.Read, 4096, false));
+      errReader = new StreamReader(new FileStream(errRead, FileAccess.Read, 4096, false));
+      outTask = Drain(outReader, stdout); errTask = Drain(errReader, stderr);
+      if (ResumeThread(child.thread) != 1) return 6;
+      CloseHandle(child.thread); child.thread = IntPtr.Zero;
       output.WriteLine("HELPER_PID=" + Process.GetCurrentProcess().Id);
-      output.WriteLine("CHILD_PID=" + child.Id); output.WriteLine("READY=1"); output.Flush();
+      output.WriteLine("CHILD_PID=" + child.processId); output.WriteLine("READY=1"); output.Flush();
       Task<string> stop = Task.Factory.StartNew(() => input.ReadLine());
       Stopwatch deadline = Stopwatch.StartNew();
-      while (!stop.Wait(50) && deadline.ElapsedMilliseconds < 75000 && !child.HasExited) {}
-      if (child.HasExited) return 7;
+      while (!stop.Wait(50) && deadline.ElapsedMilliseconds < 75000 && WaitForSingleObject(child.process, 0) == 258) {}
+      if (WaitForSingleObject(child.process, 0) != 258) return 7;
       if (!stop.IsCompleted || stop.Result != "STOP") return 8;
       uint[] ids = new uint[3]; uint members = GetConsoleProcessList(ids, (uint)ids.Length);
-      if (members != 2 || Array.IndexOf(ids, (uint)child.Id) < 0 ||
+      if (members != 2 || Array.IndexOf(ids, child.processId) < 0 ||
         Array.IndexOf(ids, (uint)Process.GetCurrentProcess().Id) < 0) return 9;
       output.WriteLine("CONSOLE_MEMBERS=2");
       if (!GenerateConsoleCtrlEvent(0, 0)) return 10;
       output.WriteLine("CTRL_C=sent"); output.Flush();
-      if (!child.WaitForExit(15000)) return 11;
-      Stopwatch jobDeadline = Stopwatch.StartNew();
-      while (true) {
-        BasicAccountingInformation accounting; uint returned;
-        uint accountingSize = (uint)Marshal.SizeOf(typeof(BasicAccountingInformation));
-        // JobObjectBasicAccountingInformation = 1. Direct-child exit alone is
-        // not proof that closing the kill-on-close job will kill no descendants.
-        if (!QueryInformationJobObject(job, 1, out accounting, accountingSize, out returned) || returned != accountingSize) return 15;
-        if (accounting.activeProcesses == 0) {
-          jobDrained = true;
-          output.WriteLine("JOB_ACTIVE_PROCESSES=0");
-          break;
-        }
-        if (jobDeadline.ElapsedMilliseconds >= 2000) return 16;
-        Thread.Sleep(25);
-      }
+      if (WaitForSingleObject(child.process, 15000) != 0) return 11;
+      // Direct-child exit alone cannot prove that job close kills no descendants.
+      if (!EmptyJob(job, child.process, 2000)) return 16;
+      jobDrained = true; output.WriteLine("JOB_ACTIVE_PROCESSES=0");
       if (!Task.WaitAll(new [] { outTask, errTask }, 2000)) return 12;
-      output.WriteLine("DAEMON_EXIT=" + child.ExitCode);
-      return child.ExitCode == 0 && !stdout.problem && !stderr.problem ? 0 : 13;
+      uint daemonExit;
+      if (!GetExitCodeProcess(child.process, out daemonExit)) return 17;
+      output.WriteLine("DAEMON_EXIT=" + daemonExit);
+      return daemonExit == 0 && !stdout.problem && !stderr.problem ? 0 : 13;
     } catch { return 14; }
     finally {
-      if (child != null && !child.HasExited) {
+      if (child.process != IntPtr.Zero && !jobDrained) {
         forced = true;
-        try { child.Kill(); child.WaitForExit(3000); } catch {}
+        bool terminated = TerminateJobObject(job, 1);
+        if (!EmptyJob(job, child.process, 2000) || !terminated) stdout.problem = true;
       }
-      if (jobAssigned && !jobDrained) forced = true;
       if (job != IntPtr.Zero) CloseHandle(job);
       if (outTask != null && errTask != null) {
-        try { Task.WaitAll(new [] { outTask, errTask }, 2000); } catch {}
+        try { if (!Task.WaitAll(new [] { outTask, errTask }, 1000)) stdout.problem = true; }
+        catch { stdout.problem = true; }
       }
+      if (outReader != null) outReader.Dispose(); if (errReader != null) errReader.Dispose();
+      foreach (SafeFileHandle handle in new [] { inRead, inWrite, outRead, outWrite, errRead, errWrite })
+        if (handle != null) handle.Dispose();
+      if (child.thread != IntPtr.Zero) CloseHandle(child.thread);
+      if (child.process != IntPtr.Zero) CloseHandle(child.process);
+      if (attributesInitialized) DeleteProcThreadAttributeList(attributes);
+      if (attributes != IntPtr.Zero) Marshal.FreeHGlobal(attributes);
+      if (jobList != IntPtr.Zero) Marshal.FreeHGlobal(jobList);
+      if (handleList != IntPtr.Zero) Marshal.FreeHGlobal(handleList);
       output.WriteLine("SHUTDOWN_PROBLEM=" + (stdout.problem || stderr.problem ? "1" : "0"));
       output.WriteLine("HOST_STATE_BLOCKED=" + (stdout.hostStateBlocked || stderr.hostStateBlocked ? "1" : "0"));
       output.WriteLine("FORCED_CLEANUP=" + (forced ? "1" : "0")); output.Flush();
-      if (child != null) child.Dispose();
     }
   }
 }
@@ -285,11 +363,11 @@ async function regularFile(file) {
   if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw failure("UNSAFE_DAEMON_SMOKE_FILE");
 }
 
-async function noAmbientProjectInputs(state) {
+export async function validatePortableDaemonSmokeProjectInputs(state) {
   // SDK project discovery walks ancestors even when agentDir is isolated.
   // Refuse inherited settings, hooks, skills or context instead of loading them.
   for (let directory = state; ; directory = dirname(directory)) {
-    for (const name of [".gjc", ".gemini", ".claude", ".codex", ".agent", ".agents", ".cursor", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "bunfig.toml", ".bunfig.toml"]) {
+    for (const name of [".gjc", ".gemini", ".claude", ".codex", ".agent", ".agents", ".cursor", ".clinerules", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "bunfig.toml", ".bunfig.toml"]) {
       try { await lstat(join(directory, name)); }
       catch (error) { if (error.code === "ENOENT") continue; throw error; }
       throw failure("AMBIENT_PROJECT_INPUT_REFUSED");
@@ -392,7 +470,7 @@ function fixedRequest(bytes) {
 // Fixed one-request byte meter, NOT a proxy: the destination, method, path,
 // response, and prompt cannot be supplied by a caller. node:http ignores ambient
 // proxy settings. No request body, headers, hashes or daemon logs are persisted.
-export function createPortableDaemonProvider(mode) {
+export async function createPortableDaemonProvider(mode) {
   if (!["success", "oversize"].includes(mode)) throw failure("INVALID_DAEMON_SMOKE_OPTIONS");
   if (!globalThis.Bun?.serve) throw failure("BUNDLED_BUN_REQUIRED");
   const requestIdentity = randomUUID();
@@ -404,6 +482,12 @@ export function createPortableDaemonProvider(mode) {
   };
   let target;
   let meter;
+  const close = async () => {
+    // Start both stops even if one throws synchronously, and observe both
+    // asynchronous outcomes before resolving the fixture's cleanup completion.
+    const results = await Promise.allSettled([meter, target].map((server) => Promise.resolve().then(() => server?.stop(true))));
+    if (results.some((result) => result.status === "rejected")) throw failure("PROVIDER_CLEANUP_FAILED");
+  };
   try {
     target = Bun.serve({
       hostname: "127.0.0.1", port: 0, maxRequestBodySize: facts.bodyLimitBytes,
@@ -481,9 +565,10 @@ export function createPortableDaemonProvider(mode) {
       },
     });
     if (target.hostname !== "127.0.0.1" || meter.hostname !== "127.0.0.1") throw failure("PROVIDER_NOT_LOOPBACK");
-    return { facts, port: meter.port, close() { meter.stop(true); target.stop(true); } };
+    return { facts, port: meter.port, close };
   } catch (error) {
-    meter?.stop(true); target?.stop(true);
+    try { await deadline(close(), 5_000, "PROVIDER_CLEANUP_TIMEOUT"); }
+    catch { throw failure("PROVIDER_CLEANUP_FAILED"); }
     throw error;
   }
 }
@@ -538,40 +623,47 @@ function deadline(promise, milliseconds, code) {
   })]).finally(() => clearTimeout(timer));
 }
 
-function launchConsole(root, state, env, facts) {
-  const child = spawn(HELPER, [root, state], { cwd: join(state, "workspace"), env, windowsHide: false, stdio: ["pipe", "pipe", "pipe"] });
-  let pending = "";
+export function parsePortableDaemonConsoleEvidence(output) {
+  const facts = { invalidConsoleEvidence: false, forcedCleanup: null, jobActiveProcesses: null };
   const seen = new Set();
   const fields = {
     HELPER_PID: "helperPid", CHILD_PID: "daemonPid", READY: "ready", CONSOLE_MEMBERS: "consoleMembers",
     CTRL_C: "ctrlC", DAEMON_EXIT: "daemonExit", SHUTDOWN_PROBLEM: "shutdownProblem",
     HOST_STATE_BLOCKED: "hostStateBlocked", FORCED_CLEANUP: "forcedCleanup", JOB_ACTIVE_PROCESSES: "jobActiveProcesses",
   };
-  const consume = (line) => {
-    const [name, value, extra] = line.split("=");
+  if (typeof output !== "string" || output.length > 2048 || !output.endsWith("\n")) {
+    facts.invalidConsoleEvidence = true;
+    return facts;
+  }
+  for (const line of output.slice(0, -1).split("\n")) {
+    const [name, value, extra] = line.replace(/\r$/, "").split("=");
     if (!Object.hasOwn(fields, name) || seen.has(name) || extra !== undefined ||
         (name === "CTRL_C" ? value !== "sent" : !/^\d{1,10}$/.test(value))) {
       facts.invalidConsoleEvidence = true;
-      return;
+      continue;
     }
     seen.add(name);
     facts[fields[name]] = name === "CTRL_C" ? value : Number(value);
-  };
+  }
+  if (seen.size !== Object.keys(fields).length) facts.invalidConsoleEvidence = true;
+  return facts;
+}
+
+function launchConsole(root, state, env, facts) {
+  const child = spawn(HELPER, [root, state], { cwd: join(state, "workspace"), env, windowsHide: false, stdio: ["pipe", "pipe", "pipe"] });
+  let output = "";
   child.stdout.on("data", (chunk) => {
-    pending += chunk.toString();
-    if (pending.length > 2048) { facts.invalidConsoleEvidence = true; pending = ""; return; }
-    let end;
-    while ((end = pending.indexOf("\n")) !== -1) {
-      consume(pending.slice(0, end).replace(/\r$/, ""));
-      pending = pending.slice(end + 1);
-    }
+    if (output.length + chunk.length > 2048) { facts.invalidConsoleEvidence = true; return; }
+    output += chunk.toString();
   });
   child.stderr.on("data", () => { facts.invalidConsoleEvidence = true; });
   child.stdin.on("error", () => { facts.invalidConsoleEvidence = true; });
   const exited = new Promise((resolveExit) => {
     child.once("error", () => { facts.invalidConsoleEvidence = true; resolveExit(); });
     child.once("close", (code, signal) => {
-      if (pending) facts.invalidConsoleEvidence = true;
+      const evidence = parsePortableDaemonConsoleEvidence(output);
+      evidence.invalidConsoleEvidence ||= facts.invalidConsoleEvidence;
+      Object.assign(facts, evidence);
       facts.helperExit = code;
       facts.helperSignal = signal;
       if (facts.helperPid !== child.pid) facts.invalidConsoleEvidence = true;
@@ -610,7 +702,7 @@ export async function runPortableDaemonSmoke(options) {
   const facts = {
     registryAddress: null, peerCount: 0, registered: false, heartbeat: false, invokeCount: 0,
     toolEvents: 0, invokeOk: null, terminal: null, exactReply: false, wsClose: null,
-    http: null, console: { invalidConsoleEvidence: false, forcedCleanup: 0, jobActiveProcesses: null },
+    http: null, console: { invalidConsoleEvidence: false, forcedCleanup: null, jobActiveProcesses: null },
   };
   const receipt = { schemaVersion: 1, evidenceClass: "portable-checkout-local-loopback-fixture", runId, mode,
     status: "BLOCKED", passed: false, facts, errorCode: null, limitations: [...LIMITATIONS] };
@@ -628,12 +720,12 @@ export async function runPortableDaemonSmoke(options) {
     await Promise.all([regularFile(runtime), regularFile(join(root, "daemon", "src", "daemon.js"))]);
     if ((await realpath(process.execPath)).toLowerCase() !== (await realpath(runtime)).toLowerCase()) throw failure("BUNDLED_BUN_IDENTITY_MISMATCH");
     if ((await readdir(state)).length !== 0) throw failure("FRESH_EMPTY_SCRATCH_STATE_REQUIRED");
-    await noAmbientProjectInputs(state);
+    await validatePortableDaemonSmokeProjectInputs(state);
     await protectedHarness(state);
     // Retained marker makes the scratch directory single-use, including failures.
     await writeFile(join(state, ".portable-daemon-smoke-lease"), `${runId}\n`, { flag: "wx" });
     stage = "exercise";
-    provider = createPortableDaemonProvider(mode);
+    provider = await createPortableDaemonProvider(mode);
     facts.http = provider.facts;
     const token = randomUUID();
     registry = new HostRegistry({ port: 0, tokensByHostId: new Map([["zip-offline-check", token]]), loopbackOnly: true,
@@ -678,15 +770,13 @@ export async function runPortableDaemonSmoke(options) {
     if (exerciseError) throw exerciseError;
     if (facts.registryError) throw failure("REGISTRY_ERROR");
     validatePortableDaemonSmokeEvidence(mode, facts);
-    receipt.status = "PASS";
-    receipt.passed = true;
   } catch (error) {
     receipt.errorCode = /^[A-Z][A-Z0-9_]{1,80}$/.test(error?.code ?? "") ? error.code : "DAEMON_SMOKE_REFUSED";
     receipt.status = stage === "preflight" || facts.console.hostStateBlocked === 1 ? "BLOCKED" : "FAIL";
   } finally {
     if (consoleRun && consoleRun.child.exitCode === null && consoleRun.child.signalCode === null && !consoleRun.child.killed) {
       facts.console.forcedCleanup = 1;
-      consoleRun.child.kill(); // The harness's kill-on-close job owns only its real child.
+      consoleRun.child.kill(); // The non-inherited job contains the daemon from creation.
       await deadline(consoleRun.exited, 5_000, "CONSOLE_CLEANUP_TIMEOUT").catch(() => {});
       facts.console.forcedCleanup = 1;
       receipt.status = "FAIL";
@@ -702,11 +792,15 @@ export async function runPortableDaemonSmoke(options) {
       receipt.status = "FAIL"; receipt.passed = false;
       receipt.errorCode ??= "REGISTRY_CLEANUP_FAILED";
     }
-    try { provider?.close(); }
+    try { if (provider) await deadline(provider.close(), 5_000, "PROVIDER_CLEANUP_TIMEOUT"); }
     catch {
       receipt.status = "FAIL"; receipt.passed = false;
       receipt.errorCode ??= "PROVIDER_CLEANUP_FAILED";
     }
+  }
+  if (receipt.errorCode === null) {
+    receipt.status = "PASS";
+    receipt.passed = true;
   }
   return receipt;
 }
