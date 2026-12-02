@@ -9,6 +9,10 @@ import {
   createInventoryReaderAdapter,
 } from './inventory.js';
 import {
+  isForegroundNativeInvocation,
+  loadForegroundVerifiedAddon,
+} from './foreground-native.js';
+import {
   normalizeTrustStore,
   TrustStoreError,
   validateBuildManifest,
@@ -37,7 +41,15 @@ function readJsonFileSafe(path) {
   try { return { present: true, value: JSON.parse(raw) }; } catch { return { present: true, value: undefined }; }
 }
 
-export function loadVerifiedAddon({
+export function loadVerifiedAddon(...args) {
+  if (isForegroundNativeInvocation()) {
+    if (args.length !== 0) refused('load_native_control', 'foreground native loader does not accept caller options');
+    return loadForegroundVerifiedAddon();
+  }
+  return loadCheckoutAddon(...args);
+}
+
+function loadCheckoutAddon({
   manifestPath: manifestFilePath = manifestPath,
   addonPath: addonFilePath = addonPath,
   packageJsonPath: packageJsonFilePath = join(packageRoot, 'package.json'),

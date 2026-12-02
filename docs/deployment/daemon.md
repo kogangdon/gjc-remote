@@ -6,6 +6,15 @@ and requires **Bun 1.4.0 or
 later**. The daemon is not a bot sidecar: it opens an authenticated outbound
 WebSocket connection to the independently deployed bot.
 
+On Windows x64 the SDK's `pi_natives` addon depends on the **Microsoft
+Visual C++ v14 x64 Redistributable** (`VCRUNTIME140.dll`). In the isolated
+portable-checkout test the same ZIP failed to create an SDK session without
+the runtime, then created and disposed one after installing version
+**14.52.37029.0**. That is the tested version, not a verified minimum.
+Use [Microsoft's supported x64 installer](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist);
+the ZIP does not include it. This prerequisite is separate from verification
+of the project's `native_control.node`.
+
 Before first startup, provision the fixed host-state directory on local disk:
 `C:\ProgramData\gjc-remote\host-state` on Windows or
 `/var/lib/gjc-remote/host-state` on Linux. Protect its parent against replacement.

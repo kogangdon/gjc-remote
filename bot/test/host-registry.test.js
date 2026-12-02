@@ -783,6 +783,41 @@ async function expectPolicyClose(socket, payload) {
   assert.equal(code, 1008);
 }
 
+test("loopback-only fixture binds the real IPv4 loopback address and authenticates", async () => {
+  const server = await startRegistry(undefined, { loopbackOnly: true });
+  try {
+    const address = server.registry.wss.address();
+    assert.equal(address.address, "127.0.0.1");
+    assert.equal(address.family, "IPv4");
+    const socket = await server.connect("host-a", "token-a");
+    assert.equal(server.registry.connections.get("host-a")._socket.localAddress, "127.0.0.1");
+    assert.equal(server.registry.isOnline("host-a"), true);
+    socket.terminate();
+  } finally {
+    await server.close();
+  }
+});
+
+test("default and explicit false retain the production wildcard listener", async () => {
+  for (const options of [{}, { loopbackOnly: false }]) {
+    const server = await startRegistry(undefined, options);
+    try {
+      assert.ok(["::", "0.0.0.0"].includes(server.registry.wss.address().address));
+    } finally {
+      await server.close();
+    }
+  }
+});
+
+test("loopback-only fixture refuses non-boolean bind settings before listening", () => {
+  for (const loopbackOnly of [null, "127.0.0.1", "true", 0, 1, {}, []]) {
+    assert.throws(
+      () => new HostRegistry({ port: 0, tokensByHostId: new Map(), loopbackOnly }),
+      /loopbackOnly must be a boolean/
+    );
+  }
+});
+
 test("assistant text extraction preserves delivery whitespace and mixed content", () => {
   assert.equal(
     extractAssistantText({

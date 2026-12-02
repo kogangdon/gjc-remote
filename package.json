@@ -15,6 +15,7 @@
     "build:service-release": "node native-control/scripts/build-service-release.mjs build",
     "smoke:local": "node scripts/local-smoke.js",
     "smoke:windows-host-fixture": "node scripts/windows-host-smoke.js",
+    "verify:portable-windows": "node scripts/verify-portable-windows.mjs",
     "release": "node scripts/release.js",
     "test:scripts": "node --test scripts/test/*.test.js",
     "verify:service-release": "node native-control/scripts/build-service-release.mjs verify",

@@ -27,6 +27,143 @@ to run separately without developer caches or Node/Bun on PATH, reject
 missing or modified native inputs, and open a real SDK session on the daemon.
 Registration alone does not exercise the lazy SDK load.
 
+**Windows addon qualification is on hold.** In the Bun 1.4.5 guest test,
+reading and verifying `native_control.node` left its NTFS ChangeTime unchanged.
+Loading it produced a kernel extended-attribute update (`$KERNEL.PURGE.ESBCACHE`)
+and a ChangeTime change, with unchanged SHA-256, file ID and last-write time.
+The current loader refuses that transition. It checks again after loading;
+this refusal withholds the exports but does not prove that initialization never ran.
+
+A ChangeTime-only difference could be recorded rather than rejected **only**
+for this addon's Windows image-loading step. Before native initialization,
+a trusted loader must bind the actual mapped image to the authenticated file,
+retain write/delete protection on that file, and protect its parent path from
+replacement. The file identity, digest, size, last-write time and access
+controls must remain intact. The current Bun call takes a path, not the
+verified handle. An EA name, matching hashes before and after, or a detached
+package signature alone does not supply the missing guarantee. Other files
+and all other verification steps retain strict snapshot checks.
+
+**Signing decision (foreground validation packages):** Do not generate a new
+detached package signature for either the bot or the daemon during development.
+This decision does not remove the existing native-addon signature check or
+authorize distributing unsigned builds. Package signing can be reconsidered
+for the final artifacts after runtime qualification. The checkout launchers
+and signed `rc.15` service artifacts are unchanged.
+
+## Verify portable checkout ZIPs
+
+`npm run verify:portable-windows` verifies **already built and extracted**
+archives containing stock Bun and physical checkout files. It does not build
+or sign a package, install a service, provision identities or log in to Discord.
+It is separate from both `smoke:windows-host-fixture` and compiled EXE qualification.
+
+Use a trusted verifier checkout with its locked dependencies installed. Obtain
+the inventory receipt and its SHA-256 independently of the ZIP. Protect the
+verifier, request, expected mapping, receipts, package tree and all replaceable
+parent directories against the test account and other writers. Establish NTFS
+ownership, DACL, reparse-point and alternate-stream policy outside the JS verifier.
+An adjacent checksum is not signing authority.
+
+### ACL checklist when changing the run account
+
+Windows permissions belong to SIDs, not account names. Recreating a test user
+with the same name does not transfer an earlier user's grants. Check effective
+access under the intended nonadministrator token, not the installer token.
+In the retained guest, `lstat` succeeded but `realpath` returned `EPERM` for
+`C:\ProgramData\gjc-remote\host-state` before the daemon opened its lock.
+The other locations below are places to check, not additional observed failures.
+
+| Location | Access to verify |
+|---|---|
+| `host-state`, its parent and existing `gjc-lifecycle.lock` | The designated daemon can resolve the path and use the lock; unrelated users cannot replace the directory or lock. Never delete the lock to fix an access denial. |
+| Managed `channels.json`, control records and bot reader state | Management publishes; the bot reads verified authority and writes only designated reader state. Keep private management credentials inaccessible to the bot. |
+| Extracted ZIP, native addon, signature and trust store | The role can traverse parents, read files and load its binaries, but cannot modify the payload or replace it through a parent. |
+| Verifier, console helper, request and digest receipts | The role can read the inputs and execute the helper without being able to replace either the helper or its expected digest. |
+| SDK profile, cache, temporary files, workspace and sessions | Use fresh role-writable test state outside the immutable package; check for files owned by a previous SID. Do not grant write access to the package as a substitute. |
+
+Record the role, path, operation and error code, not file contents or secrets.
+Distinguish an expected denial under an unrelated account from a failed
+positive test under the provisioned account. Neither running as administrator
+nor granting all users access demonstrates the positive case.
+
+Example **request shape** for the non-executing `admit` stage (replace the
+descriptive strings with the independently obtained lowercase digests):
+
+```json
+{
+  "schemaVersion": 1,
+  "stage": "admit",
+  "admission": {
+    "role": "bot",
+    "root": "C:\\PortableQA\\bot",
+    "archive": "C:\\Media\\bot-win32-x64.zip",
+    "receipt": "C:\\Evidence\\bot-receipt.json",
+    "receiptSha256": "<receipt SHA-256>",
+    "source": "<40-character Git commit>",
+    "lockSha256": "<bun.lock SHA-256>",
+    "bunSha256": "<Windows x64 Bun 1.4.5 SHA-256>"
+  }
+}
+```
+
+From the trusted checkout, under Node 26+:
+
+```powershell
+npm run --silent verify:portable-windows -- --request C:\Evidence\request.json --request-sha256 $approvedRequestHash
+```
+
+`admit` checks the ZIP hash, extracted file membership, sizes and digests,
+and the native addon's signature against the verifier's production keys. Its
+PASS is **byte verification only**, not evidence of execution. No supplied
+historical result can be replayed as a live PASS.
+
+For live stages use a disconnected disposable Windows x64 guest, set
+`GJC_PORTABLE_CHECKOUT_TEST=1` in the trusted launcher, and use a separate
+pinned request per stage. Every live request also supplies `actorSid`,
+`nodeSha256` (actual verifier Node executable), and `state` (fresh empty
+absolute scratch directory writable by that nonadministrator, outside the
+verifier, payload and protected inputs). Do not put tokens or passwords in
+requests. Run the following stages under the indicated **actual** identities:
+
+| Stage | Role and additional prerequisites | Evidence on PASS |
+|---|---|---|
+| `management` | Management account, bot ZIP | Actual native management self-test, MST only, `writes: 0` |
+| `bot` | Bot account, bot ZIP, `finalizedExclusive: true` | Native BST only and the single expected verified `managed-v1` workspace route, `workDir: null`, disposition `no-route` |
+| `missing-roles` | Bot account, bot ZIP; omit `roles` | `MANAGEMENT_ROLE_BINDING_REQUIRED`, unverified, empty map |
+| `daemon-success` | Daemon account, daemon ZIP, prepared host state and console helper | One local text-only request, HTTP 200 at 192 KiB, exact `ZIP_LOOPBACK_OK`, completed terminal and normal Ctrl+C shutdown |
+| `daemon-oversize` | Same daemon setup, new scratch state | HTTP 413 at 128 KiB, no provider-handler call, failed terminal and normal shutdown |
+
+Both daemon stages write the same 107 KiB of ASCII text to `SYSTEM.md` in
+the fresh test profile. The SDK includes it in the HTTP body; the meter does
+not pad the request. The measured body must exceed 128 KiB and fit within
+192 KiB. These are fixed loopback test limits, not production prompt limits.
+
+All three mapping requests supply `configPath` (absolute managed `channels.json`),
+`expectedFile` (external JSON with exactly `channelId`, `hostId`, `workspaceId`,
+`mappingId`) and `expectedSha256`. For `management` and `bot` supply the four
+raw Windows SIDs in `roles`: `managementSid`, `botSid`, `recoverySid`, and
+`systemSid`. Provision with the documented management CLI, including the real
+reader handshake and finalization, **before** checking a positive bot read.
+The bot check requires the operator to exclude concurrent writers/readers
+throughout the stage; its assertion is not a lock. Do not use this verifier
+to complete a pending transaction or grant dispatch authority.
+
+For the daemon stages install the [tested runtime prerequisite](../daemon.md)
+and provision the normal protected host-state directory. In an administrator-
+or SYSTEM-owned verifier installation, prepare the fixed console test helper
+offline: compile the exact UTF-8 `PORTABLE_DAEMON_CONSOLE_SOURCE` exported by
+`scripts/portable-daemon-smoke.mjs` as an x64 .NET console application at
+`scripts/portable-daemon-console.exe`. Store the lowercase SHA-256 of those
+UTF-8 source bytes (no BOM) and of the resulting EXE as JSON fields
+`sourceSha256` and `executableSha256` in `scripts/portable-daemon-console.sha256`.
+The test account must not be able to replace these files or the verifier via
+their parents. Do not ship the helper inside a product ZIP.
+
+Record each command's exit code and JSON receipt. Missing prerequisites or a
+refused preflight are not passing runtime checks. These stages do not qualify
+real provider traffic, a production Discord route, SCM or embedded native loading.
+
 ## Current tracked-input source contract — LOCAL qualified subset
 
 The issue #231 source integration uses official unpatched SDK 0.19.0's public
