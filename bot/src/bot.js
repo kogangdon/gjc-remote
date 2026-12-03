@@ -1,6 +1,4 @@
-import "./foreground-runtime-guard.js";
-import { consumeServiceBootstrapContext } from "@gjc-remote/native-control/service-bootstrap";
-import "dotenv/config";
+import { consumeServiceBootstrapContext } from "./bot-environment.js";
 import { existsSync, lstatSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";

@@ -327,7 +327,8 @@ The daemon runs on Bun (>=1.4.0) and embeds the
 (pinned in `daemon/package.json` and `bun.lock`); `bun install` provisions
 exactly that version, and the interactive `gjc` used for provider login (below)
 should match it. Use npm to launch the Windows foreground bot: `start:windows`
-passes `--no-env-file` to Bun and leaves `.env` loading to the bot. A parent
+passes `--no-env-file` to Bun and leaves `.env` loading to the bot. Unset
+`DOTENV_CONFIG_PATH` and `DOTENV_CONFIG_OVERRIDE` for this launcher. A parent
 `bun run` could preload other dotenv files before the bot starts.
 The generic `start`, `register`, management CLI (`gjc-remote-admin`) and smoke
 harness remain Node paths; do not force them to Bun with `--bun`. Docker,
