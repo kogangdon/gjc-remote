@@ -56,6 +56,29 @@ test("invalid HOST_WS_PORT values produce one sanitized structured startup error
   }
 });
 
+test("Node bot startup retains its dotenv path and override behavior", () => {
+  const directory = mkdtempSync(join(botDir, ".startup-node-"));
+  try {
+    const path = join(directory, "node-fixture.env");
+    writeFileSync(path, "HOST_WS_PORT=invalid-from-node-dotenv\n");
+    const result = spawnSync("node", ["src/bot.js"], {
+      cwd: botDir,
+      env: startupEnv({
+        GJC_BOT_ALLOWED_USERS: "123456789012345678",
+        DOTENV_CONFIG_PATH: path,
+        DOTENV_CONFIG_OVERRIDE: "true",
+      }),
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    assert.equal(JSON.parse(result.stderr.trim()).event, "host_ws_port_invalid");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("strict mode rejects an empty allowlist before bot services start", () => {
   const result = spawnSync(process.execPath, ["src/bot.js"], {
     cwd: botDir,
@@ -330,12 +353,34 @@ test("Windows npm launcher uses dotenv .env and ignores conflicting .env.local a
   }
 });
 
+test("Windows npm launcher refuses inherited dotenv source and precedence overrides before dotenv runs", {
+  skip: windowsForegroundSkip,
+}, () => {
+  for (const env of [
+    { DOTENV_CONFIG_PATH: "dummy-alternate-source.env" },
+    { DOTENV_CONFIG_OVERRIDE: "true" },
+    { Dotenv_Config_Path: ".env" },
+    { DOTENV_CONFIG_OVERRIDE: "" },
+  ]) {
+    const result = runWindowsForegroundLauncher({
+      dotenv: ["GJC_REMOTE_REQUIRE_ALLOWLIST=1", "GJC_BOT_ALLOWED_USERS="],
+      env: { ...env, DOTENV_CONFIG_DEBUG: "true" },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    const fatal = JSON.parse(result.stderr.trim());
+    assert.equal(fatal.level, "error");
+    assert.equal(fatal.event, "foreground_dotenv_override_refused");
+    assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /\[dotenv|dummy-alternate-source|dotenv-launcher-secret|dotenv-host-secret|local-launcher-secret|local-host-secret|HostRegistry|Loaded channel map/i);
+  }
+});
+
 test("Windows Bun foreground permission does not authorize a claimed service launch", {
   skip: windowsForegroundSkip,
 }, () => {
   const result = runWindowsForegroundLauncher({
     dotenv: ["GJC_REMOTE_REQUIRE_ALLOWLIST=1", "GJC_BOT_ALLOWED_USERS="],
-    env: { GJC_REMOTE_SERVICE_COMPONENT: "bot" },
+    env: { GJC_REMOTE_SERVICE_COMPONENT: "bot", DOTENV_CONFIG_OVERRIDE: "true" },
   });
   assert.ifError(result.error);
   assert.notEqual(result.status, 0);

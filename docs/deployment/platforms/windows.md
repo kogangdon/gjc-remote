@@ -14,6 +14,9 @@ evidence gates are not satisfied. It is not boot-managed and does not roll
 back the application artifact, runtime, mapping authority, or durable state.
 
 This launcher is for the source checkout, not a change to signed `rc.15`.
+Leave `DOTENV_CONFIG_PATH` and `DOTENV_CONFIG_OVERRIDE` unset in the parent
+environment. The Windows Bun foreground bot refuses either setting before
+loading `bot/.env`; existing environment values take precedence over that file.
 Shawl is not required for foreground validation. Its separate signature and
 service lifecycle checks still apply to the official SCM path.
 
