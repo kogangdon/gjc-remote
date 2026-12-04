@@ -2,7 +2,7 @@ import { createServer } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -283,7 +283,7 @@ const windowsForegroundSkip = process.env.GJC_REMOTE_BOT_WINDOWS_FOREGROUND_E2E 
   ? false
   : "Set GJC_REMOTE_BOT_WINDOWS_FOREGROUND_E2E=1 on Windows x64 with Bun 1.4.5 for launcher coverage.";
 
-function runWindowsForegroundLauncher({ dotenv, env = {} }) {
+function runWindowsForegroundLauncher({ dotenv, env = {}, nodeControl = false }) {
   assert.equal(process.platform, "win32", "Windows foreground E2E requires Windows.");
   assert.equal(process.arch, "x64", "Windows foreground E2E requires x64.");
   assert.equal(process.versions.bun, undefined, "Run launcher coverage with real Node, not Bun.");
@@ -293,7 +293,27 @@ function runWindowsForegroundLauncher({ dotenv, env = {} }) {
   const directory = mkdtempSync(join(botDir, ".startup-windows-"));
   try {
     cpSync(join(botDir, "src"), join(directory, "src"), { recursive: true });
-    copyFileSync(join(botDir, "package.json"), join(directory, "package.json"));
+    const manifest = join(directory, "package.json");
+    copyFileSync(join(botDir, "package.json"), manifest);
+    if (nodeControl) {
+      const pkg = JSON.parse(readFileSync(manifest, "utf8"));
+      pkg.scripts["start:windows"] = "node src/bot.js";
+      writeFileSync(manifest, JSON.stringify(pkg));
+    }
+    // The first dependency of the copied entry observes the bot process itself,
+    // even when a subsequent startup guard exits before the entry body runs.
+    const entry = join(directory, "src", "bot.js");
+    writeFileSync(entry, `import "./observe-runtime.js";\n${readFileSync(entry, "utf8")}`);
+    writeFileSync(join(directory, "src", "observe-runtime.js"), `
+      import { writeFileSync } from "node:fs";
+      const bun = process.versions.bun;
+      writeFileSync(new URL("../runtime.json", import.meta.url), JSON.stringify({
+        runtime: bun === undefined ? "node" : "bun",
+        version: bun ?? process.versions.node,
+        platform: process.platform,
+        arch: process.arch,
+      }), { flag: "wx" });
+    `);
     writeFileSync(join(directory, ".env"), [
       "DISCORD_TOKEN=dotenv-launcher-secret",
       "HOST_TOKENS=prod-1:dotenv-host-secret",
@@ -311,27 +331,31 @@ function runWindowsForegroundLauncher({ dotenv, env = {} }) {
       !/^(GJC_|DISCORD_|HOST_|CHANNELS_CONFIG$|DOTENV_|BUN_|NODE_ENV$|NODE_OPTIONS$|NODE_PATH$|NPM_CONFIG_)/i.test(key)
     ));
     const childEnv = { ...cleanEnv, NODE_OPTIONS: "", NODE_PATH: "", ...env };
-    const bunVersion = spawnSync("bun", ["--version"], {
-      cwd: directory,
-      env: childEnv,
-      encoding: "utf8",
-      timeout: 10_000,
-    });
-    assert.ifError(bunVersion.error);
-    assert.equal(bunVersion.status, 0, bunVersion.stderr);
-    assert.equal(bunVersion.stdout.trim(), "1.4.5", "Windows foreground E2E requires Bun 1.4.5 on PATH.");
     // A real Node parent runs npm's actual CLI, never `bun run`/`bun x`, so
     // neither parent nor child can preload .env.local before dotenv/config.
-    return spawnSync(process.execPath, [npmCli, "--prefix", directory, "run", "start:windows"], {
+    const result = spawnSync(process.execPath, [npmCli, "--prefix", directory, "run", "start:windows"], {
       cwd: directory,
       env: childEnv,
       encoding: "utf8",
       timeout: 30_000,
     });
+    assert.ifError(result.error);
+    assert.deepEqual(JSON.parse(readFileSync(join(directory, "runtime.json"), "utf8")), {
+      runtime: "bun", version: "1.4.5", platform: "win32", arch: "x64",
+    }, "Unexpected Windows bot child runtime");
+    return result;
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 }
+
+test("Windows launcher runtime check detects a fixture switched to Node", { skip: windowsForegroundSkip }, () => {
+  assert.throws(() => runWindowsForegroundLauncher({
+    nodeControl: true,
+    dotenv: ["GJC_REMOTE_REQUIRE_ALLOWLIST=1", "GJC_BOT_ALLOWED_USERS="],
+  }), (error) => error instanceof assert.AssertionError &&
+    error.actual?.runtime === "node" && error.expected?.runtime === "bun");
+});
 
 test("Windows npm launcher uses dotenv .env and ignores conflicting .env.local allowlist settings", {
   skip: windowsForegroundSkip,
