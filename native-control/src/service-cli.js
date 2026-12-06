@@ -23,6 +23,7 @@ const SAFE_ERROR_CODE = /^(?:SERVICE|DEPLOYMENT|NATIVE|RELEASE|INVENTORY)_[A-Z0-
 const SAFE_OPERATION = /^[a-z][a-z0-9_-]{0,63}$/;
 const ERROR_MESSAGES = Object.freeze({
   SERVICE_INVALID: 'service request is invalid',
+  SERVICE_UNSUPPORTED: 'service operation is not supported by this host',
   SERVICE_STALE: 'service state is stale',
   SERVICE_PENDING: 'service recovery is pending',
   SERVICE_CAS_MISMATCH: 'service compare-and-swap precondition failed',

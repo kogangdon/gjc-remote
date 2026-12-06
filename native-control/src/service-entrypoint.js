@@ -67,12 +67,15 @@ function exitCodeFor(receipt, signalName = null) {
 const MUTATION_SET = new Set(SERVICE_MUTATION_OPERATIONS);
 
 function productionLifecycle({ options, operation, request, platform, architecture }) {
-  const unavailable = (message) => {
+  const unavailable = (message, code = 'SERVICE_INVALID') => {
     const error = new Error(message);
-    error.code = 'SERVICE_INVALID';
+    error.code = code;
     error.writes = 0;
     throw error;
   };
+  if (platform === 'linux' && options === undefined) {
+    unavailable('Linux service host is not configured', 'SERVICE_UNSUPPORTED');
+  }
   if (options === null || typeof options !== 'object' || Array.isArray(options) ||
       Object.getPrototypeOf(options) !== Object.prototype) {
     unavailable('production service configuration is unavailable');

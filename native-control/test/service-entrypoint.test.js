@@ -150,6 +150,22 @@ for (const partial of [false, true]) {
   });
 }
 
+for (const architecture of ['x64', 'arm64']) {
+  test(`Linux ${architecture} without a production host refuses a valid status request, not its syntax`, async () => {
+    const captured = capture();
+    const result = await runServiceEntrypoint({
+      argv: ['status'], input: canonicalJsonBytes(request), stdout: captured.stream,
+      platform: 'linux', architecture,
+    });
+    const expected = {
+      status: 'refused', operation: 'status', code: 'SERVICE_UNSUPPORTED',
+      message: 'service operation is not supported by this host', writes: 0, ambiguous: false,
+    };
+    assert.equal(result.exitCode, EXIT_CODES.refused);
+    assert.equal(captured.output(), `${canonicalJson(expected)}\n`);
+  });
+}
+
 test('invalid request does not construct the lifecycle facade', async () => {
   const captured = capture();
   let constructed = false;
@@ -159,6 +175,7 @@ test('invalid request does not construct the lifecycle facade', async () => {
     platform: 'linux', architecture: 'x64',
   });
   assert.equal(result.exitCode, EXIT_CODES.usage);
+  assert.equal(result.receipt.code, 'SERVICE_INVALID');
   assert.equal(constructed, false);
 });
 
