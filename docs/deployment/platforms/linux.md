@@ -71,4 +71,10 @@ Use unit-scoped journald queries and retain the host's existing journald storage
 
 Approved native-control targets are Linux x64 and Linux arm64. Native-control has no portable fallback. Build prerequisites include a node-gyp-capable C++ toolchain and the platform ACL headers (`libacl1-dev` on Debian/Ubuntu, or the package that provides `sys/acl.h` elsewhere); a missing prerequisite is an installation error.
 
+The standalone `gjc-remote-service` CLI does not yet wire the Linux service host.
+In current source, a valid `status` request therefore returns `SERVICE_UNSUPPORTED`
+(exit 1, `writes: 0`) before querying systemd. This is **not** evidence that
+the service is absent. An invalid request still returns `SERVICE_INVALID` (exit 64).
+The signed rc.15 CLI reports `SERVICE_INVALID` for both cases.
+
 Native inventory/serving remains fail-closed: native serving is off by default and becomes eligible only when `GJC_NATIVE_WORKSPACE_SERVING` is exactly `"1"` **and** a receipt capability is advertised. That condition is not live serving-on evidence. G003's fake-native driver and modeled tests are contract evidence only; they are not disposable-host systemd, ACL, boot/readiness, journald, or relay proof. Platform evidence remains limited until a separately authorized disposable Linux host supplies those artifacts. See [native-control](../../../native-control/README.md) and [deployment verification](../../daemon-workspace-verification.md).
