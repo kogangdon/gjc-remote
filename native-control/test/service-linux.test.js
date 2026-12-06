@@ -4,10 +4,12 @@ import test from 'node:test';
 import {
   buildServiceCandidateProof,
   buildServiceFinalProof,
+  buildServiceManifest,
   buildServiceOldProof,
   buildServicePlatformState,
   buildServiceTransaction,
   buildServiceTransitionProof,
+  serviceConfigurationFingerprint,
   serviceKeyForTarget,
   serviceRolesFingerprint,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
@@ -396,13 +398,25 @@ function linuxStatusFixture(options = {}) {
   assert.equal(baseline.platformPhase, 'final');
   assert.strictEqual(Object.getPrototypeOf(baseline.manager), null);
   assert.throws(() => canonicalJsonBytes(baseline.manager), /JSON objects must be plain objects/);
-  const manifest = {
-    component, serviceKey: session.serviceKey, serviceGeneration: 1,
-    manifestFingerprint: hex('1'), resourceProof: hex('2'), applicationManifestFingerprint: hex('a'),
-    configuration, roles, rolesFingerprint: serviceRolesFingerprint(roles, 'linux'),
-  };
+  const manifest = buildServiceManifest({
+    component, serviceKey: session.serviceKey, platform: 'linux', architecture: 'x64', serviceGeneration: 1,
+    resourceProof: hex('2'), applicationManifestFingerprint: hex('a'),
+    shawlManifestFingerprint: null, predecessorManifestFingerprint: null,
+    configuration, configurationFingerprint: serviceConfigurationFingerprint(configuration, { component, platform: 'linux' }),
+    roles, rolesFingerprint: serviceRolesFingerprint(roles, 'linux'),
+    platformState: buildServicePlatformState('linux', 'final'),
+  });
   session.writes = 0;
   session.readManifest = () => ({ present: true, value: manifest });
+  let retainedReads = 0;
+  session.readRetainedDeploymentEnvelope = (input) => {
+    retainedReads += 1;
+    assert.deepEqual(input, { purpose: 'application', manifestFingerprint: manifest.applicationManifestFingerprint });
+    return { ...input, manifest: {
+      manifestFingerprint: input.manifestFingerprint, target: { platform: 'linux', architecture: 'x64' },
+      entrypoints: { bot: 'bot/src/bot.js', daemon: 'daemon/src/daemon.js' },
+    } };
+  };
   session.readResourceProof = () => ({ present: true, value: { resourceProof: manifest.resourceProof, platformResourceFingerprint: baseline.resourceFingerprint } });
   session.readManualCleanup = () => ({ present: false, value: null });
   let closes = 0;
@@ -411,7 +425,7 @@ function linuxStatusFixture(options = {}) {
   native.managerProbeCount = 0;
   const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store: { openReadOnly: () => session }, driver, clock: () => baseClock });
   const request = { schemaVersion: 1, target, roles };
-  return { ...fixture, baseline, lifecycle, request, closes: () => closes };
+  return { ...fixture, baseline, lifecycle, request, closes: () => closes, retainedReads: () => retainedReads };
 }
 
 async function publicLinuxStatus(fixture, driver = fixture.driver) {
@@ -428,6 +442,7 @@ async function publicLinuxStatus(fixture, driver = fixture.driver) {
   assert.equal(fixture.session.writes, 0);
   assert.equal(fixture.native.managerProbeCount, 2);
   assert.equal(fixture.closes(), 1);
+  assert.equal(fixture.retainedReads(), 1);
   assert.equal(fixture.native.calls.filter((call) => call[0] === 'invoke').every((call) => call[2] === 'show'), true);
   assert.equal(fixture.native.calls.filter((call) => call[0] === 'open_linux_service_scope').every((call) => call[2] === 'read-existing'), true);
   return result;

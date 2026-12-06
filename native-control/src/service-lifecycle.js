@@ -488,6 +488,35 @@ function authenticatedOldRelease(
   );
 }
 
+function authenticatedLinuxStatusMetadata(session, current) {
+  const operation = 'status';
+  const fingerprint = current.applicationManifestFingerprint;
+  if (!validHash(fingerprint) ||
+      typeof session.readRetainedDeploymentEnvelope !== 'function') {
+    fail('SERVICE_PENDING', operation);
+  }
+  const retained = required(session, 'readRetainedDeploymentEnvelope', operation, {
+    purpose: 'application', manifestFingerprint: fingerprint,
+  });
+  const manifest = retained?.manifest;
+  if (retained?.purpose !== 'application' ||
+      retained.manifestFingerprint !== fingerprint ||
+      manifest?.manifestFingerprint !== fingerprint) {
+    fail('SERVICE_PENDING', operation);
+  }
+  if (current.component !== session.component || current.serviceKey !== session.serviceKey ||
+      current.platform !== session.platform || current.architecture !== session.architecture ||
+      manifest.target?.platform !== session.platform ||
+      manifest.target?.architecture !== session.architecture) {
+    fail('SERVICE_SCOPE_MISMATCH', operation);
+  }
+  signedEntrypoint(manifest, session.component, operation);
+  // The protected reader authenticates the signature/schema, tuple, retained
+  // service scope and referenced artifact (or pending transaction/floor).
+  // This is metadata authority only: no publication/location or launch path.
+  return Object.freeze({ manifest, applicationManifestFingerprint: fingerprint });
+}
+
 function oldProof(receipt, platform) {
   if (!receipt?.present) return buildServiceOldProof({ disposition: 'absent', manifestFingerprint: null, resourceProof: null, applicationManifestFingerprint: null, shawlManifestFingerprint: null, serviceGeneration: 0, activation: 'disabled-not-startable' }, platform);
   const value = receipt.value;
@@ -1143,7 +1172,9 @@ export class ServiceLifecycle {
       }
       const persistedConfiguration = manifest.present ? manifest.value.configuration : undefined;
       const statusRelease = manifest.present
-        ? authenticatedOldRelease(session, manifest, platform, 'status')
+        ? platform === 'linux'
+          ? authenticatedLinuxStatusMetadata(session, manifest.value)
+          : authenticatedOldRelease(session, manifest, platform, 'status')
         : null;
       if (platform === 'win32' && (!statusRelease || !validHash(statusRelease.applicationManifestFingerprint))) fail('SERVICE_PENDING', 'status');
       const statusRequest = persistedConfiguration && !request.configuration

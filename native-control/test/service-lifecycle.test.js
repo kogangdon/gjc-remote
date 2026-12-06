@@ -22,6 +22,7 @@ import {
   buildServiceTrialBoundary,
   buildServiceTransitionProof,
   serviceConfigurationFingerprint,
+  serviceKeyForTarget,
   serviceRolesFingerprint,
   validateServiceTransaction,
   validateServiceTrialBoundarySuccessor,
@@ -47,6 +48,58 @@ function lifecycleStoreError(code, operation, writes = 0, ambiguous = false) {
   const error = new Error(`${operation} failed`);
   Object.assign(error, { name: 'ServiceStoreError', code, operation, writes, ambiguous });
   return error;
+}
+
+// Model the authenticated session reader's narrow result, not client input or
+// signature verification. The real reader validates the complete signed schema
+// and its protected service/reference binding before returning this metadata.
+function retainedApplicationMetadata(manifestFingerprint, architecture = 'x64') {
+  return Object.freeze({
+    purpose: 'application', manifestFingerprint,
+    manifest: Object.freeze({
+      manifestFingerprint,
+      target: Object.freeze({ platform: 'linux', architecture }),
+      entrypoints: Object.freeze({ bot: 'bot/src/bot.js', daemon: 'daemon/src/daemon.js' }),
+    }),
+  });
+}
+
+function installedLinuxStatusFixture(architecture = 'x64', component = 'bot') {
+  const fixture = readOnlyFixture();
+  const target = component === 'bot' ? { component } : { component, hostId: 'fixture-host' };
+  const serviceKey = serviceKeyForTarget(target);
+  const configuration = {
+    runtimePath: '/runtime', workingDirectory: '/work', homeDirectory: '/home', logDirectory: '/log',
+    ...(component === 'bot' ? { channelsConfig: '/channels', expectedHostSetFingerprint: '7'.repeat(64), expectedHostCount: 0 } : {}),
+  };
+  const manifest = buildServiceManifest({
+    component, serviceKey, platform: 'linux', architecture, serviceGeneration: 1,
+    applicationManifestFingerprint: 'd'.repeat(64), shawlManifestFingerprint: null,
+    predecessorManifestFingerprint: null, resourceProof: 'b'.repeat(64),
+    configuration, configurationFingerprint: serviceConfigurationFingerprint(configuration, { component, platform: 'linux' }),
+    roles, rolesFingerprint: serviceRolesFingerprint(roles, 'linux'),
+    platformState: buildServicePlatformState('linux', 'final'),
+  });
+  const retained = retainedApplicationMetadata(manifest.applicationManifestFingerprint, architecture);
+  Object.assign(fixture.session, {
+    architecture, component, serviceKey,
+    handoffDriverLocks: () => Object.freeze({ kind: 'driver-locks' }),
+    readManifest: () => ({ present: true, value: manifest }),
+    readResourceProof: () => ({ present: true, value: { resourceProof: manifest.resourceProof, platformResourceFingerprint: 'c'.repeat(64) } }),
+    readJournal: () => ({ entries: [{ phase: 'committed' }], pending: null }),
+    readRetainedDeploymentEnvelope: (input) => {
+      fixture.calls.push('retained');
+      assert.deepEqual(input, { purpose: 'application', manifestFingerprint: manifest.applicationManifestFingerprint });
+      return retained;
+    },
+    readPublicationReceipt: () => assert.fail('Linux status metadata must not acquire physical publication authority'),
+    close: () => fixture.calls.push('close'),
+  });
+  const probe = {
+    platformPhase: 'final', resourceFingerprint: 'c'.repeat(64),
+    service: 'stopped', activation: 'enabled', tree: 'empty',
+  };
+  return { ...fixture, target, manifest, retained, probe };
 }
 
 function windowsApplicationManifest({
@@ -185,6 +238,7 @@ function readOnlyFixture() {
     readStartupProof: () => ({ present: false, value: null }),
     readManualCleanup: () => ({ present: false, value: null }),
     readJournal: () => ({ entries: [], head: { present: false, value: null }, pending: null }),
+    readRetainedDeploymentEnvelope: () => assert.fail('absent installation must not read retained metadata'),
     close: () => {},
   };
   return { calls, session, store: { openReadOnly: () => session }, driver: { probe: () => { calls.push('probe'); return { platformPhase: 'absent' }; } } };
@@ -218,7 +272,7 @@ test('status derives owned state from matching durable metadata and never reads 
   const resourceProof = 'b'.repeat(64);
   const platformResourceFingerprint = 'c'.repeat(64);
   const manifest = {
-    component: 'bot', serviceKey: 'bot', serviceGeneration: 3,
+    component: 'bot', serviceKey: 'bot', platform: 'linux', architecture: 'x64', serviceGeneration: 3,
     manifestFingerprint, resourceProof, applicationManifestFingerprint: 'd'.repeat(64),
     roles, rolesFingerprint: serviceRolesFingerprint(roles, 'linux'),
   };
@@ -228,6 +282,10 @@ test('status derives owned state from matching durable metadata and never reads 
   const session = {
     platform: 'linux', architecture: 'x64', component: 'bot', serviceKey: 'bot', writes: 0,
     readManifest: () => ({ present: true, value: manifest }),
+    readRetainedDeploymentEnvelope: (input) => {
+      assert.deepEqual(input, { purpose: 'application', manifestFingerprint: manifest.applicationManifestFingerprint });
+      return retainedApplicationMetadata(manifest.applicationManifestFingerprint);
+    },
     readResourceProof: () => ({ present: true, value: resource }),
     readStartupProof: () => ({ present: false, value: null }),
     readManualCleanup: () => ({ present: false, value: null }),
@@ -254,7 +312,7 @@ test('status does not promote persisted startup proof when the live service is s
   const resourceProof = 'f'.repeat(64);
   const platformResourceFingerprint = '1'.repeat(64);
   const manifest = {
-    component: 'bot', serviceKey: 'bot', serviceGeneration: 4,
+    component: 'bot', serviceKey: 'bot', platform: 'linux', architecture: 'x64', serviceGeneration: 4,
     manifestFingerprint, resourceProof, applicationManifestFingerprint: '2'.repeat(64),
     roles, rolesFingerprint: serviceRolesFingerprint(roles, 'linux'),
   };
@@ -267,6 +325,10 @@ test('status does not promote persisted startup proof when the live service is s
   const session = {
     platform: 'linux', architecture: 'x64', component: 'bot', serviceKey: 'bot', writes: 0,
     readManifest: () => ({ present: true, value: manifest }),
+    readRetainedDeploymentEnvelope: (input) => {
+      assert.deepEqual(input, { purpose: 'application', manifestFingerprint: manifest.applicationManifestFingerprint });
+      return retainedApplicationMetadata(manifest.applicationManifestFingerprint);
+    },
     readResourceProof: () => ({ present: true, value: resource }),
     readStartupProof: () => ({ present: true, value: startup }),
     readManualCleanup: () => ({ present: false, value: null }),
@@ -283,6 +345,120 @@ test('status does not promote persisted startup proof when the live service is s
   assert.equal(receipt.tree, 'empty');
   assert.equal(receipt.startupEvidence, 'historical-current-epoch');
 });
+
+for (const [component, architecture] of [['bot', 'x64'], ['bot', 'arm64'], ['daemon', 'x64'], ['daemon', 'arm64']]) {
+  test(`Linux ${component} status hydrates only retained signed metadata for ${architecture}, independent of protected configuration`, async () => {
+    const fixture = installedLinuxStatusFixture(architecture, component);
+    const lifecycle = createServiceLifecycle({
+      platform: 'linux', architecture, store: fixture.store,
+      createDriver: (input) => {
+        fixture.calls.push('driver');
+        assert.deepEqual(Object.keys(input.release).sort(), ['applicationManifestFingerprint', 'manifest']);
+        assert.equal(Object.isFrozen(input.release), true);
+        assert.equal(input.release.manifest, fixture.retained.manifest);
+        assert.equal(input.release.applicationManifestFingerprint, fixture.manifest.applicationManifestFingerprint);
+        assert.equal(input.release.manifest.entrypoints[component], `${component}/src/${component}.js`);
+        assert.equal(input.publicationReceipts, null);
+        assert.equal(input.request.configuration, fixture.manifest.configuration);
+        assert.equal(serviceConfigurationFingerprint(input.request.configuration, { component, platform: 'linux' }), fixture.manifest.configurationFingerprint);
+        assert.equal(Object.hasOwn(input.release.manifest, 'configuration'), false);
+        return { probe: () => {
+          fixture.calls.push('probe');
+          return fixture.probe;
+        } };
+      },
+    });
+    const receipt = await lifecycle.status({ schemaVersion: 1, target: fixture.target, roles });
+    assert.equal(receipt.ownership, 'owned');
+    assert.equal(receipt.writes, 0);
+    assert.equal(fixture.session.writes, 0);
+    assert.deepEqual(fixture.calls, ['retained', 'driver', 'probe', 'probe', 'close']);
+  });
+}
+
+for (const [name, change, code] of [
+  ['missing reader', (f) => { delete f.session.readRetainedDeploymentEnvelope; }, 'SERVICE_PENDING'],
+  ['missing metadata', (f) => { f.session.readRetainedDeploymentEnvelope = () => null; }, 'SERVICE_PENDING'],
+  ['empty manifest', (f) => { f.session.readRetainedDeploymentEnvelope = () => ({ ...f.retained, manifest: {} }); }, 'SERVICE_PENDING'],
+  ['raw manifest result', (f) => { f.session.readRetainedDeploymentEnvelope = () => f.retained.manifest; }, 'SERVICE_PENDING'],
+  ['wrapped metadata', (f) => { f.session.readRetainedDeploymentEnvelope = () => ({ value: f.retained }); }, 'SERVICE_PENDING'],
+  ['wrong purpose', (f) => { f.session.readRetainedDeploymentEnvelope = () => ({ ...f.retained, purpose: 'shawl' }); }, 'SERVICE_PENDING'],
+  ['reader fingerprint mismatch', (f) => { f.session.readRetainedDeploymentEnvelope = () => ({ ...f.retained, manifestFingerprint: 'e'.repeat(64) }); }, 'SERVICE_PENDING'],
+  ['manifest fingerprint mismatch', (f) => { f.session.readRetainedDeploymentEnvelope = () => ({ ...f.retained, manifest: { ...f.retained.manifest, manifestFingerprint: 'e'.repeat(64) } }); }, 'SERVICE_PENDING'],
+  ['invalid protected fingerprint', (f) => { f.manifest.applicationManifestFingerprint = null; }, 'SERVICE_PENDING'],
+  ['missing signed tuple', (f) => { f.session.readRetainedDeploymentEnvelope = () => ({ ...f.retained, manifest: { ...f.retained.manifest, target: undefined } }); }, 'SERVICE_SCOPE_MISMATCH'],
+  ['platform mismatch', (f) => { f.session.readRetainedDeploymentEnvelope = () => ({ ...f.retained, manifest: { ...f.retained.manifest, target: { platform: 'win32', architecture: 'x64' } } }); }, 'SERVICE_SCOPE_MISMATCH'],
+  ['architecture mismatch', (f) => { f.session.readRetainedDeploymentEnvelope = () => ({ ...f.retained, manifest: { ...f.retained.manifest, target: { platform: 'linux', architecture: 'arm64' } } }); }, 'SERVICE_SCOPE_MISMATCH'],
+  ['missing selected component', (f) => { f.session.readRetainedDeploymentEnvelope = () => ({ ...f.retained, manifest: { ...f.retained.manifest, entrypoints: { daemon: 'daemon/src/daemon.js' } } }); }, 'SERVICE_SCOPE_MISMATCH'],
+  ['nonrelative selected entrypoint', (f) => { f.session.readRetainedDeploymentEnvelope = () => ({ ...f.retained, manifest: { ...f.retained.manifest, entrypoints: { bot: '/untrusted/bot.js' } } }); }, 'SERVICE_SCOPE_MISMATCH'],
+  ['protected component mismatch', (f) => { f.manifest.component = 'daemon'; }, 'SERVICE_SCOPE_MISMATCH'],
+  ['protected service-key mismatch', (f) => { f.manifest.serviceKey = 'd'.repeat(64); }, 'SERVICE_SCOPE_MISMATCH'],
+  ['protected platform mismatch', (f) => { f.manifest.platform = 'win32'; }, 'SERVICE_SCOPE_MISMATCH'],
+  ['protected architecture mismatch', (f) => { f.manifest.architecture = 'arm64'; }, 'SERVICE_SCOPE_MISMATCH'],
+]) {
+  test(`Linux status refuses ${name} before driver construction and closes without writes`, async () => {
+    const fixture = installedLinuxStatusFixture();
+    change(fixture);
+    const lifecycle = createServiceLifecycle({
+      platform: 'linux', architecture: 'x64', store: fixture.store,
+      createDriver: () => assert.fail('unauthenticated metadata must not reach a driver'),
+    });
+    await assert.rejects(lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles }),
+      (error) => error.code === code && error.writes === 0);
+    assert.equal(fixture.calls.filter((call) => call === 'close').length, 1);
+    assert.equal(fixture.session.writes, 0);
+  });
+}
+
+for (const cleanupFails of [false, true]) {
+  test(`Linux status preserves retained signature-reader refusal and cleanup evidence (cleanup fails=${cleanupFails})`, async () => {
+    const fixture = installedLinuxStatusFixture();
+    const primary = Object.freeze(lifecycleStoreError('SERVICE_MANUAL_CLEANUP', 'read_retained_deployment_envelope', 0, true));
+    const descriptors = Object.getOwnPropertyDescriptors(primary);
+    fixture.session.readRetainedDeploymentEnvelope = () => { throw primary; };
+    fixture.session.close = () => {
+      fixture.calls.push('close');
+      if (cleanupFails) throw new Error('private cleanup detail');
+    };
+    const lifecycle = createServiceLifecycle({
+      platform: 'linux', architecture: 'x64', store: fixture.store,
+      createDriver: () => assert.fail('signature-reader refusal must precede the driver'),
+    });
+    await assert.rejects(lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles }), (error) => error === primary);
+    assert.deepEqual(Object.getOwnPropertyDescriptors(primary), descriptors);
+    assert.deepEqual(fixture.calls, ['close']);
+    assert.equal(fixture.session.writes, 0);
+    const evidence = getServiceCleanupEvidenceInternal(lifecycle);
+    assert.equal(evidence.hasPrimary, true);
+    assert.equal(evidence.writes, 0);
+    assert.equal(evidence.cleanup?.attemptedUnconfirmed ?? 0, cleanupFails ? 1 : 0);
+  });
+}
+
+for (const changeBytes of [false, true]) {
+  test(`Linux status pins both probes after one metadata hydration (changed bytes=${changeBytes})`, async () => {
+    const fixture = installedLinuxStatusFixture();
+    const snapshot = { ...fixture.probe, objects: { bot: { bytes: Buffer.from('unit'), identity: { inode: '1' } } } };
+    let probes = 0;
+    const lifecycle = createServiceLifecycle({
+      platform: 'linux', architecture: 'x64', store: fixture.store,
+      createDriver: ({ release }) => {
+        assert.equal(release.manifest, fixture.retained.manifest);
+        return { probe: async () => {
+          probes += 1;
+          if (probes === 2 && changeBytes) snapshot.objects.bot.bytes[0] ^= 1;
+          return snapshot;
+        } };
+      },
+    });
+    const pending = lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles });
+    if (changeBytes) await assert.rejects(pending, (error) => error.code === 'SERVICE_PENDING' && error.writes === 0);
+    else assert.equal((await pending).ownership, 'owned');
+    assert.equal(probes, 2);
+    assert.deepEqual(fixture.calls, ['retained', 'close']);
+    assert.equal(fixture.session.writes, 0);
+  });
+}
 
 for (const platformPhase of ['final', 'trial', 'final-restart-armed']) {
   test(`Linux status does not infer runtime from configuration-only phase ${platformPhase}`, async () => {
