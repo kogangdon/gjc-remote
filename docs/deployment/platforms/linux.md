@@ -77,4 +77,16 @@ In current source, a valid `status` request therefore returns `SERVICE_UNSUPPORT
 the service is absent. An invalid request still returns `SERVICE_INVALID` (exit 64).
 The signed rc.15 CLI reports `SERVICE_INVALID` for both cases.
 
+At the native store boundary all five role UIDs must resolve to accounts in
+the target guest; they must be distinct, with UID 0 for `system`. A
+schema-valid request containing an unknown UID is rejected at
+`open_service_root`, even for a read-only lookup of a missing store. This is
+not an absence result. Use the intended role accounts, not example UID values.
+
+When the internal lifecycle finds a managed service manifest, it reads the
+retained, signed application metadata from the protected store before
+constructing the Linux driver. The fingerprint, service identity, target
+architecture and component entrypoint must match. This check neither starts
+a service nor enables the standalone CLI's systemd lookup.
+
 Native inventory/serving remains fail-closed: native serving is off by default and becomes eligible only when `GJC_NATIVE_WORKSPACE_SERVING` is exactly `"1"` **and** a receipt capability is advertised. That condition is not live serving-on evidence. G003's fake-native driver and modeled tests are contract evidence only; they are not disposable-host systemd, ACL, boot/readiness, journald, or relay proof. Platform evidence remains limited until a separately authorized disposable Linux host supplies those artifacts. See [native-control](../../../native-control/README.md) and [deployment verification](../../daemon-workspace-verification.md).
