@@ -40,17 +40,259 @@ function failureReceipt(code = 'SERVICE_IO_FAILED', operation = 'service') {
   });
 }
 
-async function readBoundedStdin(stream, limit = REQUEST_LIMITS.maxBytes) {
-  if (!stream || stream.isTTY === true) return { bytes: null, isTTY: true };
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of stream) {
-    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    size += bytes.length;
-    if (size > limit) return { bytes: null, tooLarge: true, isTTY: false };
-    chunks.push(bytes);
+// The bounded reader releases its listeners on refusal/EOF. Keep this separate
+// guard through the sole output path and actual borrowed-input close instead.
+// Neither settleOutput nor the enclosing function's return proves retirement.
+function createServiceInputGuardInternal(stream) {
+  if (!stream || typeof stream.on !== 'function' || typeof stream.removeListener !== 'function') {
+    throw new TypeError('invalid service input guard');
   }
-  return { bytes: Buffer.concat(chunks, size), isTTY: false };
+  let failed = false;
+  let closed = false;
+  let outputSettled = false;
+  let active = true;
+  let queued = false;
+  let removalFailed = false;
+  let resolveOwnership;
+  const ownershipSettled = new Promise((resolve) => { resolveOwnership = resolve; });
+  const retire = () => {
+    if (!active || queued || !closed || !outputSettled) return;
+    queued = true;
+    // A close/output callback may queue another terminal error. Keep the
+    // guard through that turn, not only until the next microtask.
+    setImmediate(() => {
+      for (const [event, listener] of [['close', onClose], ['error', onError]]) {
+        if (event === 'error' && removalFailed) break;
+        try { stream.removeListener(event, listener); } catch { removalFailed = true; }
+      }
+      if (!removalFailed) {
+        active = false;
+        resolveOwnership();
+      }
+    });
+  };
+  const onError = () => { failed = true; };
+  const onClose = () => { closed = true; retire(); };
+  try {
+    stream.on('error', onError);
+    stream.on('close', onClose);
+  } catch (error) {
+    // Registration failed before reading. Attempt only our own removals and
+    // preserve even a falsy/frozen registration failure unchanged.
+    let rollbackFailed = false;
+    try { stream.removeListener('close', onClose); } catch { rollbackFailed = true; }
+    if (!rollbackFailed) {
+      try { stream.removeListener('error', onError); } catch {}
+    }
+    throw error;
+  }
+  return Object.freeze({
+    get failed() { return failed; },
+    ownershipSettled,
+    get evidence() {
+      return Object.freeze({
+        inputCloseObserved: closed,
+        outputOwnershipSettled: outputSettled,
+        listenersRemoved: !active,
+        retirement: removalFailed ? 'uncertain' : active ? 'pending' : 'confirmed',
+        removalFailed,
+      });
+    },
+    settleOutput() { outputSettled = true; retire(); },
+  });
+}
+
+async function readBoundedStdin(stream, limit = REQUEST_LIMITS.maxBytes, signal) {
+  if (!stream || stream.isTTY === true) return { bytes: null, isTTY: true };
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > REQUEST_LIMITS.maxBytes ||
+      typeof stream.read !== 'function' || typeof stream.on !== 'function' ||
+      typeof stream.removeListener !== 'function' || stream.readableObjectMode === true ||
+      stream.readableEncoding != null) throw new TypeError('invalid service input stream');
+  // The caller owns stdin. Async iteration destroys a Readable on early return;
+  // use only our own listeners and consume at most the remaining byte limit + 1.
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      stream.removeListener('readable', onReadable);
+      stream.removeListener('end', onEnd);
+      stream.removeListener('error', onError);
+      stream.removeListener('close', onClose);
+      signal?.removeEventListener('abort', onAbort);
+      chunks.length = 0;
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const onError = () => finish(new Error('service input failed'));
+    const onClose = () => onError();
+    const onAbort = () => {
+      const error = new Error('service input aborted');
+      error.code = 'SERVICE_ABORTED';
+      finish(error);
+    };
+    const onEnd = () => finish(null, { bytes: Buffer.concat(chunks, size), isTTY: false });
+    const onReadable = () => {
+      try {
+        while (!settled) {
+          const remaining = limit - size + 1;
+          const available = stream.readableLength;
+          const bytes = stream.read(Math.min(remaining, available > 0 ? available : remaining));
+          if (settled || bytes === null) return;
+          if (!Buffer.isBuffer(bytes) || bytes.length > remaining) {
+            onError();
+            return;
+          }
+          size += bytes.length;
+          if (size > limit) {
+            finish(null, { bytes: null, tooLarge: true, isTTY: false });
+            return;
+          }
+          chunks.push(bytes);
+        }
+      } catch {
+        onError();
+      }
+    };
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    stream.on('readable', onReadable);
+    stream.on('end', onEnd);
+    stream.on('error', onError);
+    stream.on('close', onClose);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+    else if (stream.readableEnded) onEnd();
+    else if (stream.destroyed || stream.closed) onClose();
+    else onReadable();
+  });
+}
+
+// One write only. A callback proves local acceptance, not downstream receipt;
+// backpressure additionally requires drain. No timeout invents settlement.
+function beginServiceOutputInternal(stream, bytes) {
+  const write = stream?.write;
+  if (!stream || typeof write !== 'function' || typeof stream.on !== 'function' ||
+      typeof stream.removeListener !== 'function') throw new TypeError('invalid service output stream');
+  let resolveCompletion, rejectCompletion, resolveOwnership;
+  const completion = new Promise((resolve, reject) => {
+    resolveCompletion = resolve;
+    rejectCompletion = reject;
+  });
+  const ownershipSettled = new Promise((resolve) => { resolveOwnership = resolve; });
+  let invocationFinished = false;
+  let writeInvoked = false;
+  let writeThrew = false;
+  let callbackDone = false;
+  let needsDrain = null;
+  let drained = false;
+  let failed = false;
+  let settled = false;
+  let scheduled = false;
+  let removalAttempted = false;
+  let removalFailed = false;
+  let retired = false;
+  const owned = [];
+  const callbackRetired = () => !writeInvoked || callbackDone;
+  const logicalReady = () => failed || (callbackDone && needsDrain !== null && (!needsDrain || drained));
+  const check = () => {
+    if (!invocationFinished || scheduled || !logicalReady() ||
+        (settled && (removalAttempted || !callbackRetired()))) return;
+    scheduled = true;
+    // Node may emit a nextTick error from a callback that ran in a microtask.
+    // Failure can return before the callback, but its guards cannot retire then.
+    setImmediate(() => {
+      if (!removalAttempted && callbackRetired() && logicalReady()) {
+        removalAttempted = true;
+        for (let index = owned.length - 1; index >= 0; index -= 1) {
+          const [event, listener] = owned[index];
+          // Policy A: removal uncertainty is diagnostic, not logical failure.
+          // Keep the terminal error guard if any other removal is uncertain.
+          if (event === 'error' && removalFailed) break;
+          try { stream.removeListener(event, listener); } catch { removalFailed = true; }
+        }
+        if (!removalFailed) {
+          retired = true;
+          resolveOwnership();
+        }
+      }
+      if (!settled && logicalReady()) {
+        settled = true;
+        if (failed) rejectCompletion(new Error('service output failed'));
+        else resolveCompletion();
+      }
+      scheduled = false;
+    });
+  };
+  const onError = () => { failed = true; check(); };
+  const onDrain = () => { drained = true; check(); };
+  try {
+    for (const entry of [['error', onError], ['close', onError], ['drain', onDrain]]) {
+      // Record before calling on: a registration can install and then throw.
+      owned.push(entry);
+      stream.on(...entry);
+    }
+    if (stream.destroyed || stream.closed || stream.writableEnded) {
+      failed = true;
+    } else {
+      writeInvoked = true;
+      try {
+        needsDrain = write.call(stream, bytes, (error) => {
+          callbackDone = true;
+          if (error) failed = true;
+          check();
+        }) === false;
+      } catch {
+        writeThrew = true;
+        failed = true;
+      }
+    }
+  } catch {
+    failed = true;
+  }
+  invocationFinished = true;
+  check();
+  return Object.freeze({
+    completion,
+    ownershipSettled,
+    get evidence() {
+      return Object.freeze({
+        writeInvoked,
+        invocationFinished,
+        callbackObserved: callbackDone,
+        callback: !writeInvoked ? 'not-owed' : callbackDone ? 'observed' : writeThrew ? 'uncertain' : 'pending',
+        drain: drained ? 'observed' : !writeInvoked || needsDrain === false ? 'not-required' :
+          failed ? 'terminal-unavailable' : 'pending',
+        listenersRemoved: retired,
+        retirement: removalFailed || (writeThrew && !callbackDone) ? 'uncertain' : retired ? 'confirmed' : 'pending',
+        removalFailed,
+      });
+    },
+  });
+}
+
+async function deliverServiceReceipt(stdout, receipt, signalName, inputGuard) {
+  let lease = null;
+  try {
+    const encoded = serviceReceiptBytes(receipt);
+    const exitCode = exitCodeFor(receipt, signalName);
+    try {
+      lease = beginServiceOutputInternal(stdout, encoded);
+      if (inputGuard) void lease.ownershipSettled.then(() => inputGuard.settleOutput()).catch(() => {});
+      await lease.completion;
+      return Object.freeze({ receipt, exitCode, delivery: 'accepted' });
+    } catch {
+      // Preserve the computation receipt; delivery failure is separate evidence.
+      // Never attempt a replacement receipt after a potentially partial write.
+      return Object.freeze({ receipt, exitCode: EXIT_CODES.refused, delivery: 'failed' });
+    }
+  } finally {
+    if (lease === null) inputGuard?.settleOutput(); // No write callback was acquired.
+  }
 }
 
 function exitCodeFor(receipt, signalName = null) {
@@ -66,7 +308,7 @@ function exitCodeFor(receipt, signalName = null) {
 
 const MUTATION_SET = new Set(SERVICE_MUTATION_OPERATIONS);
 
-function productionLifecycle({ options, operation, request, platform, architecture }) {
+export function productionLifecycle({ options, operation, request, platform, architecture }) {
   const unavailable = (message, code = 'SERVICE_INVALID') => {
     const error = new Error(message);
     error.code = code;
@@ -75,6 +317,9 @@ function productionLifecycle({ options, operation, request, platform, architectu
   };
   if (platform === 'linux' && options === undefined) {
     unavailable('Linux service host is not configured', 'SERVICE_UNSUPPORTED');
+  }
+  if (platform === 'linux' && operation !== 'status') {
+    unavailable('linux lifecycle authority is unavailable for this operation');
   }
   if (options === null || typeof options !== 'object' || Array.isArray(options) ||
       Object.getPrototypeOf(options) !== Object.prototype) {
@@ -195,84 +440,102 @@ export async function runServiceEntrypoint({
   signal,
   signalName = null,
 } = {}) {
-  let bytes = input;
-  let stdinIsTTY = false;
-  let preflight = null;
-  if (bytes === undefined) {
-    try {
-      preflight = await readBoundedStdin(stdin);
-    } catch {
-      const receipt = failureReceipt('SERVICE_IO_FAILED');
-      if (stdout?.write) stdout.write(serviceReceiptBytes(receipt));
-      return Object.freeze({ receipt, exitCode: EXIT_CODES.refused });
-    }
-    bytes = preflight.bytes;
-    stdinIsTTY = preflight.isTTY === true;
-  }
-  if (preflight?.tooLarge) {
-    const receipt = failureReceipt('SERVICE_INVALID');
-    const encoded = serviceReceiptBytes(receipt);
-    if (stdout?.write) stdout.write(encoded);
-    return Object.freeze({ receipt, exitCode: EXIT_CODES.usage });
-  }
-  let receipt;
-  const mutation = MUTATION_SET.has(argv?.[0]);
-  // The real Windows host composes its authorities from one operation-scoped
-  // producer. It is loaded only on win32 and only when nothing was injected.
-  let host = null;
-  if (lifecycle === undefined && lifecycleOptions === undefined && platform === 'win32') {
-    const { createWindowsHostOperation } = await import('./service-windows-host.js');
-    host = createWindowsHostOperation();
-  }
-  const hostPreflight = host !== null ? host.effectiveConfigPreflight : lifecycleOptions?.effectiveConfigPreflight;
+  const currentSignalName = () => signalName ??
+    (signal?.aborted && (signal.reason === 'SIGINT' || signal.reason === 'SIGTERM') ? signal.reason : null);
+  let inputGuard = null;
+  let outputDelegated = false;
+  // Delivery owns the physical subscription once entered; logical failure may
+  // return with a callback still owed and the borrowed-input guard still live.
   try {
-    receipt = await runServiceCli({
-      argv,
-      input: bytes,
-      lifecycle,
-      lifecycleFactory: lifecycle === undefined
-        ? (context) => productionLifecycle({
-          options: host !== null ? host.lifecycleOptions(context) : lifecycleOptions,
-          ...context, platform, architecture,
-        })
-        : undefined,
-      effectiveConfigPreflight: lifecycle === undefined && mutation ? hostPreflight : undefined,
-      platform,
-      architecture,
-      stdinIsTTY,
-      signal,
-    });
+    let bytes = input;
+    let stdinIsTTY = false;
+    let preflight = null;
+    if (bytes === undefined) {
+      try {
+        if (stdin && typeof stdin.on === 'function' && typeof stdin.removeListener === 'function') {
+          inputGuard = createServiceInputGuardInternal(stdin);
+        }
+        preflight = await readBoundedStdin(stdin, REQUEST_LIMITS.maxBytes, signal);
+        if (inputGuard?.failed) throw new Error('service input failed');
+      } catch (error) {
+        const receipt = failureReceipt(error?.code === 'SERVICE_ABORTED' ? 'SERVICE_ABORTED' : 'SERVICE_IO_FAILED');
+        const deliverySignalName = currentSignalName();
+        outputDelegated = true;
+        return await deliverServiceReceipt(stdout, receipt, deliverySignalName, inputGuard);
+      }
+      bytes = preflight.bytes;
+      stdinIsTTY = preflight.isTTY === true;
+    }
+    if (preflight?.tooLarge) {
+      const receipt = failureReceipt('SERVICE_INVALID');
+      const deliverySignalName = currentSignalName();
+      outputDelegated = true;
+      return await deliverServiceReceipt(stdout, receipt, deliverySignalName, inputGuard);
+    }
+    let receipt;
+    const mutation = MUTATION_SET.has(argv?.[0]);
+    // The real Windows host composes its authorities from one operation-scoped
+    // producer. It is loaded only on win32 and only when nothing was injected.
+    let host = null;
+    if (lifecycle === undefined && lifecycleOptions === undefined && platform === 'win32') {
+      const { createWindowsHostOperation } = await import('./service-windows-host.js');
+      host = createWindowsHostOperation();
+    }
+    // Linux production is status-only until the full authority stack is admitted.
+    // Even inspecting a refused operation's preflight may acquire authority.
+    const hostPreflight = platform === 'linux' ? undefined
+      : host !== null ? host.effectiveConfigPreflight : lifecycleOptions?.effectiveConfigPreflight;
+    try {
+      receipt = await runServiceCli({
+        argv,
+        input: bytes,
+        lifecycle,
+        lifecycleFactory: lifecycle === undefined
+          ? (context) => productionLifecycle({
+            options: host !== null ? host.lifecycleOptions(context) : lifecycleOptions,
+            ...context, platform, architecture,
+          })
+          : undefined,
+        effectiveConfigPreflight: lifecycle === undefined && mutation ? hostPreflight : undefined,
+        platform,
+        architecture,
+        stdinIsTTY,
+        signal,
+      });
+    } finally {
+      host?.close();
+    }
+    const deliverySignalName = currentSignalName();
+    outputDelegated = true;
+    return await deliverServiceReceipt(stdout, receipt, deliverySignalName, inputGuard);
   } finally {
-    host?.close();
+    if (!outputDelegated) inputGuard?.settleOutput();
   }
-  let encoded = serviceReceiptBytes(receipt);
-  if (encoded.length > REQUEST_LIMITS.maxBytes + 1) {
-    receipt = failureReceipt('SERVICE_OUTPUT_LIMIT');
-    encoded = serviceReceiptBytes(receipt);
-  }
-  if (stdout?.write) stdout.write(encoded);
-  return Object.freeze({ receipt, exitCode: exitCodeFor(receipt, signalName) });
 }
 
-export { EXIT_CODES, readBoundedStdin };
+export { EXIT_CODES, beginServiceOutputInternal, createServiceInputGuardInternal, readBoundedStdin };
 
 if (isDirectInvocation()) {
   const abort = new AbortController();
   let signalName = null;
   const onSignal = (name) => {
+    if (signalName !== null) return;
     signalName = name;
-    abort.abort();
+    abort.abort(name);
   };
-  process.once('SIGINT', () => onSignal('SIGINT'));
-  process.once('SIGTERM', () => onSignal('SIGTERM'));
+  const onInterrupt = () => onSignal('SIGINT');
+  const onTerminate = () => onSignal('SIGTERM');
+  process.on('SIGINT', onInterrupt);
+  process.on('SIGTERM', onTerminate);
   try {
     const result = await runServiceEntrypoint({ signal: abort.signal, signalName });
-    // `signalName` is assigned by the process handler while the lifecycle
-    // promise is pending, so apply the mapping after the await as well.
-    process.exitCode = exitCodeFor(result.receipt, signalName);
+    process.exitCode = result.exitCode;
   } catch {
-    const receipt = failureReceipt();
-    process.stdout.write(serviceReceiptBytes(receipt));
+    // Delivery may already have started. A top-level replacement can corrupt
+    // the single receipt stream, so unexpected failures have no second write.
     process.exitCode = EXIT_CODES.refused;
+  } finally {
+    process.removeListener('SIGINT', onInterrupt);
+    process.removeListener('SIGTERM', onTerminate);
   }
 }

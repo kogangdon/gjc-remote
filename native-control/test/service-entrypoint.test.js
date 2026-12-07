@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { PassThrough, Readable, Writable } from 'node:stream';
+import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import { canonicalJson, canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
 import { buildServiceStatusReceipt } from '@gjc-remote/shared/service-lifecycle-envelope';
-import { REQUEST_LIMITS, serviceReceiptBytes } from '../src/service-cli.js';
-import { EXIT_CODES, readBoundedStdin, runServiceEntrypoint } from '../src/service-entrypoint.js';
+import { REQUEST_LIMITS, parseServiceRequest, serviceReceiptBytes } from '../src/service-cli.js';
+import {
+  EXIT_CODES, beginServiceOutputInternal, createServiceInputGuardInternal, readBoundedStdin, runServiceEntrypoint,
+} from '../src/service-entrypoint.js';
 
 const roles = {
   management: { kind: 'uid', value: 'uid:1000' },
@@ -25,19 +30,359 @@ const status = {
 };
 const capture = () => {
   const chunks = [];
-  return { stream: { write: (chunk) => { chunks.push(Buffer.from(chunk)); } }, output: () => Buffer.concat(chunks).toString('utf8') };
+  const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(Buffer.from(chunk)); callback(); } });
+  return { stream, output: () => Buffer.concat(chunks).toString('utf8') };
 };
+
+for (const order of ['callback-first', 'drain-first']) {
+  test(`output requires callback and drain with backpressure (${order})`, async () => {
+    const stream = new EventEmitter();
+    let callback;
+    let writes = 0;
+    stream.write = (bytes, done) => {
+      assert.equal(bytes.toString(), 'receipt');
+      callback = done;
+      writes += 1;
+      return false;
+    };
+    let settled = false;
+    const lease = beginServiceOutputInternal(stream, Buffer.from('receipt'));
+    const pending = lease.completion.then(() => { settled = true; });
+    assert.equal(Object.isFrozen(lease), true);
+    assert.equal(Object.isFrozen(lease.evidence), true);
+    if (order === 'callback-first') callback();
+    else stream.emit('drain');
+    await Promise.resolve();
+    assert.equal(settled, false);
+    if (order === 'callback-first') stream.emit('drain');
+    else callback();
+    await pending;
+    await lease.ownershipSettled;
+    assert.equal(lease.evidence.callbackObserved, true);
+    assert.equal(lease.evidence.drain, 'observed');
+    assert.equal(lease.evidence.retirement, 'confirmed');
+    assert.equal(writes, 1);
+    for (const event of ['error', 'close', 'drain']) assert.equal(stream.listenerCount(event), 0);
+  });
+}
+
+for (const mode of ['throw', 'callback-then-throw', 'callback-error', 'error-event', 'close-event']) {
+  test(`output ${mode} fails without retry and preserves caller listeners`, async () => {
+    const stream = new EventEmitter();
+    const caller = () => {};
+    for (const event of ['error', 'close', 'drain']) stream.on(event, caller);
+    let writes = 0;
+    let finishWrite;
+    stream.write = (_bytes, callback) => {
+      finishWrite = callback;
+      writes += 1;
+      if (mode === 'callback-then-throw') callback();
+      if (mode === 'throw' || mode === 'callback-then-throw') throw new Error('private-output-error');
+      if (mode === 'callback-error') callback(new Error('private-output-error'));
+      else stream.emit(mode === 'error-event' ? 'error' : 'close', new Error('private-output-error'));
+      return true;
+    };
+    const lease = beginServiceOutputInternal(stream, Buffer.from('receipt'));
+    let retired = false;
+    void lease.ownershipSettled.then(() => { retired = true; });
+    await assert.rejects(lease.completion, /^Error: service output failed$/);
+    assert.equal(writes, 1);
+    if (['throw', 'error-event', 'close-event'].includes(mode)) {
+      assert.equal(retired, false, 'failure/throw is not callback proof');
+      assert.equal(lease.evidence.callbackObserved, false);
+      assert.equal(lease.evidence.retirement, mode === 'throw' ? 'uncertain' : 'pending');
+      for (const event of ['error', 'close', 'drain']) assert.equal(stream.listenerCount(event), 2);
+      stream.emit('error', Object.freeze(new Error('late frozen failure')));
+      finishWrite();
+      assert.equal(retired, false, 'callback release still requires the terminal turn');
+    }
+    await lease.ownershipSettled;
+    assert.equal(lease.evidence.callbackObserved, true);
+    assert.equal(lease.evidence.retirement, 'confirmed');
+    for (const event of ['error', 'close', 'drain']) assert.deepEqual(stream.listeners(event), [caller]);
+  });
+}
+
+test('output waits for an absent callback instead of fabricating acceptance', async () => {
+  const stream = new EventEmitter();
+  stream.write = () => true;
+  let settled = false;
+  const lease = beginServiceOutputInternal(stream, Buffer.from('receipt'));
+  const pending = lease.completion.finally(() => { settled = true; });
+  await Promise.resolve();
+  assert.equal(settled, false);
+  stream.emit('close');
+  await assert.rejects(pending, /service output failed/);
+  assert.equal(lease.evidence.retirement, 'pending');
+  assert.equal(lease.evidence.callbackObserved, false);
+  for (const event of ['error', 'close', 'drain']) assert.equal(stream.listenerCount(event), 1);
+});
+
+test('real writable callback error does not escape as an unhandled error event', async () => {
+  const stream = new Writable({ write(_bytes, _encoding, callback) { callback(new Error('EPIPE')); } });
+  const lease = beginServiceOutputInternal(stream, Buffer.from('receipt'));
+  await assert.rejects(lease.completion, /service output failed/);
+  await lease.ownershipSettled;
+});
+
+test('microtask writable callback error retains the error listener through deferred emission', async () => {
+  const stream = new Writable({
+    write(_bytes, _encoding, callback) { queueMicrotask(() => callback(new Error('EPIPE'))); },
+  });
+  const lease = beginServiceOutputInternal(stream, Buffer.from('receipt'));
+  await assert.rejects(lease.completion, /service output failed/);
+  await lease.ownershipSettled;
+  for (const event of ['error', 'close', 'drain']) assert.equal(stream.listenerCount(event), 0);
+});
+
+for (const terminal of ['error', 'close']) {
+  test(`real writable retains callback ownership after early ${terminal}`, async () => {
+    let releaseWrite, callbacks = 0;
+    const stream = new Writable({ highWaterMark: 1, write(_bytes, _encoding, callback) { releaseWrite = callback; } });
+    const foreign = () => {};
+    for (const event of ['error', 'close', 'drain']) stream.on(event, foreign);
+    const realWrite = stream.write;
+    stream.write = function(bytes, callback) {
+      return realWrite.call(this, bytes, (error) => { callbacks += 1; callback(error); });
+    };
+    const lease = beginServiceOutputInternal(stream, Buffer.from('receipt'));
+    const failure = assert.rejects(lease.completion, /^Error: service output failed$/);
+    let retired = false;
+    void lease.ownershipSettled.then(() => { retired = true; });
+    const initial = Object.freeze(new Error('initial output failure'));
+    if (terminal === 'close') {
+      const closed = new Promise((resolve) => stream.once('close', resolve));
+      stream.destroy(); // Only the test owner closes its Writable.
+      await closed;
+    } else stream.emit('error', initial);
+    await failure;
+    assert.equal(callbacks, 0, 'real public Writable callback is still owed');
+    assert.equal(retired, false);
+    const pendingEvidence = lease.evidence;
+    assert.equal(pendingEvidence.callbackObserved, false);
+    assert.equal(pendingEvidence.drain, 'terminal-unavailable');
+    assert.equal(pendingEvidence.retirement, 'pending');
+    for (const event of ['error', 'close', 'drain']) assert.equal(stream.listenerCount(event), 2);
+    const late = Object.freeze(new Error('late output failure'));
+    stream.emit('error', late);
+    releaseWrite(initial);
+    assert.equal(retired, false, 'listener removal must remain deferred after actual callback');
+    await lease.ownershipSettled;
+    assert.equal(callbacks, 1);
+    assert.equal(lease.evidence.callbackObserved, true);
+    assert.equal(lease.evidence.drain, 'terminal-unavailable', 'no drain was observed');
+    assert.equal(lease.evidence.retirement, 'confirmed');
+    assert.equal(pendingEvidence.retirement, 'pending', 'frozen snapshots do not mutate');
+    assert.equal(Object.isFrozen(lease.evidence), true);
+    for (const event of ['error', 'close', 'drain']) assert.deepEqual(stream.listeners(event), [foreign]);
+    assert.equal(late.message, 'late output failure');
+  });
+}
+
+for (const outcome of ['return', 'throw']) {
+  test(`callback before write ${outcome} retains guards through nextTick and microtask errors`, async () => {
+    const stream = new EventEmitter();
+    stream.write = (_bytes, callback) => {
+      callback();
+      for (const event of ['error', 'close', 'drain']) assert.equal(stream.listenerCount(event), 1);
+      process.nextTick(() => stream.emit('error', Object.freeze(new Error('nextTick failure'))));
+      queueMicrotask(() => process.nextTick(() => stream.emit('error', Object.freeze(new Error('microtask failure')))));
+      if (outcome === 'throw') throw Object.freeze(new Error('write threw after callback'));
+      return true;
+    };
+    const lease = beginServiceOutputInternal(stream, Buffer.from('receipt'));
+    assert.equal(lease.evidence.callbackObserved, true);
+    assert.equal(lease.evidence.listenersRemoved, false);
+    await assert.rejects(lease.completion, /service output failed/);
+    await lease.ownershipSettled;
+    assert.equal(lease.evidence.retirement, 'confirmed');
+    for (const event of ['error', 'close', 'drain']) assert.equal(stream.listenerCount(event), 0);
+  });
+}
+
+test('a throw without callback remains uncertain; a closed stream without a write owes no callback', async () => {
+  const thrown = new EventEmitter();
+  thrown.write = () => { throw Object.freeze(new Error('private throw')); };
+  const uncertain = beginServiceOutputInternal(thrown, Buffer.from('receipt'));
+  let retired = false;
+  void uncertain.ownershipSettled.then(() => { retired = true; });
+  await assert.rejects(uncertain.completion, /service output failed/);
+  thrown.emit('close');
+  await new Promise(setImmediate);
+  assert.equal(retired, false);
+  assert.equal(uncertain.evidence.callback, 'uncertain');
+  assert.equal(uncertain.evidence.callbackObserved, false);
+  assert.equal(uncertain.evidence.retirement, 'uncertain');
+  const closed = new EventEmitter();
+  closed.closed = true;
+  closed.write = () => assert.fail('a closed output must not be written');
+  const absent = beginServiceOutputInternal(closed, Buffer.from('receipt'));
+  await assert.rejects(absent.completion, /service output failed/);
+  await absent.ownershipSettled;
+  assert.equal(absent.evidence.writeInvoked, false);
+  assert.equal(absent.evidence.callback, 'not-owed');
+  assert.equal(absent.evidence.drain, 'not-required');
+  assert.equal(absent.evidence.retirement, 'confirmed');
+});
+
+test('terminal failure after callback leaves required drain unavailable, not observed', async () => {
+  const stream = new EventEmitter();
+  stream.write = (_bytes, callback) => { callback(); return false; };
+  const lease = beginServiceOutputInternal(stream, Buffer.from('receipt'));
+  let completed = false;
+  const completion = lease.completion.finally(() => { completed = true; });
+  await Promise.resolve();
+  assert.equal(completed, false, 'callback alone is not backpressure acceptance');
+  assert.equal(lease.evidence.callbackObserved, true);
+  assert.equal(lease.evidence.drain, 'pending');
+  stream.emit('close');
+  await assert.rejects(completion, /service output failed/);
+  await lease.ownershipSettled;
+  assert.equal(lease.evidence.callbackObserved, true);
+  assert.equal(lease.evidence.drain, 'terminal-unavailable');
+  assert.equal(lease.evidence.retirement, 'confirmed', 'unavailable drain need not retain an already observed callback');
+});
+
+for (const event of ['error', 'close', 'drain']) {
+  test(`partial output registration rollback at ${event} removes only owned listeners`, async () => {
+    const stream = new EventEmitter();
+    const foreign = () => {};
+    for (const name of ['error', 'close', 'drain']) stream.on(name, foreign);
+    const realOn = stream.on;
+    stream.on = function(name, listener) {
+      realOn.call(this, name, listener);
+      if (name === event) throw 0;
+      return this;
+    };
+    stream.write = () => assert.fail('registration failure must precede write');
+    const lease = beginServiceOutputInternal(stream, Buffer.from('receipt'));
+    await assert.rejects(lease.completion, /^Error: service output failed$/);
+    await lease.ownershipSettled;
+    assert.equal(lease.evidence.callback, 'not-owed');
+    assert.equal(lease.evidence.retirement, 'confirmed');
+    for (const name of ['error', 'close', 'drain']) assert.deepEqual(stream.listeners(name), [foreign]);
+  });
+}
+
+for (const registrationFailure of [false, true]) {
+  test(`output listener removal failure is diagnostic only (registration failure=${registrationFailure})`, async () => {
+    const stream = new EventEmitter();
+    const primary = Object.freeze(new Error('removal failed'));
+    const unhandled = [];
+    const onUnhandled = (error) => unhandled.push(error);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const foreign = () => {};
+      for (const event of ['error', 'close', 'drain']) stream.on(event, foreign);
+      const realOn = stream.on;
+      const realRemove = stream.removeListener;
+      if (registrationFailure) stream.on = function(event, listener) {
+        realOn.call(this, event, listener);
+        if (event === 'close') throw 0;
+        return this;
+      };
+      stream.removeListener = function(event, listener) {
+        if (event === 'error' && listener !== foreign) throw primary;
+        return realRemove.call(this, event, listener);
+      };
+      stream.write = (_bytes, callback) => { callback(); return true; };
+      const lease = beginServiceOutputInternal(stream, Buffer.from('receipt'));
+      let retired = false;
+      void lease.ownershipSettled.then(() => { retired = true; });
+      if (registrationFailure) await assert.rejects(lease.completion, /service output failed/);
+      else await lease.completion; // PHYSICAL diagnostics cannot relabel logical success.
+      stream.emit('error', Object.freeze(new Error('late guarded error')));
+      await new Promise(setImmediate);
+      assert.equal(retired, false);
+      assert.equal(lease.evidence.retirement, 'uncertain');
+      assert.equal(lease.evidence.removalFailed, true);
+      assert.equal(lease.evidence.listenersRemoved, false);
+      assert.equal(stream.listenerCount('error'), 2);
+      for (const event of ['close', 'drain']) assert.deepEqual(stream.listeners(event), [foreign]);
+      assert.deepEqual(unhandled, []);
+      assert.equal(Object.isFrozen(primary), true);
+    } finally {
+      process.removeListener('unhandledRejection', onUnhandled);
+    }
+  });
+}
+
+for (const failedEvent of ['close', 'drain']) {
+  test(`output ${failedEvent} removal failure retains the exact terminal error guard`, async (t) => {
+    const stream = new Writable({ autoDestroy: false, write(_bytes, _encoding, callback) { callback(); } });
+    const foreign = () => {};
+    for (const event of ['close', 'drain']) stream.on(event, foreign);
+    const realRemove = stream.removeListener;
+    stream.removeListener = function(event, listener) {
+      if (event === failedEvent && listener !== foreign) throw Object.freeze(new Error('injected removal failure'));
+      return realRemove.call(this, event, listener);
+    };
+    t.after(() => { stream.removeListener = realRemove; stream.destroy(); });
+    const lease = beginServiceOutputInternal(stream, Buffer.from('receipt'));
+    const ownedError = stream.listeners('error')[0];
+    let retired = false;
+    void lease.ownershipSettled.then(() => { retired = true; });
+    await lease.completion;
+    assert.equal(stream.listeners('error').includes(ownedError), true);
+    assert.doesNotThrow(() => stream.emit('error', Object.freeze(new Error('late terminal error'))));
+    await lease.completion; // Physical uncertainty cannot relabel accepted output.
+    assert.equal(lease.evidence.callbackObserved, true);
+    assert.equal(lease.evidence.retirement, 'uncertain');
+    assert.equal(lease.evidence.listenersRemoved, false);
+    assert.equal(retired, false);
+    for (const event of ['close', 'drain']) assert.ok(stream.listeners(event).includes(foreign));
+  });
+}
+
+test('partial output failure retains the computation receipt and never writes a fallback', async () => {
+  const stream = new EventEmitter();
+  const chunks = [];
+  stream.write = (bytes, callback) => {
+    chunks.push(bytes.subarray(0, 7));
+    callback(new Error('EPIPE'));
+    return false;
+  };
+  const result = await runServiceEntrypoint({
+    argv: ['status'], input: canonicalJsonBytes(request), stdout: stream,
+    lifecycle: { status: async () => status }, platform: 'linux', architecture: 'x64',
+  });
+  assert.equal(result.receipt.status, 'ok');
+  assert.equal(result.delivery, 'failed');
+  assert.equal(result.exitCode, EXIT_CODES.refused);
+  assert.equal(chunks.length, 1);
+  assert.equal(chunks[0].length, 7);
+});
+
+test('a signal during output does not relabel sealed computation', async () => {
+  const abort = new AbortController();
+  const stream = new EventEmitter();
+  stream.write = (_bytes, callback) => {
+    abort.abort('SIGTERM');
+    callback();
+    return true;
+  };
+  const result = await runServiceEntrypoint({
+    argv: ['status'], input: Buffer.from('{}'), stdout: stream,
+    signal: abort.signal, platform: 'linux', architecture: 'x64',
+  });
+  assert.equal(result.receipt.code, 'SERVICE_INVALID');
+  assert.equal(result.exitCode, EXIT_CODES.usage);
+  assert.equal(result.delivery, 'accepted');
+});
 
 test('entrypoint emits one canonical bounded receipt and routes operation', async () => {
   const captured = capture();
   let calls = 0;
+  let authorityReads = 0;
   const result = await runServiceEntrypoint({
     argv: ['status'], input: canonicalJsonBytes(request), stdout: captured.stream,
     platform: 'linux', architecture: 'x64',
     lifecycle: { status: async () => { calls += 1; return status; } },
+    lifecycleOptions: new Proxy({}, { get() { authorityReads += 1; throw new Error('unused authority'); } }),
   });
   assert.equal(result.exitCode, EXIT_CODES.ok);
   assert.equal(calls, 1);
+  assert.equal(authorityReads, 0);
   const text = captured.output();
   assert.equal(text.split('\n').filter(Boolean).length, 1);
   assert.equal(text, `${canonicalJson(result.receipt)}\n`);
@@ -79,22 +424,17 @@ for (const [name, chunks] of [
     const secret = 'servicePassword=streamed-secret';
     chunks[0].write(secret);
     let reads = 0;
-    let closed = false;
     let authorityReads = 0;
     const sentinel = new Proxy({}, { get() { authorityReads += 1; throw new Error('authority must not be read'); } });
     async function* stdin() {
-      try {
-        for (const chunk of chunks) {
-          reads += 1;
-          yield chunk;
-        }
-        throw new Error('oversized stdin must not be drained');
-      } finally {
-        closed = true;
+      for (const chunk of chunks) {
+        reads += 1;
+        yield chunk;
       }
     }
+    const stream = Readable.from(stdin(), { objectMode: false });
     const result = await runServiceEntrypoint({
-      argv: ['install'], stdin: stdin(), stdout: captured.stream,
+      argv: ['install'], stdin: stream, stdout: captured.stream,
       lifecycle: sentinel, lifecycleOptions: sentinel, platform: 'win32', architecture: 'x64',
     });
     const expected = {
@@ -106,7 +446,6 @@ for (const [name, chunks] of [
     assert.equal(captured.output(), `${canonicalJson(expected)}\n`);
     assert.equal(captured.output().includes(secret), false);
     assert.equal(reads, chunks.length);
-    assert.equal(closed, true);
     assert.equal(authorityReads, 0);
     assert.throws(() => serviceReceiptBytes({ ...expected, message: 'service operation failed' }), { code: 'SERVICE_INVALID' });
   });
@@ -119,7 +458,7 @@ for (const size of [REQUEST_LIMITS.maxBytes - 1, REQUEST_LIMITS.maxBytes]) {
       yield bytes.subarray(0, size - 1);
       yield bytes.subarray(size - 1);
     }
-    const result = await readBoundedStdin(stdin());
+    const result = await readBoundedStdin(Readable.from(stdin(), { objectMode: false }));
     assert.deepEqual(result, { bytes, isTTY: false });
   });
 }
@@ -135,7 +474,7 @@ for (const partial of [false, true]) {
       throw new Error(secret);
     }
     const result = await runServiceEntrypoint({
-      argv: ['install'], stdin: stdin(), stdout: captured.stream,
+      argv: ['install'], stdin: Readable.from(stdin(), { objectMode: false }), stdout: captured.stream,
       lifecycle: sentinel, lifecycleOptions: sentinel, platform: 'win32', architecture: 'x64',
     });
     const expected = {
@@ -149,6 +488,78 @@ for (const partial of [false, true]) {
     assert.equal(authorityReads, 0);
   });
 }
+
+test('silent borrowed stdin aborts without destroying the stream or removing caller listeners', async () => {
+  const stream = new PassThrough();
+  const abort = new AbortController();
+  const caller = () => {};
+  const events = ['readable', 'end', 'error', 'close'];
+  for (const event of events) stream.on(event, caller);
+  const pending = readBoundedStdin(stream, 8, abort.signal);
+  stream.write(Buffer.from('abc'));
+  abort.abort();
+  await assert.rejects(pending, { code: 'SERVICE_ABORTED' });
+  assert.equal(stream.destroyed, false);
+  for (const event of events) assert.deepEqual(stream.listeners(event), [caller]);
+  stream.destroy();
+});
+
+test('already aborted stdin is not read and emits a refusal without authority construction', async () => {
+  const stream = new PassThrough();
+  const abort = new AbortController();
+  abort.abort();
+  let reads = 0;
+  stream.read = () => { reads += 1; throw new Error('must not read'); };
+  const captured = capture();
+  const result = await runServiceEntrypoint({
+    argv: ['status'], stdin: stream, stdout: captured.stream, signal: abort.signal, signalName: 'SIGINT',
+    lifecycle: new Proxy({}, { get() { throw new Error('must not inspect authority'); } }),
+    platform: 'linux', architecture: 'x64',
+  });
+  assert.equal(result.receipt.code, 'SERVICE_ABORTED');
+  assert.equal(result.exitCode, EXIT_CODES.interrupted);
+  assert.equal(reads, 0);
+  assert.equal(stream.destroyed, false);
+  assert.equal(captured.output(), `${canonicalJson(result.receipt)}\n`);
+  stream.destroy();
+});
+
+test('oversized borrowed stdin reads only limit plus one byte and leaves unread bytes intact', async () => {
+  const stream = new PassThrough();
+  stream.write(Buffer.from('abcdefghijk'));
+  assert.deepEqual(await readBoundedStdin(stream, 4), { bytes: null, tooLarge: true, isTTY: false });
+  assert.equal(stream.destroyed, false);
+  assert.equal(stream.read().toString(), 'fghijk');
+  for (const event of ['readable', 'end', 'error', 'close']) assert.equal(stream.listenerCount(event), 0);
+  stream.destroy();
+});
+
+test('borrowed stdin premature close refuses rather than accepting partial input', async () => {
+  const stream = new PassThrough();
+  const pending = readBoundedStdin(stream);
+  stream.write(Buffer.from('partial'));
+  stream.destroy();
+  await assert.rejects(pending, /service input failed/);
+  for (const event of ['readable', 'end', 'error', 'close']) assert.equal(stream.listenerCount(event), 0);
+});
+
+for (const limit of [0, -1, 1.5, NaN, Infinity, REQUEST_LIMITS.maxBytes + 1]) {
+  test(`stdin rejects invalid byte limit ${limit} before reading`, async () => {
+    const stream = new PassThrough();
+    await assert.rejects(readBoundedStdin(stream, limit), TypeError);
+    assert.equal(stream.eventNames().includes('readable'), false);
+    assert.equal(stream.destroyed, false);
+    stream.destroy();
+  });
+}
+
+test('stdin accepts the minimum byte limit without destroying a borrowed stream', async () => {
+  const stream = new PassThrough({ autoDestroy: false });
+  stream.end(Buffer.from('x'));
+  assert.deepEqual(await readBoundedStdin(stream, 1), { bytes: Buffer.from('x'), isTTY: false });
+  assert.equal(stream.destroyed, false);
+  stream.destroy();
+});
 
 for (const architecture of ['x64', 'arm64']) {
   test(`Linux ${architecture} without a production host refuses a valid status request, not its syntax`, async () => {
@@ -178,6 +589,402 @@ test('invalid request does not construct the lifecycle facade', async () => {
   assert.equal(result.receipt.code, 'SERVICE_INVALID');
   assert.equal(constructed, false);
 });
+
+for (const [name, mode] of [
+  ['invalid request', { input: 'invalid', closeFirst: true }],
+  ['sealed model success', { input: 'valid', closeFirst: true }],
+  ['overflow refusal', { input: 'overflow', closeFirst: true }],
+  ['abort refusal', { input: 'abort', closeFirst: true }],
+  ['read failure', { input: 'error', closeFirst: true }],
+  ['output before borrowed close', { input: 'invalid', closeFirst: false }],
+  ['failed output with sealed success', { input: 'valid', closeFirst: false, outputError: true }],
+  ['foreign listeners and queued terminal errors', { input: 'invalid', closeFirst: true, foreign: true }],
+]) {
+  test(`source: frontend guards late borrowed input through callback/drain for ${name}`, { timeout: 10000 }, () => {
+    // Owned source-only child: real streams/callbacks, not native, installed
+    // service, Linux-host, or profile qualification. A model lifecycle is used
+    // only for the explicitly labelled sealed-success cases.
+    const script = `
+      import assert from 'node:assert/strict';
+      import { PassThrough, Writable } from 'node:stream';
+      import { runServiceEntrypoint } from ${JSON.stringify(new URL('../src/service-entrypoint.js', import.meta.url).href)};
+      const mode = ${JSON.stringify(mode)};
+      const input = new PassThrough({ autoDestroy: false });
+      const primary = Object.freeze(new Error('owned input failure'));
+      const foreignErrors = [];
+      let writes = 0, callbacks = 0, calls = 0, ownerClosing = false, destroys = 0;
+      let uncaught = 0, completed = false;
+      process.on('uncaughtException', (error) => {
+        uncaught += 1;
+        process.exitCode = error === primary ? 23 : 24;
+        console.log(JSON.stringify({ uncaught, exactInputError: error === primary, writes, completed }));
+      });
+      const caller = {
+        readable() {}, end() {},
+        error(error) { foreignErrors.push(error); },
+        close() { process.nextTick(() => input.emit('error', null)); },
+      };
+      if (mode.foreign) for (const [event, listener] of Object.entries(caller)) input.on(event, listener);
+      const closed = new Promise((resolve) => input.once('close', resolve));
+      const realDestroy = input.destroy;
+      input.destroy = function(error) {
+        assert.equal(ownerClosing, true, 'frontend must never destroy borrowed input');
+        destroys += 1;
+        return realDestroy.call(this, error);
+      };
+      const closeInput = (error) => {
+        ownerClosing = true;
+        try { input.destroy(error); } finally { ownerClosing = false; }
+      };
+      let startWrite, finishWrite;
+      const started = new Promise((resolve) => { startWrite = resolve; });
+      const chunks = [];
+      const output = new Writable({ highWaterMark: 1, write(bytes, encoding, callback) {
+        writes += 1;
+        chunks.push(Buffer.from(bytes));
+        finishWrite = callback;
+        startWrite();
+      } });
+      let holdDrain = true;
+      const drains = [];
+      const realEmit = output.emit;
+      output.emit = function(event, ...args) {
+        // Delay the actual Writable's drain notification, not its write or
+        // callback. This controlled source fault is not kernel delivery proof.
+        if (event === 'drain' && holdDrain) { drains.push(args); return true; }
+        return realEmit.call(this, event, ...args);
+      };
+      const realWrite = output.write;
+      output.write = function(bytes, callback) {
+        return realWrite.call(this, bytes, (error) => { callbacks += 1; callback(error); });
+      };
+      const abort = new AbortController();
+      const pending = runServiceEntrypoint({
+        argv: ['status'], stdin: input, stdout: output, platform: 'linux', architecture: 'x64',
+        ...(mode.input === 'abort' ? { signal: abort.signal, signalName: 'SIGINT' } : {}),
+        lifecycle: { status() { calls += 1; assert.equal(mode.input, 'valid'); return ${JSON.stringify(status)}; } },
+      }).then((value) => { completed = true; return value; });
+      if (mode.input === 'valid') input.end(Buffer.from(${JSON.stringify(canonicalJson(request))}));
+      else if (mode.input === 'overflow') input.write(Buffer.alloc(${REQUEST_LIMITS.maxBytes + 1}, 32));
+      else if (mode.input === 'abort') { input.write('partial'); abort.abort('SIGINT'); }
+      else if (mode.input === 'error') closeInput(primary);
+      else input.end('{}');
+      await started;
+      const guardPresent = () => {
+        assert.equal(input.listenerCount('error'), mode.foreign ? 2 : 1,
+          'foreign listener plus exactly one independent input guard');
+      };
+      guardPresent();
+      assert.equal(writes, 1);
+      assert.equal(callbacks, 0);
+      assert.equal(completed, false);
+      if (mode.closeFirst) {
+        if (!input.destroyed) closeInput(primary);
+        await closed;
+        await new Promise(setImmediate);
+        guardPresent();
+        input.emit('error', 0);
+      } else assert.equal(input.destroyed, false);
+      finishWrite(mode.outputError ? new Error('owned output failure') : undefined);
+      await new Promise(setImmediate);
+      assert.equal(callbacks, 1, 'actual public write callback completed');
+      if (!mode.outputError) {
+        assert.equal(drains.length, 1, 'actual Writable produced required drain');
+        assert.equal(completed, false, 'callback alone cannot retire output or input guard');
+        guardPresent();
+        input.emit('error', null);
+        holdDrain = false;
+        for (const args of drains) realEmit.call(output, 'drain', ...args);
+      }
+      const result = await pending;
+      assert.equal(result.delivery, mode.outputError ? 'failed' : 'accepted');
+      assert.equal(result.receipt.status, mode.input === 'valid' ? 'ok' : 'refused');
+      assert.equal(result.receipt.writes, 0);
+      if (mode.input !== 'valid') assert.equal(result.receipt.code,
+        mode.input === 'abort' ? 'SERVICE_ABORTED' : mode.input === 'error' ? 'SERVICE_IO_FAILED' : 'SERVICE_INVALID');
+      assert.equal(result.exitCode, mode.outputError ? 1 : mode.input === 'valid' ? 0 :
+        mode.input === 'abort' ? 130 : mode.input === 'error' ? 1 : 64);
+      assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()), result.receipt,
+        'one original receipt, no late-input relabel or output-failure fallback');
+      if (!mode.closeFirst) {
+        assert.equal(input.closed, false, 'delivery return is not complete borrowed-source cleanup');
+        guardPresent();
+        input.emit('error', primary);
+        assert.equal(input.destroyed, false);
+        closeInput();
+        await closed;
+      }
+      await new Promise(setImmediate);
+      for (const event of ['readable', 'end', 'error', 'close']) {
+        assert.deepEqual(input.listeners(event), mode.foreign ? [caller[event]] : [],
+          'retire only owned handlers after actual close and output: ' + event);
+      }
+      assert.equal(destroys, 1, 'only the test owner closes borrowed input');
+      assert.equal(calls, mode.input === 'valid' ? 1 : 0);
+      assert.equal(writes, 1);
+      assert.equal(uncaught, 0);
+      assert.equal(primary.message, 'owned input failure');
+      assert.equal(Object.isFrozen(primary), true);
+      if (mode.foreign) assert.ok(foreignErrors.includes(primary) && foreignErrors.includes(null));
+      output.end();
+      console.log(JSON.stringify({ writes, callbacks, calls, uncaught, delivery: result.delivery, inputClosed: input.closed }));
+    `;
+    const child = spawnSync(process.execPath, ['--input-type=module', '--eval', script], {
+      encoding: 'utf8', timeout: 8000, maxBuffer: 64 * 1024, windowsHide: true,
+    });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr || child.stdout);
+    assert.equal(child.stderr, '');
+    assert.deepEqual(JSON.parse(child.stdout.trim()), {
+      writes: 1, callbacks: 1, calls: mode.input === 'valid' ? 1 : 0, uncaught: 0,
+      delivery: mode.outputError ? 'failed' : 'accepted', inputClosed: true,
+    });
+  });
+}
+
+test('input guard witness requires observed close, output ownership and deferred exact removal', async () => {
+  const input = new PassThrough({ autoDestroy: false });
+  const foreign = () => {};
+  for (const event of ['error', 'close']) input.on(event, foreign);
+  const guard = createServiceInputGuardInternal(input);
+  assert.equal(Object.isFrozen(guard), true);
+  assert.equal(Object.isFrozen(guard.evidence), true);
+  let retired = false;
+  void guard.ownershipSettled.then(() => { retired = true; });
+  const closed = new Promise((resolve) => input.once('close', resolve));
+  input.destroy();
+  await closed;
+  await new Promise(setImmediate);
+  assert.equal(retired, false, 'actual close cannot settle output ownership');
+  assert.equal(guard.evidence.inputCloseObserved, true);
+  assert.equal(guard.evidence.outputOwnershipSettled, false);
+  input.emit('error', Object.freeze(new Error('late input error')));
+  assert.equal(guard.failed, true);
+  guard.settleOutput();
+  assert.equal(retired, false, 'settleOutput still requires deferred listener removal');
+  await guard.ownershipSettled;
+  assert.deepEqual(guard.evidence, {
+    inputCloseObserved: true, outputOwnershipSettled: true,
+    listenersRemoved: true, retirement: 'confirmed', removalFailed: false,
+  });
+  for (const event of ['error', 'close']) assert.deepEqual(input.listeners(event), [foreign]);
+});
+
+test('initial input.closed is not an observed close for a newly constructed guard', async () => {
+  const input = new PassThrough();
+  const closed = new Promise((resolve) => input.once('close', resolve));
+  input.destroy();
+  await closed;
+  assert.equal(input.closed, true);
+  const guard = createServiceInputGuardInternal(input);
+  let retired = false;
+  void guard.ownershipSettled.then(() => { retired = true; });
+  guard.settleOutput();
+  await new Promise(setImmediate);
+  assert.equal(retired, false);
+  assert.equal(guard.evidence.inputCloseObserved, false);
+  assert.equal(guard.evidence.retirement, 'pending');
+});
+
+test('input listener removal failure keeps a nonrejecting uncertain retirement witness', async () => {
+  const input = new PassThrough({ autoDestroy: false });
+  const foreign = () => {};
+  for (const event of ['error', 'close']) input.on(event, foreign);
+  const guard = createServiceInputGuardInternal(input);
+  const realRemove = input.removeListener;
+  input.removeListener = function(event, listener) {
+    if (event === 'error' && listener !== foreign) throw Object.freeze(new Error('private removal failure'));
+    return realRemove.call(this, event, listener);
+  };
+  let settled = false;
+  void guard.ownershipSettled.then(() => { settled = true; }, () => { settled = true; });
+  guard.settleOutput();
+  const closed = new Promise((resolve) => input.once('close', resolve));
+  input.destroy();
+  await closed;
+  await new Promise(setImmediate);
+  input.emit('error', Object.freeze(new Error('still guarded')));
+  assert.equal(settled, false);
+  assert.equal(guard.evidence.retirement, 'uncertain');
+  assert.equal(guard.evidence.removalFailed, true);
+  assert.equal(guard.evidence.listenersRemoved, false);
+  assert.equal(input.listenerCount('error'), 2);
+  assert.deepEqual(input.listeners('close'), [foreign]);
+});
+
+test('input close-listener removal failure retains the exact terminal error guard', async (t) => {
+  const input = new PassThrough({ autoDestroy: false });
+  const guard = createServiceInputGuardInternal(input);
+  const ownedClose = input.listeners('close')[0];
+  const ownedError = input.listeners('error')[0];
+  const foreign = () => {};
+  input.on('close', foreign);
+  const realRemove = input.removeListener;
+  input.removeListener = function(event, listener) {
+    if (event === 'close' && listener === ownedClose) throw Object.freeze(new Error('injected close removal failure'));
+    return realRemove.call(this, event, listener);
+  };
+  t.after(() => { input.removeListener = realRemove; });
+  let retired = false;
+  void guard.ownershipSettled.then(() => { retired = true; });
+  guard.settleOutput();
+  const closed = new Promise((resolve) => input.once('close', resolve));
+  input.destroy();
+  await closed;
+  await new Promise(setImmediate);
+  assert.equal(input.listeners('error').includes(ownedError), true);
+  assert.doesNotThrow(() => input.emit('error', Object.freeze(new Error('late input error'))));
+  assert.equal(guard.failed, true);
+  assert.equal(guard.evidence.retirement, 'uncertain');
+  assert.equal(guard.evidence.listenersRemoved, false);
+  assert.equal(retired, false);
+  assert.ok(input.listeners('close').includes(foreign));
+});
+
+for (const terminal of ['error', 'close']) {
+  for (const path of ['receipt', 'overflow', 'read-error']) {
+    test(`frontend ${path} returns after output ${terminal} but retires only after the real callback`, async () => {
+      const input = new PassThrough({ autoDestroy: false });
+      const foreign = () => {};
+      for (const event of ['error', 'close']) input.on(event, foreign);
+      let releaseWrite, startWrite, callbacks = 0, writes = 0;
+      const started = new Promise((resolve) => { startWrite = resolve; });
+      const chunks = [];
+      const output = new Writable({ highWaterMark: 1, write(bytes, _encoding, callback) {
+        writes += 1;
+        chunks.push(Buffer.from(bytes));
+        releaseWrite = callback;
+        startWrite();
+      } });
+      for (const event of ['error', 'close', 'drain']) output.on(event, foreign);
+      const realWrite = output.write;
+      output.write = function(bytes, callback) {
+        return realWrite.call(this, bytes, (error) => { callbacks += 1; callback(error); });
+      };
+      const pending = runServiceEntrypoint({
+        argv: ['status'], stdin: input, stdout: output, platform: 'linux', architecture: 'x64',
+        lifecycle: { status() { assert.fail('invalid input must not dispatch'); } },
+      });
+      if (path === 'overflow') input.write(Buffer.alloc(REQUEST_LIMITS.maxBytes + 1, 32));
+      else if (path === 'read-error') input.destroy(Object.freeze(new Error('input failure')));
+      else input.end('{}');
+      await started;
+      const failure = Object.freeze(new Error('initial output failure'));
+      if (terminal === 'close') {
+        const closed = new Promise((resolve) => output.once('close', resolve));
+        output.destroy();
+        await closed;
+      } else output.emit('error', failure);
+      const result = await pending;
+      assert.deepEqual(Object.keys(result).sort(), ['delivery', 'exitCode', 'receipt']);
+      assert.equal(result.delivery, 'failed');
+      assert.equal(result.exitCode, 1);
+      assert.equal(result.receipt.code, path === 'read-error' ? 'SERVICE_IO_FAILED' : 'SERVICE_INVALID');
+      assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()), result.receipt);
+      assert.equal(callbacks, 0, 'logical failure returned while the real callback is owed');
+      if (!input.closed) {
+        const closed = new Promise((resolve) => input.once('close', resolve));
+        input.destroy(); // The test owns the borrowed stream, not the frontend.
+        await closed;
+      }
+      await new Promise(setImmediate);
+      const inputOwned = input.listeners('error').filter((listener) => listener !== foreign);
+      assert.equal(inputOwned.length, 1, 'actual input close is insufficient while output is owed');
+      const outputOwned = output.listeners('error').filter((listener) => listener !== foreign);
+      assert.equal(outputOwned.length, 1);
+      input.emit('error', Object.freeze(new Error('late input error')));
+      output.emit('error', Object.freeze(new Error('late output error')));
+      releaseWrite(failure);
+      assert.ok(input.listeners('error').includes(inputOwned[0]));
+      assert.ok(output.listeners('error').includes(outputOwned[0]));
+      await new Promise(setImmediate);
+      assert.equal(callbacks, 1, 'actual public Writable callback observed separately');
+      for (const event of ['error', 'close', 'drain']) assert.deepEqual(output.listeners(event), [foreign]);
+      assert.ok(input.listeners('error').includes(inputOwned[0]), 'input removal is its own deferred terminal turn');
+      await new Promise(setImmediate);
+      for (const event of ['error', 'close']) assert.deepEqual(input.listeners(event), [foreign]);
+      for (const event of ['readable', 'end']) assert.deepEqual(input.listeners(event), []);
+      assert.equal(writes, 1);
+      assert.equal(result.delivery, 'failed', 'physical retirement never rewrites the logical result');
+    });
+  }
+}
+
+test('source: supplied input bytes do not adopt or inspect borrowed stdin', async () => {
+  const captured = capture();
+  const result = await runServiceEntrypoint({
+    argv: ['status'], input: canonicalJsonBytes(request), stdout: captured.stream,
+    stdin: new Proxy({}, { get() { assert.fail('supplied bytes must not inspect stdin'); } }),
+    lifecycle: { status: () => status }, platform: 'linux', architecture: 'x64',
+  });
+  assert.equal(result.receipt.status, 'ok');
+  assert.equal(result.delivery, 'accepted');
+});
+
+for (const primary of [0, Object.freeze(new Error('registration failure'))]) {
+  test(`source: partial input guard registration preserves ${typeof primary} primary and foreign handlers`, () => {
+    const stream = new EventEmitter();
+    const caller = () => {};
+    for (const event of ['error', 'close']) stream.on(event, caller);
+    const realOn = stream.on;
+    stream.on = function(event, listener) {
+      realOn.call(this, event, listener);
+      if (event === 'close') throw primary;
+      return this;
+    };
+    let thrown = false;
+    try { createServiceInputGuardInternal(stream); } catch (error) {
+      thrown = true;
+      assert.equal(error, primary);
+    }
+    assert.equal(thrown, true);
+    for (const event of ['error', 'close']) assert.deepEqual(stream.listeners(event), [caller]);
+  });
+
+  test(`source: failed input rollback still preserves exact ${typeof primary} registration throw`, () => {
+    const stream = new EventEmitter();
+    const foreign = () => {};
+    for (const event of ['error', 'close']) stream.on(event, foreign);
+    const realOn = stream.on;
+    stream.on = function(event, listener) {
+      realOn.call(this, event, listener);
+      if (event === 'close') throw primary;
+      return this;
+    };
+    stream.removeListener = () => { throw Object.freeze(new Error('rollback failed')); };
+    let thrown = false;
+    try { createServiceInputGuardInternal(stream); } catch (error) {
+      thrown = true;
+      assert.equal(error, primary);
+    }
+    assert.equal(thrown, true);
+    for (const event of ['error', 'close']) assert.ok(stream.listeners(event).includes(foreign));
+    stream.emit('error', Object.freeze(new Error('late error after failed construction')));
+  });
+
+  test(`source: close-only rollback failure retains the terminal guard and exact ${typeof primary} primary`, () => {
+    const stream = new EventEmitter();
+    const realOn = stream.on;
+    const realRemove = stream.removeListener;
+    stream.on = function(event, listener) {
+      realOn.call(this, event, listener);
+      if (event === 'close') throw primary;
+      return this;
+    };
+    stream.removeListener = function(event, listener) {
+      if (event === 'close') throw Object.freeze(new Error('close rollback failed'));
+      return realRemove.call(this, event, listener);
+    };
+    let caught = false;
+    try { createServiceInputGuardInternal(stream); } catch (error) {
+      caught = true;
+      assert.equal(error, primary);
+    }
+    assert.equal(caught, true);
+    assert.equal(stream.listenerCount('error'), 1);
+    assert.doesNotThrow(() => stream.emit('error', Object.freeze(new Error('late rollback error'))));
+  });
+}
 
 test('invalid win32 request composes the host producer without touching native authority', async () => {
   const captured = capture();
@@ -243,3 +1050,70 @@ test('production mutation requires effective configuration preflight before nati
   assert.equal(nativeRead, false);
   assert.match(captured.output(), /SERVICE_INVALID/);
 });
+
+const existingExpected = {
+  serviceGeneration: 1, resourceProof: 'a'.repeat(64), currentManifestFingerprint: 'b'.repeat(64),
+};
+const deniedRequests = [
+  ['install', {
+    source: { kind: 'github-release', tag: 'v1.0.0' },
+    configuration: {
+      runtimePath: '/opt/gjc/node', workingDirectory: '/var/lib/gjc', homeDirectory: '/var/lib/gjc-home',
+      logDirectory: '/var/log/gjc', channelsConfig: '/etc/gjc/channels.json', expectedHostSetFingerprint: 'a'.repeat(64), expectedHostCount: 1,
+    },
+    expected: { serviceGeneration: 0, resourceProof: null, applicationSequenceFloor: 0 },
+  }],
+  ['update', {
+    source: { kind: 'github-release', tag: 'v1.0.0' },
+    expected: { ...existingExpected, applicationSequenceFloor: 1 }, acceptServiceDisruption: true,
+  }],
+  ['rollback', {
+    expected: { ...existingExpected, predecessorManifestFingerprint: 'c'.repeat(64) }, acceptServiceDisruption: true,
+  }],
+  ['uninstall', { expected: existingExpected, acceptServiceDisruption: true }],
+  ...[false, true].map((acceptServiceDisruption) => ['recover', {
+    expected: { transactionId: 'tx-1', journalFingerprint: 'd'.repeat(64) }, acceptServiceDisruption,
+  }]),
+];
+
+for (const architecture of ['x64', 'arm64']) {
+  for (const [operation, fields] of deniedRequests) {
+    const label = operation === 'recover' ? `recover (disruption=${fields.acceptServiceDisruption})` : operation;
+    test(`Linux ${architecture} production ${label} refuses before any dependency inspection`, async () => {
+      const captured = capture();
+      const input = canonicalJsonBytes({ ...request, ...fields });
+      assert.deepEqual(parseServiceRequest(input, operation, { platform: 'linux', architecture }), { ...request, ...fields });
+      const authorityReads = [];
+      const lifecycleOptions = new Proxy({}, {
+        get(_target, key) { authorityReads.push(key); throw new Error('authority must not be inspected'); },
+      });
+      const result = await runServiceEntrypoint({
+        argv: [operation], input, stdout: captured.stream, lifecycleOptions,
+        platform: 'linux', architecture,
+      });
+      const expected = {
+        status: 'refused', operation, code: 'SERVICE_INVALID',
+        message: 'service request is invalid', writes: 0, ambiguous: false,
+      };
+      assert.deepEqual(result.receipt, expected);
+      assert.equal(result.exitCode, EXIT_CODES.usage);
+      assert.deepEqual(authorityReads, []);
+      assert.equal(captured.output(), `${canonicalJson(expected)}\n`);
+    });
+  }
+
+  test(`Linux ${architecture} invalid arguments refuse without inspecting dependencies`, async () => {
+    const captured = capture();
+    let authorityReads = 0;
+    const result = await runServiceEntrypoint({
+      argv: ['recover', '--unsupported'], input: canonicalJsonBytes(request), stdout: captured.stream,
+      lifecycleOptions: new Proxy({}, { get() { authorityReads += 1; throw new Error('unused authority'); } }),
+      platform: 'linux', architecture,
+    });
+    assert.equal(result.receipt.operation, 'service');
+    assert.equal(result.receipt.code, 'SERVICE_INVALID');
+    assert.equal(result.exitCode, EXIT_CODES.usage);
+    assert.equal(authorityReads, 0);
+    assert.equal(captured.output(), `${canonicalJson(result.receipt)}\n`);
+  });
+}
