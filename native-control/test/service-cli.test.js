@@ -6,6 +6,7 @@ import {
   parseServiceArgv,
   parseServiceRequest,
   runServiceCli,
+  serviceReceiptBytes,
 } from '../src/service-cli.js';
 
 const roles = {
@@ -91,6 +92,59 @@ test('lifecycle refusal is sanitized and preserves cumulative writes', async () 
   assert.equal(receipt.code, 'SERVICE_STALE');
   assert.equal(receipt.writes, 3);
   assert.doesNotMatch(JSON.stringify(receipt), /secret/);
+});
+
+for (const writes of [0, 1, Number.MAX_SAFE_INTEGER]) {
+  test(`status refusal preserves the known write count ${writes}`, async () => {
+    const receipt = await runServiceCli({
+      argv: ['status'], input: bytes(statusRequest), platform: 'linux', architecture: 'x64',
+      lifecycle: { status: async () => {
+        throw Object.assign(new Error('password=secret'), {
+          code: 'SERVICE_STALE', operation: 'uninstall', writes, ambiguous: false,
+        });
+      } },
+    });
+    assert.deepEqual(receipt, {
+      status: 'refused', operation: 'status', code: 'SERVICE_STALE',
+      message: 'service state is stale', writes, ambiguous: writes > 0,
+    });
+    assert.deepEqual(JSON.parse(serviceReceiptBytes(receipt).toString('utf8')), receipt);
+    assert.doesNotMatch(JSON.stringify(receipt), /secret/);
+  });
+}
+
+for (const writes of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, undefined, '1']) {
+  test(`status refusal rejects an unknown or invalid write count (${String(writes)})`, async () => {
+    const receipt = await runServiceCli({
+      argv: ['status'], input: bytes(statusRequest), platform: 'linux', architecture: 'x64',
+      lifecycle: { status: async () => { throw Object.assign(new Error('invalid count'), { code: 'SERVICE_STALE', writes }); } },
+    });
+    assert.deepEqual(receipt, {
+      status: 'refused', operation: 'status', code: 'SERVICE_INVALID',
+      message: 'service request is invalid', writes: 0, ambiguous: true,
+    });
+  });
+}
+
+test('status refusal never invokes a write-count accessor', async () => {
+  let reads = 0;
+  const error = Object.assign(new Error('invalid count'), { code: 'SERVICE_STALE' });
+  Object.defineProperty(error, 'writes', { enumerable: true, get() { reads += 1; return 1; } });
+  const receipt = await runServiceCli({
+    argv: ['status'], input: bytes(statusRequest), platform: 'linux', architecture: 'x64',
+    lifecycle: { status: async () => { throw error; } },
+  });
+  assert.equal(reads, 0);
+  assert.equal(receipt.code, 'SERVICE_INVALID');
+  assert.equal(receipt.writes, 0);
+  assert.equal(receipt.ambiguous, true);
+});
+
+test('a successful status envelope cannot claim writes', () => {
+  const { writes: _writes, ...receipt } = absentStatus();
+  assert.throws(() => serviceReceiptBytes({
+    status: 'ok', operation: 'status', writes: 1, receipt,
+  }), { code: 'SERVICE_INVALID' });
 });
 
 test('arbitrary mutation return schemas and unknown write counts are refused', async () => {

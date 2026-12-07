@@ -21,7 +21,7 @@ import {
   validateServiceLifecycleRequest,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { canonicalJsonHash } from '@gjc-remote/shared/strict-json';
-import { recordServiceCleanupOutcomeInternal } from './service-store.js';
+import { observeServiceCleanupOutcomeInternal, recordServiceCleanupOutcomeInternal } from './service-store.js';
 
 const MUTATIONS = new Set(['install', 'update', 'rollback', 'uninstall']);
 const MANUAL_REASONS = new Set([
@@ -63,8 +63,9 @@ async function settleLifecycleCleanup(subject, session, acquisition, primary, op
   const failures = [];
   try { await acquisition?.close?.(); } catch (error) { failures.push(error); }
   try { required(session, 'close', 'close_service_store'); } catch (error) { failures.push(error); }
-  recordServiceCleanupOutcomeInternal(subject, primary.hasPrimary, primary.value, failures, session, writesOf(session, driver));
-  if (!primary.hasPrimary && failures.length !== 0) {
+  const evidence = recordServiceCleanupOutcomeInternal(subject, primary.hasPrimary, primary.value, failures, session, writesOf(session, driver), driver);
+  if (!primary.hasPrimary && (failures.length !== 0 || evidence.writes === null ||
+      evidence.cleanup?.blockedUnattempted > 0 || evidence.cleanup?.attemptedUnconfirmed > 0)) {
     fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, driver));
   }
 }
@@ -1119,9 +1120,17 @@ export class ServiceLifecycle {
   async status(request) {
     const platform = this.#platform(request); const architecture = this.#architecture(request);
     try { validateServiceLifecycleRequest('status', request, { platform, architecture }); } catch (error) { fail('SERVICE_INVALID', 'status', 0, error); }
-    this.#preflight('status', request); const session = this.#open('read-only', request);
+    this.#preflight('status', request);
+    const acquisition = observeServiceCleanupOutcomeInternal(this.#options.store, () => this.#open('read-only', request));
+    let session;
+    try { session = acquisition.run(); } catch (error) {
+      const evidence = acquisition.evidence();
+      if (evidence !== null) recordServiceCleanupOutcomeInternal(this, true, error, [], this.#options.store, evidence.writes);
+      throw error;
+    }
     if (session === null) {
-      recordServiceCleanupOutcomeInternal(this, false, undefined, [], this.#options.store);
+      const evidence = acquisition.evidence();
+      recordServiceCleanupOutcomeInternal(this, false, undefined, [], evidence === null ? null : this.#options.store, evidence === null ? 0 : evidence.writes);
       return Object.freeze({
         ...buildServiceStatusReceipt({
           component: request.target.component,
@@ -1203,9 +1212,10 @@ export class ServiceLifecycle {
       try { required(session, 'close', 'close_service_store'); } catch (error) {
         cleanupFailed = true; cleanupError = error;
       }
-      recordServiceCleanupOutcomeInternal(this, hasPrimary, primary, cleanupFailed ? [cleanupError] : [], session, writesOf(session, driver));
+      const evidence = recordServiceCleanupOutcomeInternal(this, hasPrimary, primary, cleanupFailed ? [cleanupError] : [], session, writesOf(session, driver), driver);
       if (!hasPrimary) {
-        if (cleanupFailed) fail('SERVICE_MANUAL_CLEANUP', 'status', writesOf(session, driver));
+        if (cleanupFailed || evidence.writes === null || evidence.cleanup?.blockedUnattempted > 0 ||
+            evidence.cleanup?.attemptedUnconfirmed > 0) fail('SERVICE_MANUAL_CLEANUP', 'status', writesOf(session, driver));
         // Status may never return its prepared zero-write receipt after a
         // store/driver (including cleanup) actually recorded protected writes.
         if (writesOf(session, driver) !== 0) fail('SERVICE_MANUAL_CLEANUP', 'status', writesOf(session, driver));

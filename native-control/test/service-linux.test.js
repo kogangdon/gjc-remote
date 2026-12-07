@@ -16,6 +16,7 @@ import {
 import { createServiceLifecycle } from '../src/service-lifecycle.js';
 import { runServiceCli, serviceReceiptBytes } from '../src/service-cli.js';
 import { canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
+import { getServiceCleanupEvidenceInternal, recordServiceCleanupOutcomeInternal, runWithServiceStatusCheckpointsInternal } from '../src/service-store.js';
 import {
   createLinuxServiceDriver,
   linuxDaemonTemplateFingerprint,
@@ -727,6 +728,294 @@ test('a store-shaped pending journal tail refuses Linux observation before nativ
   assert.equal(fixture.native.calls.length, calls);
   assert.equal(fixture.native.writes, writes);
 });
+
+test('driver CHECK denies before open and remains sticky across calls', () => {
+  const { driver, native } = driverFixture();
+  let checks = 0;
+  runWithServiceStatusCheckpointsInternal(() => { checks += 1; return false; }, () => {
+    let primary;
+    assert.throws(() => driver.probe(), (error) => { primary = error; return error.code === 'SERVICE_ABORTED'; });
+    assert.throws(() => driver.probe(), (error) => error === primary);
+  });
+  assert.equal(checks, 1);
+  assert.deepEqual(native.calls, []);
+  assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.total, 0);
+});
+
+for (const acquisition of [1, 2]) {
+  test(`driver registers scope ${acquisition} before denied AFTER CHECK`, () => {
+    const native = new FakeLinuxNative();
+    const closed = [];
+    native.facade = Object.freeze({ ...native.facade,
+      close_service_handle(handle) { closed.push(handle.key); },
+    });
+    const { driver } = driverFixture({ native });
+    let opened = 0;
+    const checks = [];
+    runWithServiceStatusCheckpointsInternal((event) => {
+      checks.push(event);
+      return event.operation !== 'open_linux_service_scope' || event.phase !== 'AFTER' || ++opened !== acquisition;
+    }, () => assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_ABORTED'));
+    assert.deepEqual(closed, acquisition === 1 ? ['bot'] : ['__shared__', 'bot']);
+    assert.equal(native.calls.some((call) => call[0] === 'read_linux_service_object'), false);
+    assert.equal(checks.some((event) => event.operation === 'close_service_handle'), false);
+    const evidence = getServiceCleanupEvidenceInternal(driver);
+    assert.equal(evidence.cleanup.total, acquisition);
+    assert.equal(evidence.cleanup.closed, acquisition);
+    assert.equal(evidence.writes, 0);
+  });
+}
+
+test('sibling scope is registered before its denied AFTER CHECK', () => {
+  const fixture = driverFixture({ component: 'daemon' });
+  const closed = [];
+  // Capture close ownership before constructing the driver facade.
+  const native = fixture.native;
+  native.facade = Object.freeze({ ...native.facade, close_service_handle(handle) { closed.push(handle.key); } });
+  const { driver } = driverFixture({ component: 'daemon', native });
+  const siblingKey = `daemon-host-${'2'.repeat(64)}`;
+  runWithServiceStatusCheckpointsInternal((event) => event.operation !== 'open_linux_service_scope' || event.phase !== 'AFTER', () => {
+    assert.throws(() => driver.publishSuppressedResource({
+      phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null,
+      siblings: [{ serviceKey: siblingKey }],
+    }), (error) => error.code === 'SERVICE_ABORTED');
+  });
+  assert.deepEqual(closed, [siblingKey]);
+  assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.closed, 1);
+  assert.equal(native.writes, 0);
+});
+
+for (const primary of [Object.freeze(new Error('private frozen CHECK primary')), undefined, null, false, 0, '']) {
+  test(`driver preserves exact CHECK primary ${String(primary)} through independent failed closes`, () => {
+    const native = new FakeLinuxNative();
+    const closed = [];
+    native.facade = Object.freeze({ ...native.facade,
+      close_service_handle(handle) {
+        closed.push(handle.key);
+        throw Object.freeze(Object.assign(new Error('private close detail'), {
+          code: 'SERVICE_IO_FAILED', writes: handle.key === '__shared__' ? 2 : 3, ambiguous: true,
+        }));
+      },
+    });
+    const { driver } = driverFixture({ native });
+    const descriptors = primary instanceof Error ? Object.getOwnPropertyDescriptors(primary) : null;
+    runWithServiceStatusCheckpointsInternal((event) => {
+      if (event.operation === 'read_linux_service_object' && event.phase === 'AFTER') throw primary;
+      return true;
+    }, () => {
+      let caught = false;
+      try { driver.probe(); } catch (error) { caught = true; assert.strictEqual(error, primary); }
+      assert.equal(caught, true);
+    });
+    assert.deepEqual(closed, ['__shared__', 'bot']);
+    const evidence = getServiceCleanupEvidenceInternal(driver);
+    assert.equal(evidence.hasPrimary, true);
+    assert.equal(evidence.writes, 5);
+    assert.equal(driver.writes, 5);
+    assert.equal(evidence.cleanup.attemptedUnconfirmed, 2);
+    assert.equal(evidence.cleanup.closed, 0);
+    assert.equal(evidence.cleanup.blockedUnattempted, 0);
+    assert.equal(JSON.stringify(evidence).includes('private'), false);
+    if (descriptors) {
+      assert.deepEqual(Object.getOwnPropertyDescriptors(primary), descriptors);
+      assert.deepEqual(getServiceCleanupEvidenceInternal(primary), evidence);
+    }
+    const before = native.calls.length;
+    assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_PENDING');
+    assert.equal(native.calls.length, before);
+    assert.equal(closed.length, 2);
+  });
+}
+
+test('two matching probes close their own scopes without settling or closing borrowed locks', () => {
+  const native = new FakeLinuxNative();
+  const acquired = [];
+  const closed = [];
+  const base = native.facade;
+  native.facade = Object.freeze({ ...base,
+    open_linux_service_scope(...args) { const value = base.open_linux_service_scope(...args); acquired.push(value.handle); return value; },
+    close_service_handle(handle) { assert.ok(acquired.includes(handle), 'borrowed locks are not owned'); closed.push(handle); },
+  });
+  const { driver } = driverFixture({ native });
+  const checks = [];
+  runWithServiceStatusCheckpointsInternal((event) => { checks.push(event); return true; }, () => {
+    assert.deepEqual(driver.probe(), driver.probe());
+  });
+  assert.deepEqual(closed, [acquired[1], acquired[0], acquired[3], acquired[2]]);
+  assert.equal(new Set(closed).size, 4);
+  assert.deepEqual(checks.filter((event) => event.operation === 'read_boot_id').map((event) => event.phase), ['BEFORE', 'AFTER', 'BEFORE', 'AFTER']);
+  assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.closed, 4);
+});
+
+test('actual driver nested probe spans retain the outer owner until reverse closure', () => {
+  const native = new FakeLinuxNative();
+  const acquired = [];
+  const closed = [];
+  const base = native.facade;
+  native.facade = Object.freeze({ ...base,
+    open_linux_service_scope(...args) { const value = base.open_linux_service_scope(...args); acquired.push(value.handle); return value; },
+    close_service_handle(handle) { closed.push(handle); },
+  });
+  const { driver } = driverFixture({ native });
+  native.managerMutator = () => { native.managerMutator = null; assert.equal(driver.probe().platformPhase, 'absent'); };
+  assert.equal(driver.probe().platformPhase, 'absent');
+  assert.deepEqual(closed, [acquired[3], acquired[2], acquired[1], acquired[0]]);
+  assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.closed, 4);
+  assert.equal(driver.probe().platformPhase, 'absent');
+});
+
+for (const phase of ['BEFORE', 'AFTER']) {
+  test(`synchronous argv ${phase} CHECK fences command admission and accounts returned writes`, () => {
+    const native = new FakeLinuxNative();
+    const baseInvoke = native.invoke.bind(native);
+    native.invoke = (argv) => ({ ...baseInvoke(argv), writes: 4 });
+    const { driver } = driverFixture({ native });
+    const primary = Object.freeze(new Error('private command CHECK'));
+    runWithServiceStatusCheckpointsInternal((event) => {
+      if (event.operation === 'invoke_linux_service_command' && event.phase === phase) {
+        assert.equal(getServiceCleanupEvidenceInternal(driver).writes, phase === 'BEFORE' ? 0 : 4);
+        throw primary;
+      }
+      return true;
+    }, () => assert.throws(() => driver.probe(), (error) => error === primary));
+    assert.equal(native.calls.filter((call) => call[0] === 'invoke').length, phase === 'BEFORE' ? 0 : 1);
+    assert.equal(driver.writes, phase === 'BEFORE' ? 0 : 4);
+    assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.closed, 2);
+  });
+}
+
+test('command failure writes and independent close writes are disjoint, never cumulative deltas', () => {
+  const native = new FakeLinuxNative();
+  const primary = Object.freeze(Object.assign(new Error('private command failure'), { code: 'SERVICE_PENDING', writes: 2 }));
+  native.invoke = () => { throw primary; };
+  native.facade = Object.freeze({ ...native.facade, close_service_handle(handle) {
+    throw Object.assign(new Error('private close'), { code: 'SERVICE_IO_FAILED', writes: handle.key === '__shared__' ? 3 : 5 });
+  } });
+  const { driver } = driverFixture({ native });
+  assert.throws(() => driver.probe(), (error) => error.cause === primary && error.writes === 2);
+  assert.equal(driver.writes, 10);
+  assert.equal(getServiceCleanupEvidenceInternal(driver).writes, 10);
+  assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.attemptedUnconfirmed, 2);
+});
+
+for (const writes of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, undefined]) {
+  test(`invalid acquisition write count ${String(writes)} retains ownership and unknown evidence`, () => {
+    const native = new FakeLinuxNative();
+    const base = native.facade;
+    const closed = [];
+    native.facade = Object.freeze({ ...base,
+      open_linux_service_scope(...args) { return { ...base.open_linux_service_scope(...args), writes }; },
+      close_service_handle(handle) { closed.push(handle.key); },
+    });
+    const { driver } = driverFixture({ native });
+    assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_INVALID');
+    assert.deepEqual(closed, ['bot']);
+    assert.equal(getServiceCleanupEvidenceInternal(driver).writes, null);
+    assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.closed, 1);
+    assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_PENDING');
+  });
+}
+
+for (const missing of [false, true]) {
+  test(`unknown command writes (missing=${missing}) are registered before AFTER CHECK`, () => {
+    const native = new FakeLinuxNative();
+    native.invoke = () => missing ? { code: 0, stdout: '', stderr: '' } : { code: 0, stdout: '', stderr: '', writes: NaN };
+    const { driver } = driverFixture({ native });
+    const primary = Object.freeze(new Error('private CHECK'));
+    runWithServiceStatusCheckpointsInternal((event) => {
+      if (event.operation === 'invoke_linux_service_command' && event.phase === 'AFTER') throw primary;
+      return true;
+    }, () => assert.throws(() => driver.probe(), (error) => missing ? error === primary : error.code === 'SERVICE_INVALID'));
+    assert.equal(getServiceCleanupEvidenceInternal(driver).writes, null);
+    assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.closed, 2);
+  });
+}
+
+for (const writes of [0, -1, NaN, undefined]) {
+  test(`no-primary driver cleanup uncertainty refuses prepared success (close writes=${String(writes)})`, () => {
+    const native = new FakeLinuxNative();
+    const closed = [];
+    native.facade = Object.freeze({ ...native.facade, close_service_handle(handle) {
+      closed.push(handle.key);
+      throw Object.assign(new Error('private uncertain close'), { code: 'SERVICE_IO_FAILED', writes });
+    } });
+    const { driver } = driverFixture({ native });
+    assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_MANUAL_CLEANUP');
+    assert.deepEqual(closed, ['__shared__', 'bot']);
+    const evidence = getServiceCleanupEvidenceInternal(driver);
+    assert.equal(evidence.hasPrimary, false);
+    assert.equal(evidence.writes, writes === 0 ? 0 : null);
+    assert.equal(evidence.cleanup.attemptedUnconfirmed, 2);
+  });
+}
+
+test('CLI status merges actual driver and store cleanup uncertainty without counting either twice', async () => {
+  const native = new FakeLinuxNative();
+  let failClose = false;
+  native.facade = Object.freeze({ ...native.facade, close_service_handle(handle) {
+    if (failClose) throw Object.assign(new Error('private driver close'), { code: 'SERVICE_IO_FAILED', writes: handle.key === '__shared__' ? 2 : 3 });
+  } });
+  const fixture = linuxStatusFixture({ native });
+  failClose = true;
+  const primary = Object.freeze(Object.assign(new Error('private frozen primary'), { code: 'SERVICE_PENDING', writes: 0 }));
+  const descriptors = Object.getOwnPropertyDescriptors(primary);
+  fixture.session.close = () => {
+    fixture.session.writes = 3;
+    const failure = Object.assign(new Error('private store close'), { code: 'SERVICE_IO_FAILED', writes: 3 });
+    // The fake session publishes the same private store-close report that its
+    // thrown failure carries, as the real store's ledger does.
+    recordServiceCleanupOutcomeInternal(fixture.session, true, failure, [failure], null, 3);
+    throw failure;
+  };
+  const receipt = await runWithServiceStatusCheckpointsInternal((event) => {
+    if (event.operation === 'read_linux_service_object' && event.phase === 'AFTER') throw primary;
+    return true;
+  }, () => runServiceCli({ argv: ['status'], input: canonicalJsonBytes(fixture.request),
+    lifecycle: fixture.lifecycle, platform: 'linux', architecture: 'x64' }));
+  assert.equal(receipt.status, 'refused');
+  assert.equal(receipt.code, 'SERVICE_PENDING');
+  assert.equal(receipt.writes, 8);
+  assert.equal(receipt.ambiguous, true);
+  const evidence = getServiceCleanupEvidenceInternal(fixture.lifecycle);
+  const driverEvidence = getServiceCleanupEvidenceInternal(fixture.driver);
+  assert.equal(evidence.writes, 8);
+  assert.equal(driverEvidence.writes, 5);
+  assert.equal(evidence.cleanup.total, driverEvidence.cleanup.total + 1);
+  assert.equal(evidence.cleanup.closed, driverEvidence.cleanup.closed);
+  assert.equal(evidence.cleanup.attemptedUnconfirmed, 3);
+  assert.equal(evidence.cleanup.failures.filter((failure) => failure.resourceKind === 'LINUX_SCOPE').length, 2);
+  assert.deepEqual(getServiceCleanupEvidenceInternal(primary), evidence);
+  assert.deepEqual(Object.getOwnPropertyDescriptors(primary), descriptors);
+  assert.equal(JSON.stringify(evidence).includes('private'), false);
+});
+
+for (const operation of ['open_linux_service_scope', 'read_linux_service_object']) {
+  test(`missing ${operation} write receipt is unknown before denied AFTER CHECK`, () => {
+    const native = new FakeLinuxNative();
+    const base = native.facade;
+    const closed = [];
+    native.facade = Object.freeze({ ...base,
+      [operation](...args) {
+        const result = base[operation](...args);
+        const { writes, ...missing } = result;
+        assert.equal(writes, 0);
+        return missing;
+      },
+      close_service_handle(handle) { closed.push(handle.key); },
+    });
+    const { driver } = driverFixture({ native });
+    const primary = Object.freeze(new Error('private denied AFTER'));
+    runWithServiceStatusCheckpointsInternal((event) => {
+      if (event.operation === operation && event.phase === 'AFTER') {
+        assert.equal(getServiceCleanupEvidenceInternal(driver).writes, null);
+        throw primary;
+      }
+      return true;
+    }, () => assert.throws(() => driver.probe(), (error) => error === primary));
+    assert.deepEqual(closed, operation === 'open_linux_service_scope' ? ['bot'] : ['__shared__', 'bot']);
+    assert.equal(getServiceCleanupEvidenceInternal(driver).writes, null);
+  });
+}
 
 test('zero-write refusal and fixed-argv start without a new invocation stay closed', async () => {
   const fixture = driverFixture();
@@ -1441,6 +1730,122 @@ test('missing and unknown manager properties fail closed', () => {
   const unknown = driverFixture();
   unknown.native.managerMutator = (manager) => { manager.ConditionResult = 'unknown'; };
   assert.equal(unknown.driver.probe().platformPhase, null);
+});
+
+for (const failingKeys of [['__shared__'], ['bot'], ['__shared__', 'bot']]) {
+  for (const probeFails of [false, true]) {
+    test(`scope cleanup refuses ${failingKeys.join('+')} failure with probe failure ${probeFails}`, () => {
+      const native = new FakeLinuxNative();
+      const closed = [];
+      native.facade = Object.freeze({
+        ...native.facade,
+        close_service_handle(handle) {
+          closed.push(handle.key);
+          if (failingKeys.includes(handle.key)) {
+            throw Object.assign(new Error('private close detail'), {
+              code: 'SERVICE_ACCESS_DENIED', operation: 'close_service_handle',
+              writes: 1, ambiguous: true,
+            });
+          }
+          return null;
+        },
+      });
+      if (probeFails) native.managerMutator = (manager) => { delete manager.NeedDaemonReload; };
+      const { driver } = driverFixture({ native });
+      assert.throws(() => driver.probe(), (error) => {
+        assert.equal(error.code, probeFails ? 'SERVICE_IO_FAILED' : 'SERVICE_MANUAL_CLEANUP');
+        assert.equal(error.writes, probeFails ? 0 : failingKeys.length);
+        assert.equal(error.ambiguous, !probeFails);
+        assert.equal(error.message.includes('private close detail'), false);
+        assert.equal(error.cause, undefined);
+        return true;
+      });
+      assert.deepEqual(closed, ['__shared__', 'bot']);
+      assert.equal(driver.writes, failingKeys.length);
+      const evidence = getServiceCleanupEvidenceInternal(driver);
+      assert.equal(evidence.hasPrimary, probeFails);
+      assert.equal(evidence.writes, failingKeys.length);
+      assert.equal(evidence.cleanup.closed, 2 - failingKeys.length);
+      assert.equal(evidence.cleanup.attemptedUnconfirmed, failingKeys.length);
+      assert.ok(evidence.cleanup.failures.every((failure) => failure.resourceKind === 'LINUX_SCOPE'));
+      assert.equal(JSON.stringify(evidence).includes('private'), false);
+      assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_PENDING');
+      assert.deepEqual(closed, ['__shared__', 'bot'], 'uncertain closes are never retried');
+    });
+  }
+}
+
+test('scope cleanup preserves the primary probe failure when all closes succeed', () => {
+  const native = new FakeLinuxNative();
+  const closed = [];
+  native.facade = Object.freeze({
+    ...native.facade,
+    close_service_handle(handle) { closed.push(handle.key); return null; },
+  });
+  native.managerMutator = (manager) => { delete manager.NeedDaemonReload; };
+  const { driver } = driverFixture({ native });
+  assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_IO_FAILED' && error.writes === 0);
+  assert.deepEqual(closed, ['__shared__', 'bot']);
+});
+
+test('partial scope acquisition closes only the owned instance and retains the open failure', () => {
+  const native = new FakeLinuxNative();
+  const original = native.facade;
+  const closed = [];
+  const primary = Object.freeze(Object.assign(new Error('private open detail'), {
+    code: 'SERVICE_STALE', operation: 'open_linux_service_scope', writes: 2,
+  }));
+  native.facade = Object.freeze({
+    ...original,
+    open_linux_service_scope(key, access) {
+      if (key === null) {
+        throw primary;
+      }
+      return original.open_linux_service_scope(key, access);
+    },
+    close_service_handle(handle) {
+      closed.push(handle.key);
+      throw Object.assign(new Error('private close detail'), {
+        code: 'SERVICE_IO_FAILED', operation: 'close_service_handle', writes: 3, ambiguous: true,
+      });
+    },
+  });
+  const { driver } = driverFixture({ native });
+  assert.throws(() => driver.probe(), (error) => {
+    assert.equal(error.code, 'SERVICE_STALE');
+    assert.equal(error.operation, 'open_linux_service_scope');
+    assert.equal(error.writes, 2);
+    assert.equal(error.ambiguous, false);
+    assert.equal(error.cause, primary);
+    const evidence = getServiceCleanupEvidenceInternal(driver);
+    assert.equal(evidence.writes, 5);
+    assert.equal(evidence.cleanup.attemptedUnconfirmed, 1);
+    return true;
+  });
+  assert.deepEqual(closed, ['bot']);
+  assert.equal(driver.writes, 5);
+});
+
+test('zero-write cleanup failure remains a refusal without claiming a mutation', () => {
+  const native = new FakeLinuxNative();
+  const closed = [];
+  native.facade = Object.freeze({
+    ...native.facade,
+    close_service_handle(handle) {
+      closed.push(handle.key);
+      if (handle.key === '__shared__') {
+        throw Object.assign(new Error('close refused'), {
+          code: 'SERVICE_PENDING', operation: 'close_service_handle', writes: 0, ambiguous: false,
+        });
+      }
+    },
+  });
+  const { driver } = driverFixture({ native });
+  assert.throws(() => driver.probe(), (error) =>
+    error.code === 'SERVICE_MANUAL_CLEANUP' && error.writes === 0 && error.ambiguous === true);
+  assert.deepEqual(closed, ['__shared__', 'bot']);
+  assert.equal(driver.writes, 0);
+  assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.attemptedUnconfirmed, 1);
 });
 
 test('missing effective policy properties fail closed before start', () => {

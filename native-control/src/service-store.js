@@ -53,6 +53,7 @@ import {
   validateServiceTransitionProof,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { createHash } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { win32 as windowsPath } from 'node:path';
 import {
   APPLICATION_BUNDLE_INVENTORY_PATH,
@@ -523,10 +524,12 @@ function validateRetainedDeploymentEnvelope(value) {
 // These records never enter a public receipt. Raw handles, primary values and
 // close failures stay in the operation's private ownership ledger.
 const cleanupOutcomes = new WeakMap();
-const CLEANUP_RESOURCES = new Set(['ROOT', 'DIRECTORY', 'LOCK', 'ARTIFACT_READER', 'ARTIFACT_WRITER', 'LINUX_SCOPE', 'UNKNOWN']);
-const CLEANUP_CODES = new Set(['SERVICE_IO_FAILED', 'SERVICE_PENDING', 'SERVICE_INVALID', 'SERVICE_ACCESS_DENIED', 'SERVICE_MANUAL_CLEANUP', 'UNKNOWN']);
-const CLEANUP_OPERATIONS = new Set(['CLOSE_SERVICE_HANDLE', 'CLOSE_SERVICE_STORE', 'UNKNOWN']);
-const CLEANUP_STATES = new Set(['BLOCKED_UNATTEMPTED', 'ATTEMPTED_UNCONFIRMED']);
+const cleanupObservation = new AsyncLocalStorage();
+const statusCheckpoints = new AsyncLocalStorage();
+const CLEANUP_RESOURCE_KINDS = new Set(['ROOT', 'DIRECTORY', 'LOCK', 'ARTIFACT_READER', 'ARTIFACT_WRITER', 'LINUX_SCOPE', 'UNKNOWN']);
+const CLEANUP_REASONS = new Set(['SERVICE_IO_FAILED', 'SERVICE_PENDING', 'SERVICE_INVALID', 'SERVICE_ACCESS_DENIED', 'SERVICE_MANUAL_CLEANUP', 'UNKNOWN']);
+const CLEANUP_STAGES = new Set(['CLOSE_SERVICE_HANDLE', 'CLOSE_SERVICE_STORE', 'UNKNOWN']);
+const CLEANUP_OUTCOMES = new Set(['BLOCKED_UNATTEMPTED', 'ATTEMPTED_UNCONFIRMED']);
 const HANDLE_RESOURCES = Object.freeze({
   open_service_root: 'ROOT',
   open_service_directory: 'DIRECTORY',
@@ -551,12 +554,24 @@ export function projectServiceCleanupInternal({ total, closed, blockedUnattempte
       failures.length + omittedFailures !== blockedUnattempted + attemptedUnconfirmed) {
     throwStore('SERVICE_MANUAL_CLEANUP', 'project_service_cleanup', 0, true);
   }
-  const summaries = failures.slice(0, 8).map((failure) => Object.freeze({
-    resource: cleanupEnum(ownValue(failure, 'resource'), CLEANUP_RESOURCES),
-    operation: cleanupEnum(ownValue(failure, 'operation'), CLEANUP_OPERATIONS),
-    code: cleanupEnum(ownValue(failure, 'code'), CLEANUP_CODES),
-    state: cleanupEnum(ownValue(failure, 'state'), CLEANUP_STATES),
-  }));
+  const summaries = [];
+  for (const failure of failures) {
+    const acquisitionIndex = ownValue(failure, 'acquisitionIndex');
+    // An opaque external close failure has no proven acquisition ordinal.
+    // Keep its uncertainty/count, but omit the summary rather than invent one.
+    if (acquisitionIndex === undefined || acquisitionIndex === null) continue;
+    if (!validWrites(acquisitionIndex) || acquisitionIndex >= total) {
+      throwStore('SERVICE_MANUAL_CLEANUP', 'project_service_cleanup', 0, true);
+    }
+    if (summaries.length === 8) continue;
+    summaries.push(Object.freeze({
+      resourceKind: cleanupEnum(ownValue(failure, 'resourceKind'), CLEANUP_RESOURCE_KINDS),
+      acquisitionIndex,
+      outcome: cleanupEnum(ownValue(failure, 'outcome'), CLEANUP_OUTCOMES),
+      stage: cleanupEnum(ownValue(failure, 'stage'), CLEANUP_STAGES),
+      reason: cleanupEnum(ownValue(failure, 'reason'), CLEANUP_REASONS),
+    }));
+  }
   return Object.freeze({ total, closed, blockedUnattempted, attemptedUnconfirmed,
     failures: Object.freeze(summaries), omittedFailures: blockedUnattempted + attemptedUnconfirmed - summaries.length });
 }
@@ -566,15 +581,59 @@ export function getServiceCleanupEvidenceInternal(subject) {
   return outcome ? Object.freeze({ hasPrimary: outcome.hasPrimary, writes: outcome.writes ?? null, cleanup: outcome.report }) : null;
 }
 
-export function recordServiceCleanupOutcomeInternal(subject, hasPrimary, primary, cleanupFailures = [], session = null, writes = null) {
+function publishServiceCleanupOutcome(subject, outcome) {
+  if (!objectKey(subject)) return null;
+  cleanupOutcomes.set(subject, outcome);
+  const evidence = getServiceCleanupEvidenceInternal(subject);
+  const observation = cleanupObservation.getStore();
+  // Publish a fresh immutable snapshot, never a live ledger or a previous
+  // dispatch's WeakMap value. Later reports replace this dispatch's snapshot.
+  if (observation?.subject === subject) observation.evidence = evidence;
+  return evidence;
+}
+
+// Bind evidence to this dispatch, not the lifecycle object's latest outcome:
+// concurrent calls may finish cleanup before either caller handles rejection.
+// Only sanitized snapshots leave the observation; primaries/handles stay private.
+export function observeServiceCleanupOutcomeInternal(subject, invoke) {
+  const observation = { subject, evidence: null };
+  return Object.freeze({
+    run: () => cleanupObservation.run(observation, invoke),
+    evidence: () => observation.evidence,
+  });
+}
+
+// W supplies its real synchronous bridge CHECK for the whole status operation.
+// Handles never leave this process/context. This does not enable a Linux host.
+export function runWithServiceStatusCheckpointsInternal(checkpoint, operation) {
+  if (typeof checkpoint !== 'function' || typeof operation !== 'function') {
+    throw new TypeError('invalid status checkpoint context');
+  }
+  return statusCheckpoints.run({ checkpoint, stopped: false, primary: undefined }, operation);
+}
+
+export function recordServiceCleanupOutcomeInternal(subject, hasPrimary, primary, cleanupFailures = [], session = null, writes = null, driver = null) {
   const sessionOutcome = objectKey(session) ? cleanupOutcomes.get(session) : null;
-  let report = sessionOutcome?.report ?? null;
-  const included = new Set(report === null ? [] : [report]);
+  const driverOutcome = objectKey(driver) ? cleanupOutcomes.get(driver) : null;
+  const sources = new Set();
+  const include = (outcome) => {
+    if (!outcome) return;
+    for (const source of outcome.sources ?? [outcome]) sources.add(source);
+  };
+  include(sessionOutcome);
+  include(driverOutcome);
   for (const error of cleanupFailures) {
-    let failureReport = objectKey(error) ? cleanupOutcomes.get(error)?.report : null;
-    if (included.has(failureReport)) continue;
-    failureReport ??= projectServiceCleanupInternal({ total: 1, closed: 0, blockedUnattempted: 0, attemptedUnconfirmed: 1,
-      failures: [{ resource: 'UNKNOWN', operation: 'CLOSE_SERVICE_STORE', code: ownValue(error, 'code'), state: 'ATTEMPTED_UNCONFIRMED' }] });
+    const outcome = objectKey(error) ? cleanupOutcomes.get(error) : null;
+    if (outcome?.report) include(outcome);
+    else include({ report: projectServiceCleanupInternal({ total: 1, closed: 0, blockedUnattempted: 0, attemptedUnconfirmed: 1,
+      failures: [{ resourceKind: 'UNKNOWN', acquisitionIndex: null, outcome: 'ATTEMPTED_UNCONFIRMED',
+        stage: 'CLOSE_SERVICE_STORE', reason: ownValue(error, 'code') }] }) });
+  }
+  let report = null;
+  const included = new Set();
+  for (const source of sources) {
+    const failureReport = source.report;
+    if (!failureReport || included.has(failureReport)) continue;
     included.add(failureReport);
     report = report === null ? failureReport : projectServiceCleanupInternal({
       total: report.total + failureReport.total, closed: report.closed + failureReport.closed,
@@ -583,15 +642,33 @@ export function recordServiceCleanupOutcomeInternal(subject, hasPrimary, primary
       failures: [...report.failures, ...failureReport.failures], omittedFailures: report.omittedFailures + failureReport.omittedFailures,
     });
   }
-  const outcome = { hasPrimary, value: primary, report,
-    writes: sessionOutcome?.writes === null ? null : validWrites(writes) ? writes : sessionOutcome?.writes ?? null };
-  if (objectKey(subject)) cleanupOutcomes.set(subject, outcome);
-  if (hasPrimary && objectKey(primary)) cleanupOutcomes.set(primary, outcome);
+  const outcome = { hasPrimary, value: primary, report, sources,
+    writes: [...sources].some((source) => source.writes === null) ? null
+      : validWrites(writes) ? writes : sessionOutcome?.writes ?? null };
+  const evidence = publishServiceCleanupOutcome(subject, outcome);
+  if (hasPrimary) publishServiceCleanupOutcome(primary, outcome);
+  return evidence;
+}
+
+// Private JS driver seam. It shares Calls' acquisition/dependency ledger and
+// synchronous CHECK boundary; borrowed store locks never enter this owner.
+export function createServiceDriverCallsInternal(native, subject, writeReceipts = []) {
+  const calls = new Calls(native, subject);
+  calls.writeReceipts = new Set(writeReceipts);
+  return Object.freeze({
+    get writes() { return calls.writes; },
+    invoke(name, ...args) {
+      try { return calls.invoke(name, ...args); }
+      finally { calls.publish(); }
+    },
+    withScopeSpan(operation, invoke) { return calls.withScopeSpan(operation, invoke); },
+  });
 }
 
 class Calls {
   constructor(native, subject) {
     this.native = native;
+    this.subject = subject;
     this.writes = 0;
     this.writesKnown = true;
     this.handleOwner = null;
@@ -600,11 +677,12 @@ class Calls {
     this.activeLocks = [];
     this.settling = false;
     this.outcome = { hasPrimary: false, value: undefined, report: null, writes: 0 };
-    if (subject) cleanupOutcomes.set(subject, this.outcome);
+    this.publish();
   }
 
   invoke(name, ...args) {
     if (this.settling && name !== 'close_service_handle') this.error('SERVICE_PENDING', name);
+    this.checkpoint(name, 'BEFORE');
     const finishing = name === 'finish_service_artifact_write' ? this.handles.get(args[0]) : null;
     const closing = name === 'close_service_handle' ? this.handles.get(args[0]) : finishing;
     if (name === 'close_service_handle') {
@@ -681,7 +759,7 @@ class Calls {
         // retain that fence even when their open call has no lock argument.
         const lock = this.activeLocks.at(-1);
         if (lock) dependencies.add(lock);
-        const entry = { handle, resource: HANDLE_RESOURCES[name], dependencies, dependents: new Set(),
+        const entry = { handle, resource: HANDLE_RESOURCES[name], acquisitionIndex: this.entries.length, dependencies, dependents: new Set(),
           parent: name === 'open_service_directory' ? this.handles.get(args[0]) : null, state: 'open', failure: null };
         for (const dependency of dependencies) dependency.dependents.add(entry);
         this.entries.push(entry);
@@ -710,6 +788,10 @@ class Calls {
       }
 
     }
+    if (this.writeReceipts?.has(name) &&
+        (value === null || typeof value !== 'object' || !Object.hasOwn(value, 'writes'))) {
+      this.writesKnown = false;
+    }
     if (value !== null && typeof value === 'object' && Object.hasOwn(value, 'writes')) {
       let writes;
       try { writes = value.writes; } catch (error) { this.writesKnown = false; throw error; }
@@ -719,7 +801,29 @@ class Calls {
       }
       this.writes += writes;
     }
+    // All returned acquisitions and cumulative writes are registered above.
+    // A STOP here must unwind through the ledger, never strand a returned
+    // native handle behind a throwing adapter before ownership registration.
+    this.publish();
+    this.checkpoint(name, 'AFTER');
     return value;
+  }
+
+  checkpoint(name, phase) {
+    const context = statusCheckpoints.getStore();
+    // Cleanup remains owned after STOP. Denying a close would turn cancellation
+    // into an unattempted leak; closing never admits new forward work.
+    if (!context || name === 'close_service_handle') return;
+    if (context.stopped) throw context.primary;
+    try {
+      if (context.checkpoint(Object.freeze({ operation: name, phase })) !== true) {
+        this.error('SERVICE_ABORTED', name, this.writes > 0);
+      }
+    } catch (error) {
+      context.stopped = true;
+      context.primary = error;
+      throw error;
+    }
   }
 
   addDependency(entry, dependency) {
@@ -749,10 +853,16 @@ class Calls {
     }
   }
 
+  publish() {
+    this.outcome.writes = this.writesKnown && validWrites(this.writes) ? this.writes : null;
+    publishServiceCleanupOutcome(this.subject, this.outcome);
+    if (this.outcome.hasPrimary) publishServiceCleanupOutcome(this.outcome.value, this.outcome);
+  }
+
   primary(value) {
     this.outcome.hasPrimary = true;
     this.outcome.value = value;
-    if (objectKey(value)) cleanupOutcomes.set(value, this.outcome);
+    this.publish();
   }
 
   report() {
@@ -762,10 +872,11 @@ class Calls {
     this.outcome.report = projectServiceCleanupInternal({
       total: this.entries.length, closed: this.entries.length - unresolved.length,
       blockedUnattempted: unresolved.length - attemptedUnconfirmed, attemptedUnconfirmed,
-      failures: unresolved.map((entry) => ({ resource: entry.resource, operation: 'CLOSE_SERVICE_HANDLE',
-        code: entry.state === 'open' ? 'SERVICE_PENDING' : ownValue(entry.failure, 'code'),
-        state: entry.state === 'open' ? 'BLOCKED_UNATTEMPTED' : 'ATTEMPTED_UNCONFIRMED' })),
+      failures: unresolved.map((entry) => ({ resourceKind: entry.resource, acquisitionIndex: entry.acquisitionIndex,
+        outcome: entry.state === 'open' ? 'BLOCKED_UNATTEMPTED' : 'ATTEMPTED_UNCONFIRMED', stage: 'CLOSE_SERVICE_HANDLE',
+        reason: entry.state === 'open' ? 'SERVICE_PENDING' : ownValue(entry.failure, 'code') })),
     });
+    this.publish();
     return this.outcome.report;
   }
 
@@ -801,7 +912,7 @@ class Calls {
     }
     const report = this.report();
     if (hasFailure) {
-      if (objectKey(failure)) cleanupOutcomes.set(failure, { hasPrimary: false, value: undefined, report });
+      publishServiceCleanupOutcome(failure, { hasPrimary: false, value: undefined, report, writes: this.outcome.writes });
       throw failure;
     }
     return report;
@@ -810,6 +921,31 @@ class Calls {
   closeAll(borrowedDependencies = []) {
     this.settling = true;
     return this.closeHandles(this.entries.filter((entry) => !borrowedDependencies.includes(entry.handle)).map((entry) => entry.handle));
+  }
+
+  withScopeSpan(operation, invoke) {
+    if (this.settling) this.error('SERVICE_PENDING', operation);
+    const start = this.entries.length;
+    let hasPrimary = false; let primary;
+    try { return invoke(); }
+    catch (error) { hasPrimary = true; primary = error; throw error; }
+    finally {
+      // Entry indexes, not local open return values, own the unwind. An AFTER
+      // CHECK can throw before the caller ever receives its registered handle.
+      try { this.closeHandles(this.entries.slice(start).filter((entry) => entry.state === 'open').map((entry) => entry.handle)); }
+      catch { /* Independent closes already ran; uncertainty stays private. */ }
+      const uncertain = this.entries.slice(start).some((entry) => entry.state !== 'closed') || this.outcome.writes === null;
+      if (uncertain) this.settling = true;
+      this.outcome.hasPrimary = hasPrimary;
+      this.outcome.value = primary;
+      if (hasPrimary) this.primary(primary);
+      else {
+        this.publish();
+        // A successfully closed intermediate/nested span is not final settling.
+        // Without a primary, unresolved cleanup must refuse prepared success.
+        if (uncertain) this.error('SERVICE_MANUAL_CLEANUP', operation, true);
+      }
+    }
   }
 
   adoptHandle(handle) {
@@ -1665,7 +1801,7 @@ class Session {
       abandonShawlSequence: (input) => self.abandonShawlSequence(input),
       assertShawlRollback: (input) => self.assertShawlRollback(input),
     });
-    cleanupOutcomes.set(api, this.#calls.outcome);
+    publishServiceCleanupOutcome(api, this.#calls.outcome);
     return api;
   }
 
@@ -3010,7 +3146,7 @@ class Session {
       return report;
     } catch (error) {
       this.#calls.report();
-      if (objectKey(error)) cleanupOutcomes.set(error, this.#calls.outcome);
+      publishServiceCleanupOutcome(error, this.#calls.outcome);
       throw error;
     }
   }

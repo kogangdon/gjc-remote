@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Writable } from 'node:stream';
 import { createServiceLifecycle } from '../src/service-lifecycle.js';
-import { getServiceCleanupEvidenceInternal } from '../src/service-store.js';
+import { createServiceDriverCallsInternal, getServiceCleanupEvidenceInternal, recordServiceCleanupOutcomeInternal } from '../src/service-store.js';
 import { runServiceCli, serviceReceiptBytes } from '../src/service-cli.js';
 import { EXIT_CODES, runServiceEntrypoint } from '../src/service-entrypoint.js';
 import {
@@ -1936,7 +1937,7 @@ async function publicRecovery(fixture, boundary) {
   }
   const chunks = [];
   const result = await runServiceEntrypoint({
-    ...options, stdout: { write: (chunk) => { chunks.push(Buffer.from(chunk)); } },
+    ...options, stdout: new Writable({ write(chunk, _encoding, callback) { chunks.push(Buffer.from(chunk)); callback(); } }),
   });
   return { ...result, serialized: Buffer.concat(chunks).toString('utf8') };
 }
@@ -2365,6 +2366,155 @@ for (const primary of [Object.freeze(new Error('frozen /private primary')), Obje
   });
 }
 
+for (const primaryWrites of [0, 2]) {
+  test(`CLI status includes cleanup writes without mutating frozen primary (${primaryWrites})`, async () => {
+    const fixture = readOnlyFixture();
+    const primary = Object.freeze(Object.assign(new Error('private primary detail'), {
+      code: 'SERVICE_PENDING', writes: primaryWrites,
+    }));
+    const descriptors = Object.getOwnPropertyDescriptors(primary);
+    fixture.session.writes = primaryWrites;
+    fixture.session.readManifest = () => { throw primary; };
+    fixture.session.close = () => {
+      fixture.session.writes += 3;
+      throw new Error('private cleanup detail');
+    };
+    const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store: fixture.store });
+    const receipt = await runServiceCli({
+      argv: ['status'], input: canonicalJsonBytes({ schemaVersion: 1, target: { component: 'bot' }, roles }),
+      platform: 'linux', architecture: 'x64', lifecycle,
+    });
+    assert.equal(receipt.code, 'SERVICE_PENDING');
+    assert.equal(receipt.writes, primaryWrites + 3);
+    assert.equal(receipt.ambiguous, true);
+    assert.deepEqual(Object.getOwnPropertyDescriptors(primary), descriptors);
+    assert.equal(JSON.stringify(receipt).includes('private'), false);
+  });
+}
+
+test('CLI does not double count primary and operation cumulative writes', async () => {
+  const fixture = readOnlyFixture();
+  fixture.session.writes = 2;
+  fixture.session.readManifest = () => { throw Object.freeze(Object.assign(new Error('primary'), { code: 'SERVICE_PENDING', writes: 2 })); };
+  const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store: fixture.store });
+  const receipt = await runServiceCli({
+    argv: ['status'], input: canonicalJsonBytes({ schemaVersion: 1, target: { component: 'bot' }, roles }),
+    platform: 'linux', architecture: 'x64', lifecycle,
+  });
+  assert.equal(receipt.writes, 2);
+});
+
+for (const primary of [undefined, null, false, 0, '']) {
+  test(`CLI retains positive cleanup write evidence with falsy primary ${String(primary)}`, async () => {
+    const fixture = readOnlyFixture();
+    fixture.session.readManifest = () => { throw primary; };
+    fixture.session.close = () => { fixture.session.writes += 3; throw new Error('cleanup'); };
+    const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store: fixture.store });
+    const receipt = await runServiceCli({
+      argv: ['status'], input: canonicalJsonBytes({ schemaVersion: 1, target: { component: 'bot' }, roles }),
+      platform: 'linux', architecture: 'x64', lifecycle,
+    });
+    assert.equal(receipt.code, 'SERVICE_INVALID');
+    assert.equal(receipt.writes, 3);
+    assert.equal(receipt.ambiguous, true);
+  });
+}
+
+test('CLI rejects stale cleanup evidence when the next operation fails before opening', async () => {
+  const fixture = readOnlyFixture();
+  fixture.session.close = () => { fixture.session.writes += 3; throw new Error('cleanup'); };
+  const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store: fixture.store });
+  const options = {
+    argv: ['status'], input: canonicalJsonBytes({ schemaVersion: 1, target: { component: 'bot' }, roles }),
+    platform: 'linux', architecture: 'x64', lifecycle,
+  };
+  assert.equal((await runServiceCli(options)).writes, 3);
+  fixture.store.openReadOnly = () => { throw Object.assign(new Error('open failure'), { code: 'SERVICE_STALE', writes: 0 }); };
+  const receipt = await runServiceCli(options);
+  assert.equal(receipt.code, 'SERVICE_STALE');
+  assert.equal(receipt.writes, 0);
+  assert.equal(receipt.ambiguous, false);
+});
+
+for (const primary of [Object.freeze(lifecycleStoreError('SERVICE_PENDING', 'open_service_store')), undefined, null, false, 0, '']) {
+  test(`store-open refusal preserves exact primary and ignores stale store cleanup (${String(primary)})`, async () => {
+    const store = { openReadOnly: () => { throw primary; } };
+    recordServiceCleanupOutcomeInternal(store, true, new Error('old failure'), [new Error('old cleanup')], null, 3);
+    const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store });
+    await lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles }).then(
+      () => assert.fail('store-open refusal must reject'),
+      (error) => assert.strictEqual(error, primary),
+    );
+    const receipt = await runServiceCli({
+      argv: ['status'], input: canonicalJsonBytes({ schemaVersion: 1, target: { component: 'bot' }, roles }),
+      platform: 'linux', architecture: 'x64', lifecycle,
+    });
+    assert.equal(receipt.code, primary ? 'SERVICE_PENDING' : 'SERVICE_INVALID');
+    assert.equal(receipt.writes, 0);
+    assert.equal(receipt.ambiguous, !primary);
+  });
+
+  test(`concurrent store-open refusals isolate fresh and stale cleanup (${String(primary)})`, async () => {
+    let opens = 0;
+    const store = { openReadOnly: () => {
+      if (opens++ === 0) recordServiceCleanupOutcomeInternal(store, true, primary, [new Error('first cleanup')], null, 3);
+      throw primary;
+    } };
+    const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store });
+    const options = {
+      argv: ['status'], input: canonicalJsonBytes({ schemaVersion: 1, target: { component: 'bot' }, roles }),
+      platform: 'linux', architecture: 'x64', lifecycle,
+    };
+    const [first, second] = await Promise.all([runServiceCli(options), runServiceCli(options)]);
+    assert.equal(first.writes, 3);
+    assert.equal(first.ambiguous, true);
+    assert.equal(second.code, primary ? 'SERVICE_PENDING' : 'SERVICE_INVALID');
+    assert.equal(second.writes, 0);
+    assert.equal(second.ambiguous, !primary);
+  });
+}
+
+test('absent store ignores cleanup evidence left by an earlier acquisition', async () => {
+  const store = { openReadOnly: () => null };
+  recordServiceCleanupOutcomeInternal(store, true, new Error('old failure'), [new Error('old cleanup')], null, 3);
+  const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store });
+  const receipt = await runServiceCli({
+    argv: ['status'], input: canonicalJsonBytes({ schemaVersion: 1, target: { component: 'bot' }, roles }),
+    platform: 'linux', architecture: 'x64', lifecycle,
+  });
+  assert.equal(receipt.status, 'ok');
+  assert.equal(receipt.receipt.ownership, 'absent');
+  assert.equal(receipt.writes, 0);
+  const evidence = getServiceCleanupEvidenceInternal(lifecycle);
+  assert.equal(evidence.writes, 0);
+  assert.equal(evidence.cleanup, null);
+});
+
+for (const primary of [Object.freeze(Object.assign(new Error('frozen first primary'), { code: 'SERVICE_PENDING', writes: 0 })), undefined, null, false, 0, '']) {
+  test(`concurrent CLI invocations isolate cleanup writes for primary ${String(primary)}`, async () => {
+    const first = readOnlyFixture();
+    const second = readOnlyFixture();
+    first.session.readManifest = () => { throw primary; };
+    first.session.close = () => { first.session.writes += 3; throw new Error('first cleanup'); };
+    second.session.readManifest = () => { throw Object.assign(new Error('second primary'), { code: 'SERVICE_PENDING', writes: 0 }); };
+    let opens = 0;
+    const lifecycle = createServiceLifecycle({
+      platform: 'linux', architecture: 'x64',
+      store: { openReadOnly: () => opens++ === 0 ? first.session : second.session },
+    });
+    const options = {
+      argv: ['status'], input: canonicalJsonBytes({ schemaVersion: 1, target: { component: 'bot' }, roles }),
+      platform: 'linux', architecture: 'x64', lifecycle,
+    };
+    const [firstReceipt, secondReceipt] = await Promise.all([runServiceCli(options), runServiceCli(options)]);
+    assert.equal(firstReceipt.writes, 3);
+    assert.equal(firstReceipt.ambiguous, true);
+    assert.equal(secondReceipt.code, 'SERVICE_PENDING');
+    assert.equal(secondReceipt.writes, 0);
+    assert.equal(secondReceipt.ambiguous, false);
+  });
+}
+
 test('absent status closes once without constructing a driver; cleanup writes refuse prepared success', async () => {
   for (const cleanupWrites of [0, 3]) {
     const fixture = readOnlyFixture();
@@ -2770,5 +2920,37 @@ for (const closeFails of [false, true]) {
     else assert.equal(evidence.cleanup, null);
     assert.deepEqual(getServiceCleanupEvidenceInternal(primary), evidence);
     assert.equal(primary.writes, 1);
+  });
+}
+
+for (const unknownWrites of [false, true]) {
+  test(`status refuses prepared success when a driver suppresses its cleanup refusal (unknown=${unknownWrites})`, async () => {
+    const fixture = readOnlyFixture();
+    fixture.session.readJournal = () => ({ entries: [{ phase: 'committed' }], pending: null });
+    let probes = 0;
+    let closes = 0;
+    const driver = { get writes() { return calls.writes; }, probe() {
+      probes += 1;
+      if (probes === 1) {
+        assert.throws(() => calls.withScopeSpan('probe', () => calls.invoke('open_linux_service_scope')),
+          (error) => error.code === 'SERVICE_MANUAL_CLEANUP');
+      }
+      return { platformPhase: 'absent' };
+    } };
+    const calls = createServiceDriverCallsInternal({
+      open_linux_service_scope() { return { handle: {}, writes: 0 }; },
+      close_service_handle() { closes += 1; throw Object.assign(new Error('private close'), {
+        code: 'SERVICE_IO_FAILED', writes: unknownWrites ? undefined : 0,
+      }); },
+    }, driver);
+    const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store: fixture.store, driver });
+    await assert.rejects(lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles }),
+      (error) => error.code === 'SERVICE_MANUAL_CLEANUP');
+    assert.equal(probes, 2);
+    assert.equal(closes, 1);
+    const evidence = getServiceCleanupEvidenceInternal(lifecycle);
+    assert.equal(evidence.hasPrimary, false);
+    assert.equal(evidence.writes, unknownWrites ? null : 0);
+    assert.equal(evidence.cleanup.attemptedUnconfirmed, 1);
   });
 }

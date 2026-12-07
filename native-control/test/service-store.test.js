@@ -47,7 +47,8 @@ const pinnedInstallation = await createPinnedDeploymentInstallation({
   includeStore: true,
 });
 after(() => pinnedInstallation.dispose());
-const { SERVICE_STORE_LAYOUT, createServiceStore, getServiceCleanupEvidenceInternal, projectServiceCleanupInternal } = pinnedInstallation.store;
+const { SERVICE_STORE_LAYOUT, createServiceStore, getServiceCleanupEvidenceInternal, projectServiceCleanupInternal, runWithServiceStatusCheckpointsInternal } = pinnedInstallation.store;
+const { createServiceDriverCallsInternal, observeServiceCleanupOutcomeInternal, recordServiceCleanupOutcomeInternal } = pinnedInstallation.store;
 
 // This suite is an in-memory metadata model. It is explicitly not filesystem,
 // lock-kernel, ACL, durability, systemd, SCM, Shawl, or disposable-host evidence.
@@ -7817,20 +7818,22 @@ for (const primary of [Object.freeze(new Error('frozen primary /private')), Obje
 test('model: cleanup projection is bounded, enum-only and refuses unsafe/overflow counts', () => {
   let reads = 0;
   const failures = Array.from({ length: 10 }, (_, index) => ({
-    resource: index === 0 ? 'DIRECTORY' : '/private/path', operation: 'arbitrary-message',
-    code: index === 0 ? 'SERVICE_IO_FAILED' : 'SERVICE_SECRET_PAYLOAD', state: 'ATTEMPTED_UNCONFIRMED',
+    resourceKind: index === 0 ? 'DIRECTORY' : '/private/path', acquisitionIndex: index,
+    outcome: 'ATTEMPTED_UNCONFIRMED', stage: 'arbitrary-message',
+    reason: index === 0 ? 'SERVICE_IO_FAILED' : 'SERVICE_SECRET_PAYLOAD',
     message: '/private/path', stack: 'secret stack', cause: { secret: true }, handle: { secret: true },
   }));
-  Object.defineProperty(failures[1], 'code', { get() { reads += 1; throw new Error('must not read'); } });
+  Object.defineProperty(failures[1], 'reason', { get() { reads += 1; throw new Error('must not read'); } });
   const report = projectServiceCleanupInternal({ total: 12, closed: 2, blockedUnattempted: 0, attemptedUnconfirmed: 10, failures });
   assert.equal(report.failures.length, 8);
   assert.equal(report.omittedFailures, 2);
   assert.equal(reads, 0);
-  assert.equal(report.failures[0].code, 'SERVICE_IO_FAILED');
-  assert.equal(report.failures[1].code, 'UNKNOWN');
+  assert.equal(report.failures[0].reason, 'SERVICE_IO_FAILED');
+  assert.equal(report.failures[1].reason, 'UNKNOWN');
   for (const failure of report.failures) {
-    assert.deepEqual(Object.keys(failure), ['resource', 'operation', 'code', 'state']);
-    for (const value of Object.values(failure)) assert.match(value, /^[A-Z_]{1,48}$/);
+    assert.deepEqual(Object.keys(failure), ['resourceKind', 'acquisitionIndex', 'outcome', 'stage', 'reason']);
+    assert.ok(Number.isSafeInteger(failure.acquisitionIndex) && failure.acquisitionIndex >= 0);
+    for (const key of ['resourceKind', 'outcome', 'stage', 'reason']) assert.match(failure[key], /^[A-Z_]{1,48}$/);
   }
   assert.equal(JSON.stringify(report).includes('private'), false);
   assert.equal(JSON.stringify(report).includes('secret'), false);
@@ -7841,6 +7844,34 @@ test('model: cleanup projection is bounded, enum-only and refuses unsafe/overflo
     blockedUnattempted: 1, attemptedUnconfirmed: 0, failures: [{}] }), 'SERVICE_MANUAL_CLEANUP');
   expectCode(() => projectServiceCleanupInternal({ total: 2, closed: 0, blockedUnattempted: 0, attemptedUnconfirmed: 2,
     failures: [{}], omittedFailures: 0 }), 'SERVICE_MANUAL_CLEANUP');
+});
+
+test('model: cleanup projection refuses unsafe acquisition ordinals even beyond its summary cap', () => {
+  const counts = { total: 1, closed: 0, blockedUnattempted: 0, attemptedUnconfirmed: 1 };
+  for (const acquisitionIndex of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 1]) {
+    expectCode(() => projectServiceCleanupInternal({ ...counts, failures: [{ acquisitionIndex }] }), 'SERVICE_MANUAL_CLEANUP');
+  }
+  const failures = Array.from({ length: 9 }, (_, acquisitionIndex) => ({ acquisitionIndex }));
+  failures[8].acquisitionIndex = Number.MAX_SAFE_INTEGER + 1;
+  expectCode(() => projectServiceCleanupInternal({ total: 9, closed: 0, blockedUnattempted: 0,
+    attemptedUnconfirmed: 9, failures }), 'SERVICE_MANUAL_CLEANUP');
+  const boundary = projectServiceCleanupInternal({ total: Number.MAX_SAFE_INTEGER,
+    closed: Number.MAX_SAFE_INTEGER - 1, blockedUnattempted: 0, attemptedUnconfirmed: 1,
+    failures: [{ acquisitionIndex: Number.MAX_SAFE_INTEGER - 1 }] });
+  assert.equal(boundary.failures[0].acquisitionIndex, Number.MAX_SAFE_INTEGER - 1);
+});
+
+test('model: an unproven acquisition ordinal is omitted without erasing cleanup uncertainty', () => {
+  let reads = 0;
+  const failure = { resourceKind: 'UNKNOWN', outcome: 'ATTEMPTED_UNCONFIRMED',
+    stage: 'CLOSE_SERVICE_STORE', reason: 'SERVICE_IO_FAILED' };
+  Object.defineProperty(failure, 'acquisitionIndex', { get() { reads += 1; throw new Error('private ordinal getter'); } });
+  const report = projectServiceCleanupInternal({ total: 1, closed: 0, blockedUnattempted: 0,
+    attemptedUnconfirmed: 1, failures: [failure] });
+  assert.equal(reads, 0);
+  assert.equal(report.attemptedUnconfirmed, 1);
+  assert.deepEqual(report.failures, []);
+  assert.equal(report.omittedFailures, 1);
 });
 
 test('model: native primary translation keeps its cause/writes while private cleanup accounts for later writes', () => {
@@ -7901,6 +7932,268 @@ test('model: bootstrap tracks a returned root before a post-acquisition validati
   assert.equal(evidence.cleanup.closed, 1);
 });
 
+test('model: status CHECK refuses before the first protected native call', () => {
+  const fake = new FakeServiceNative();
+  const store = bootstrap(fake);
+  const before = fake.calls.length;
+  runWithServiceStatusCheckpointsInternal(() => false, () => {
+    expectCode(() => store.openReadOnly(), 'SERVICE_ABORTED');
+  });
+  assert.equal(fake.calls.length, before);
+  assert.equal(getServiceCleanupEvidenceInternal(store).cleanup.total, 0);
+});
+
+for (const operation of ['open_service_root', 'acquire_service_lock', 'open_service_directory']) {
+  test(`model: AFTER CHECK registers ${operation} ownership before cancellation`, () => {
+    const fake = new FakeServiceNative();
+    const store = bootstrap(fake);
+    const ownedBefore = fake.ownedHandles.length;
+    const closesBefore = fake.closeAttempts.length;
+    const checks = [];
+    runWithServiceStatusCheckpointsInternal((event) => {
+      checks.push(event);
+      assert.ok(Object.isFrozen(event));
+      assert.deepEqual(Object.keys(event), ['operation', 'phase']);
+      return event.operation !== operation || event.phase !== 'AFTER';
+    }, () => expectCode(() => store.openReadOnly(), 'SERVICE_ABORTED'));
+    const acquired = fake.ownedHandles.slice(ownedBefore);
+    assert.ok(acquired.length > 0);
+    assert.ok(acquired.every((handle) => handle.closed));
+    assert.equal(fake.closeAttempts.length - closesBefore, acquired.length);
+    assert.deepEqual(checks.at(-1), { operation, phase: 'AFTER' });
+    assert.equal(checks.some((event) => event.operation === 'close_service_handle'), false);
+    const evidence = getServiceCleanupEvidenceInternal(store);
+    assert.equal(evidence.hasPrimary, true);
+    assert.equal(evidence.cleanup.closed, acquired.length);
+    assert.equal(evidence.cleanup.attemptedUnconfirmed, 0);
+    assert.equal(evidence.cleanup.blockedUnattempted, 0);
+  });
+}
+
+for (const primary of [Object.freeze(new Error('private CHECK failure')), undefined, null, false, 0, '']) {
+  test(`model: CHECK failure retains exact primary ${String(primary)} while closing its returned handle`, () => {
+    const fake = new FakeServiceNative();
+    const store = bootstrap(fake);
+    const ownedBefore = fake.ownedHandles.length;
+    runWithServiceStatusCheckpointsInternal((event) => {
+      if (event.phase === 'AFTER') throw primary;
+      return true;
+    }, () => {
+      let rejected = false;
+      try { store.openReadOnly(); } catch (error) { rejected = true; assert.strictEqual(error, primary); }
+      assert.equal(rejected, true);
+    });
+    const acquired = fake.ownedHandles.slice(ownedBefore);
+    assert.equal(acquired.length, 1);
+    assert.equal(acquired[0].closed, true);
+    assert.equal(getServiceCleanupEvidenceInternal(store).cleanup.closed, 1);
+  });
+}
+
+test('model: AFTER CHECK records returned writes before revoking forward admission', () => {
+  const fake = new FakeServiceNative();
+  bootstrap(fake);
+  const base = fake.facade;
+  fake.facade = Object.freeze({ ...base, open_service_root: (...args) => {
+    const result = base.open_service_root(...args);
+    return { ...result, writes: 2 };
+  } });
+  const store = storeFor(fake);
+  runWithServiceStatusCheckpointsInternal((event) => event.phase !== 'AFTER', () => {
+    assert.throws(() => store.openReadOnly(), (error) => error.code === 'SERVICE_ABORTED' && error.writes === 2);
+  });
+  assert.equal(getServiceCleanupEvidenceInternal(store).writes, 2);
+  assert.equal(getServiceCleanupEvidenceInternal(store).cleanup.closed, 1);
+});
+
+test('model: canceled acquisition with a failed close retains uncertainty and never retries', () => {
+  const fake = new FakeServiceNative();
+  bootstrap(fake);
+  const ownedBefore = fake.ownedHandles.length;
+  let closes = 0;
+  fake.facade = Object.freeze({ ...fake.facade, close_service_handle() {
+    closes += 1;
+    throw nativeError('SERVICE_IO_FAILED', 'close_service_handle', 0, true);
+  } });
+  const store = storeFor(fake);
+  const primary = Object.freeze(new Error('private CHECK primary'));
+  runWithServiceStatusCheckpointsInternal((event) => {
+    if (event.phase === 'AFTER') throw primary;
+    return true;
+  }, () => assert.throws(() => store.openReadOnly(), (error) => error === primary));
+  assert.equal(fake.ownedHandles.length - ownedBefore, 1);
+  assert.equal(closes, 1);
+  const evidence = getServiceCleanupEvidenceInternal(store);
+  assert.equal(evidence.hasPrimary, true);
+  assert.equal(evidence.cleanup.closed, 0);
+  assert.equal(evidence.cleanup.attemptedUnconfirmed, 1);
+});
+
+for (const primary of [Object.freeze(new Error('private observed CHECK primary')), undefined, null, false, 0, '']) {
+  for (const closeWrites of [0, 3, null]) {
+    test(`model: actual Calls publishes final acquisition cleanup to its fresh observer (${String(primary)}, close writes=${closeWrites})`, () => {
+      const fake = new FakeServiceNative();
+      bootstrap(fake);
+      const base = fake.facade;
+      let closes = 0;
+      fake.facade = Object.freeze({ ...base,
+        open_service_root: (...args) => ({ ...base.open_service_root(...args), writes: 2 }),
+        close_service_handle() {
+          closes += 1;
+          if (closeWrites === null) throw new Error('private unknown close writes');
+          throw nativeError('SERVICE_IO_FAILED', 'close_service_handle', closeWrites, true);
+        },
+      });
+      const store = storeFor(fake);
+      const descriptors = primary ? Object.getOwnPropertyDescriptors(primary) : null;
+      const observation = observeServiceCleanupOutcomeInternal(store, () => store.openReadOnly());
+      assert.equal(observation.evidence(), null);
+      let initial;
+      let acquired;
+      let rejected = false;
+      runWithServiceStatusCheckpointsInternal((event) => {
+        if (event.phase === 'BEFORE') initial = observation.evidence();
+        else {
+          acquired = observation.evidence();
+          throw primary;
+        }
+        return true;
+      }, () => {
+        try { observation.run(); } catch (error) { rejected = true; assert.strictEqual(error, primary); }
+      });
+      assert.equal(rejected, true);
+      assert.deepEqual(initial, { hasPrimary: false, writes: 0, cleanup: null });
+      assert.equal(Object.isFrozen(initial), true);
+      assert.deepEqual(acquired, { hasPrimary: false, writes: 2, cleanup: null });
+      const evidence = observation.evidence();
+      assert.equal(evidence.hasPrimary, true);
+      assert.equal(evidence.writes, closeWrites === null ? null : 2 + closeWrites);
+      assert.equal(evidence.cleanup.total, 1);
+      assert.equal(evidence.cleanup.closed, 0);
+      assert.equal(evidence.cleanup.blockedUnattempted, 0);
+      assert.equal(evidence.cleanup.attemptedUnconfirmed, 1);
+      assert.equal(closes, 1);
+      assert.deepEqual(evidence, getServiceCleanupEvidenceInternal(store));
+      assert.equal(JSON.stringify(evidence).includes('private'), false);
+      assert.deepEqual(initial, { hasPrimary: false, writes: 0, cleanup: null }, 'later cleanup must not mutate an earlier snapshot');
+      if (primary) {
+        assert.deepEqual(Object.getOwnPropertyDescriptors(primary), descriptors);
+        assert.deepEqual(getServiceCleanupEvidenceInternal(primary), evidence);
+      }
+    });
+  }
+}
+
+test('model: actual Calls absent acquisition replaces stale outcome only inside its matching observer', () => {
+  const fake = new FakeServiceNative();
+  const store = storeFor(fake);
+  recordServiceCleanupOutcomeInternal(store, true, new Error('old primary'), [new Error('old cleanup')], null, 7);
+  const unrelated = {};
+  const outer = observeServiceCleanupOutcomeInternal(unrelated, () => inner.run());
+  const inner = observeServiceCleanupOutcomeInternal(store, () => store.openReadOnly());
+  assert.equal(inner.evidence(), null);
+  assert.equal(outer.run(), null);
+  const evidence = inner.evidence();
+  assert.equal(evidence.hasPrimary, false);
+  assert.equal(evidence.writes, 0);
+  assert.equal(evidence.cleanup.total, 0);
+  assert.equal(evidence.cleanup.attemptedUnconfirmed, 0);
+  assert.equal(outer.evidence(), null);
+  const idle = observeServiceCleanupOutcomeInternal(store, () => undefined);
+  idle.run();
+  assert.equal(idle.evidence(), null, 'no publish means no fresh evidence, even with a prior store outcome');
+});
+
+test('model: concurrent actual Calls observers retain distinct final cleanup snapshots for the same store', async () => {
+  const fake = new FakeServiceNative();
+  bootstrap(fake);
+  const base = fake.facade;
+  let closes = 0;
+  fake.facade = Object.freeze({ ...base, close_service_handle(handle) {
+    if (++closes === 1) throw nativeError('SERVICE_IO_FAILED', 'close_service_handle', 3, true);
+    return base.close_service_handle(handle);
+  } });
+  const store = storeFor(fake);
+  const primary = Object.freeze(new Error('shared CHECK primary'));
+  const invoke = async () => {
+    await Promise.resolve();
+    return runWithServiceStatusCheckpointsInternal((event) => {
+      if (event.phase === 'AFTER') throw primary;
+      return true;
+    }, () => store.openReadOnly());
+  };
+  const first = observeServiceCleanupOutcomeInternal(store, invoke);
+  const second = observeServiceCleanupOutcomeInternal(store, invoke);
+  const outcomes = await Promise.allSettled([first.run(), second.run()]);
+  for (const outcome of outcomes) {
+    assert.equal(outcome.status, 'rejected');
+    assert.equal(outcome.reason, primary);
+  }
+  assert.equal(first.evidence().hasPrimary, true);
+  assert.equal(first.evidence().writes, 3);
+  assert.equal(first.evidence().cleanup.attemptedUnconfirmed, 1);
+  assert.equal(second.evidence().hasPrimary, true);
+  assert.equal(second.evidence().writes, 0);
+  assert.equal(second.evidence().cleanup.closed, 1);
+  assert.equal(second.evidence().cleanup.attemptedUnconfirmed, 0);
+  assert.equal(first.evidence().cleanup.attemptedUnconfirmed, 1, 'later store/error aliases must not replace the first dispatch snapshot');
+});
+
+test('model: driver Calls publishes post-construction writes and final uncertain cleanup into a fresh observer', () => {
+  const subject = {};
+  const primary = Object.freeze(new Error('private driver primary'));
+  const calls = createServiceDriverCallsInternal({
+    open_linux_service_scope() { return { handle: {}, writes: 2 }; },
+    close_service_handle() { throw nativeError('SERVICE_IO_FAILED', 'close_service_handle', 3, true); },
+  }, subject);
+  let acquired;
+  const observation = observeServiceCleanupOutcomeInternal(subject, () => calls.withScopeSpan('probe', () => {
+    calls.invoke('open_linux_service_scope');
+    acquired = observation.evidence();
+    throw primary;
+  }));
+  assert.equal(observation.evidence(), null);
+  assert.throws(() => observation.run(), (error) => error === primary);
+  assert.equal(acquired.writes, 2);
+  const evidence = observation.evidence();
+  assert.equal(evidence.hasPrimary, true);
+  assert.equal(evidence.writes, 5);
+  assert.equal(evidence.cleanup.attemptedUnconfirmed, 1);
+  assert.deepEqual(evidence, getServiceCleanupEvidenceInternal(subject));
+  assert.deepEqual(evidence, getServiceCleanupEvidenceInternal(primary));
+});
+
+test('model: stopped CHECK context cannot admit forward work again', () => {
+  const fake = new FakeServiceNative();
+  const store = bootstrap(fake);
+  let checks = 0;
+  runWithServiceStatusCheckpointsInternal(() => ++checks > 1, () => {
+    let first;
+    try { store.openReadOnly(); } catch (error) { first = error; }
+    assert.equal(first.code, 'SERVICE_ABORTED');
+    assert.throws(() => store.openReadOnly(), (error) => error === first);
+  });
+  assert.equal(checks, 1);
+});
+
+test('model: CHECK context follows async continuations without stopping another operation', async () => {
+  const fake = new FakeServiceNative();
+  const store = bootstrap(fake);
+  let admittedChecks = 0;
+  await Promise.all([
+    runWithServiceStatusCheckpointsInternal(() => false, async () => {
+      await Promise.resolve();
+      expectCode(() => store.openReadOnly(), 'SERVICE_ABORTED');
+    }),
+    runWithServiceStatusCheckpointsInternal(() => { admittedChecks += 1; return true; }, async () => {
+      await Promise.resolve();
+      const session = store.openReadOnly();
+      session?.close();
+    }),
+  ]);
+  assert.ok(admittedChecks > 0);
+});
+
 for (const accessorBacked of [false, true]) {
   for (const ambiguous of [false, true]) {
     test(`model: native translation preserves ${accessorBacked ? 'accessor' : 'inherited'} metadata and cause (ambiguous=${ambiguous})`, () => {
@@ -7956,3 +8249,83 @@ for (const accessorBacked of [false, true]) {
     });
   }
 }
+
+test('model: nested driver spans reuse dependency edges and leave successful outer work admitted', () => {
+  const subject = {};
+  const closed = [];
+  const borrowed = {};
+  const calls = createServiceDriverCallsInternal({
+    open_linux_service_scope(parent) { return { handle: { parent }, writes: 0 }; },
+    close_service_handle(handle) { closed.push(handle); },
+  }, subject);
+  let root; let child;
+  calls.withScopeSpan('outer', () => {
+    root = calls.invoke('open_linux_service_scope', borrowed).handle;
+    calls.withScopeSpan('inner', () => { child = calls.invoke('open_linux_service_scope', root).handle; });
+    assert.deepEqual(closed, [child]);
+    assert.equal(calls.invoke('open_linux_service_scope', root).writes, 0);
+  });
+  assert.equal(closed.at(-1), root);
+  assert.equal(closed.includes(borrowed), false);
+  assert.equal(new Set(closed).size, 3);
+  calls.withScopeSpan('successor', () => calls.invoke('open_linux_service_scope', borrowed));
+  assert.equal(getServiceCleanupEvidenceInternal(subject).cleanup.closed, 4);
+});
+
+test('model: nested uncertainty blocks its parent, closes independent scopes and fences forward work', () => {
+  const subject = {};
+  const attempted = [];
+  let child;
+  const calls = createServiceDriverCallsInternal({
+    open_linux_service_scope(parent) { return { handle: { parent }, writes: 0 }; },
+    close_service_handle(handle) {
+      attempted.push(handle);
+      if (handle === child) throw Object.assign(new Error('private close'), { code: 'SERVICE_IO_FAILED', writes: 2 });
+    },
+  }, subject);
+  let root; let independent;
+  assert.throws(() => calls.withScopeSpan('outer', () => {
+    root = calls.invoke('open_linux_service_scope').handle;
+    independent = calls.invoke('open_linux_service_scope').handle;
+    calls.withScopeSpan('inner', () => { child = calls.invoke('open_linux_service_scope', root).handle; });
+  }), (error) => error.code === 'SERVICE_MANUAL_CLEANUP');
+  assert.deepEqual(attempted, [child, independent]);
+  const evidence = getServiceCleanupEvidenceInternal(subject);
+  assert.equal(evidence.cleanup.total, 3);
+  assert.equal(evidence.cleanup.closed, 1);
+  assert.equal(evidence.cleanup.blockedUnattempted, 1);
+  assert.equal(evidence.cleanup.attemptedUnconfirmed, 1);
+  assert.equal(evidence.writes, 2);
+  expectCode(() => calls.invoke('open_linux_service_scope'), 'SERVICE_PENDING');
+  expectCode(() => calls.withScopeSpan('again', () => {}), 'SERVICE_PENDING');
+  assert.deepEqual(attempted, [child, independent]);
+});
+
+test('model: combined cleanup projection deduplicates constituent reports and retains bounded failures', () => {
+  const makeOwner = (count) => {
+    const subject = {};
+    const calls = createServiceDriverCallsInternal({
+      open_linux_service_scope() { return { handle: {}, writes: 0 }; },
+      close_service_handle() { throw Object.assign(new Error('private close'), { code: 'SERVICE_IO_FAILED', writes: 1 }); },
+    }, subject);
+    expectCode(() => calls.withScopeSpan('probe', () => {
+      for (let index = 0; index < count; index += 1) calls.invoke('open_linux_service_scope');
+    }), 'SERVICE_MANUAL_CLEANUP');
+    return subject;
+  };
+  const session = makeOwner(5);
+  const driver = makeOwner(6);
+  const previousOperation = {};
+  recordServiceCleanupOutcomeInternal(previousOperation, false, undefined, [], session, 11, driver);
+  const subject = {};
+  const evidence = recordServiceCleanupOutcomeInternal(subject, false, undefined, [previousOperation, session, driver], session, 11, driver);
+  assert.equal(evidence.writes, 11);
+  assert.equal(evidence.cleanup.total, 11);
+  assert.equal(evidence.cleanup.attemptedUnconfirmed, 11);
+  assert.equal(evidence.cleanup.failures.length, 8);
+  assert.equal(evidence.cleanup.omittedFailures, 3);
+  assert.equal(JSON.stringify(evidence).includes('private'), false);
+  const sameOwner = recordServiceCleanupOutcomeInternal({}, false, undefined, [driver], driver, 6, driver);
+  assert.equal(sameOwner.cleanup.total, 6);
+  assert.equal(sameOwner.writes, 6);
+});

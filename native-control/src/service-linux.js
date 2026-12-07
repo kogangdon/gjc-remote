@@ -53,6 +53,7 @@
 // referenced, never created or rewritten here.
 
 import { createHash } from 'node:crypto';
+import { createServiceDriverCallsInternal } from './service-store.js';
 import { readFileSync } from 'node:fs';
 import {
   canonicalJson,
@@ -285,7 +286,7 @@ const LATE_STOP_PHASES = new Set([
   'activation-observed',
 ]);
 
-function fail(code, operation, writes, ambiguous = false, reason = undefined) {
+function fail(code, operation, writes, ambiguous = false, reason = undefined, cause = undefined) {
   if (!LINUX_SERVICE_ERROR_CODES.includes(code)) {
     throw new Error(`unknown driver error code: ${code}`);
   }
@@ -302,6 +303,7 @@ function fail(code, operation, writes, ambiguous = false, reason = undefined) {
     ...(reason === undefined
       ? {}
       : { reason: { value: reason, enumerable: true } }),
+    ...(cause === undefined ? {} : { cause: { value: cause } }),
   });
   throw error;
 }
@@ -1163,6 +1165,9 @@ export function createLinuxServiceDriver(options) {
     ? linuxDaemonTemplateFingerprint(unitTemplates.daemonTemplate)
     : null;
   const expectedOwner = roles[component].value;
+  let calls;
+  // Read-only mirror for the driver's existing validation errors. Calls alone
+  // owns accounting, including commands and independent close failures.
   let driverWrites = 0;
   // The raw startup epoch is retained only for the lifetime of this driver.
   // The durable receipt intentionally stores fingerprints, not process
@@ -1195,23 +1200,8 @@ export function createLinuxServiceDriver(options) {
   }
 
   function nativeCall(name, ...args) {
-    let value;
-    try {
-      value = Reflect.apply(nativeCalls[name], undefined, args);
-    } catch (error) {
-      const writes = validWrites(error?.writes) ? error.writes : 0;
-      driverWrites += writes;
-      const code = typeof error?.code === 'string' && LINUX_SERVICE_ERROR_CODES.includes(error.code)
-        ? error.code
-        : 'SERVICE_IO_FAILED';
-      fail(code, typeof error?.operation === 'string' ? error.operation : name,
-        driverWrites, error?.ambiguous === true || !validWrites(error?.writes));
-    }
-    if (value !== null && typeof value === 'object' && Object.hasOwn(value, 'writes')) {
-      if (!validWrites(value.writes)) fail('SERVICE_INVALID', name, driverWrites, driverWrites > 0);
-      driverWrites += value.writes;
-    }
-    return value;
+    try { return calls.invoke(name, ...args); }
+    finally { driverWrites = calls.writes; }
   }
 
   function identityReceipt(snapshot) {
@@ -1405,12 +1395,7 @@ export function createLinuxServiceDriver(options) {
           !ARGV_ELEMENT.test(element))) {
       fail('SERVICE_INVALID', op, driverWrites);
     }
-    let result;
-    try {
-      result = invoke(Object.freeze([...argv]));
-    } catch {
-      fail('SERVICE_IO_FAILED', op, driverWrites, true);
-    }
+    const result = nativeCall('invoke_linux_service_command', Object.freeze([...argv]));
     if (!exactKeys(result, ['code', 'stdout', 'stderr', 'writes']) ||
         !Number.isSafeInteger(result.code) || result.code < 0 || result.code > 255 ||
         typeof result.stdout !== 'string' || typeof result.stderr !== 'string' ||
@@ -1419,7 +1404,6 @@ export function createLinuxServiceDriver(options) {
         Buffer.byteLength(result.stderr, 'utf8') > LINUX_DRIVER_LIMITS.showBytes) {
       fail('SERVICE_IO_FAILED', op, driverWrites, true);
     }
-    driverWrites += result.writes;
     return result;
   }
 
@@ -1433,10 +1417,9 @@ export function createLinuxServiceDriver(options) {
     return result.handle;
   }
 
-  function closeScope(handle) {
-    try {
-      nativeCall('close_service_handle', handle);
-    } catch { /* scope close failure never masks the primary failure */ }
+  function withScopeSpan(op, fn) {
+    try { return calls.withScopeSpan(op, fn); }
+    finally { driverWrites = calls.writes; }
   }
 
   function readObject(scope, objectKind, op) {
@@ -1810,15 +1793,11 @@ export function createLinuxServiceDriver(options) {
 
   function withScopes(access, op, fn) {
     assertNoPendingTail(op);
-    const instanceScope = openScope(serviceKey, access, op);
-    let sharedScope = null;
-    try {
-      sharedScope = openScope(null, access, op);
+    return withScopeSpan(op, () => {
+      const instanceScope = openScope(serviceKey, access, op);
+      const sharedScope = openScope(null, access, op);
       return fn({ instanceScope, sharedScope });
-    } finally {
-      if (sharedScope !== null) closeScope(sharedScope);
-      closeScope(instanceScope);
-    }
+    });
   }
 
   function readAllObjects(scopes, op, capture = false) {
@@ -2125,8 +2104,8 @@ export function createLinuxServiceDriver(options) {
     const snapshot = new Map();
     for (const sibling of siblings) {
       const siblingNames = objectNames('daemon', sibling.serviceKey);
-      const scope = openScope(sibling.serviceKey, 'read-existing', op);
-      try {
+      withScopeSpan(op, () => {
+        const scope = openScope(sibling.serviceKey, 'read-existing', op);
         const dropin = readObject(scope, 'daemon-dropin', op);
         const manager = showUnit(siblingNames.unitName, op);
         const stable = Object.create(null);
@@ -2135,9 +2114,7 @@ export function createLinuxServiceDriver(options) {
           dropinSha256: dropin.state === 'file' ? sha256hex(dropin.bytes) : null,
           manager: stable,
         }));
-      } finally {
-        closeScope(scope);
-      }
+      });
     }
     return snapshot;
   }
@@ -2731,7 +2708,7 @@ export function createLinuxServiceDriver(options) {
   }
 
   const api = {
-    get writes() { return driverWrites; },
+    get writes() { return calls.writes; },
     unitName: names.unitName,
     cgroupPath: names.cgroupPath,
 
@@ -3814,5 +3791,12 @@ export function createLinuxServiceDriver(options) {
     },
   };
 
+  calls = createServiceDriverCallsInternal(Object.freeze({
+    ...nativeCalls, invoke_linux_service_command: invoke,
+  }), api, [
+    'open_linux_service_scope', 'read_linux_service_object',
+    'publish_linux_service_object', 'remove_linux_service_object',
+    'terminate_linux_service_cgroup', 'invoke_linux_service_command',
+  ]);
   return Object.freeze(api);
 }

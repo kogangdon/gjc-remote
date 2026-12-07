@@ -10,6 +10,7 @@ import {
   canonicalJsonBytes,
   parseCanonicalJsonBytes,
 } from '@gjc-remote/shared/strict-json';
+import { observeServiceCleanupOutcomeInternal } from './service-store.js';
 
 const REQUEST_LIMITS = Object.freeze({
   ...STRICT_JSON_LIMITS,
@@ -51,8 +52,7 @@ function safeOperation(value, fallback = 'service') {
   return typeof value === 'string' && SAFE_OPERATION.test(value) ? value : fallback;
 }
 
-function writeCount(value, operation) {
-  if (operation === 'status') return value === 0 ? 0 : null;
+function writeCount(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
@@ -69,28 +69,35 @@ function stripProtectedInput(value) {
   return value;
 }
 
-function errorReceipt(error, operation) {
+function errorReceipt(error, operation, cleanupEvidence = null) {
   const suppliedCode = safeCode(ownData(error, 'code'));
   // Never let an inner component select the public operation discriminator.
   // The CLI's parsed positional operation is authoritative (and remains
   // `service` for failures that occur before parsing).
   const actualOperation = safeOperation(operation, 'service');
   const suppliedWrites = ownData(error, 'writes');
-  const count = writeCount(suppliedWrites, operation);
+  const count = writeCount(suppliedWrites);
+  const cleanupWrites = writeCount(cleanupEvidence?.writes);
   // An exception with an unknown write count cannot truthfully claim the
   // original operation's code or a clean boundary.  Keep the public schema
   // explicit and bounded, and mark the refusal ambiguous rather than
   // silently treating an unknown count as zero.
-  const unknownWrites = count === null;
+  const unknownWrites = count === null || (cleanupEvidence !== null && cleanupWrites === null);
   const code = unknownWrites ? 'SERVICE_INVALID' : suppliedCode;
-  const writes = unknownWrites ? 0 : (count === null ? 0 : count);
+  // Both values are cumulative observations, not disjoint deltas. Preserve
+  // positive cleanup evidence even when a frozen/falsy primary cannot carry
+  // updated metadata, but never add the same writes a second time.
+  const writes = Math.max(count ?? 0, cleanupWrites ?? 0);
+  const unresolvedCleanup = (cleanupEvidence?.cleanup?.blockedUnattempted ?? 0) > 0 ||
+    (cleanupEvidence?.cleanup?.attemptedUnconfirmed ?? 0) > 0;
   return Object.freeze({
     status: 'refused',
     operation: actualOperation,
     code,
     message: ERROR_MESSAGES[code] ?? ERROR_MESSAGES.SERVICE_FAILED,
     writes,
-    ambiguous: ownData(error, 'ambiguous') === true || unknownWrites,
+    ambiguous: ownData(error, 'ambiguous') === true || unknownWrites || unresolvedCleanup ||
+      (operation === 'status' && writes > 0),
   });
 }
 
@@ -144,7 +151,7 @@ function validateReceiptEnvelope(value) {
       Number.isSafeInteger(value.writes) && value.writes >= 0 && value.receipt !== null &&
       typeof value.receipt === 'object' && !Array.isArray(value.receipt)) {
     if (value.operation === 'status') {
-      if (!exactPlain(value.receipt, RESULT_KEYS.status.slice(0, -1))) throw failure('SERVICE_INVALID', value.operation);
+      if (value.writes !== 0 || !exactPlain(value.receipt, RESULT_KEYS.status.slice(0, -1))) throw failure('SERVICE_INVALID', value.operation);
       try { validateServiceStatusReceipt(value.receipt); } catch { throw failure('SERVICE_INVALID', value.operation); }
     } else {
       const keys = value.operation === 'recover' ? RESULT_KEYS.recover : RESULT_KEYS.mutation;
@@ -244,6 +251,7 @@ export async function runServiceCli({
 } = {}) {
   let operation;
   let transientRequest = null;
+  let cleanupEvidence = null;
   try {
     operation = parseServiceArgv(argv);
     if (stdinIsTTY === true) throw failure('SERVICE_INVALID', operation);
@@ -266,7 +274,8 @@ export async function runServiceCli({
     // preflight/factory may yield, so an abort observed there must not race
     // into a platform dispatch.
     if (signal?.aborted) throw failure('SERVICE_ABORTED', operation);
-    const value = await lifecycle[operation](request);
+    cleanupEvidence = observeServiceCleanupOutcomeInternal(lifecycle, () => lifecycle[operation](request));
+    const value = await cleanupEvidence.run();
     // A signal observed after the lifecycle promise settles is not an
     // interruption boundary: the transaction may already be committed.  Keep
     // the authoritative success receipt instead of reporting a false abort.
@@ -278,7 +287,7 @@ export async function runServiceCli({
     canonicalServiceReceipt(receipt);
     return receipt;
   } catch (error) {
-    const refusal = error?.name === 'ServiceCliError' ? errorReceipt(error, operation ?? 'service') : errorReceipt(error, operation ?? 'service');
+    const refusal = errorReceipt(error, operation ?? 'service', cleanupEvidence?.evidence() ?? null);
     canonicalServiceReceipt(refusal);
     return refusal;
   } finally {
