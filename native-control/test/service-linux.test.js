@@ -1724,9 +1724,11 @@ function sessionHasActivationObserved(session) {
 }
 
 test('missing and unknown manager properties fail closed', () => {
-  const missing = driverFixture();
-  missing.native.managerMutator = (manager) => { delete manager.NeedDaemonReload; };
-  assert.throws(() => missing.driver.probe(), (error) => error.code === 'SERVICE_IO_FAILED');
+  for (const omitted of [['NeedDaemonReload'], ['EnvironmentFiles'], ['EnvironmentFiles', 'ExecStart']]) {
+    const missing = driverFixture();
+    missing.native.managerMutator = (manager) => { for (const key of omitted) delete manager[key]; };
+    assert.throws(() => missing.driver.probe(), (error) => error.code === 'SERVICE_IO_FAILED' && error.writes === 0);
+  }
   const unknown = driverFixture();
   unknown.native.managerMutator = (manager) => { manager.ConditionResult = 'unknown'; };
   assert.equal(unknown.driver.probe().platformPhase, null);
