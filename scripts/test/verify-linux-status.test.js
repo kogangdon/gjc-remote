@@ -2,14 +2,15 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmod, mkdtemp, mkdir, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { buildServiceStatusReceipt } from '../../shared/service-lifecycle-envelope.js';
 import { serviceReceiptBytes } from '../../native-control/src/service-cli.js';
-import { verifyBotStatus } from '../linux-status-oracle.mjs';
+import { classifyBotObservation, verifyBotStatus } from '../linux-status-oracle.mjs';
 import {
-  checkCliResult, checkPackageBin, validateCheckoutSnapshot, validateInvocation, validatePasswd,
+  checkCliResult, checkFixtureScenario, checkGuest, checkPackageBin, cliEnvironment,
+  validateCheckoutSnapshot, validateInvocation, validatePasswd,
 } from '../verify-linux-status.mjs';
 
 const commit = 'a'.repeat(40);
@@ -52,6 +53,29 @@ test('only an exact commit and one fixed scenario are admitted, without path or 
     ['/tmp/archive', 'absent'], [commit, 'status'], [commit, '--running'],
     [{ toString: () => commit }, 'absent']]) {
     assert.throws(() => validateInvocation(argv), { code: 'LINUX_STATUS_USAGE', verdict: 'BLOCKED' });
+  }
+});
+
+test('only the x64 Linux management UID can enter guest verification; root is not an exception', () => {
+  assert.doesNotThrow(() => checkGuest('linux', 'x64', 1000, '26.0.0'));
+  for (const [platform, architecture, uid] of [['linux', 'x64', 0], ['linux', 'x64', 1],
+    ['linux', 'x64', 2], ['linux', 'x64', 3], ['linux', 'x64', null],
+    ['linux', 'arm64', 1000], ['win32', 'x64', 1000]]) {
+    assert.throws(() => checkGuest(platform, architecture, uid, '26.0.0'),
+      { code: 'LINUX_STATUS_GUEST_REQUIRED', verdict: 'BLOCKED' });
+  }
+  for (const version of ['22.0.0', '25.9.0', 'invalid']) {
+    assert.throws(() => checkGuest('linux', 'x64', 1000, version),
+      { code: 'LINUX_STATUS_NODE_REQUIRED', verdict: 'BLOCKED' });
+  }
+});
+
+test('a different independently observed fixture is BLOCKED, not a product failure', () => {
+  const actual = classifyBotObservation(observation);
+  assert.doesNotThrow(() => checkFixtureScenario(actual, 'absent'));
+  for (const expected of ['running', 'stopped']) {
+    assert.throws(() => checkFixtureScenario(actual, expected),
+      { code: 'LINUX_STATUS_FIXTURE_MISMATCH', verdict: 'BLOCKED' });
   }
 });
 
@@ -184,6 +208,26 @@ test('the package bin must resolve exactly to this checkout entrypoint, not a st
   await symlink(source, bin, 'file');
   await writeFile(manifest, JSON.stringify({ bin: { 'gjc-remote-service': './src/stale-entrypoint.js' } }));
   await assert.rejects(checkPackageBin(sourceRoot), { code: 'LINUX_STATUS_BIN_MISMATCH' });
+  await unlink(bin);
+  await assert.rejects(checkPackageBin(sourceRoot), { code: 'LINUX_STATUS_BIN_MISMATCH' });
+  if (process.platform === 'linux') {
+    await mkdir(join(sourceRoot, 'shared'));
+    await mkdir(join(sourceRoot, 'node_modules', '@gjc-remote'));
+    await symlink(join(sourceRoot, 'shared'), join(sourceRoot, 'node_modules', '@gjc-remote', 'shared'), 'dir');
+    const env = await cliEnvironment(sourceRoot);
+    assert.deepEqual(env.PATH.split(':'), [dirname(await realpath(process.execPath)), join(sourceRoot, 'node_modules', '.bin')]);
+    for (const name of ['NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'BASH_ENV', 'ENV', 'GIT_CONFIG']) {
+      assert.equal(Object.hasOwn(env, name), false);
+    }
+    // No stand-in CLI is executed: removal must be ENOENT, never a global
+    // installation from /usr/bin, /bin, or inherited PATH.
+    const missing = spawnSync('gjc-remote-service', ['status'], {
+      cwd: sourceRoot, env, encoding: 'utf8', timeout: 5_000, maxBuffer: 4_096,
+    });
+    assert.equal(missing.error?.code, 'ENOENT');
+    assert.equal(missing.status, null);
+    assert.equal(missing.stdout ?? '', '');
+  }
 });
 
 test('public invalid-invocation receipt is exactly one bounded JSON line with actual euid and a nonzero exit', () => {
@@ -204,3 +248,19 @@ test('public invalid-invocation receipt is exactly one bounded JSON line with ac
   assert.equal(child.stdout, `${JSON.stringify(expected)}\n`);
   assert.deepEqual(JSON.parse(child.stdout), expected);
 });
+
+test('a direct root guest invocation is BLOCKED with exit 2 before reading or running the candidate',
+  { skip: process.platform !== 'linux' || process.geteuid() !== 0 }, () => {
+    const runner = fileURLToPath(new URL('../verify-linux-status.mjs', import.meta.url));
+    const child = spawnSync(process.execPath, [runner, commit, 'absent'], {
+      encoding: 'utf8', timeout: 5_000, maxBuffer: 4_096, env: { PATH: '/usr/bin:/bin' },
+    });
+    assert.ifError(child.error);
+    assert.equal(child.signal, null);
+    assert.equal(child.status, 2);
+    assert.equal(child.stderr, '');
+    assert.equal(child.stdout, `${JSON.stringify({
+      schemaVersion: 1, kind: 'linux-status-verification', commit, scenario: 'absent',
+      verdict: 'BLOCKED', code: 'LINUX_STATUS_GUEST_REQUIRED', uid: 0,
+    })}\n`);
+  });

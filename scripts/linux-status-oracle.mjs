@@ -4,7 +4,7 @@ import { parseStrictJsonBytes } from '../shared/strict-json.js';
 
 const UNIT = 'gjc-remote-bot.service';
 const FRAGMENT = `/etc/systemd/system/${UNIT}`;
-const PROPERTIES = ['LoadState', 'ActiveState', 'SubState', 'FragmentPath', 'MainPID', 'UnitFileState'];
+const PROPERTIES = ['LoadState', 'ActiveState', 'SubState', 'FragmentPath', 'MainPID', 'UnitFileState', 'DropInPaths', 'NeedDaemonReload'];
 const OBSERVATION_KEYS = ['load', 'active', 'sub', 'fragment', 'pid', 'unitFileState'];
 const OBSERVATION_BYTES = 8_192;
 const OBSERVATION_TIMEOUT_MS = 5_000;
@@ -33,8 +33,8 @@ function observationSnapshot(value) {
   }
 }
 
-function observationState(observation) {
-  const { load, active, sub, fragment, pid, unitFileState } = observation;
+export function classifyBotObservation(observation) {
+  const { load, active, sub, fragment, pid, unitFileState } = observationSnapshot(observation);
   // With --all, systemd show explicitly emits both empty properties for a
   // not-found unit. Neither a failed command nor a partial reply proves absence.
   if (load === 'not-found' && active === 'inactive' && sub === 'dead' &&
@@ -63,16 +63,17 @@ function parseObservation(bytes) {
       properties[key] = value;
     }
     if (!PROPERTIES.every((key) => Object.hasOwn(properties, key)) ||
+        properties.DropInPaths !== '' || properties.NeedDaemonReload !== 'no' ||
         !/^(?:0|[1-9][0-9]{0,9})$/.test(properties.MainPID)) throw failure('LINUX_STATUS_OBSERVATION_INVALID');
-    const observation = observationSnapshot({
+    const observation = {
       load: properties.LoadState,
       active: properties.ActiveState,
       sub: properties.SubState,
       fragment: properties.FragmentPath,
       pid: Number(properties.MainPID),
       unitFileState: properties.UnitFileState,
-    });
-    observationState(observation);
+    };
+    classifyBotObservation(observation);
     return observation;
   } catch {
     throw failure('LINUX_STATUS_OBSERVATION_INVALID');
@@ -166,7 +167,7 @@ export function verifyBotStatus(stdout, observation, expected, architecture) {
   if (receipt.platform !== 'linux' || receipt.architecture !== architecture ||
       receipt.component !== 'bot' || receipt.serviceKey !== 'bot') throw failure('LINUX_STATUS_TARGET_MISMATCH');
   const snapshot = observationSnapshot(observation);
-  const state = observationState(snapshot);
+  const state = classifyBotObservation(snapshot);
   if (state !== expected || receipt.ownership !== (expected === 'absent' ? 'absent' : 'owned') ||
       receipt.service !== (expected === 'absent' ? 'missing' : expected) ||
       receipt.activation !== (expected === 'absent' ? 'disabled-not-startable' :

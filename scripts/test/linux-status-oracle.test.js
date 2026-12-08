@@ -43,7 +43,7 @@ function hasCode(code) {
 }
 function show(observation) {
   return `LoadState=${observation.load}\nActiveState=${observation.active}\nSubState=${observation.sub}\n` +
-    `FragmentPath=${observation.fragment}\nMainPID=${observation.pid}\nUnitFileState=${observation.unitFileState}\n`;
+    `FragmentPath=${observation.fragment}\nMainPID=${observation.pid}\nUnitFileState=${observation.unitFileState}\nDropInPaths=\nNeedDaemonReload=no\n`;
 }
 function mockSystemctl(t, respond) {
   const child = new EventEmitter();
@@ -78,7 +78,7 @@ for (const [state, observation] of [['absent', absent], ['running', running], ['
     assert.equal(executable, '/usr/bin/systemctl');
     assert.deepEqual(argv, [
       'show', 'gjc-remote-bot.service', '--all', '--no-pager',
-      '--property=LoadState,ActiveState,SubState,FragmentPath,MainPID,UnitFileState',
+      '--property=LoadState,ActiveState,SubState,FragmentPath,MainPID,UnitFileState,DropInPaths,NeedDaemonReload',
     ]);
     assert.deepEqual(options, {
       cwd: '/', env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C', SYSTEMD_COLORS: '0' },
@@ -97,6 +97,8 @@ for (const [name, stdout] of [
   ['empty output', ''],
   ['missing property', show(absent).replace('FragmentPath=\n', '')],
   ['duplicate property', show(absent).replace('UnitFileState=\n', 'LoadState=not-found\n')],
+  ['loaded view is stale', show(running).replace('NeedDaemonReload=no', 'NeedDaemonReload=yes')],
+  ['effective config has a drop-in', show(running).replace('DropInPaths=\n', 'DropInPaths=/etc/override.conf\n')],
   ['additional property', show(absent) + 'Description=secret\n'],
   ['wrong property spelling', show(absent).replace('MainPID=', 'mainPID=')],
   ['missing final LF', show(absent).slice(0, -1)],

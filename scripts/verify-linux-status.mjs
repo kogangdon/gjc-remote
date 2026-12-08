@@ -48,6 +48,18 @@ export function validateInvocation(argv) {
   return { commit: argv[0], scenario: argv[1] };
 }
 
+export function checkGuest(platform, architecture, uid, nodeVersion = process.versions.node) {
+  if (platform !== 'linux' || architecture !== 'x64' || uid !== 1000) {
+    throw failure('LINUX_STATUS_GUEST_REQUIRED');
+  }
+  const major = typeof nodeVersion === 'string' ? Number(nodeVersion.split('.')[0]) : NaN;
+  if (!Number.isSafeInteger(major) || major < 26) throw failure('LINUX_STATUS_NODE_REQUIRED');
+}
+
+export function checkFixtureScenario(actual, expected) {
+  if (!SCENARIOS.includes(actual) || actual !== expected) throw failure('LINUX_STATUS_FIXTURE_MISMATCH');
+}
+
 function environment(path = '/usr/bin:/bin') {
   // No inherited NODE_OPTIONS, NODE_PATH, LD_*, Git configuration, shell hooks,
   // user HOME, or WSL environment forwarding enters any child process.
@@ -203,7 +215,7 @@ export async function checkPackageBin(root) {
   }
 }
 
-async function cliEnvironment(root) {
+export async function cliEnvironment(root) {
   const node = await realpath(process.execPath);
   const nodeDirectory = dirname(node);
   if (join(nodeDirectory, 'node') !== node || /[:\r\n\0]/.test(`${root}${nodeDirectory}`)) {
@@ -229,7 +241,7 @@ async function cliEnvironment(root) {
     }
     if (dirname(ancestor) === ancestor) break;
   }
-  return environment(`${nodeDirectory}:${join(root, 'node_modules', '.bin')}:/usr/bin:/bin`);
+  return environment(`${nodeDirectory}:${join(root, 'node_modules', '.bin')}`);
 }
 
 function refusalDetails(result) {
@@ -279,9 +291,7 @@ function oracleFailure(error, verdict) {
 // checks are source-worktree checks, not compiled-artifact provenance, signing,
 // ACL attestation, or protection against a concurrent edit restored between them.
 async function verifyLinuxStatus(commit, scenario, uid) {
-  if (process.platform !== 'linux' || process.arch !== 'x64' || ![0, 1000].includes(uid)) {
-    throw failure('LINUX_STATUS_GUEST_REQUIRED');
-  }
+  checkGuest(process.platform, process.arch, uid);
   let release;
   try { release = await readFile('/proc/sys/kernel/osrelease', 'utf8'); }
   catch { throw failure('LINUX_STATUS_GUEST_REQUIRED'); }
@@ -298,7 +308,12 @@ async function verifyLinuxStatus(commit, scenario, uid) {
   let before;
   try { before = await oracle.observeBotUnit(); }
   catch (error) { throw oracleFailure(error, 'BLOCKED'); }
+  let actualScenario;
+  try { actualScenario = oracle.classifyBotObservation(before); }
+  catch (error) { throw oracleFailure(error, 'BLOCKED'); }
+  checkFixtureScenario(actualScenario, scenario);
 
+  // Guest-clock freshness only; this is not authenticated event-time evidence.
   const beforeMs = Date.now();
   const result = await runBounded(CLI, ['status'], { cwd: root, env, input: REQUEST, timeout: CLI_TIMEOUT_MS, limit: CLI_BYTES });
   const afterMs = Date.now();
@@ -316,7 +331,9 @@ async function verifyLinuxStatus(commit, scenario, uid) {
     await assertCheckout(root, commit);
     await checkPackageBin(root);
     if (!isDeepStrictEqual(env, await cliEnvironment(root))) throw failure('LINUX_STATUS_NODE_PATH');
-  } catch (error) { postFailure ??= error; }
+  } catch (error) {
+    postFailure ??= error?.verdict ? error : failure('LINUX_STATUS_PREPARATION_FAILED');
+  }
   if (postFailure) throw Object.assign(postFailure, refusalDetails(result));
   checkCliResult(result, beforeMs, afterMs);
   try { oracle.verifyBotStatus(result.stdout, before, scenario, process.arch); }
