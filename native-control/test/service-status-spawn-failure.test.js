@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { ChildProcess, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,7 +9,7 @@ import test from 'node:test';
 import { createStatusOperationBudget } from '../src/service-status-budget.js';
 import { runStatusActorSessionInternal } from '../src/service-status-session.js';
 
-// Real ChildProcess event ordering only. No native modules, systemd or services.
+// Real ChildProcess spawn/exit/close evidence. No native modules, systemd or services.
 for (const missing of ['both', 'worker', 'host']) {
   test(`status startup settles without inventing an exit when ${missing} cannot spawn`, { timeout: 10000 }, async (t) => {
     const dir = await mkdtemp(join(tmpdir(), 'gjc-status-spawn-'));
@@ -40,6 +41,78 @@ for (const missing of ['both', 'worker', 'host']) {
       }
     }
     assert.equal(outcome.failure.code, 'SERVICE_STATUS_SPAWN_FAILED');
+    assert.equal(outcome.finalClock.state, 'not-observed');
+  });
+}
+
+for (const failingSide of ['worker', 'host']) {
+  test(`a started ${failingSide} retains real exit and close after an injected ordinary child error`, { timeout: 10000 }, async (t) => {
+    const actors = {};
+    const observed = {};
+    const spawned = [];
+    for (const side of ['worker', 'host']) {
+      // IPC holds this inert child until the test releases it. Only the error
+      // event below is injected; spawn, positive PID, exit and close are real.
+      const child = spawn(process.execPath, ['-e',
+        'process.on("message", () => { process.exitCode = Number(process.argv[1]); process.disconnect(); });',
+        side === 'worker' ? '23' : '29'],
+      { stdio: [side === 'worker' ? 'pipe' : 'ignore', 'pipe', 'pipe', 'pipe', 'ipc'] });
+      actors[side] = child;
+      t.after(() => { if (child.pid && child.exitCode === null && child.signalCode === null) child.kill(); });
+      const evidence = observed[side] = { events: [], errors: [], exit: null, close: null };
+      child.once('spawn', () => evidence.events.push('spawn'));
+      child.on('error', (error) => { evidence.events.push('error'); evidence.errors.push(error); });
+      child.once('exit', (code, signal) => {
+        evidence.events.push('exit'); evidence.exit = { code, signal };
+      });
+      child.once('close', (code, signal) => {
+        evidence.events.push('close'); evidence.close = { code, signaled: signal != null };
+      });
+      spawned.push(once(child, 'spawn'));
+    }
+    await Promise.all(spawned);
+    for (const side of ['worker', 'host']) {
+      assert.ok(actors[side] instanceof ChildProcess);
+      assert.ok(Number.isInteger(actors[side].pid) && actors[side].pid > 0);
+      assert.deepEqual(observed[side].events, ['spawn']);
+      assert.equal(actors[side].exitCode, null);
+      assert.equal(actors[side].signalCode, null);
+    }
+    const budget = createStatusOperationBudget({ clock: process.hrtime.bigint, deadlineNs: process.hrtime.bigint() + 5000000000n });
+    t.after(() => budget.seal());
+    const child = actors[failingSide];
+    const errorListeners = child.listenerCount('error');
+    const pending = runStatusActorSessionInternal({ ...actors, nonce: randomBytes(16), budget });
+    assert.equal(child.listenerCount('error'), errorListeners + 1, 'session observes the error before injection');
+    const injectedError = new Error('injected ordinary error on a successfully spawned child');
+    child.emit('error', injectedError);
+    assert.equal(observed[failingSide].errors[0], injectedError);
+    assert.deepEqual(observed[failingSide].events, ['spawn', 'error']);
+    assert.equal(budget.signal.aborted, true);
+    assert.equal(budget.signal.reason.reason, 'PEER_LOSS');
+    for (const actor of Object.values(actors)) actor.send('exit');
+    const outcome = await pending;
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.receipt, null);
+    assert.equal(outcome.computationSettled, false);
+    assert.notEqual(outcome.failure.code, 'SERVICE_STATUS_SPAWN_FAILED');
+    assert.deepEqual(outcome.failure, { phase: failingSide, code: 'SERVICE_STATUS_PEER_LOSS' });
+    assert.equal(outcome.stop, 'PEER_LOSS');
+    assert.equal(outcome.host.commandsForwarded, 0);
+    assert.equal(outcome.worker.input.closeObserved, true);
+    for (const side of ['worker', 'host']) {
+      assert.deepEqual(observed[side].events, side === failingSide ?
+        ['spawn', 'error', 'exit', 'close'] : ['spawn', 'exit', 'close']);
+      assert.deepEqual(observed[side].errors, side === failingSide ? [injectedError] : []);
+      assert.equal(outcome[side].error, side === failingSide);
+      assert.deepEqual(observed[side].exit, { code: side === 'worker' ? 23 : 29, signal: null });
+      assert.deepEqual(outcome[side].exit, observed[side].exit);
+      assert.deepEqual(outcome[side].close, observed[side].close);
+      assert.deepEqual(outcome[side].close, { code: observed[side].exit.code, signaled: false });
+      assert.equal(outcome[side].stdoutEof, true);
+      assert.equal(outcome[side].stderrEof, true);
+      assert.equal(outcome[side].transport.closeObserved, true);
+    }
     assert.equal(outcome.finalClock.state, 'not-observed');
   });
 }

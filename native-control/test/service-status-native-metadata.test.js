@@ -325,7 +325,7 @@ test('absent private policy refuses before any product measurement; no canonical
 });
 
 test('installed verifier returns descriptors for both signed inert products and refuses either same-length mismatch', linuxOnly, async (t) => {
-  const f = await installed(t);
+  const f = await installed(t, { faults: {} });
   const bytes = await f.module.encodeInstalledServiceStatusNativeMetadata();
   const m = parseServiceStatusNativeManifest(bytes);
   // Fixed public test vectors over these inert byte strings. No signing key,
@@ -342,18 +342,54 @@ test('installed verifier returns descriptors for both signed inert products and 
     architectures: ['arm64', 'x64'], artifacts: m.artifacts.map(({ size, sha256, ...identity }) => identity),
     keys: [{ keyId, algorithm: 'ed25519', publicKeySpki }],
   };
+  const policyBytes = canonicalJsonBytes(policy);
+  const policyPath = join(f.root, 'release-keys/service-status-native-policy.json');
   const manifest = join(f.root, 'build/Release/service-status-native.manifest.json');
+  const signature = { schemaVersion: 1, purpose: m.purpose, keyId, algorithm: 'ed25519', signature: signatures[process.arch] };
+  const signatureBytes = canonicalJsonBytes(signature);
+  function assertPhases(productState) {
+    // Numeric fds may be reused across phases; metadata closure must precede
+    // the first product open, not imply that those fd numbers stay closed.
+    const operations = f.mock.events.filter((event) => event.kind !== 'read');
+    const productsOpened = productState !== 'absent';
+    assert.equal(acquired(f.mock).length, productsOpened ? 5 : 3);
+    const metadataFds = acquired(f.mock).slice(0, 3);
+    const productFds = acquired(f.mock).slice(3);
+    assert.deepEqual(operations.map((event) => event.kind), [
+      'open', 'acquired', 'open', 'acquired', 'open', 'acquired', 'close', 'close', 'close',
+      ...(productsOpened ? ['open', 'acquired', 'open', 'acquired'] : []),
+      ...(productState === 'closed' ? ['close', 'close'] : []),
+    ]);
+    assert.deepEqual(operations.filter((event) => event.kind === 'open').map((event) => event.path),
+      [policyPath, manifest, `${manifest}.sig`, ...(productsOpened ? [f.bridge, f.host] : [])].map((path) => pathToFileURL(path).href));
+    assert.deepEqual(closed(f.mock), [...metadataFds.reverse(), ...(productState === 'closed' ? productFds.slice().reverse() : [])]);
+    return productFds;
+  }
+  async function assertRefused(predicate) {
+    f.mock.events.length = 0;
+    let transferred;
+    try {
+      await assert.rejects(async () => { transferred = await f.module.verifyInstalledServiceStatusNative(); }, predicate);
+    } finally {
+      // Unexpected success must still fail assert.rejects, without leaking
+      // either descriptor whose ownership was transferred to this caller.
+      if (transferred) {
+        try { closeSync(transferred.host.fd); } finally { closeSync(transferred.bridge.fd); }
+      }
+    }
+  }
   await mkdir(join(f.root, 'release-keys'));
-  await writeFile(join(f.root, 'release-keys/service-status-native-policy.json'), canonicalJsonBytes(policy));
+  await writeFile(policyPath, policyBytes);
   await writeFile(manifest, bytes);
-  await writeFile(`${manifest}.sig`, canonicalJsonBytes({
-    schemaVersion: 1, purpose: m.purpose, keyId, algorithm: 'ed25519', signature: signatures[process.arch],
-  }));
+  await writeFile(`${manifest}.sig`, signatureBytes);
+  f.mock.events.length = 0;
   const verified = await f.module.verifyInstalledServiceStatusNative();
   try {
+    assert.deepEqual(assertPhases('transferred'), [verified.bridge.fd, verified.host.fd]);
     assert.equal(verified.activation, 'not-performed');
     assert.equal(verified.keyId, keyId);
     for (const [file, original] of [[verified.bridge, bridgeBytes], [verified.host, hostBytes]]) {
+      assert.ok(fstatSync(file.fd).isFile());
       const actual = Buffer.alloc(original.length);
       assert.equal(readSync(file.fd, actual, 0, actual.length, null), actual.length);
       assert.deepEqual(actual, original);
@@ -366,10 +402,32 @@ test('installed verifier returns descriptors for both signed inert products and 
     const changed = Buffer.from(original);
     changed[0] ^= 1;
     await writeFile(path, changed);
-    await assert.rejects(f.module.verifyInstalledServiceStatusNative(),
-      (error) => invalid(error) && error.code === 'PRIVATE_NATIVE_PRODUCT_MISMATCH' && !error.cleanupUncertain);
-    await writeFile(path, original);
+    try {
+      await assertRefused((error) => invalid(error) && error.code === 'PRIVATE_NATIVE_PRODUCT_MISMATCH' && !error.cleanupUncertain);
+      for (const fd of assertPhases('closed')) assertClosed(fd);
+    } finally { await writeFile(path, original); }
   }
+  const otherArch = process.arch === 'x64' ? 'arm64' : 'x64';
+  const otherSignatureBytes = canonicalJsonBytes({ ...signature, signature: signatures[otherArch] });
+  assert.equal(f.module.verifyServiceStatusNativeMetadata(canonicalJsonBytes({ ...m, arch: otherArch }), policyBytes, otherSignatureBytes).architecture, otherArch);
+  await writeFile(`${manifest}.sig`, otherSignatureBytes);
+  try {
+    await assertRefused((error) => invalid(error) && error.code === 'PRIVATE_NATIVE_SIGNATURE' && !error.cleanupUncertain);
+    assertPhases('absent');
+    for (const fd of acquired(f.mock)) assertClosed(fd);
+  } finally { await writeFile(`${manifest}.sig`, signatureBytes); }
+  f.mock.faults.closeAt = 1;
+  try {
+    await assertRefused((error) => {
+      assert.ok(invalid(error)); assert.equal(error.code, 'PRIVATE_NATIVE_CLEANUP_FAILED');
+      assert.equal(error.cleanupUncertain, true);
+      assert.deepEqual(error.cleanup, [{ code: 'PRIVATE_NATIVE_CLOSE_UNCERTAIN', acquisition: 2 }]);
+      assert.ok(Object.isFrozen(error.cleanup)); assert.ok(Object.isFrozen(error.cleanup[0]));
+      assert.equal(/sensitive|never-disclose|EIO/.test(JSON.stringify(error)), false);
+      return true;
+    });
+    assertPhases('absent');
+  } finally { delete f.mock.faults.closeAt; }
 });
 
 test('CLI stdout is exactly canonical unsigned bytes without newline and stderr labels only the unsigned boundary', linuxOnly, async (t) => {
