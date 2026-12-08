@@ -97,6 +97,15 @@ are internal interfaces, not a command to invoke manually. A caller must
 authenticate the runtime and both actors before launch; a local build or a
 successful worker handshake does not qualify the public CLI.
 
+The command host must run unprivileged even when the CLI caller is root.
+On the WSL test guest, UID 1000 could execute `/usr/bin/true` directly, but
+could not even `stat` the root parent's `/proc/<pid>/fd` reference to that
+same executable (`EACCES`). Inheriting a descriptor preserved its inode; it
+did not grant execute permission on a root-owned `0500` sealed image. The
+same-UID development launch is therefore not a root-caller launch profile.
+Do not resolve this by running the command host as root or reopening a path
+in place of the authenticated image.
+
 If an actor fails to spawn, Node reports an error and pipe closure without a
 PID or `exit` event. The coordinator refuses the operation, waits for closure
 and for any peer that did start, and leaves the missing actor's exit evidence
@@ -112,9 +121,11 @@ canonical add-on signatures are not substitutes. Matching bytes at measurement
 time does not establish that those bytes remain immutable until launch.
 
 The controller inventory builder validates declared files and load paths in
-separate controller and system staging roots. Its generated inventory is **not**
-a trust root: the loader and generated module must already be authenticated
-before import. Neither tool enables `status` or changes systemd.
+separate controller and system staging roots. The installed reader parses the
+generated file as data, not executable JavaScript. This is **not** a trust
+root: the loader and the exact inventory bytes still require independent
+authentication and lifetime protection before use. Neither tool enables
+`status` or changes systemd.
 
 **Manager compatibility:** The driver requires all 45 requested properties
 from `systemctl show`. On the Ubuntu 26.04.1 WSL test host (systemd 259),

@@ -8,6 +8,7 @@ import { canonicalJson, parseCanonicalJsonBytes, parseStrictJsonBytes } from '@g
 import {
   CONTROLLER_INVENTORY_LIMITS,
   parseControllerInventory,
+  renderControllerInventoryModule,
   validateControllerInventory,
 } from '../src/service-controller-inventory.js';
 
@@ -298,15 +299,6 @@ export function parseControllerInventorySpecification(bytes) {
     refuse('INVALID');
   }
   return specification;
-}
-
-export function renderControllerInventoryModule(inventory) {
-  validateControllerInventory(inventory);
-  const text = canonicalJson(inventory, CONTROLLER_INVENTORY_LIMITS);
-  // A string literal, never template/code interpolation. Escape HTML delimiters
-  // too; quotes, backslashes and backticks in paths/specifiers remain inert data.
-  const literal = JSON.stringify(text).replace(/[<>&]/g, (character) => ({ '<': '\\u003c', '>': '\\u003e', '&': '\\u0026' })[character]);
-  return `// Generated from finalized controller/system staging bytes; not a trust bootstrap.\nexport const controllerInventoryText = ${literal};\n`;
 }
 
 async function literalLink(path) {

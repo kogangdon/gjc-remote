@@ -13,12 +13,12 @@ import {
   compareControllerLoadEdges,
   loadInstalledControllerInventory,
   parseControllerInventory,
+  renderControllerInventoryModule,
   validateControllerInventory,
 } from '../src/service-controller-inventory.js';
 import {
   buildControllerInventory,
   parseControllerInventorySpecification,
-  renderControllerInventoryModule,
   verifyControllerInventoryStaging,
 } from '../scripts/build-controller-inventory.mjs';
 
@@ -27,9 +27,20 @@ import {
 const nofollow = process.platform !== 'win32' && Number.isInteger(constants.O_NOFOLLOW) && Number.isInteger(constants.O_NONBLOCK);
 const output = 'native-control/src/service-controller-private-inventory.generated.js';
 const specificationPath = 'native-control/src/service-status-code-specification.json';
+const inventoryModulePrefix = '// Generated from finalized controller/system staging bytes; not a trust bootstrap.\nexport const controllerInventoryText = ';
+const inventoryModuleSuffix = ';\n';
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const bytes = (value) => canonicalJsonBytes(value, LIMITS);
 const errorIs = (reason) => (error) => error.code === `SERVICE_STATUS_CONTROLLER_INVENTORY_${reason}` && error.message === error.code;
+
+// Inspect the fixed single-export template as data, never as executable JS.
+function extractGeneratedInventoryText(moduleText) {
+  assert.equal(moduleText.startsWith(inventoryModulePrefix), true);
+  assert.equal(moduleText.endsWith(inventoryModuleSuffix), true);
+  const text = JSON.parse(moduleText.slice(inventoryModulePrefix.length, -inventoryModuleSuffix.length));
+  assert.equal(typeof text, 'string');
+  return text;
+}
 
 function inventory() {
   return {
@@ -154,8 +165,9 @@ async function realInventoryCli(args) {
   });
 }
 
-// Copy JS SOURCE only into a temporary package to exercise the consumer's exact
-// fixed module-relative import. No generated file is ever written in checkout.
+// Copy trusted JS SOURCE into a temporary package to exercise the consumer's
+// fixed module-relative data path. Generated fixture bytes are never imported,
+// and no generated file is ever written in checkout.
 async function installed(t, moduleText) {
   const root = await temporary(t);
   await mkdir(join(root, 'native-control/src'), { recursive: true });
@@ -530,19 +542,18 @@ test('tooling specification rejects caller hashes, lengths and unknown graph fie
   assert.throws(() => parseControllerInventorySpecification(bytes(invalid)), errorIs('INVALID'));
 });
 
-test('generated JS uses an inert escaped string literal, never interpolated executable input', async (t) => {
+test('generated JS uses an inert escaped string literal, never interpolated executable input', () => {
   const value = inventory();
-  const sentinel = '__gjcControllerInventoryInjection';
-  const payload = `quote\"\\backslash\`\${globalThis.${sentinel}=true}</script>&`;
-  value.objects[0].path = `native/quote\"backtick\`\${notCode}.node`;
-  value.loadEdges[0].specifier = payload;
+  value.objects[0].path = 'native/quote"backtick`literal.node';
+  value.loadEdges[0].specifier = 'quote"\\backslash`</script>&';
   const text = renderControllerInventoryModule(value);
   assert.equal(text.includes('</script>'), false);
   assert.equal(text.includes('\\u003c'), true);
-  const fixture = await installed(t, text);
-  const module = await import(pathToFileURL(join(fixture.root, output)).href);
-  assert.deepEqual(parseControllerInventory(Buffer.from(module.controllerInventoryText)), value);
-  assert.equal(Object.hasOwn(globalThis, sentinel), false);
+  assert.equal(text.includes('\\u003e'), true);
+  assert.equal(text.includes('\\u0026'), true);
+  const inventoryText = extractGeneratedInventoryText(text);
+  assert.equal(inventoryText, bytes(value).toString('utf8'));
+  assert.deepEqual(parseControllerInventory(Buffer.from(inventoryText)), value);
   assert.equal(renderControllerInventoryModule(value), text);
 });
 
@@ -585,7 +596,82 @@ test('fixed installed consumer distinguishes missing, malformed and target misma
   }
 });
 
-test('installed consumer refuses an oversized generated module before import', async (t) => {
+test('installed consumer rejects benign noncanonical JS envelopes without evaluating them', async (t) => {
+  const canonical = renderControllerInventoryModule(inventory());
+  const inventoryText = extractGeneratedInventoryText(canonical);
+  const literal = JSON.stringify(inventoryText);
+  const alternateLiteral = literal.replace('actors', '\\u0061ctors');
+  assert.notEqual(alternateLiteral, literal);
+  assert.equal(JSON.parse(alternateLiteral), inventoryText);
+  for (const source of [
+    `// Additional fixture comment.\n${canonical}`,
+    `\n${canonical}`,
+    `${canonical}\n`,
+    `${inventoryModulePrefix}${alternateLiteral}${inventoryModuleSuffix}`,
+  ]) {
+    const fixture = await installed(t, source);
+    await assert.rejects(fixture.module.loadInstalledControllerInventory(), errorIs('INVALID'));
+  }
+});
+
+test('installed consumer rejects truncated envelopes and invalid UTF8 bytes', async (t) => {
+  const canonical = renderControllerInventoryModule(inventory());
+  for (const cut of [1, 2, 3, Math.floor(canonical.length / 2)]) {
+    const fixture = await installed(t, canonical.slice(0, -cut));
+    await assert.rejects(fixture.module.loadInstalledControllerInventory(), errorIs('INVALID'));
+  }
+  const value = inventory();
+  value.objects[0].path = 'native/replacement-�.node';
+  const encoded = Buffer.from(renderControllerInventoryModule(value));
+  const marker = Buffer.from('�');
+  const at = encoded.indexOf(marker);
+  assert.notEqual(at, -1);
+  for (const invalid of [Buffer.from([0xff]), Buffer.from([0xe2, 0x82])]) {
+    const fixture = await installed(t, Buffer.concat([
+      encoded.subarray(0, at), invalid, encoded.subarray(at + marker.length),
+    ]));
+    await assert.rejects(fixture.module.loadInstalledControllerInventory(), errorIs('INVALID'));
+  }
+});
+
+test('installed consumer rereads the fixed file on independent calls without stale module data or failures', async (t) => {
+  const value = inventory();
+  value.target.architecture = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const updated = structuredClone(value);
+  updated.controllerRelease.sourceCommit = 'c'.repeat(40);
+  const originalText = renderControllerInventoryModule(value);
+  const updatedText = renderControllerInventoryModule(updated);
+  assert.equal(Buffer.byteLength(updatedText), Buffer.byteLength(originalText));
+  const fixture = await installed(t, originalText);
+  const path = join(fixture.root, output);
+  const matchesTarget = process.platform === 'linux' && ['x64', 'arm64'].includes(process.arch);
+  const expectInventory = async (expected) => {
+    if (matchesTarget) {
+      const result = await fixture.module.loadInstalledControllerInventory();
+      assert.deepEqual(result, expected);
+      return result;
+    }
+    await assert.rejects(fixture.module.loadInstalledControllerInventory(), errorIs('TARGET_MISMATCH'));
+  };
+  const first = await expectInventory(value);
+  await writeFile(path, updatedText);
+  await expectInventory(updated);
+  if (matchesTarget) assert.deepEqual(first, value);
+  await writeFile(path, updatedText.slice(0, -3));
+  await assert.rejects(fixture.module.loadInstalledControllerInventory(), errorIs('INVALID'));
+  await writeFile(path, updatedText);
+  await expectInventory(updated);
+  const wrong = structuredClone(updated);
+  wrong.target.architecture = process.arch === 'x64' ? 'arm64' : 'x64';
+  await writeFile(path, renderControllerInventoryModule(wrong));
+  await assert.rejects(fixture.module.loadInstalledControllerInventory(), errorIs('TARGET_MISMATCH'));
+  await rm(path);
+  await assert.rejects(fixture.module.loadInstalledControllerInventory(), errorIs('UNAVAILABLE'));
+  await writeFile(path, originalText);
+  await expectInventory(value);
+});
+
+test('installed consumer refuses an oversized generated module as data', async (t) => {
   const fixture = await installed(t, '');
   await truncate(join(fixture.root, output), LIMITS.moduleBytes + 1);
   await assert.rejects(fixture.module.loadInstalledControllerInventory(), errorIs('INVALID'));
@@ -612,9 +698,9 @@ test('generator derives every digest/length from finalized actual bytes and emit
   assert.equal(left.inventory.objects.some((object) => object.path === output), false);
   assert.deepEqual(await verifyControllerInventoryStaging({ stagingDirectory: first.root, systemStagingDirectory: first.systemRoot,
     inventoryBytes: Buffer.from(left.inventoryText), specificationBytes: spec }), left.inventory);
-  const generated = await import(pathToFileURL(left.outputPath).href);
-  assert.equal(generated.controllerInventoryText, left.inventoryText);
-  assert.equal(Object.hasOwn(generated, 'qualified'), false);
+  const generatedText = extractGeneratedInventoryText(await readFile(left.outputPath, 'utf8'));
+  assert.equal(generatedText, left.inventoryText);
+  assert.deepEqual(parseControllerInventory(Buffer.from(generatedText)), left.inventory);
   await assert.rejects(buildControllerInventory({ stagingDirectory: first.root, systemStagingDirectory: first.systemRoot, specificationBytes: spec }), errorIs('OUTPUT_INVALID'));
   assert.deepEqual(await readFile(left.outputPath), Buffer.from(renderControllerInventoryModule(left.inventory)));
 });
@@ -1683,8 +1769,8 @@ test('real CLI resolves virtual-system links, commits canonical policy bytes and
   assert.equal(result.code, 0);
   assert.equal(result.stderr, '');
   assert.deepEqual(JSON.parse(result.stdout), { kind: 'controller-code-inventory-tooling', objects: 9, qualified: false });
-  const generated = await import(pathToFileURL(join(fixture.root, output)).href);
-  const measured = await verifyControllerInventoryStaging({ ...stagingArguments(fixture), inventoryBytes: Buffer.from(generated.controllerInventoryText) });
+  const generatedText = extractGeneratedInventoryText(await readFile(join(fixture.root, output), 'utf8'));
+  const measured = await verifyControllerInventoryStaging({ ...stagingArguments(fixture), inventoryBytes: Buffer.from(generatedText) });
   assert.equal(Object.hasOwn(measured, 'loadPathAssertions'), false);
   assert.deepEqual(await readFile(join(fixture.systemRoot, 'usr/bin/systemctl')), command);
   await assert.rejects(lstat(join(fixture.systemRoot, output)), { code: 'ENOENT' });

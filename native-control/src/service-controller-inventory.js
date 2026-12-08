@@ -1,4 +1,5 @@
-import { lstat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
 import { canonicalJson, parseCanonicalJsonBytes, assertStrictText, utf8Compare } from '@gjc-remote/shared/strict-json';
 
 export const CONTROLLER_INVENTORY_LIMITS = Object.freeze({
@@ -16,6 +17,8 @@ export const CONTROLLER_INVENTORY_LIMITS = Object.freeze({
 });
 
 const generatedModule = new URL('./service-controller-private-inventory.generated.js', import.meta.url);
+const generatedPrefix = '// Generated from finalized controller/system staging bytes; not a trust bootstrap.\nexport const controllerInventoryText = ';
+const generatedSuffix = ';\n';
 const commitmentPath = 'native-control/src/service-controller-private-inventory.generated.js';
 const generatedAlias = /(?:^|\/)node_modules\/@gjc-remote\/native-control\/src\/service-controller-private-inventory\.generated\.js$/;
 const objectKinds = new Set(['javascript', 'package-metadata', 'native-addon', 'elf']);
@@ -26,11 +29,15 @@ const exact = (value, keys) => plain(value) && Object.keys(value).length === key
 const sorted = (values, compare = utf8Compare) => values.every((value, index) => index === 0 || compare(values[index - 1], value) < 0);
 const edgeKeys = ['from', 'to', 'mechanism', 'specifier'];
 
-function refuse(reason) {
+function failure(reason) {
   const error = new Error(`SERVICE_STATUS_CONTROLLER_INVENTORY_${reason}`);
   error.code = error.message;
   error.operation = 'controller_code_inventory';
-  throw error;
+  return error;
+}
+
+function refuse(reason) {
+  throw failure(reason);
 }
 
 export function compareControllerLoadEdges(left, right) {
@@ -160,6 +167,17 @@ export function parseControllerInventory(bytes, target) {
   return validateControllerInventory(inventory, target);
 }
 
+function inventoryLiteral(text) {
+  // A string literal, never template/code interpolation. Escape HTML delimiters
+  // too; quotes, backslashes and backticks in paths/specifiers remain inert data.
+  return JSON.stringify(text).replace(/[<>&]/g, (character) => ({ '<': '\\u003c', '>': '\\u003e', '&': '\\u0026' })[character]);
+}
+
+export function renderControllerInventoryModule(inventory) {
+  validateControllerInventory(inventory);
+  return `${generatedPrefix}${inventoryLiteral(canonicalJson(inventory, CONTROLLER_INVENTORY_LIMITS))}${generatedSuffix}`;
+}
+
 function freezeInventory(value) {
   if (value !== null && typeof value === 'object') {
     for (const child of Object.values(value)) freezeInventory(child);
@@ -168,27 +186,86 @@ function freezeInventory(value) {
   return value;
 }
 
+function sameFile(left, right) {
+  return left.dev === right.dev && left.ino === right.ino && left.size === right.size &&
+    left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs &&
+    left.mode === right.mode && left.uid === right.uid && left.gid === right.gid && left.nlink === right.nlink;
+}
+
+async function readInstalledInventory() {
+  let named;
+  try {
+    named = await lstat(generatedModule, { bigint: true });
+  } catch (error) {
+    let code;
+    try { code = Object.getOwnPropertyDescriptor(error, 'code')?.value; } catch {}
+    if (code === 'ENOENT') refuse('UNAVAILABLE');
+    refuse('INVALID');
+  }
+  if (!named.isFile() || named.size < 1n || named.size > BigInt(CONTROLLER_INVENTORY_LIMITS.moduleBytes)) refuse('INVALID');
+  let handle;
+  let primary;
+  let result;
+  try {
+    let flags = constants.O_RDONLY;
+    if (process.platform === 'linux') {
+      if (!Number.isInteger(constants.O_NOFOLLOW) || !Number.isInteger(constants.O_NONBLOCK)) refuse('INVALID');
+      flags |= constants.O_NOFOLLOW | constants.O_NONBLOCK;
+    }
+    handle = await open(generatedModule, flags);
+    const before = await handle.stat({ bigint: true });
+    if (!before.isFile() || !sameFile(before, named)) refuse('INVALID');
+    const bytes = Buffer.alloc(Number(before.size) + 1);
+    let byteLength = 0;
+    while (true) {
+      const { bytesRead } = await handle.read(bytes, byteLength, Math.min(64 * 1024, bytes.length - byteLength), null);
+      if (bytesRead === 0) break;
+      byteLength += bytesRead;
+      if (BigInt(byteLength) > before.size) refuse('INVALID');
+    }
+    const after = await handle.stat({ bigint: true });
+    const finalNamed = await lstat(generatedModule, { bigint: true });
+    if (!after.isFile() || !finalNamed.isFile() || BigInt(byteLength) !== before.size ||
+        !sameFile(before, after) || !sameFile(before, finalNamed)) refuse('INVALID');
+    result = bytes.subarray(0, byteLength);
+  } catch {
+    primary = failure('INVALID');
+  } finally {
+    if (handle !== undefined) {
+      const owned = handle;
+      handle = undefined;
+      try {
+        await owned.close();
+      } catch {
+        primary ??= failure('INVALID');
+        primary.cleanupUncertain = true;
+      }
+    }
+  }
+  if (primary !== undefined) throw primary;
+  return result;
+}
+
 // PRECONDITION: the initial trusted deployment boundary has authenticated and
-// lifetime-protected this module AND the generated module before this import.
-// Importing executable JS cannot establish that boundary. No authority brand,
+// lifetime-protected this module before its import AND the generated inventory
+// before this read. Reading inert data cannot establish that boundary. No authority brand,
 // native signature verification or actual launch qualification is produced here.
 export async function loadInstalledControllerInventory() {
   if (arguments.length !== 0) refuse('INVALID');
+  const bytes = await readInstalledInventory();
+  let text;
   try {
-    const stat = await lstat(generatedModule);
-    if (!stat.isFile() || stat.size > CONTROLLER_INVENTORY_LIMITS.moduleBytes) refuse('INVALID');
-  } catch (error) {
-    if (error.code === 'ENOENT') refuse('UNAVAILABLE');
-    refuse('INVALID');
-  }
-  let module;
-  try {
-    module = await import(generatedModule.href);
+    const source = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    if (!source.startsWith(generatedPrefix) || !source.endsWith(generatedSuffix)) refuse('INVALID');
+    const literal = source.slice(generatedPrefix.length, -generatedSuffix.length);
+    if (!literal.startsWith('"') || !literal.endsWith('"')) refuse('INVALID');
+    text = JSON.parse(literal);
+    assertStrictText(text, 'controller inventory text', CONTROLLER_INVENTORY_LIMITS.maxBytes);
+    if (literal !== inventoryLiteral(text)) refuse('INVALID');
   } catch {
     refuse('INVALID');
   }
-  if (Object.keys(module).length !== 1 || typeof module.controllerInventoryText !== 'string') refuse('INVALID');
-  return freezeInventory(parseControllerInventory(Buffer.from(module.controllerInventoryText, 'utf8'), {
+  return freezeInventory(parseControllerInventory(Buffer.from(text, 'utf8'), {
     platform: process.platform,
     architecture: process.arch,
   }));
