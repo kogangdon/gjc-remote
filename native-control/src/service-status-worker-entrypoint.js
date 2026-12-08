@@ -4,7 +4,7 @@ import { constants } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import {
   beginServiceOutputInternal, createServiceInputGuardInternal, productionLifecycle, readBoundedStdin,
-} from './service-entrypoint.js';
+} from './service-entrypoint-runtime.js';
 import { ERROR_MESSAGES, REQUEST_LIMITS, parseServiceRequest } from './service-cli.js';
 import { capabilities } from './capabilities.js';
 import { validateNativeAddonContract } from './native-provenance.js';

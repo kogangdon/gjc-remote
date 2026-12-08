@@ -3,12 +3,16 @@ import assert from 'node:assert/strict';
 import { PassThrough, Readable, Writable } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
+import { mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { canonicalJson, canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
 import { buildServiceStatusReceipt } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { REQUEST_LIMITS, parseServiceRequest, serviceReceiptBytes } from '../src/service-cli.js';
 import {
   EXIT_CODES, beginServiceOutputInternal, createServiceInputGuardInternal, readBoundedStdin, runServiceEntrypoint,
-} from '../src/service-entrypoint.js';
+} from '../src/service-entrypoint-runtime.js';
 
 const roles = {
   management: { kind: 'uid', value: 'uid:1000' },
@@ -33,6 +37,28 @@ const capture = () => {
   const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(Buffer.from(chunk)); callback(); } });
   return { stream, output: () => Buffer.concat(chunks).toString('utf8') };
 };
+
+test('the installed Linux command dispatches status when invoked by name through a bin symlink',
+  { skip: process.platform !== 'linux' }, async (t) => {
+    const bin = await mkdtemp(join(tmpdir(), 'gjc-service-bin-'));
+    t.after(() => rm(bin, { recursive: true, force: true }));
+    const pkg = new URL('../package.json', import.meta.url);
+    const name = 'gjc-remote-service';
+    const target = JSON.parse(await readFile(pkg, 'utf8')).bin[name];
+    await symlink(fileURLToPath(new URL(target, pkg)), join(bin, name));
+    const child = spawnSync(name, ['status'], {
+      cwd: bin, env: { PATH: `${bin}:${dirname(process.execPath)}` },
+      input: '{}', encoding: 'utf8', timeout: 5000, maxBuffer: 65536,
+    });
+    assert.ifError(child.error);
+    assert.equal(child.stderr, '');
+    assert.equal(child.status, EXIT_CODES.usage);
+    const receipt = JSON.parse(child.stdout);
+    assert.equal(receipt.operation, 'status');
+    assert.equal(receipt.code, 'SERVICE_INVALID');
+    assert.equal(receipt.writes, 0);
+    assert.equal(child.stdout, `${canonicalJson(receipt)}\n`);
+  });
 
 for (const order of ['callback-first', 'drain-first']) {
   test(`output requires callback and drain with backpressure (${order})`, async () => {
@@ -607,7 +633,7 @@ for (const [name, mode] of [
     const script = `
       import assert from 'node:assert/strict';
       import { PassThrough, Writable } from 'node:stream';
-      import { runServiceEntrypoint } from ${JSON.stringify(new URL('../src/service-entrypoint.js', import.meta.url).href)};
+      import { runServiceEntrypoint } from ${JSON.stringify(new URL('../src/service-entrypoint-runtime.js', import.meta.url).href)};
       const mode = ${JSON.stringify(mode)};
       const input = new PassThrough({ autoDestroy: false });
       const primary = Object.freeze(new Error('owned input failure'));

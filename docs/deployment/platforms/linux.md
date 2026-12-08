@@ -75,7 +75,11 @@ The standalone `gjc-remote-service` CLI does not yet wire the Linux service host
 In current source, a valid `status` request therefore returns `SERVICE_UNSUPPORTED`
 (exit 1, `writes: 0`) before querying systemd. This is **not** evidence that
 the service is absent. An invalid request still returns `SERVICE_INVALID` (exit 64).
-The signed rc.15 CLI reports `SERVICE_INVALID` for both cases.
+The rc.15 JavaScript entrypoint, invoked directly with Node, reports
+`SERVICE_INVALID` for both cases. Always test the installed
+`gjc-remote-service` command as well: earlier builds could exit 0 with no
+receipt when invoked through a Linux package-bin symlink. Empty stdout is
+not a successful status observation.
 
 At the native store boundary all five role UIDs must resolve to accounts in
 the target guest; they must be distinct, with UID 0 for `system`. A

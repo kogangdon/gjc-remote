@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import { createStatusOperationBudget } from '../src/service-status-budget.js';
-import { readBoundedStdin } from '../src/service-entrypoint.js';
+import { readBoundedStdin } from '../src/service-entrypoint-runtime.js';
 
 const MAX_NS = (1n << 64n) - 1n;
 

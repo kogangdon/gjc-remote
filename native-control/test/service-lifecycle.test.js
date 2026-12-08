@@ -4,7 +4,7 @@ import { Writable } from 'node:stream';
 import { createServiceLifecycle } from '../src/service-lifecycle.js';
 import { createServiceDriverCallsInternal, getServiceCleanupEvidenceInternal, recordServiceCleanupOutcomeInternal } from '../src/service-store.js';
 import { runServiceCli, serviceReceiptBytes } from '../src/service-cli.js';
-import { EXIT_CODES, runServiceEntrypoint } from '../src/service-entrypoint.js';
+import { EXIT_CODES, runServiceEntrypoint } from '../src/service-entrypoint-runtime.js';
 import {
   buildServiceArtifactBinding,
   buildServiceCandidateProof,
