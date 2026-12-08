@@ -1,4 +1,5 @@
 import { parseCanonicalJsonBytes, parseStrictJsonBytes } from '@gjc-remote/shared/strict-json';
+import { ChildProcess } from 'node:child_process';
 import { constants } from 'node:os';
 import { canonicalServiceReceipt } from './service-cli.js';
 import { STATUS_MESSAGE_TYPE as T, STATUS_PROTOCOL } from './service-status-protocol.js';
@@ -351,7 +352,17 @@ export async function runStatusActorSessionInternal({ worker, host, nonce, budge
     for (const stream of [actor.stdout, actor.stderr]) {
       listen(stream, 'error', () => { remember(`${side}-output`, 'SERVICE_STATUS_IO_FAILED'); revoke('PEER_LOSS'); });
     }
-    listen(actor, 'error', () => { state.error = true; broken(side, 'PEER_LOSS'); });
+    let neverStarted = false;
+    listen(actor, 'error', () => {
+      state.error = true;
+      // A failed Node spawn has no PID and emits error -> close, not exit.
+      // An error on an existing child (e.g. a failed send) makes no such claim.
+      if (actor instanceof ChildProcess && actor.pid === undefined) {
+        neverStarted = true;
+        remember(`${side}-spawn`, 'SERVICE_STATUS_SPAWN_FAILED');
+      }
+      broken(side, 'PEER_LOSS');
+    });
     listen(actor, 'exit', (code, signal) => {
       state.exit = Object.freeze({ code: Number.isInteger(code) ? code : null,
         signal: signal === 'SIGINT' || signal === 'SIGTERM' || signal === 'SIGKILL' ? signal : signal ? 'OTHER' : null });
@@ -362,6 +373,8 @@ export async function runStatusActorSessionInternal({ worker, host, nonce, budge
       state.close = Object.freeze({ code: Number.isInteger(code) ? code : null, signaled: signal != null });
       if (code !== 0 || signal != null) broken(side, 'PEER_LOSS');
       // An actor close does not stand in for fd3 close, EOF or bridge.close().
+      // Only waive the impossible exit wait; keep exit evidence null.
+      if (neverStarted) resolveExit();
       resolveClose();
     });
     return { state, closed: Promise.all([closed, exited, ...outputs]) };
