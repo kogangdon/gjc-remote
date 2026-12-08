@@ -6,12 +6,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
 import test from 'node:test';
 import { canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
 import {
   encodeInstalledServiceStatusNativeMetadata,
   measureInstalledServiceStatusNativeProductsInternal,
   parseServiceStatusNativeManifest,
+  prepareInstalledStatusHostImageInternal,
   verifyInstalledServiceStatusNative,
 } from '../src/service-status-native-provenance.js';
 
@@ -81,6 +83,54 @@ export function createHash(...args) {
   return { root, bridge, host, module, mock, script: join(root, 'scripts', scriptName) };
 }
 
+async function signedInertMetadata(f) {
+  const bytes = await f.module.encodeInstalledServiceStatusNativeMetadata();
+  const m = parseServiceStatusNativeManifest(bytes);
+  // Fixed public test vectors over these inert byte strings. No signing key,
+  // release signature, executable image or policy installed outside this fixture.
+  const keyId = 'status-inert-fixture-only';
+  const publicKeySpki = 'MCowBQYDK2VwAyEAl2iMYmn1iVFvJaTMnfZCKtb6YFv+FdU6nYXQx0PcFl0=';
+  const signatures = {
+    arm64: 'enKw7utKMCXnjQ4XUTF6+U8I3X2H8o5I9DZpmJIeReMNNN48l5PmGQye4DT0k0FgHSRouoltAey9Pr1YzDfxDA==',
+    x64: '/IQBgsSwQ4urVyfL/YccmZsHvOSDvqo1QmZT8kia3m3UVAAcoNt6uKrmNilLIDLbn9QH+FS2A6U1wWCGqPP4Bg==',
+  };
+  const policy = {
+    schemaVersion: 1, purpose: 'gjc.service-status.private-native-policy/v1', authorizedPurpose: m.purpose,
+    package: m.package, packageVersion: m.packageVersion, platform: m.platform,
+    architectures: ['arm64', 'x64'], artifacts: m.artifacts.map(({ size, sha256, ...identity }) => identity),
+    keys: [{ keyId, algorithm: 'ed25519', publicKeySpki }],
+  };
+  const policyBytes = canonicalJsonBytes(policy);
+  const policyPath = join(f.root, 'release-keys/service-status-native-policy.json');
+  const manifest = join(f.root, 'build/Release/service-status-native.manifest.json');
+  const signature = { schemaVersion: 1, purpose: m.purpose, keyId, algorithm: 'ed25519', signature: signatures[process.arch] };
+  const signatureBytes = canonicalJsonBytes(signature);
+  await mkdir(join(f.root, 'release-keys'));
+  await writeFile(policyPath, policyBytes);
+  await writeFile(manifest, bytes);
+  await writeFile(`${manifest}.sig`, signatureBytes);
+  return { m, keyId, signatures, policyBytes, policyPath, manifest, signature, signatureBytes };
+}
+
+function prepareImageWorker(t, f, scenario) {
+  const worker = new Worker(new URL('../test-fixtures/service-status-prepare-image-worker.mjs', import.meta.url), {
+    workerData: { root: f.root, scenario, hostBytes },
+  });
+  t.after(() => worker.terminate());
+  return new Promise((resolve, reject) => {
+    const messages = [];
+    worker.on('message', (message) => messages.push(message));
+    worker.once('error', reject);
+    worker.once('exit', (code) => {
+      try {
+        assert.equal(code, 0);
+        assert.deepEqual(messages, [{ scenario, sourceOwnersClosed: 2, imageCloseCalls: 1 }]);
+        resolve();
+      } catch (error) { reject(error); }
+    });
+  });
+}
+
 // Controlled fs-import replacement is confined to copied SOURCE under tmpdir.
 // Numeric callback fds remain genuine OS fds. No crypto success injection.
 function fsMock(initial) {
@@ -90,6 +140,9 @@ export const constants = fs.constants;
 export const faults = ${JSON.stringify(initial)};
 export const events = [];
 export const replacements = [];
+export const ownership = [];
+export const closures = [];
+const active = new Map();
 export let releaseFirst;
 let firstReady;
 export const acquiredFirst = new Promise((resolve) => { firstReady = resolve; });
@@ -100,7 +153,11 @@ export function open(path, flags, callback) {
   events.push({ kind: 'open', index, flags, path: String(path) });
   if (faults.secondOpen && index === 1) { queueMicrotask(() => callback(sensitive())); return; }
   fs.open(path, flags, (error, fd) => {
-    if (!error) events.push({ kind: 'acquired', fd });
+    if (!error) {
+      events.push({ kind: 'acquired', fd });
+      const owner = { acquisition: ownership.length, fd, path: String(path), closeAttempts: 0, closedBeforeReuse: false };
+      ownership.push(owner); active.set(fd, owner);
+    }
     if (faults.holdFirst && index === 0) {
       releaseFirst = () => callback(error, fd);
       firstReady();
@@ -131,9 +188,19 @@ export function read(fd, buffer, offset, length, position, callback) {
 export function close(fd, callback) {
   const index = events.filter((event) => event.kind === 'close').length;
   events.push({ kind: 'close', fd });
+  const owner = active.get(fd);
+  if (owner) owner.closeAttempts += 1;
+  const attempt = { acquisition: owner?.acquisition ?? null, fd, closedBeforeReuse: false };
+  closures.push(attempt);
   if (faults.leaveOpen) { queueMicrotask(() => callback(sensitive())); return; }
   fs.close(fd, (error) => {
-    if (faults.reuse && index === 0 && !error) {
+    if (!error) {
+      try { fs.fstatSync(fd); } catch (closed) { attempt.closedBeforeReuse = closed.code === 'EBADF'; }
+      if (owner) owner.closedBeforeReuse = attempt.closedBeforeReuse;
+      active.delete(fd);
+    }
+    const product = owner && (owner.path.endsWith('/build/Release/service-status-host') || owner.path.endsWith('/build/Release/service-status-bridge.node'));
+    if (!error && ((faults.reuse && index === 0) || (faults.reuseProducts && product))) {
       const replacement = fs.openSync(new URL('../build/Release/service-status-host', import.meta.url), fs.constants.O_RDONLY);
       replacements.push(replacement);
     }
@@ -174,6 +241,18 @@ test('unsupported hosts refuse actual installed APIs rather than simulating Linu
   for (const method of [encodeInstalledServiceStatusNativeMetadata, measureInstalledServiceStatusNativeProductsInternal, verifyInstalledServiceStatusNative]) {
     await assert.rejects(method(), (error) => invalid(error) && error.code === 'PRIVATE_NATIVE_TARGET');
   }
+});
+
+test('installed host image preparation refuses the main thread before inspecting seed, budget or products', async (t) => {
+  const f = await installed(t, { noBridge: true, noHost: true, faults: {} });
+  const seed = { get createSealedFile() { assert.fail('main thread inspected the seed'); } };
+  const budget = { checkpoint() { assert.fail('main thread inspected the budget'); } };
+  for (const method of [prepareInstalledStatusHostImageInternal, f.module.prepareInstalledStatusHostImageInternal]) {
+    for (const args of [[], [seed], [seed, budget], [seed, budget, undefined]]) {
+      await assert.rejects(method(...args), (error) => invalid(error) && error.code === 'PRIVATE_NATIVE_BOOTSTRAP_REQUIRED');
+    }
+  }
+  assert.deepEqual(f.mock.events, []);
 });
 
 test('actual fixed-product measurement is frozen UNAUTHENTICATED data and transfers two live offset-zero caller-owned fds', linuxOnly, async (t) => {
@@ -326,27 +405,7 @@ test('absent private policy refuses before any product measurement; no canonical
 
 test('installed verifier returns descriptors for both signed inert products and refuses either same-length mismatch', linuxOnly, async (t) => {
   const f = await installed(t, { faults: {} });
-  const bytes = await f.module.encodeInstalledServiceStatusNativeMetadata();
-  const m = parseServiceStatusNativeManifest(bytes);
-  // Fixed public test vectors over these inert byte strings. No signing key,
-  // release signature, executable image or policy installed outside this fixture.
-  const keyId = 'status-inert-fixture-only';
-  const publicKeySpki = 'MCowBQYDK2VwAyEAl2iMYmn1iVFvJaTMnfZCKtb6YFv+FdU6nYXQx0PcFl0=';
-  const signatures = {
-    arm64: 'enKw7utKMCXnjQ4XUTF6+U8I3X2H8o5I9DZpmJIeReMNNN48l5PmGQye4DT0k0FgHSRouoltAey9Pr1YzDfxDA==',
-    x64: '/IQBgsSwQ4urVyfL/YccmZsHvOSDvqo1QmZT8kia3m3UVAAcoNt6uKrmNilLIDLbn9QH+FS2A6U1wWCGqPP4Bg==',
-  };
-  const policy = {
-    schemaVersion: 1, purpose: 'gjc.service-status.private-native-policy/v1', authorizedPurpose: m.purpose,
-    package: m.package, packageVersion: m.packageVersion, platform: m.platform,
-    architectures: ['arm64', 'x64'], artifacts: m.artifacts.map(({ size, sha256, ...identity }) => identity),
-    keys: [{ keyId, algorithm: 'ed25519', publicKeySpki }],
-  };
-  const policyBytes = canonicalJsonBytes(policy);
-  const policyPath = join(f.root, 'release-keys/service-status-native-policy.json');
-  const manifest = join(f.root, 'build/Release/service-status-native.manifest.json');
-  const signature = { schemaVersion: 1, purpose: m.purpose, keyId, algorithm: 'ed25519', signature: signatures[process.arch] };
-  const signatureBytes = canonicalJsonBytes(signature);
+  const { m, keyId, signatures, policyBytes, policyPath, manifest, signature, signatureBytes } = await signedInertMetadata(f);
   function assertPhases(productState) {
     // Numeric fds may be reused across phases; metadata closure must precede
     // the first product open, not imply that those fd numbers stay closed.
@@ -378,10 +437,6 @@ test('installed verifier returns descriptors for both signed inert products and 
       }
     }
   }
-  await mkdir(join(f.root, 'release-keys'));
-  await writeFile(policyPath, policyBytes);
-  await writeFile(manifest, bytes);
-  await writeFile(`${manifest}.sig`, signatureBytes);
   f.mock.events.length = 0;
   const verified = await f.module.verifyInstalledServiceStatusNative();
   try {
@@ -429,6 +484,19 @@ test('installed verifier returns descriptors for both signed inert products and 
     assertPhases('absent');
   } finally { delete f.mock.faults.closeAt; }
 });
+
+for (const [scenario, title] of [
+  ['exact', 'returns the same-isolate image owner with exact authenticated final bytes and size'],
+  ['altered', 'rejects same-size altered final image bytes and closes image and both sources'],
+  ['late-aborted', 'rejects an explicit late budget admission failure after both sources close'],
+  ['source-close-uncertain', 'refuses source cleanup uncertainty and closes the image without retrying reused fds'],
+]) {
+  test(`installed host image preparation ${title}`, { ...linuxOnly, timeout: 15000 }, async (t) => {
+    const f = await installed(t, { faults: {} });
+    await signedInertMetadata(f);
+    await prepareImageWorker(t, f, scenario);
+  });
+}
 
 test('CLI stdout is exactly canonical unsigned bytes without newline and stderr labels only the unsigned boundary', linuxOnly, async (t) => {
   const f = await installed(t);

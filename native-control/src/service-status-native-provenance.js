@@ -1,6 +1,8 @@
 import { constants, open, fstat, read, close } from 'node:fs';
 import { createHash, createPublicKey, verify } from 'node:crypto';
+import { constants as osConstants } from 'node:os';
 import { types } from 'node:util';
+import { isMainThread } from 'node:worker_threads';
 import { canonicalJsonBytes, parseCanonicalJsonBytes } from '@gjc-remote/shared/strict-json';
 
 // Private source component, not package authority. Initial CODE-package policy
@@ -236,8 +238,10 @@ function readAt(owner, buffer, length, position) {
 function same(before, after) {
   return ['dev', 'ino', 'mode', 'nlink', 'uid', 'gid', 'size', 'mtimeNs', 'ctimeNs'].every((field) => before[field] === after[field]);
 }
-async function inspect(owner, maximum, collect = false) {
+async function inspect(owner, maximum, collect = false, checkpoint) {
+  checkpoint?.();
   const before = await stat(owner);
+  checkpoint?.();
   if (!before.isFile()) fail('FILE_TYPE');
   if (before.size < 1n || before.size > BigInt(maximum)) fail('LENGTH');
   const length = Number(before.size);
@@ -247,14 +251,20 @@ async function inspect(owner, maximum, collect = false) {
   try { hasher = createHash('sha256'); } catch { fail('HASH_FAILED'); }
   let position = 0;
   while (position < length) {
+    checkpoint?.();
     const count = await readAt(owner, buffer, Math.min(buffer.length, length - position), position);
+    checkpoint?.();
     if (count === 0) fail('EOF');
     try { hasher.update(buffer.subarray(0, count)); } catch { fail('HASH_FAILED'); }
     if (output) output.set(buffer.subarray(0, count), position);
     position += count;
   }
-  if (await readAt(owner, buffer, 1, position) !== 0) fail('GROWTH');
+  checkpoint?.();
+  const extra = await readAt(owner, buffer, 1, position);
+  checkpoint?.();
+  if (extra !== 0) fail('GROWTH');
   const after = await stat(owner);
+  checkpoint?.();
   // Diagnostics only: these checks are NOT a global writer/lifetime proof.
   if (!same(before, after)) fail('FILE_CHANGED');
   let sha256;
@@ -295,12 +305,15 @@ async function transaction(action, transfer = false) {
 }
 // Shared UNAUTHENTICATED measurement, used by both installed consumers. No
 // caller can supply qualification inputs or replace the fixed products.
-async function measureOwned(owners) {
+async function measureOwned(owners, checkpoint) {
+  checkpoint?.();
   const arch = target();
   const bridgeOwner = await acquire(PATHS.bridge, owners);
+  checkpoint?.();
   const hostOwner = await acquire(PATHS.host, owners);
-  const bridge = await inspect(bridgeOwner, MAX);
-  const host = await inspect(hostOwner, MAX);
+  checkpoint?.();
+  const bridge = await inspect(bridgeOwner, MAX, false, checkpoint);
+  const host = await inspect(hostOwner, MAX, false, checkpoint);
   return freeze({ architecture: arch, bridge: { fd: bridge.fd, size: bridge.size, sha256: bridge.sha256 }, host: { fd: host.fd, size: host.size, sha256: host.sha256 } });
 }
 // UNAUTHENTICATED. On resolution the caller owns BOTH offset-zero descriptors
@@ -318,22 +331,97 @@ export async function encodeInstalledServiceStatusNativeMetadata() {
 }
 export async function verifyInstalledServiceStatusNative() {
   zeroargs(arguments.length);
+  return transaction(verifyInstalledOwned, true);
+}
+async function verifyInstalledOwned(owners, checkpoint) {
+  checkpoint?.();
   target();
-  return transaction(async (owners) => {
-    const inputs = {};
-    for (const kind of ['policy', 'manifest', 'signature']) {
-      const owner = await acquire(PATHS[kind], owners);
-      inputs[kind] = (await inspect(owner, LIMITS[kind].maxBytes, true)).bytes;
+  const inputs = {};
+  for (const kind of ['policy', 'manifest', 'signature']) {
+    checkpoint?.();
+    const owner = await acquire(PATHS[kind], owners);
+    checkpoint?.();
+    inputs[kind] = (await inspect(owner, LIMITS[kind].maxBytes, true, checkpoint)).bytes;
+  }
+  checkpoint?.();
+  const authenticated = verifyServiceStatusNativeMetadata(inputs.manifest, inputs.policy, inputs.signature);
+  checkpoint?.();
+  if (authenticated.architecture !== process.arch) fail('TARGET');
+  // Close metadata before measuring. Cleanup uncertainty must refuse transfer.
+  await cleanup(owners);
+  checkpoint?.();
+  const measured = await measureOwned(owners, checkpoint);
+  checkpoint?.();
+  for (const [index, kind] of ['bridge', 'host'].entries()) {
+    const expected = authenticated.manifest.artifacts[index];
+    if (expected.size !== measured[kind].size || expected.sha256 !== measured[kind].sha256) fail('PRODUCT_MISMATCH');
+  }
+  return freeze({ purpose: PURPOSE, architecture: measured.architecture, manifestSha256: authenticated.manifestSha256, policySha256: authenticated.policySha256, keyId: authenticated.keyId, algorithm: authenticated.algorithm, spkiSha256: authenticated.spkiSha256, bridge: measured.bridge, host: measured.host, activation: 'not-performed' });
+}
+function closeHostImage(owner) {
+  let explicitlyClosed = false;
+  let closeErrno = null;
+  try {
+    const evidence = record(owner.close(), ['explicitlyClosed', 'closeErrno']);
+    if (evidence.explicitlyClosed === true && evidence.closeErrno === 0) {
+      explicitlyClosed = true;
+      closeErrno = 0;
+    } else if (evidence.explicitlyClosed === false && Number.isSafeInteger(evidence.closeErrno) &&
+        evidence.closeErrno > 0 && Object.values(osConstants.errno).includes(evidence.closeErrno)) {
+      closeErrno = evidence.closeErrno;
     }
-    const authenticated = verifyServiceStatusNativeMetadata(inputs.manifest, inputs.policy, inputs.signature);
-    if (authenticated.architecture !== process.arch) fail('TARGET');
-    // Close metadata before measuring. Cleanup uncertainty must refuse transfer.
+  } catch {} // No exception, path, borrowed fd or guessed close result escapes.
+  return Object.freeze({ attempted: true, explicitlyClosed, closeErrno });
+}
+// Trusted worker-thread bootstrap ONLY. The seed and its complete runtime must
+// already be authenticated and lifetime-protected; being a worker is not that
+// proof. This prepares H's signed, sealed image, not dependency-closure proof or
+// public activation. The returned native owner stays in this isolate: never
+// structured-clone it or promote a borrowed descriptor into raw-fd ownership.
+export async function prepareInstalledStatusHostImageInternal(seed, budget) {
+  if (isMainThread) fail('BOOTSTRAP_REQUIRED');
+  if (arguments.length !== 2) fail('ARGUMENTS');
+  const owners = [];
+  let image = null;
+  try {
+    const checkpoint = () => {
+      let admitted = false;
+      try { admitted = budget.checkpoint().admitted === true; } catch {}
+      if (!admitted) fail('ABORTED');
+    };
+    checkpoint();
+    if (seed === null || typeof seed !== 'object' || types.isProxy(seed) || typeof seed.createSealedFile !== 'function') fail();
+    const verified = await verifyInstalledOwned(owners, checkpoint);
+    checkpoint();
+    // Acquire native ownership before any CHECK, descriptor lookup or await.
+    image = seed.createSealedFile(verified.host.fd, verified.host.size, 'command-host');
+    checkpoint();
+    const fd = image.descriptor();
+    if (!Number.isSafeInteger(fd) || fd < 0 || fd > 0x7fffffff) fail();
+    // Borrowed only: inspect is bounded and positional through EOF, and this
+    // descriptor is NEVER put in the raw-fd cleanup transaction.
+    const measured = await inspect({ fd }, MAX, false, checkpoint);
+    checkpoint();
+    if (measured.size !== verified.host.size || measured.sha256 !== verified.host.sha256) fail('PRODUCT_MISMATCH');
+    // Products were acquired bridge then host. Retire host then bridge even if
+    // either close is uncertain; no STOP can bypass these once-only attempts.
     await cleanup(owners);
-    const measured = await measureOwned(owners);
-    for (const [index, kind] of ['bridge', 'host'].entries()) {
-      const expected = authenticated.manifest.artifacts[index];
-      if (expected.size !== measured[kind].size || expected.sha256 !== measured[kind].sha256) fail('PRODUCT_MISMATCH');
-    }
-    return freeze({ purpose: PURPOSE, architecture: measured.architecture, manifestSha256: authenticated.manifestSha256, policySha256: authenticated.policySha256, keyId: authenticated.keyId, algorithm: authenticated.algorithm, spkiSha256: authenticated.spkiSha256, bridge: measured.bridge, host: measured.host, activation: 'not-performed' });
-  }, true);
+    checkpoint();
+    const transferred = image;
+    image = null;
+    return transferred;
+  } catch (error) {
+    let primary;
+    try { await cleanup(owners, error, true); }
+    catch (failure) { primary = sanitized(failure); }
+    if (image === null) throw primary;
+    const ownedImage = image;
+    image = null; // Consume ownership BEFORE the sole explicit native close.
+    const imageClose = closeHostImage(ownedImage);
+    const diagnostics = [...primary.cleanup];
+    if (!imageClose.explicitlyClosed) diagnostics.push(Object.freeze({ code: 'PRIVATE_NATIVE_CLOSE_UNCERTAIN', acquisition: 'sealed' }));
+    const failure = new PrivateNativeError(primary.code.slice('PRIVATE_NATIVE_'.length), diagnostics);
+    failure.imageClose = imageClose;
+    throw failure;
+  }
 }

@@ -478,7 +478,8 @@ constexpr uint32_t kMaximumSealedBytes = 16 * 1024 * 1024;
 // Linux ABI constants are explicit: old kernels must refuse, not silently use
 // legacy executable memfds or mutable/path-based substitutes.
 constexpr unsigned kSealedMemfdFlags = 0x01 | 0x02 | 0x10;  // CLOEXEC|ALLOW_SEALING|EXEC
-constexpr int kRequiredSeals = 0x08 | 0x04 | 0x02 | 0x01 | 0x20;  // WRITE|GROW|SHRINK|SEAL|EXEC
+// EXEC on an executable memfd also implies FUTURE_WRITE; require the exact set.
+constexpr int kRequiredSeals = 0x08 | 0x04 | 0x02 | 0x01 | 0x20 | 0x10;  // WRITE|GROW|SHRINK|SEAL|EXEC|FUTURE_WRITE
 constexpr napi_type_tag kSealedFileTag{0x1938e6991e454a97ULL, 0xb8805b0cdf615b63ULL};
 class SealedFile {
  public:
@@ -547,7 +548,23 @@ bool SameSource(const struct stat& first, const struct stat& next) {
 }
 napi_value CreateSealedFile(napi_env env, napi_callback_info info) {
   return Boundary(env, [&] {
-    Call call(env, info, false); call.Arity(2);
+    Call call(env, info, false);
+    Require(call.count == 2 || call.count == 3, "INVALID");
+    mode_t mode = 0500;  // The exact two-argument form remains W/module-only.
+    if (call.count == 3) {
+      napi_valuetype type;
+      Napi(napi_typeof(env, call.args[2], &type));
+      Require(type == napi_string, "INVALID");
+      constexpr char profile[] = "command-host";
+      size_t length = 0;
+      Napi(napi_get_value_string_utf8(env, call.args[2], nullptr, 0, &length));
+      Require(length == sizeof(profile) - 1, "INVALID");
+      char selected[sizeof(profile)]{};
+      size_t copied = 0;
+      Napi(napi_get_value_string_utf8(env, call.args[2], selected, sizeof(selected), &copied));
+      Require(copied == sizeof(profile) - 1 && std::memcmp(selected, profile, sizeof(profile)) == 0, "INVALID");
+      mode = 0511;  // H's profile permits execution after its fixed credential drop.
+    }
     const double source_number = Number(env, call.args[0]);
     const double maximum = Number(env, call.args[1]);
     Require(source_number >= 0 && source_number <= INT_MAX, "DESCRIPTOR");
@@ -594,14 +611,14 @@ napi_value CreateSealedFile(napi_env env, napi_callback_info info) {
     struct stat after{};
     System(fstat(source, &after) == 0, "IO_SOURCE");
     Require(SameSource(before, after), "SOURCE_CHANGED");
-    System(fchmod(snapshot->fd, 0500) == 0, "IO_SNAPSHOT_MODE");
+    System(fchmod(snapshot->fd, mode) == 0, "IO_SNAPSHOT_MODE");
     System(fcntl(snapshot->fd, F_ADD_SEALS, kRequiredSeals) == 0, "IO_SNAPSHOT_SEAL");
     const int seals = fcntl(snapshot->fd, F_GET_SEALS);
     System(seals >= 0, "IO_SNAPSHOT_SEALS");
-    Require((seals & kRequiredSeals) == kRequiredSeals, "SNAPSHOT_SEALS");
+    Require(seals == kRequiredSeals, "SNAPSHOT_SEALS");
     struct stat measured{};
     System(fstat(snapshot->fd, &measured) == 0, "IO_SNAPSHOT");
-    Require(measured.st_size == length && (measured.st_mode & 07777) == 0500, "SNAPSHOT_CHANGED");
+    Require(measured.st_size == length && measured.st_mode == (S_IFREG | mode), "SNAPSHOT_CHANGED");
     System(fstat(source, &after) == 0, "IO_SOURCE");
     Require(SameSource(before, after), "SOURCE_CHANGED");
     napi_value object, byte_length, measured_seals;

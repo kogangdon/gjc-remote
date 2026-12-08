@@ -110,6 +110,15 @@ same-UID development launch is therefore not a root-caller launch profile.
 Do not resolve this by running the command host as root or reopening a path
 in place of the authenticated image.
 
+The private Linux command-host launcher maps the already authenticated host
+image to **child** fd 4 and executes `/proc/self/fd/4`, with fd 3 reserved for
+control. Only the command-host snapshot uses mode `0511` before sealing;
+worker module images remain `0500`. The launcher requires an explicit trusted
+UID and primary GID, not IDs inferred from a status request. Before it accepts
+control, the host checks real, effective and saved IDs, supplementary groups
+and capability sets, and sets `no_new_privs`. These checks do not attest the
+bootstrap, the interpreter or its dependencies and do not enable public status.
+
 If an actor fails to spawn, Node reports an error and pipe closure without a
 PID or `exit` event. The coordinator refuses the operation, waits for closure
 and for any peer that did start, and leaves the missing actor's exit evidence
@@ -123,6 +132,14 @@ private-purpose policy, manifest and signature, and checks the measured sizes
 and hashes before handing off read-only descriptors. The application and
 canonical add-on signatures are not substitutes. Matching bytes at measurement
 time does not establish that those bytes remain immutable until launch.
+
+In an already trusted bootstrap worker, host-image preparation copies from
+the verified source descriptor into a sealed command-host image. It reads
+that image through EOF and checks its size and SHA-256 against the verified
+metadata, then closes **both** source descriptors. Only a still-admitted
+operation with confirmed source closes receives the sealed owner. The owner
+is local to that worker: sending its fd number in a message does not transfer
+ownership to the CLI process.
 
 The controller inventory builder validates declared files and load paths in
 separate controller and system staging roots. The installed reader parses the

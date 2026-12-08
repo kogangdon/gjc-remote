@@ -20,6 +20,7 @@
 #include <elf.h>
 #include <fcntl.h>
 #include <linux/audit.h>
+#include <linux/capability.h>
 #include <linux/filter.h>
 #include <linux/if_alg.h>
 #include <linux/sched.h>
@@ -99,15 +100,22 @@ void UnixStream(int fd) {
   System(getpeername(fd, reinterpret_cast<sockaddr*>(&address), &length) == 0, "CONTROL_PEER");
   Nonblocking(fd);
 }
-uint64_t Decimal(const std::string& s) {
-  Require(!s.empty() && (s.size() == 1 || s[0] != '0'), "DEADLINE");
+uint64_t Decimal(const std::string& s, const char* reason = "DEADLINE") {
+  Require(!s.empty() && (s.size() == 1 || s[0] != '0'), reason);
   uint64_t value = 0;
   for (char c : s) {
-    Require(c >= '0' && c <= '9' && value <= (UINT64_MAX - uint64_t(c - '0')) / 10, "DEADLINE");
+    Require(c >= '0' && c <= '9' && value <= (UINT64_MAX - uint64_t(c - '0')) / 10, reason);
     value = value * 10 + uint64_t(c - '0');
   }
   return value;
 }
+#ifndef GJC_STATUS_HOST_FIXTURE
+uint32_t HostId(const std::string& s, const char* reason) {
+  const uint64_t value = Decimal(s, reason);
+  Require(value >= 1 && value <= INT32_MAX, reason);
+  return uint32_t(value);
+}
+#endif
 Bytes Hex(const std::string& s, size_t length) {
   Require(s.size() == length * 2, "HEX");
   Bytes bytes(length);
@@ -124,6 +132,10 @@ struct Options {
   std::string executable;
   Bytes digest;
   bool barrier = false;
+#ifndef GJC_STATUS_HOST_FIXTURE
+  uid_t host_uid = 0;
+  gid_t host_gid = 0;
+#endif
 };
 Options Arguments(int argc, char** argv) {
   Options o; bool nonce = false, deadline = false, executable = false, digest = false;
@@ -142,6 +154,11 @@ Options Arguments(int argc, char** argv) {
 #ifdef GJC_STATUS_HOST_FIXTURE
     } else if (key == "--fixture-barrier-fd" && value == "5" && !o.barrier) {
       o.barrier = true;
+#else
+    } else if (key == "--host-uid" && o.host_uid == 0) {
+      o.host_uid = uid_t(HostId(value, "HOST_UID"));
+    } else if (key == "--host-gid" && o.host_gid == 0) {
+      o.host_gid = gid_t(HostId(value, "HOST_GID"));
 #endif
     } else throw wire::Error("ARGUMENTS");
   }
@@ -149,9 +166,42 @@ Options Arguments(int argc, char** argv) {
 #ifdef GJC_STATUS_HOST_FIXTURE
   Require(o.executable != "/usr/bin/systemctl", "FIXTURE_ONLY");
 #else
+  Require(o.host_uid != 0 && o.host_gid != 0, "ARGUMENTS");
   Require(o.executable == "/usr/bin/systemctl", "COMMAND_PROFILE");
 #endif
   return o;
+}
+void HostCredentials(const Options& options) {
+#ifdef GJC_STATUS_HOST_FIXTURE
+  // The isolated fixture retains its own compile-time identity policy and CLI.
+  (void)options;
+  Require(getuid() == geteuid() && getgid() == getegid() && geteuid() != 0, "UNPRIVILEGED_HOST");
+#else
+  uid_t real_uid = 0, effective_uid = 0, saved_uid = 0;
+  gid_t real_gid = 0, effective_gid = 0, saved_gid = 0;
+  System(getresuid(&real_uid, &effective_uid, &saved_uid) == 0, "HOST_GETRESUID");
+  System(getresgid(&real_gid, &effective_gid, &saved_gid) == 0, "HOST_GETRESGID");
+  Require(real_uid == options.host_uid && effective_uid == options.host_uid && saved_uid == options.host_uid,
+    "HOST_UID");
+  Require(real_gid == options.host_gid && effective_gid == options.host_gid && saved_gid == options.host_gid,
+    "HOST_GID");
+  const int count = getgroups(0, nullptr);
+  System(count >= 0, "HOST_GROUPS");
+  std::vector<gid_t> groups(size_t(count), gid_t{});
+  System(getgroups(count, groups.data()) == count, "HOST_GROUPS");
+  Require(std::all_of(groups.begin(), groups.end(), [&](gid_t group) { return group == options.host_gid; }),
+    "HOST_GROUPS");
+  struct __user_cap_header_struct header{};
+  header.version = _LINUX_CAPABILITY_VERSION_3;
+  struct __user_cap_data_struct capabilities[_LINUX_CAPABILITY_U32S_3]{};
+  System(syscall(SYS_capget, &header, capabilities) == 0, "HOST_CAPGET");
+  for (const auto& capability : capabilities)
+    Require(capability.effective == 0 && capability.permitted == 0 && capability.inheritable == 0,
+      "HOST_CAPABILITIES");
+  // Linux ambient capabilities are a subset of both permitted and inheritable.
+#endif
+  System(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0, "NO_NEW_PRIVS");
+  System(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1, "NO_NEW_PRIVS_VERIFY");
 }
 #ifndef GJC_STATUS_HOST_FIXTURE
 bool LowerHex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }
@@ -772,7 +822,7 @@ class Host {
     }
   }
   void Initialize() {
-    Require(getuid() == geteuid() && getgid() == getegid() && geteuid() != 0, "UNPRIVILEGED_HOST");
+    HostCredentials(options);
     for (int fd = 0; fd < 3; ++fd) System(fcntl(fd, F_GETFD) >= 0, "STANDARD_DESCRIPTOR");
     UnixStream(control.n);
     if (options.barrier) { barrier = Fd(5); UnixStream(5); }
