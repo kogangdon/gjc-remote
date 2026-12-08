@@ -1,0 +1,400 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { constants, closeSync, fstatSync, readSync } from 'node:fs';
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { spawn } from 'node:child_process';
+import test from 'node:test';
+import { canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
+import {
+  encodeInstalledServiceStatusNativeMetadata,
+  measureInstalledServiceStatusNativeProductsInternal,
+  parseServiceStatusNativeManifest,
+  verifyInstalledServiceStatusNative,
+} from '../src/service-status-native-provenance.js';
+
+const supported = process.platform === 'linux' && ['x64', 'arm64'].includes(process.arch) && Number.isInteger(constants.O_NOFOLLOW) && Number.isInteger(constants.O_NONBLOCK);
+const linuxOnly = { skip: supported ? false : 'requires actual Linux nofollow/nonblock numeric-fd behavior; not exercised on this host' };
+const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const bridgeBytes = Buffer.from('INERT unsigned bridge bytes, NOT a native module');
+const hostBytes = Buffer.from('INERT unsigned host bytes, NEVER executed');
+const moduleName = 'service-status-native-provenance.js';
+const scriptName = 'write-service-status-native-metadata.mjs';
+const invalid = (error) => error.code?.startsWith('PRIVATE_NATIVE_') && error.message === error.code && error.operation === 'verify_installed_service_status_native' && error.writes === 0;
+
+// Copy actual JS SOURCE and the maintained shared parser only. These temp
+// fixtures never execute a native product or install a production policy.
+async function installed(t, options = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'gjc-private-native-source-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const dir of ['src', 'scripts', 'build/Release', 'node_modules/@gjc-remote/shared']) await mkdir(join(root, dir), { recursive: true });
+  await writeFile(join(root, 'package.json'), JSON.stringify({ type: 'module' }));
+  const shared = join(root, 'node_modules/@gjc-remote/shared');
+  await writeFile(join(shared, 'package.json'), JSON.stringify({ type: 'module', exports: { './strict-json': './strict-json.js' } }));
+  await copyFile(new URL('../../shared/strict-json.js', import.meta.url), join(shared, 'strict-json.js'));
+  let source = await readFile(new URL(`../src/${moduleName}`, import.meta.url), 'utf8');
+  let mock;
+  if (options.faults) {
+    const original = "from 'node:fs'";
+    assert.equal(source.split(original).length, 2);
+    source = source.replace(original, "from './numeric-fs-mock.mjs'");
+    await writeFile(join(root, 'src/numeric-fs-mock.mjs'), fsMock(options.faults));
+    mock = await import(pathToFileURL(join(root, 'src/numeric-fs-mock.mjs')).href);
+  }
+  if (options.hashFault) {
+    const original = "from 'node:crypto'";
+    assert.equal(source.split(original).length, 2);
+    source = source.replace(original, "from './hash-fault.mjs'");
+    await writeFile(join(root, 'src/hash-fault.mjs'), `
+import * as crypto from 'node:crypto';
+export const createPublicKey = crypto.createPublicKey;
+export const verify = crypto.verify;
+export function createHash(...args) {
+  const hash = crypto.createHash(...args);
+  return new Proxy(hash, { get(target, key) {
+    if (key === ${JSON.stringify(options.hashFault)}) return () => { throw new Error('sensitive hash failure'); };
+    const value = Reflect.get(target, key, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  } });
+}
+`);
+  }
+  await writeFile(join(root, 'src', moduleName), source);
+  let script = await readFile(new URL(`../scripts/${scriptName}`, import.meta.url), 'utf8');
+  if (options.outputFault) {
+    // Test-only copied CLI injection, not a production output callback option.
+    script = `process.stdout.write = (bytes, callback) => {
+  const error = new Error('sensitive output failure');
+  queueMicrotask(() => { process.stdout.emit('error', error); callback(error); });
+  return false;
+};
+` + script;
+  }
+  await writeFile(join(root, 'scripts', scriptName), script);
+  const bridge = join(root, 'build/Release/service-status-bridge.node');
+  const host = join(root, 'build/Release/service-status-host');
+  if (!options.noBridge) await writeFile(bridge, options.bridgeBytes ?? bridgeBytes);
+  if (!options.noHost) await writeFile(host, options.hostBytes ?? hostBytes);
+  const module = await import(pathToFileURL(join(root, 'src', moduleName)).href);
+  return { root, bridge, host, module, mock, script: join(root, 'scripts', scriptName) };
+}
+
+// Controlled fs-import replacement is confined to copied SOURCE under tmpdir.
+// Numeric callback fds remain genuine OS fds. No crypto success injection.
+function fsMock(initial) {
+  return `
+import * as fs from 'node:fs';
+export const constants = fs.constants;
+export const faults = ${JSON.stringify(initial)};
+export const events = [];
+export const replacements = [];
+export let releaseFirst;
+let firstReady;
+export const acquiredFirst = new Promise((resolve) => { firstReady = resolve; });
+let opens = 0, reads = 0, stats = 0;
+const sensitive = () => Object.assign(new Error('sensitive path/key/error /never-disclose'), { code: 'EIO' });
+export function open(path, flags, callback) {
+  const index = opens++;
+  events.push({ kind: 'open', index, flags, path: String(path) });
+  if (faults.secondOpen && index === 1) { queueMicrotask(() => callback(sensitive())); return; }
+  fs.open(path, flags, (error, fd) => {
+    if (!error) events.push({ kind: 'acquired', fd });
+    if (faults.holdFirst && index === 0) {
+      releaseFirst = () => callback(error, fd);
+      firstReady();
+      return;
+    }
+    callback(error, fd);
+  });
+}
+export function fstat(fd, options, callback) {
+  const index = stats++;
+  fs.fstat(fd, options, (error, value) => {
+    if (faults.stat && index === faults.stat - 1) { callback(sensitive()); return; }
+    if (!error && faults.change && index === 1) {
+      Object.defineProperty(value, 'ctimeNs', { value: value.ctimeNs + 1n });
+    }
+    callback(error, value);
+  });
+}
+export function read(fd, buffer, offset, length, position, callback) {
+  const index = reads++;
+  events.push({ kind: 'read', fd, length, position });
+  if (faults.throwNull) throw null;
+  if (faults.read && index === faults.read - 1) { queueMicrotask(() => callback(sensitive())); return; }
+  if (faults.eof && index === 0) { queueMicrotask(() => callback(null, 0, buffer)); return; }
+  if (faults.growth && position === fs.fstatSync(fd).size) { buffer[0] = 1; queueMicrotask(() => callback(null, 1, buffer)); return; }
+  fs.read(fd, buffer, offset, faults.short ? Math.min(length, 16384) : length, position, callback);
+}
+export function close(fd, callback) {
+  const index = events.filter((event) => event.kind === 'close').length;
+  events.push({ kind: 'close', fd });
+  if (faults.leaveOpen) { queueMicrotask(() => callback(sensitive())); return; }
+  fs.close(fd, (error) => {
+    if (faults.reuse && index === 0 && !error) {
+      const replacement = fs.openSync(new URL('../build/Release/service-status-host', import.meta.url), fs.constants.O_RDONLY);
+      replacements.push(replacement);
+    }
+    if (faults.closeAll || (faults.closeAt && index === faults.closeAt - 1)) {
+      callback(Object.assign(sensitive(), { code: faults.eintr ? 'EINTR' : 'EIO' })); return;
+    }
+    callback(error);
+  });
+}
+`;
+}
+function acquired(mock) { return mock.events.filter((event) => event.kind === 'acquired').map((event) => event.fd); }
+function closed(mock) { return mock.events.filter((event) => event.kind === 'close').map((event) => event.fd); }
+function assertClosed(fd) { assert.throws(() => fstatSync(fd), { code: 'EBADF' }); }
+function child(script, args = []) {
+  return new Promise((resolve, reject) => {
+    const process = spawn(globalThis.process.execPath, [script, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const stdout = []; const stderr = [];
+    process.on('error', reject);
+    process.stdout.on('data', (bytes) => stdout.push(bytes));
+    process.stderr.on('data', (bytes) => stderr.push(bytes));
+    process.on('close', (code, signal) => resolve({ code, signal, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr).toString('utf8') }));
+  });
+}
+
+test('module import is inert and installed APIs reject every nonzero argument count without fs acquisition', async (t) => {
+  const f = await installed(t, { noBridge: true, noHost: true, faults: {} });
+  assert.deepEqual(f.mock.events, []);
+  for (const method of [f.module.encodeInstalledServiceStatusNativeMetadata, f.module.measureInstalledServiceStatusNativeProductsInternal, f.module.verifyInstalledServiceStatusNative]) {
+    for (const args of [[undefined], [{}], [{ policy: 'other', bridge: 'other', architecture: 'x64', verify: () => true }], ['--sign']]) {
+      await assert.rejects(method(...args), (error) => invalid(error) && error.code === 'PRIVATE_NATIVE_ARGUMENTS');
+    }
+  }
+  assert.deepEqual(f.mock.events, []);
+});
+
+test('unsupported hosts refuse actual installed APIs rather than simulating Linux', { skip: supported ? 'actual Linux covered below' : false }, async () => {
+  for (const method of [encodeInstalledServiceStatusNativeMetadata, measureInstalledServiceStatusNativeProductsInternal, verifyInstalledServiceStatusNative]) {
+    await assert.rejects(method(), (error) => invalid(error) && error.code === 'PRIVATE_NATIVE_TARGET');
+  }
+});
+
+test('actual fixed-product measurement is frozen UNAUTHENTICATED data and transfers two live offset-zero caller-owned fds', linuxOnly, async (t) => {
+  const f = await installed(t, { faults: {} });
+  const measured = await f.module.measureInstalledServiceStatusNativeProductsInternal();
+  // Consumer immediately owns BOTH descriptors, before more validation/await.
+  const fds = [measured.bridge.fd, measured.host.fd];
+  try {
+    assert.equal(Object.isFrozen(measured), true);
+    assert.equal(Object.isFrozen(measured.bridge), true);
+    assert.equal(Object.isFrozen(measured.host), true);
+    assert.deepEqual(Object.keys(measured), ['architecture', 'bridge', 'host']);
+    assert.equal(measured.architecture, process.arch);
+    for (const [index, bytes] of [bridgeBytes, hostBytes].entries()) {
+      const record = index === 0 ? measured.bridge : measured.host;
+      assert.equal(record.size, bytes.length); assert.equal(record.sha256, hash(bytes));
+      const first = Buffer.alloc(1);
+      assert.equal(readSync(fds[index], first, 0, 1, null), 1);
+      assert.equal(first[0], bytes[0]);
+    }
+    assert.deepEqual(closed(f.mock), []);
+    for (const event of f.mock.events.filter((event) => event.kind === 'read')) {
+      assert.ok(event.position >= 0); assert.ok(event.length <= 65536);
+    }
+    const opens = f.mock.events.filter((event) => event.kind === 'open');
+    assert.ok(opens[0].path.endsWith('/build/Release/service-status-bridge.node'));
+    assert.ok(opens[1].path.endsWith('/build/Release/service-status-host'));
+    for (const event of opens) {
+      assert.equal(event.flags & constants.O_NOFOLLOW, constants.O_NOFOLLOW);
+      assert.equal(event.flags & constants.O_NONBLOCK, constants.O_NONBLOCK);
+      assert.equal(event.flags & (constants.O_WRONLY | constants.O_RDWR | constants.O_CREAT), 0);
+    }
+  } finally { for (const fd of fds.reverse()) closeSync(fd); }
+  for (const fd of fds) assertClosed(fd);
+});
+
+test('installed unsigned encoder shares real measurement, short positional reads, hashes and reverse closure before return', linuxOnly, async (t) => {
+  const f = await installed(t, { faults: { short: true }, bridgeBytes: Buffer.alloc(65539, 9) });
+  const output = await f.module.encodeInstalledServiceStatusNativeMetadata();
+  const m = parseServiceStatusNativeManifest(output);
+  assert.equal(m.artifacts[0].size, 65539); assert.equal(m.artifacts[0].sha256, hash(Buffer.alloc(65539, 9)));
+  assert.equal(m.artifacts[1].sha256, hash(hostBytes));
+  assert.deepEqual(closed(f.mock), acquired(f.mock).reverse());
+  for (const fd of acquired(f.mock)) assertClosed(fd);
+  assert.ok(f.mock.events.filter((event) => event.kind === 'open').every((event) => !/policy|manifest|\.sig/.test(event.path)));
+});
+
+test('actual file length bounds include min/max pair and refuse zero or >16MiB in either product', linuxOnly, async (t) => {
+  for (const [b, h] of [[1, 1], [16777216, 16777216]]) {
+    const f = await installed(t, { bridgeBytes: Buffer.alloc(b, 1), hostBytes: Buffer.alloc(h, 2), faults: {} });
+    const m = parseServiceStatusNativeManifest(await f.module.encodeInstalledServiceStatusNativeMetadata());
+    assert.equal(m.artifacts[0].size, b); assert.equal(m.artifacts[1].size, h);
+    assert.deepEqual(closed(f.mock), acquired(f.mock).reverse());
+  }
+  for (const kind of ['bridgeBytes', 'hostBytes']) {
+    for (const size of [0, 16777217]) {
+      const f = await installed(t, { [kind]: Buffer.alloc(size), faults: {} });
+      await assert.rejects(f.module.encodeInstalledServiceStatusNativeMetadata(), (error) => error.code === 'PRIVATE_NATIVE_LENGTH');
+      assert.deepEqual(closed(f.mock), acquired(f.mock).reverse());
+    }
+  }
+});
+
+test('missing second open, read, EOF, growth, stat and mutation diagnostics close every acquired owner in reverse order', linuxOnly, async (t) => {
+  for (const [faults, reason] of [[{ secondOpen: true }, 'OPEN_FAILED'], [{ read: 1 }, 'READ_FAILED'], [{ read: 3 }, 'READ_FAILED'], [{ eof: true }, 'EOF'], [{ growth: true }, 'GROWTH'], [{ stat: 1 }, 'STAT_FAILED'], [{ stat: 2 }, 'STAT_FAILED'], [{ change: true }, 'FILE_CHANGED']]) {
+    const f = await installed(t, { faults });
+    await assert.rejects(f.module.measureInstalledServiceStatusNativeProductsInternal(), (error) => invalid(error) && error.code === `PRIVATE_NATIVE_${reason}` && !error.cleanupUncertain);
+    assert.deepEqual(closed(f.mock), acquired(f.mock).reverse());
+    for (const fd of acquired(f.mock)) assertClosed(fd);
+  }
+});
+
+test('late callback acquisition remains owned through second-open failure, without cancellation or a time-bound claim', linuxOnly, async (t) => {
+  const f = await installed(t, { faults: { holdFirst: true, secondOpen: true } });
+  const pending = f.module.measureInstalledServiceStatusNativeProductsInternal();
+  await f.mock.acquiredFirst;
+  assert.equal(acquired(f.mock).length, 1);
+  assert.deepEqual(closed(f.mock), []);
+  f.mock.releaseFirst();
+  await assert.rejects(pending, (error) => error.code === 'PRIVATE_NATIVE_OPEN_FAILED');
+  assert.deepEqual(closed(f.mock), acquired(f.mock));
+  assertClosed(acquired(f.mock)[0]);
+});
+
+test('read/hash failure preserves primary with bounded reverse-close uncertainties and no raw diagnostics', linuxOnly, async (t) => {
+  for (const options of [{ faults: { read: 1, closeAll: true }, reason: 'READ_FAILED' }, { faults: { throwNull: true, closeAll: true }, reason: 'INVALID' }, { faults: { closeAll: true }, hashFault: 'update', reason: 'HASH_FAILED' }, { faults: { closeAll: true }, hashFault: 'digest', reason: 'HASH_FAILED' }]) {
+    const f = await installed(t, options);
+    await assert.rejects(f.module.encodeInstalledServiceStatusNativeMetadata(), (error) => {
+      assert.ok(invalid(error)); assert.equal(error.code, `PRIVATE_NATIVE_${options.reason}`);
+      assert.equal(error.cleanupUncertain, true); assert.equal(error.cleanup.length, 2);
+      assert.ok(Object.isFrozen(error.cleanup));
+      assert.deepEqual(error.cleanup.map((entry) => entry.acquisition), [1, 0]);
+      assert.ok(error.cleanup.every((entry) => entry.code === 'PRIVATE_NATIVE_CLOSE_UNCERTAIN' && Object.isFrozen(entry)));
+      assert.equal(/sensitive|never-disclose|EIO/.test(JSON.stringify(error)), false);
+      return true;
+    });
+    assert.deepEqual(closed(f.mock), acquired(f.mock).reverse());
+  }
+});
+
+test('cleanup-only failure refuses bytes/transfer and EINTR never retries a reused numeric fd', linuxOnly, async (t) => {
+  const f = await installed(t, { faults: { closeAt: 1, eintr: true, reuse: true } });
+  try {
+    await assert.rejects(f.module.encodeInstalledServiceStatusNativeMetadata(), (error) => {
+      assert.equal(error.code, 'PRIVATE_NATIVE_CLEANUP_FAILED'); assert.equal(error.cleanupUncertain, true);
+      assert.deepEqual(error.cleanup, [{ code: 'PRIVATE_NATIVE_CLOSE_UNCERTAIN', acquisition: 1 }]);
+      return true;
+    });
+    assert.deepEqual(closed(f.mock), acquired(f.mock).reverse());
+    assert.equal(f.mock.replacements.length, 1);
+    assert.equal(f.mock.replacements[0], acquired(f.mock)[1]);
+    const byte = Buffer.alloc(1);
+    assert.equal(readSync(f.mock.replacements[0], byte, 0, 1, null), 1);
+    assert.equal(byte[0], hostBytes[0]);
+    assert.equal(closed(f.mock).filter((fd) => fd === f.mock.replacements[0]).length, 1);
+  } finally { for (const fd of f.mock.replacements) closeSync(fd); }
+});
+
+test('a failed close is reported uncertain, never reported as confirmed closure or retried', linuxOnly, async (t) => {
+  const f = await installed(t, { faults: { leaveOpen: true } });
+  try {
+    await assert.rejects(f.module.encodeInstalledServiceStatusNativeMetadata(), (error) => error.code === 'PRIVATE_NATIVE_CLEANUP_FAILED' && error.cleanupUncertain && error.cleanup.length === 2);
+    assert.deepEqual(closed(f.mock), acquired(f.mock).reverse());
+    for (const fd of acquired(f.mock)) assert.ok(fstatSync(fd).isFile());
+  } finally {
+    // Only the fault harness knows these simulated failures left live fds.
+    for (const fd of acquired(f.mock).reverse()) closeSync(fd);
+  }
+});
+
+test('regular/nofollow fixed products reject directories and symlinks without following or executing them', linuxOnly, async (t) => {
+  const directory = await installed(t, { noHost: true, faults: {} });
+  await mkdir(directory.host);
+  await assert.rejects(directory.module.encodeInstalledServiceStatusNativeMetadata(), (error) => error.code === 'PRIVATE_NATIVE_FILE_TYPE');
+  assert.deepEqual(closed(directory.mock), acquired(directory.mock).reverse());
+  const link = await installed(t, { noBridge: true, faults: {} });
+  await symlink(link.host, link.bridge);
+  await assert.rejects(link.module.measureInstalledServiceStatusNativeProductsInternal(), (error) => error.code === 'PRIVATE_NATIVE_OPEN_FAILED');
+  assert.deepEqual(acquired(link.mock), []);
+});
+
+test('absent private policy refuses before any product measurement; no canonical authority fallback or override', linuxOnly, async (t) => {
+  const f = await installed(t, { faults: {} });
+  await assert.rejects(f.module.verifyInstalledServiceStatusNative(), (error) => invalid(error) && error.code === 'PRIVATE_NATIVE_OPEN_FAILED');
+  assert.equal(f.mock.events.length, 1);
+  assert.ok(f.mock.events[0].path.endsWith('/release-keys/service-status-native-policy.json'));
+  assert.deepEqual(acquired(f.mock), []);
+  // No policy is created, and inert measured bytes are NEVER authenticated.
+});
+
+test('installed verifier returns descriptors for both signed inert products and refuses either same-length mismatch', linuxOnly, async (t) => {
+  const f = await installed(t);
+  const bytes = await f.module.encodeInstalledServiceStatusNativeMetadata();
+  const m = parseServiceStatusNativeManifest(bytes);
+  // Fixed public test vectors over these inert byte strings. No signing key,
+  // release signature, executable image or policy installed outside this fixture.
+  const keyId = 'status-inert-fixture-only';
+  const publicKeySpki = 'MCowBQYDK2VwAyEAl2iMYmn1iVFvJaTMnfZCKtb6YFv+FdU6nYXQx0PcFl0=';
+  const signatures = {
+    arm64: 'enKw7utKMCXnjQ4XUTF6+U8I3X2H8o5I9DZpmJIeReMNNN48l5PmGQye4DT0k0FgHSRouoltAey9Pr1YzDfxDA==',
+    x64: '/IQBgsSwQ4urVyfL/YccmZsHvOSDvqo1QmZT8kia3m3UVAAcoNt6uKrmNilLIDLbn9QH+FS2A6U1wWCGqPP4Bg==',
+  };
+  const policy = {
+    schemaVersion: 1, purpose: 'gjc.service-status.private-native-policy/v1', authorizedPurpose: m.purpose,
+    package: m.package, packageVersion: m.packageVersion, platform: m.platform,
+    architectures: ['arm64', 'x64'], artifacts: m.artifacts.map(({ size, sha256, ...identity }) => identity),
+    keys: [{ keyId, algorithm: 'ed25519', publicKeySpki }],
+  };
+  const manifest = join(f.root, 'build/Release/service-status-native.manifest.json');
+  await mkdir(join(f.root, 'release-keys'));
+  await writeFile(join(f.root, 'release-keys/service-status-native-policy.json'), canonicalJsonBytes(policy));
+  await writeFile(manifest, bytes);
+  await writeFile(`${manifest}.sig`, canonicalJsonBytes({
+    schemaVersion: 1, purpose: m.purpose, keyId, algorithm: 'ed25519', signature: signatures[process.arch],
+  }));
+  const verified = await f.module.verifyInstalledServiceStatusNative();
+  try {
+    assert.equal(verified.activation, 'not-performed');
+    assert.equal(verified.keyId, keyId);
+    for (const [file, original] of [[verified.bridge, bridgeBytes], [verified.host, hostBytes]]) {
+      const actual = Buffer.alloc(original.length);
+      assert.equal(readSync(file.fd, actual, 0, actual.length, null), actual.length);
+      assert.deepEqual(actual, original);
+      assert.equal(file.sha256, hash(actual));
+    }
+  } finally {
+    try { closeSync(verified.host.fd); } finally { closeSync(verified.bridge.fd); }
+  }
+  for (const [path, original] of [[f.host, hostBytes], [f.bridge, bridgeBytes]]) {
+    const changed = Buffer.from(original);
+    changed[0] ^= 1;
+    await writeFile(path, changed);
+    await assert.rejects(f.module.verifyInstalledServiceStatusNative(),
+      (error) => invalid(error) && error.code === 'PRIVATE_NATIVE_PRODUCT_MISMATCH' && !error.cleanupUncertain);
+    await writeFile(path, original);
+  }
+});
+
+test('CLI stdout is exactly canonical unsigned bytes without newline and stderr labels only the unsigned boundary', linuxOnly, async (t) => {
+  const f = await installed(t);
+  const result = await child(f.script);
+  assert.equal(result.code, 0); assert.equal(result.signal, null);
+  assert.deepEqual(result.stdout, await f.module.encodeInstalledServiceStatusNativeMetadata());
+  assert.equal(result.stdout.at(-1), 125);
+  assert.match(result.stderr, /^UNSIGNED private-native metadata; no authentication or activation\.\n$/);
+  assert.equal(parseServiceStatusNativeManifest(result.stdout).artifacts[1].sha256, hash(hostBytes));
+});
+
+test('CLI refuses arguments, acquisition/cleanup/output failure with no replacement stdout and bounded stderr', linuxOnly, async (t) => {
+  for (const options of [{ noHost: true }, { faults: { secondOpen: true } }, { faults: { closeAll: true } }, { outputFault: true }]) {
+    const f = await installed(t, options);
+    const result = await child(f.script);
+    assert.equal(result.code, 1); assert.equal(result.signal, null);
+    assert.equal(result.stdout.length, 0);
+    assert.ok(Buffer.byteLength(result.stderr) <= 160);
+    assert.equal(/sensitive|never-disclose|Error:/.test(result.stderr), false);
+  }
+  const f = await installed(t);
+  for (const args of [['--sign'], ['--output', 'out.json'], ['--arch', 'x64'], ['--policy', 'other'], ['--help']]) {
+    const result = await child(f.script, args);
+    assert.equal(result.code, 1); assert.equal(result.stdout.length, 0);
+    assert.equal(result.stderr, 'PRIVATE_NATIVE_METADATA_FAILED\n');
+  }
+});
