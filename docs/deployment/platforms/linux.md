@@ -142,4 +142,63 @@ installed bot. Do not treat a missing property as an empty value, drop the
 completeness check, or interpret
 a partial manager response as `service: missing`.
 
+### Completion check: installed Linux `status`
+
+On the Windows host, from the clean tracked revision being qualified:
+
+```powershell
+npm run verify:linux-status -- $GuestCheckout $GuestNode
+npm run verify:linux-status -- $GuestCheckout $GuestNode $ManagedDistro running $ExpectedUnitSha256
+```
+
+`$GuestCheckout` and `$GuestNode` are absolute Linux paths in operator-designated
+disposable WSL2 x64 fixtures. The first distribution is `gjc-issue240-ubuntu`.
+The second must be a **different, already provisioned** distribution at the same
+paths, with an owned bot unit in the declared state (`running` or `stopped`).
+Supply the expected unit-file SHA-256 from its trusted provisioner, not from
+the unit being checked. No fixture, service or account is created by the gate.
+Each guest needs the same clean Git HEAD as the host, the normal package
+installation with the `node_modules/.bin/gjc-remote-service` link, Node 26+,
+systemd, and the designated test role accounts (`gjc-status-test` UID 1000,
+bot UID 1, daemon UID 2, recovery UID 3, system UID 0). These role numbers
+are test inputs, not production account recommendations. Synchronize candidate
+commits to the fixture checkouts before rechecking.
+
+The gate calls the installed command **by name**, as `gjc-status-test`, with
+canonical stdin. It checks the process result and complete receipt against
+independent unit observations before and after the call. Exit **0 / COMPLETE**
+requires fresh passing observations on both fixtures for the same revision;
+**1 / CONTINUE** indicates failed product acceptance; **2 / BLOCKED** means
+that verification could not be established. With only the first fixture a
+product failure still returns 1, but a passing absence check cannot return 0.
+No historical receipt, internal test count, or text from an agent substitutes
+for either invocation. This checks the bot `status` flow in trusted development
+fixtures, not root invocation, daemon status, release provenance, or the whole
+install/update/uninstall lifecycle.
+
+**Opt-in GJC follow-up.** `scripts/gjc-linux-status-gate.mjs` is a HookAPI
+factory for a trusted local installation. GJC 0.22.4 does not automatically
+load repository `.gjc/hooks` files. Register this factory through your
+explicit hook configuration, or a user hook module that re-exports its
+default from the absolute `file:///.../scripts/gjc-linux-status-gate.mjs`
+URL. Only register a checkout you trust to run as your account. Registration
+is a separate operator action; neither npm command installs a global hook.
+
+In a session with the factory loaded, arm it with `/linux-status-gate enable`
+followed on the same line by a JSON object. Example for the absent fixture:
+
+```text
+/linux-status-gate enable {"absentDistro":"gjc-issue240-ubuntu","checkout":"/opt/gjc-remote","nodePath":"/opt/node/bin/node","managedScenario":"running","disposableFixtures":true}
+```
+
+Use the actual guest paths. For completion, also supply `managedDistro` and
+`managedUnitSha256` from the authorized managed fixture. Use
+`/linux-status-gate status` to inspect and `/linux-status-gate disable` to
+disarm. The adapter checks at agent-end; a failed product check requests a
+follow-up turn, not a completion receipt. Duplicate attempts without progress
+and retry exhaustion stop automatic nudges without marking success. A GJC
+follow-up is **not a veto of the current turn** and is not a branch-protection
+rule. For a process that consumes completion (e.g. an external pipeline), use
+the host command's exit status, not the agent's final text.
+
 Native inventory/serving remains fail-closed: native serving is off by default and becomes eligible only when `GJC_NATIVE_WORKSPACE_SERVING` is exactly `"1"` **and** a receipt capability is advertised. That condition is not live serving-on evidence. G003's fake-native driver and modeled tests are contract evidence only; they are not disposable-host systemd, ACL, boot/readiness, journald, or relay proof. Platform evidence remains limited until a separately authorized disposable Linux host supplies those artifacts. See [native-control](../../../native-control/README.md) and [deployment verification](../../daemon-workspace-verification.md).
