@@ -97,6 +97,25 @@ are internal interfaces, not a command to invoke manually. A caller must
 authenticate the runtime and both actors before launch; a local build or a
 successful worker handshake does not qualify the public CLI.
 
+If an actor fails to spawn, Node reports an error and pipe closure without a
+PID or `exit` event. The coordinator refuses the operation, waits for closure
+and for any peer that did start, and leaves the missing actor's exit evidence
+unset. A spawn failure is never a successful `status` observation.
+
+To measure the two Linux build outputs without loading them, run
+`node native-control/scripts/write-service-status-native-metadata.mjs` from
+the source checkout. It writes the **unsigned** manifest to stdout and the
+unsigned notice to stderr. The installed verifier separately requires the
+private-purpose policy, manifest and signature, and checks the measured sizes
+and hashes before handing off read-only descriptors. The application and
+canonical add-on signatures are not substitutes. Matching bytes at measurement
+time does not establish that those bytes remain immutable until launch.
+
+The controller inventory builder validates declared files and load paths in
+separate controller and system staging roots. Its generated inventory is **not**
+a trust root: the loader and generated module must already be authenticated
+before import. Neither tool enables `status` or changes systemd.
+
 **Manager compatibility:** The driver requires all 45 requested properties
 from `systemctl show`. On the Ubuntu 26.04.1 WSL test host (systemd 259),
 `systemd-journald.service` returned 44: `EnvironmentFiles` was omitted even
@@ -104,8 +123,8 @@ with `--all`. A separate D-Bus read confirmed that this property existed as
 an empty `a(sb)` array. The missing bot unit also omitted `ExecStart`. These
 omissions are not universal: the loaded `cron.service` returned all 45 keys,
 including `EnvironmentFiles`. None of these read-only controls observed an
-installed bot. Do not treat a
-missing property as an empty value, drop the completeness check, or interpret
+installed bot. Do not treat a missing property as an empty value, drop the
+completeness check, or interpret
 a partial manager response as `service: missing`.
 
 Native inventory/serving remains fail-closed: native serving is off by default and becomes eligible only when `GJC_NATIVE_WORKSPACE_SERVING` is exactly `"1"` **and** a receipt capability is advertised. That condition is not live serving-on evidence. G003's fake-native driver and modeled tests are contract evidence only; they are not disposable-host systemd, ACL, boot/readiness, journald, or relay proof. Platform evidence remains limited until a separately authorized disposable Linux host supplies those artifacts. See [native-control](../../../native-control/README.md) and [deployment verification](../../daemon-workspace-verification.md).
