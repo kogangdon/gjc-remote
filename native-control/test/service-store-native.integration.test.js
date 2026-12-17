@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -196,6 +196,9 @@ test('fixed intermediary bootstrap reserves durable history before exposure and 
     'existing-container inspection must not request ancestor creation rights',
   );
   assert.match(prepare, /VerifyBootstrapAnchor\(anchor, roles, true\)/);
+  assert.match(prepare, /anchor_verified = VerifyLinuxBaseAnchors\(anchor, roles, root_kind, create\)/);
+  assert.match(prepare, /if \(!anchor_verified \|\|\s*!CaptureExternalAncestorIdentity/);
+  assert.match(source, /auto\* accounts = create \? nullptr : &resolved;\s*return VerifyBootstrapAnchor\(anchor, roles, true, accounts\) &&\s*\(!ServiceOptRoot\(root_kind\) \|\| LinuxArtifactAnchorsSafe\(anchor, roles, accounts\)\)/);
   assert.ok(
     prepare.indexOf('CreateServiceStoreFile(') < prepare.indexOf('RenameWindowsRelative('),
     'the external history witness must precede fixed-name Windows exposure',
@@ -239,8 +242,8 @@ test('fixed intermediary bootstrap reserves durable history before exposure and 
   assert.match(open, /ServiceStoreOpenFixedParent\(\s*parent_path, create/);
   assert.doesNotMatch(open, /parent_path, access == ServiceStoreAccess::Write/);
   assert.match(source, /role == 0 \|\| role == 2 \|\| role == 4 \? 7 : 5/);
-  assert.match(source, /PrincipalCanAccess\(directory, roles\.bot, S_IXUSR, false\)/);
-  assert.match(source, /PrincipalCanAccess\(directory, roles\.daemon, S_IXUSR, false\)/);
+  assert.match(source, /PrincipalCanAccess\(directory, roles\.bot, S_IXUSR, false, accounts\)/);
+  assert.match(source, /PrincipalCanAccess\(directory, roles\.daemon, S_IXUSR, false, accounts\)/);
   assert.match(source, /WindowsPrincipalHasDirectoryAccess\(\s*directory, roles\.bot/);
   assert.match(source, /WindowsPrincipalHasDirectoryAccess\(\s*directory, roles\.daemon/);
   assert.match(source, /if \(!operating_system_anchor\)[\s\S]*FILE_ADD_SUBDIRECTORY \| GENERIC_WRITE/);
@@ -485,7 +488,7 @@ test('stream failure accounting, external-source admission, and artifact GC rema
   assert.match(gc, /FlushServiceStoreDirectory\(parent->object\)[\s\S]*ServiceLockAuthorizes\(parent, lock, true\)/);
 });
 
-test('current management or system caller can reapply and transition an owned temporary directory ACL', () => {
+test('only an authorized publisher can reapply or transition the staging and release ACLs', () => {
   const native = addon();
   const roles = sourceReaderRoles(native);
   const current = native.current_os_principal();
@@ -496,6 +499,15 @@ test('current management or system caller can reapply and transition an owned te
   );
   const directory = mkdtempSync(join(tmpdir(), 'gjc-service-acl-'));
   try {
+    if (process.platform === 'linux' && current.value !== roles.system.value) {
+      const before = lstatSync(directory, { bigint: true });
+      for (const profile of ['service-staging-directory', 'service-release-directory']) {
+        assert.throws(() => native.set_exact_service_acl(directory, roles, profile),
+          { code: 'SERVICE_ACCESS_DENIED', writes: 0 });
+        assert.deepEqual(lstatSync(directory, { bigint: true }), before);
+      }
+      return;
+    }
     assert.deepEqual(
       native.set_exact_service_acl(directory, roles, 'service-staging-directory'),
       { writes: 1 },

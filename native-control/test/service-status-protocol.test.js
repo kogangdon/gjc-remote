@@ -459,6 +459,50 @@ test('DONE/ACK transition through STOPPING to protocol SETTLED and only then acc
   assert.throws(() => responder.pull(1), errorIs('EOF'));
 });
 
+test('ACK with any 1..39-byte partial trailing header fails before events escape, including fragmented ACK', () => {
+  for (const split of [0, 1, 17, 39]) {
+    for (let length = 1; length < STATUS_PROTOCOL.headerBytes; length += 1) {
+      const { requester, responder } = pair();
+      enqueue(requester, DONE);
+      drain(requester, responder);
+      enqueue(responder, ACK);
+      const ack = responder.pull(40 + MAX_CHUNK);
+      const tail = wire({ type: STOP, sequence: 2n }).subarray(0, length);
+      if (split > 0) assert.deepEqual(requester.receive(ack.subarray(0, split)), []);
+      let primary;
+      assert.throws(() => requester.receive(Buffer.concat([ack.subarray(split), tail])), (error) => {
+        assert.ok(errorIs('SETTLED')(error), `ACK split ${split}, tail ${length}`);
+        primary = error;
+        return true;
+      });
+      assert.throws(() => requester.pull(40 + MAX_CHUNK), (error) => error === primary);
+      assert.throws(() => requester.receive(EMPTY), (error) => error === primary);
+      assert.throws(() => enqueue(requester, CHECK, EMPTY, 1n), (error) => error === primary);
+      assert.throws(() => requester.end(), (error) => error === primary);
+    }
+  }
+});
+
+test('any 1..39-byte tail in a separate receive after ACK is the same sticky terminal refusal', () => {
+  for (let length = 1; length < STATUS_PROTOCOL.headerBytes; length += 1) {
+    const { requester, responder } = pair();
+    enqueue(requester, DONE);
+    drain(requester, responder);
+    enqueue(responder, ACK);
+    const events = drain(responder, requester).events;
+    assert.deepEqual(events.map((event) => event.type), [ACK]);
+    const tail = wire({ type: STOP, sequence: 2n }).subarray(0, length);
+    let primary;
+    assert.throws(() => requester.receive(tail), (error) => {
+      assert.ok(errorIs('SETTLED')(error));
+      primary = error;
+      return true;
+    });
+    assert.throws(() => requester.pull(1), (error) => error === primary);
+    assert.throws(() => requester.end(), (error) => error === primary);
+  }
+});
+
 test('W may be the requester and send DONE; its peer ACKs without another forward grant', () => {
   const { requester, responder } = pair();
   admit(requester, responder, CHECK);

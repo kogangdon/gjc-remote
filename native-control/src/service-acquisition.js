@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import {
   APPLICATION_BUNDLE_INVENTORY_PATH,
   DEPLOYMENT_ENVELOPE_LIMITS,
@@ -7,7 +8,9 @@ import {
 } from '@gjc-remote/shared/deployment-envelope';
 import {
   SERVICE_LIFECYCLE_LIMITS,
+  validateServiceArtifactBinding,
   validateServiceKey,
+  validateServiceNativeIdentity,
   validateServiceTransaction,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
 import {
@@ -24,6 +27,7 @@ import {
 import { verifyPinnedDeploymentProvenance } from './deployment-provenance.js';
 import { verifyPinnedNativeBuildManifest } from './native-provenance.js';
 import { createOfflineDeploymentSource } from './service-offline-source.js';
+import { bindLinuxPackageAcquisitionInternal } from './service-store.js';
 import { createGithubReleaseTransport } from './service-transport.js';
 
 const SOURCE_LIMITS = Object.freeze({
@@ -42,6 +46,7 @@ const INVENTORY_LIMITS = Object.freeze({
   maxNodes: DEPLOYMENT_ENVELOPE_LIMITS.payloadEntries * 6 + 32,
 });
 const NATIVE_ADDON_PATH = 'native-control/build/Release/native_control.node';
+const LINUX_RELEASE_ROOT = '/opt/gjc-remote/releases';
 const PRIMARY_NATIVE_ALIAS = 'node_modules/@gjc-remote/native-control';
 const NATIVE_ALIAS_SEGMENTS = Object.freeze([
   'node_modules',
@@ -57,14 +62,14 @@ const NATIVE_METADATA = Object.freeze(new Map([
 const SESSION_METHODS = Object.freeze([
   'retainDeploymentEnvelope',
   'reserveApplicationSequence',
-  'openArtifactAccess',
   'commitApplicationSequence',
+  'planArtifactLocation',
 ]);
 const WINDOWS_SESSION_METHODS = Object.freeze([
   'reserveShawlSequence',
   'commitShawlSequence',
-  'planArtifactLocation',
 ]);
+const LINUX_SESSION_METHODS = Object.freeze(['readApplicationPublication']);
 const ERROR_CODES = new Set([
   'DEPLOYMENT_FILE_INVALID',
   'DEPLOYMENT_INPUT_INVALID',
@@ -296,8 +301,22 @@ function closeMethod(resource) {
 }
 
 export function createServiceAcquisition(options) {
+  if (arguments.length !== 1) throw acquisitionFailure('SERVICE_ACQUISITION_INVALID', OPERATIONS.create, 0);
+  return createAcquisition(options, null);
+}
+
+// Never select a proof from request data or an existing installation.
+export function createLinuxPackageAcquisitionInternal(options, candidate) {
+  if (arguments.length !== 2 || types.isProxy(candidate) ||
+      !exactDataValues(candidate, ['manifest', 'inspection'])) {
+    throw acquisitionFailure('SERVICE_ACQUISITION_INVALID', OPERATIONS.create, 0);
+  }
+  return createAcquisition(options, candidate);
+}
+
+function createAcquisition(options, candidate) {
   const input = exactDataValues(options, ['session', 'native', 'source']);
-  if (arguments.length !== 1 || input === null) {
+  if (input === null) {
     throw acquisitionFailure('SERVICE_ACQUISITION_INVALID', OPERATIONS.create, 0);
   }
 
@@ -333,7 +352,8 @@ export function createServiceAcquisition(options) {
     const methods = Object.create(null);
     for (const name of [
       ...SESSION_METHODS,
-      ...(platform === 'win32' ? WINDOWS_SESSION_METHODS : []),
+      ...(candidate ? [] : ['openArtifactAccess']),
+      ...(platform === 'win32' ? WINDOWS_SESSION_METHODS : LINUX_SESSION_METHODS),
     ]) {
       const method = dataProperty(suppliedSession, name);
       if (typeof method !== 'function') throw new TypeError('session method');
@@ -349,6 +369,9 @@ export function createServiceAcquisition(options) {
     });
 
     const sourceKind = dataProperty(input.source, 'kind');
+    if (candidate && (Object.hasOwn(suppliedSession, 'openArtifactAccess') ||
+        platform !== 'linux' || architecture !== 'x64' || component !== 'daemon' ||
+        sourceKind === 'github-release')) throw new TypeError('package target');
     const sourceKeys = sourceKind === 'github-release'
       ? ['kind', 'tag']
       : platform === 'win32'
@@ -395,16 +418,25 @@ export function createServiceAcquisition(options) {
       });
     }
   } catch (error) {
-    try { sourceAdapter?.close?.(); } catch {}
-    const captured = captureFailure(error, 'SERVICE_ACQUISITION_INVALID');
-    throw acquisitionFailure(
-      captured.code,
-      OPERATIONS.create,
-      observedWrites,
-      captured.ambiguous,
-    );
+    throw creationFailure(error);
   }
 
+  function creationFailure(error) {
+    try { sourceAdapter?.close?.(); } catch {}
+    const captured = captureFailure(error, 'SERVICE_ACQUISITION_INVALID');
+    return acquisitionFailure(captured.code, OPERATIONS.create, observedWrites, captured.ambiguous);
+  }
+
+  function bindInstall() {
+    try {
+      return bindLinuxPackageAcquisitionInternal(input.session, candidate, sourceDescription, createdAt);
+    } catch (error) {
+      throw creationFailure(error);
+    }
+  }
+
+  const createdAt = Date.now();
+  const installation = candidate ? bindInstall() : null;
   let phase = 'initial';
   let busy = false;
   let activeTask = null;
@@ -415,9 +447,9 @@ export function createServiceAcquisition(options) {
   let sourceClosing = null;
   let manifests = null;
   let preInspectedInventoryFingerprint = null;
+  let preInspectedLocations = null;
   let reservedIdentity = null;
   const activeResources = [];
-  const createdAt = Date.now();
 
   function currentWrites() {
     try {
@@ -452,6 +484,7 @@ export function createServiceAcquisition(options) {
   }
 
   function checkDeadline(operation) {
+    installation?.check();
     if (terminalCode !== null) {
       throw acquisitionFailure(terminalCode, operation, currentWrites());
     }
@@ -573,6 +606,7 @@ export function createServiceAcquisition(options) {
       throw acquisitionFailure('SERVICE_ACQUISITION_INVALID', operation, currentWrites());
     }
     if (transaction.component !== session.component ||
+        transaction.schemaVersion !== (candidate ? 3 : 1) ||
         transaction.serviceKey !== session.serviceKey ||
         transaction.platform !== session.platform ||
         transaction.architecture !== session.architecture ||
@@ -640,7 +674,7 @@ export function createServiceAcquisition(options) {
     phase = 'failed';
     const primary = terminalCode === null
       ? error
-      : acquisitionFailure(terminalCode, operation, currentWrites());
+      : dominantFailure(acquisitionFailure(terminalCode, operation, currentWrites()), error);
     const dominant = dominantFailure(
       dominantFailure(primary, resourceError),
       dominantFailure(sourceError, cleanupFailure),
@@ -734,18 +768,19 @@ export function createServiceAcquisition(options) {
         ? await verifiedBootstrap('shawl', operation)
         : null;
       manifests = Object.freeze({ application, shawl });
-      // Windows launch planning binds the entrypoint file digest before the
+      // Launch planning binds the entrypoint file digest before the
       // prepared transaction. The digest is taken from a read-only inspection
       // of the signed source archive (inventory verified against the signed
       // manifest) and is re-proven against the staged bytes at publish.
-      const signedEntrypoint = session.platform === 'win32'
-        ? await preInspectApplication(operation)
-        : null;
+      const signedEntrypoint = await preInspectApplication(operation);
       phase = 'manifests-read';
       return Object.freeze({
         application: application.manifest,
         shawl: shawl?.manifest ?? null,
         signedEntrypoint,
+        ...(session.platform === 'linux'
+          ? { applicationPublication: preInspectedLocations.publication }
+          : {}),
       });
     });
   }
@@ -828,14 +863,14 @@ export function createServiceAcquisition(options) {
         );
       }
       const previous = requests.get(relativePath);
-      if (previous !== undefined && previous !== record.sha256) {
+      if (previous !== undefined && previous.sha256 !== record.sha256) {
         throw acquisitionFailure(
           'SERVICE_ACQUISITION_NATIVE_METADATA_INVALID',
           operation,
           currentWrites(),
         );
       }
-      requests.set(relativePath, record.sha256);
+      requests.set(relativePath, record);
     };
 
     add(manifest.entrypoints[component]);
@@ -884,8 +919,14 @@ export function createServiceAcquisition(options) {
       }
       add(bootstrap.guardPath);
     }
-    return Object.freeze([...requests].map(([relativePath, expectedFileSha256]) =>
-      Object.freeze({ relativePath, expectedFileSha256 })));
+    return Object.freeze([...requests].map(([relativePath, record]) =>
+      Object.freeze({
+        relativePath,
+        expectedFileSha256: record.sha256,
+        profile: record.executablePolicy === 'required'
+          ? 'service-release-executable'
+          : 'service-release-file',
+      })));
   }
 
   function shawlLocationRequests(manifest) {
@@ -925,6 +966,9 @@ export function createServiceAcquisition(options) {
           values.relativePath !== relativePath ||
           typeof values.absoluteRoot !== 'string' ||
           typeof values.absolutePath !== 'string' ||
+          (session.platform === 'linux' && (purpose !== 'application' ||
+            values.absoluteRoot !== LINUX_RELEASE_ROOT ||
+            values.absolutePath !== `${LINUX_RELEASE_ROOT}/${artifactFingerprint}/${relativePath}`)) ||
           !/^[0-9a-f]{64}$/.test(values.anchorIdentityFingerprint) ||
           !/^[0-9a-f]{64}$/.test(values.intentFingerprint) ||
           !Array.isArray(values.missingSegments) || values.missingSegments.length === 0 ||
@@ -946,12 +990,14 @@ export function createServiceAcquisition(options) {
     requests,
     intents,
     operation,
+    expectedPublication = null,
   ) {
     const receipt = exactDataValues(publication, ['binding', 'locations']);
     const binding = receipt === null
       ? null
       : exactDataValues(receipt.binding, [
         'schemaVersion',
+        ...(candidate ? ['evidenceProfile', 'layoutSha256', 'settlementFingerprint'] : []),
         'kind',
         'artifactKind',
         'rootKind',
@@ -966,22 +1012,34 @@ export function createServiceAcquisition(options) {
       ? manifest.archive.sha256
       : manifest.executable.sha256;
     if (receipt === null || binding === null || !Array.isArray(receipt.locations) ||
+        (intents === null && session.platform !== 'linux') ||
+        (intents !== null && (!Array.isArray(intents) || intents.length !== requests.length)) ||
         receipt.locations.length !== requests.length ||
-        binding.schemaVersion !== 1 ||
+        binding.schemaVersion !== (candidate ? 3 : 1) ||
         binding.kind !== 'service-artifact-binding' ||
         binding.artifactKind !== purpose ||
         binding.rootKind !== (purpose === 'application' ? 'releases' : 'shawl') ||
         binding.artifactFingerprint !== expectedFingerprint ||
-        binding.manifestFingerprint !== manifest.manifestFingerprint) {
+        binding.manifestFingerprint !== manifest.manifestFingerprint ||
+        (session.platform === 'linux' && binding.treeFingerprint !== manifest.inventory.treeFingerprint) ||
+        (expectedPublication !== null && !sameCanonicalJson(publication, expectedPublication))) {
       throw acquisitionFailure(
         'SERVICE_ACQUISITION_NATIVE_METADATA_INVALID',
         operation,
         currentWrites(),
       );
     }
+    if (session.platform === 'linux') {
+      try { validateServiceArtifactBinding(receipt.binding, 'linux'); }
+      catch {
+        throw acquisitionFailure(
+          'SERVICE_ACQUISITION_NATIVE_METADATA_INVALID', operation, currentWrites(),
+        );
+      }
+    }
     for (let index = 0; index < requests.length; index += 1) {
       const request = requests[index];
-      const intent = exactDataValues(intents[index], [
+      const intent = intents === null ? null : exactDataValues(intents[index], [
         'schemaVersion',
         'rootKind',
         'artifactFingerprint',
@@ -1008,11 +1066,13 @@ export function createServiceAcquisition(options) {
           'writes',
         ])
         : null;
-      if (intent === null || location === null ||
+      if ((intents !== null && intent === null) || location === null ||
           !sameCanonicalJson(location.binding, receipt.binding) ||
           location.schemaVersion !== 1 ||
           location.publishedPath !== request.relativePath ||
-          location.absolutePath !== intent.absolutePath ||
+          (intent !== null && location.absolutePath !== intent.absolutePath) ||
+          (session.platform === 'linux' && location.absolutePath !==
+            `${LINUX_RELEASE_ROOT}/${expectedFingerprint}/${request.relativePath}`) ||
           location.fileSha256 !== request.expectedFileSha256 ||
           location.writes !== 0) {
         throw acquisitionFailure(
@@ -1020,6 +1080,21 @@ export function createServiceAcquisition(options) {
           operation,
           currentWrites(),
         );
+      }
+      if (session.platform === 'linux') {
+        try {
+          validateServiceNativeIdentity(binding.directoryIdentity, 'linux', 'service-release-directory');
+          validateServiceNativeIdentity(location.directoryIdentity, 'linux', 'service-release-directory');
+          validateServiceNativeIdentity(location.fileIdentity, 'linux', request.profile);
+          if (location.directoryIdentity.owner !== binding.directoryIdentity.owner ||
+              location.fileIdentity.owner !== binding.directoryIdentity.owner) {
+            throw new TypeError('Linux location owner');
+          }
+        } catch {
+          throw acquisitionFailure(
+            'SERVICE_ACQUISITION_NATIVE_METADATA_INVALID', operation, currentWrites(),
+          );
+        }
       }
     }
     return receipt.locations;
@@ -1131,7 +1206,7 @@ export function createServiceAcquisition(options) {
           currentWrites(),
         );
       }
-      metadata.set(path, {
+      if (!candidate) metadata.set(path, {
         record,
         bytes: Buffer.allocUnsafe(record.size),
         offset: 0,
@@ -1234,12 +1309,17 @@ export function createServiceAcquisition(options) {
 
   async function preInspectApplication(operation) {
     const manifest = manifests.application.manifest;
-    const source = await openSourceAsset('application', operation);
-    const inspection = await inspectApplicationArchive({
-      manifest,
-      chunks: deadlineChunks(source.chunks, operation),
-    });
-    await closeRequired(source.entry, operation);
+    let inspection;
+    if (candidate) {
+      if (manifest.manifestFingerprint !== candidate.manifest.manifestFingerprint) {
+        throw acquisitionFailure('SERVICE_ACQUISITION_SOURCE_MISMATCH', operation, currentWrites());
+      }
+      inspection = candidate.inspection;
+    } else {
+      const source = await openSourceAsset('application', operation);
+      inspection = await inspectApplicationArchive({ manifest, chunks: deadlineChunks(source.chunks, operation) });
+      await closeRequired(source.entry, operation);
+    }
     checkDeadline(operation);
     const inventory = applicationInventory(inspection);
     const relativePath = manifest.entrypoints?.[session.component];
@@ -1254,12 +1334,29 @@ export function createServiceAcquisition(options) {
       );
     }
     preInspectedInventoryFingerprint = canonicalJsonHash(inventory, INVENTORY_LIMITS);
+    if (session.platform === 'linux') {
+      const requests = applicationLocationRequests(manifest, inventory, session.component, operation);
+      const publication = invokeSession('readApplicationPublication', { manifest }, operation);
+      if (publication !== null) {
+        if (candidate) throw acquisitionFailure('SERVICE_STALE', operation, currentWrites());
+        assertPublishedLocationAuthorities(publication, 'application', manifest, requests, null, operation);
+      }
+      // Staging may create fixed-root ancestors. Capture the write-free
+      // location intents before those expected creations change the native
+      // absence anchor. A committed protected publication instead supplies
+      // positive identity authority; never reinterpret its existence as absence.
+      preInspectedLocations = Object.freeze({
+        requests,
+        publication,
+        intents: publication === null
+          ? planLocationIntents('application', manifest, requests, operation)
+          : null,
+      });
+    }
     return Object.freeze({ path: record.path, sha256: record.sha256, size: record.size });
   }
 
-  async function publishApplication(transaction, operation) {
-    const manifest = manifests.application.manifest;
-    const { access, entry: accessEntry } = openAccess('application', transaction, operation);
+  async function inspectStagedApplication(access, manifest, operation) {
     const source = await openSourceAsset('application', operation);
     await access.stageAsset(deadlineChunks(source.chunks, operation));
     await closeRequired(source.entry, operation);
@@ -1271,50 +1368,37 @@ export function createServiceAcquisition(options) {
       chunks: deadlineChunks(inspectionReader.chunks, operation),
     });
     await closeRequired(inspectionEntry, operation);
-    checkDeadline(operation);
+    return inspection;
+  }
 
-    const native = nativeFiles(inspection, operation);
-    const inventory = applicationInventory(inspection);
-    if (session.platform === 'win32' &&
-        canonicalJsonHash(inventory, INVENTORY_LIMITS) !== preInspectedInventoryFingerprint) {
-      throw acquisitionFailure(
-        'SERVICE_ACQUISITION_NATIVE_METADATA_INVALID',
-        operation,
-        currentWrites(),
-      );
-    }
+  async function consumeStagedApplication(access, manifest, inspection, inventory, native, operation) {
     const inventoryBytes = canonicalJsonBytes(inventory, INVENTORY_LIMITS);
     checkDeadline(operation);
     access.prepareCandidate(inventoryBytes);
     checkDeadline(operation);
-
     const consumeReader = access.openStagedAsset();
     const consumeEntry = registerResource(consumeReader, operation);
     let callbackFailure = null;
+    const onFile = async (record, chunks) => {
+      try {
+        checkDeadline(operation);
+        const capture = native.metadata.get(record.path);
+        const payload = capture === undefined
+          ? deadlineChunks(chunks, operation)
+          : teeMetadata(chunks, capture, operation);
+        await access.writeCandidateFile(record.path, payload);
+        checkDeadline(operation);
+      } catch (error) {
+        callbackFailure ??= error;
+        throw error;
+      }
+    };
     try {
       await consumeApplicationArchive({
-        manifest,
-        inspection,
-        chunks: deadlineChunks(consumeReader.chunks, operation),
-        onFile: async (record, chunks) => {
-          try {
-            checkDeadline(operation);
-            const capture = native.metadata.get(record.path);
-            await access.writeCandidateFile(
-              record.path,
-              capture === undefined
-                ? deadlineChunks(chunks, operation)
-                : teeMetadata(chunks, capture, operation),
-            );
-            checkDeadline(operation);
-          } catch (error) {
-            callbackFailure = error;
-            throw error;
-          }
-        },
+        manifest, inspection, chunks: deadlineChunks(consumeReader.chunks, operation), onFile,
       });
     } catch (error) {
-      throw callbackFailure ?? error;
+      throw callbackFailure ? dominantFailure(callbackFailure, error) : error;
     }
     await closeRequired(consumeEntry, operation);
 
@@ -1328,7 +1412,7 @@ export function createServiceAcquisition(options) {
       }
     }
     checkDeadline(operation);
-    const nativeMetadata = verifyPinnedNativeBuildManifest({
+    return verifyPinnedNativeBuildManifest({
       packageBytes: native.metadata.get('native-control/package.json').bytes,
       manifestBytes: native.metadata.get(
         'native-control/build/Release/native-control.manifest.json',
@@ -1342,8 +1426,38 @@ export function createServiceAcquisition(options) {
       platform: session.platform,
       architecture: session.architecture,
     });
+  }
+
+  async function publishApplication(transaction, operation) {
+    const manifest = manifests.application.manifest;
+    const staged = candidate ? null : openAccess('application', transaction, operation);
+    const inspection = candidate
+      ? candidate.inspection
+      : await inspectStagedApplication(staged.access, manifest, operation);
     checkDeadline(operation);
-    if (nativeMetadata.manifestFingerprint !== manifest.nativeControl.manifestFingerprint ||
+    const native = nativeFiles(inspection, operation);
+    const inventory = applicationInventory(inspection);
+    if (canonicalJsonHash(inventory, INVENTORY_LIMITS) !== preInspectedInventoryFingerprint) {
+      throw acquisitionFailure('SERVICE_ACQUISITION_NATIVE_METADATA_INVALID', operation, currentWrites());
+    }
+    checkDeadline(operation);
+    let nativeMetadata;
+    let publication;
+    if (candidate) {
+      const result = await installation.installVerifiedPackage({ manifest, transaction });
+      checkDeadline(operation);
+      const receipt = exactDataValues(result, ['publication', 'nativeMetadata']);
+      if (!receipt || !Object.isFrozen(result)) {
+        throw acquisitionFailure('SERVICE_ACQUISITION_NATIVE_METADATA_INVALID', operation, currentWrites());
+      }
+      ({ nativeMetadata, publication } = receipt);
+    } else {
+      nativeMetadata = await consumeStagedApplication(
+        staged.access, manifest, inspection, inventory, native, operation,
+      );
+      checkDeadline(operation);
+    }
+    if (!nativeMetadata || nativeMetadata.manifestFingerprint !== manifest.nativeControl.manifestFingerprint ||
         nativeMetadata.addonSha256 !== native.addon.sha256 ||
         nativeMetadata.platform !== session.platform ||
         nativeMetadata.architecture !== session.architecture ||
@@ -1362,30 +1476,25 @@ export function createServiceAcquisition(options) {
       );
     }
 
-    const locationRequests = session.platform === 'win32'
-      ? applicationLocationRequests(
-        manifest,
-        inventory,
-        session.component,
-        operation,
-      )
-      : null;
-    const locationIntents = locationRequests === null
-      ? null
+    const locationRequests = session.platform === 'linux'
+      ? preInspectedLocations.requests
+      : applicationLocationRequests(manifest, inventory, session.component, operation);
+    const locationIntents = session.platform === 'linux'
+      ? preInspectedLocations.intents
       : planLocationIntents('application', manifest, locationRequests, operation);
-    const publication = access.publishCandidate();
+    if (staged) publication = staged.access.publishCandidate();
     checkDeadline(operation);
-    if (locationRequests !== null) {
-      assertPublishedLocationAuthorities(
-        publication,
-        'application',
-        manifest,
-        locationRequests,
-        locationIntents,
-        operation,
-      );
-    }
-    await closeRequired(accessEntry, operation);
+    assertPublishedLocationAuthorities(
+      publication,
+      'application',
+      manifest,
+      locationRequests,
+      locationIntents,
+      operation,
+      session.platform === 'linux' ? preInspectedLocations.publication : null,
+    );
+    if (staged) await closeRequired(staged.entry, operation);
+    checkDeadline(operation);
     invokeSession('commitApplicationSequence', {
       manifest,
       transaction,

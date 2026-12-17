@@ -312,18 +312,89 @@ generic dispatch, filesystem fallback, or role-substitution surface.
 The record APIs retain their 16 MiB bound. Artifact writers and readers instead
 stream files up to 2 GiB using chunks of 1 byte through 1 MiB. A zero-byte file
 uses no write chunks; a positive-size read at offset zero proves empty EOF.
-Offsets must match exactly. Finish requires the declared size/hash, durable
-content and parent metadata, and one of `service-staging-file`,
+Offsets must match exactly. The standard writer requires the declared
+size/hash, durable content and parent metadata at finish, and one of `service-staging-file`,
 `service-release-file`, or `service-release-executable`. Closing an unfinished
 writer leaves its identifiable partial in staging; it never implies completion.
 Shared artifact-fact validation has the separate 2 GiB bound; metadata-fact
 validation and the nine record primitives still stop at 16 MiB.
 
+**Private Linux x64 first-install controller.** Only the pinned offline
+daemon install with no predecessor, generation 1, uses `linux-package-v3`
+and schema 3 package transactions and application bindings. Require exactly
+`controllerSessionVersion: 3` and `controllerDurability: 'syncfs-v2'`.
+No batch ABI, public method, status mutation, downgrade or V2 adoption.
+The signed application and stock ABI 5.3 remain separate. Independently pin
+the adapter and loader source. Open the protected image once, nofollow;
+check bytes, manifest, provenance and commitment before synchronous
+`process.dlopen` via `/proc/self/fd/<fd>` on that same descriptor. Check
+exact exports and contract before private capture; close once in `finally`.
+A build measurement does not authorize the installed copy.
+
+The store owns one exclusive operation from candidate claim through
+settlement. Bind the retained source, manifest, archive, inventory, service,
+transaction, roles, locks, reserved floor and head, root nonce, scratch,
+destination, mount and deadline. Claim once before the first await. Deliver
+the exact privately retained `bundle-files.json` bytes first through the
+same session, then resume the paused parser. No injectable writer, alternate
+inventory, generic mutation through a second handle or independent publish.
+
+Stream one file at a time with bounded path depth, explicit start and end,
+contiguous offsets and at most 1 MiB per data frame. Empty files use no data
+frames. Create exclusively relative to retained parents with nofollow and
+close-on-exec. Handle short writes; zero progress fails. Check held and
+named identity, mount, type, single link for files, owner, mode and exact
+ACL readback; close each child once before its parent. Partial mutation,
+lost authority or uncertain close fences the session. Preserve cumulative
+effects even on exceptions. File completion is not durability.
+
+Require exact archive exhaustion and checked source retirement. Verify
+compatibility, hash actual staged inventory and every derived critical file
+including nested native aliases, then compare one bottom-up physical listing
+per directory against ordered expectations and creation identities. Ordinary
+files have structural evidence, **not** observed content digests. Same-size
+damage and inventory inconsistencies may go undetected.
+
+Native initialization requires stable Linux 5.17 or later; unknown versions
+and release candidates refuse. On a trusted local filesystem retain the
+new candidate root's original open description before the first write.
+Keep scratch and candidate creation self and parent `fsync`s. Only inside
+proven session lineage defer interior creation, dirty retirement and final
+directory ACL flushes, including the root's. Still apply and verify final
+ACLs bottom-up. After full reauthorization with a stable root and all
+children closed, call `syncfs` exactly once on that original descriptor.
+Unrelated writes can delay it or cause errors. Any error, even `EINTR`,
+`ENOSPC` or foreign `EIO`, precludes intent and requires manual review.
+The standard writer, CONTROL, marker and journal barriers are unchanged.
+
+Revalidate locks, roles, paths, mount, floor, reservation, head, absence
+and absolute acquisition deadline after sealing before `publication-intent`
+and immediately before `RENAME_NOREPLACE`. After rename attempt both parent
+`fsync`s independently despite expiry or cancellation. Verify source absence
+and destination identity and mount, reauthenticate and settle the matching
+`publication-observed` record and head. Ambiguity leaves unresolved intent
+or pending head, never sequence commit or activation. No automatic recovery,
+retry or deletion. See [ADR 0006](../docs/adr/0006-native-service-lifecycle.md)
+for the failure matrix and scope of the staging experiments.
+
+The historical V2 [dwait Linux observation fixture](../docs/deployment/platforms/linux.md#first-test-installation)
+uses separate running-only and stopped-only management copies with inert
+install slots. The latter requires the original, previously evaluated
+invocation; it cannot authorize a stop or accept the never-started sentinel. Its V2
+driver registers the same probe-only object it returns, so primary failures
+cannot hide scope-close uncertainty. The bootstrap worker checks the typed
+manager observations before sealing success; an unconfirmed descriptor
+close is never retried or reported as clean. This does not activate status
+in the stock package or change the signed command host.
+
 An owned reader retains its parent/root and artifact fence. An external-source
 reader retains every no-follow ancestor and the regular file, grants no write
 authority, and checks physical/security identity and digest through EOF.
 `expectedFacts` is either `null` for a new observation or the exact prior facts;
-the second archive pass must reopen against those facts. Artifact cleanup uses
+the V1 second archive pass must reopen against those facts. V3 instead
+rewinds the authenticated compressed file on the same descriptor for one
+inventory-first inflate, repeating the complete compressed length and digest
+check through EOF. It never replays an existing candidate. V1 artifact cleanup uses
 exact facts and streaming hashes rather than file-sized expected byte buffers.
 Directories seal bottom-up after their children have final profiles; publication
 requires a sealed closure and never replaces an existing release. Artifact scans
@@ -341,7 +412,7 @@ roots, at most three approved HTTPS redirects, bounded headers and bodies, and
 one ten-minute source lifetime. It accepts no caller URL, credentials, request
 options, or trust override. Modeled transport tests are not live TLS evidence.
 
-The private archive verifier uses pinned `tar` 7.5.22 with explicit raw framing
+The V1 private archive verifier uses pinned `tar` 7.5.22 with explicit raw framing
 checks and two complete passes. Its accepted gzip subset is one member with no
 optional fields, zero MTIME, and portable OS byte 255. Tar contains regular
 ustar files, zero padding, and exactly two terminal zero blocks. A local PAX
@@ -353,7 +424,7 @@ basenames. That metadata name supplies no payload-path authority.
 The release builder must emit this subset. Inspection is not extraction,
 publication, or deployment-signature authority.
 
-Session-owned artifact access requires freshly verified retained signatures and
+V1 session-owned artifact access requires freshly verified retained signatures and
 an exact same-transaction sequence reservation or authenticated committed replay
 before staging writes. An identical globally committed release from another
 transaction does not supply that admission. Borrowed access prevents parent
@@ -362,7 +433,7 @@ cancellation, or failure. Root bootstrap retries only a nonambiguous,
 zero-local-write `SERVICE_ALREADY_EXISTS` result from `create-new`; it never
 turns an unregistered external parent into existing-mode adoption.
 
-Private session collection uses
+V1 private session collection uses
 `collectPublishedArtifact({purpose, manifest, transaction, publication})`.
 It requires an installed-branded manifest, same-session publication, committed
 transaction, freshly verified retained signature, and fresh complete

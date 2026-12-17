@@ -12,7 +12,9 @@ export {
   validateBuildManifest,
 } from "./index.js";
 export { createServiceStartupObserver } from "./service-startup-observer.js";
-export { createSelfProcessObserver } from "./service-native.js";
+import { createSelfProcessObserverFactory } from "./service-native.js";
+import { createServiceBootstrapNative } from "./service-bootstrap-native.js";
+export const createSelfProcessObserver = createSelfProcessObserverFactory(createServiceBootstrapNative);
 
 export async function provisionInventoryBases(options) {
   return provisionInventoryBasesAdapter(() => loadVerifiedAddon(), options);

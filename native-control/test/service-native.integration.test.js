@@ -14,6 +14,7 @@ import {
   validateBuildManifest,
 } from '../src/index.js';
 import { serviceCapabilities as registeredServiceCapabilities } from '../src/capabilities.js';
+import { hasExactNativeExports } from '../scripts/verify-build.mjs';
 
 const require = createRequire(import.meta.url);
 const addonPath = fileURLToPath(new URL('../build/Release/native_control.node', import.meta.url));
@@ -131,6 +132,8 @@ test('ABI 5 revision 3 declares one exact service-native ABI without replacing r
 
 test('current ABI 5/revision 3 addon and manifest agree exactly and reject revision/table drift', () => {
   const { addon, addonBytes, manifest, packageJson } = loadCurrentAddon();
+  assert.deepEqual(new Set(Reflect.ownKeys(addon)), new Set([...capabilities, 'native_control_contract']));
+  assert.equal(hasExactNativeExports(addon), true);
   const contract = addon.native_control_contract();
   assert.deepEqual(contract, {
     contractVersion: 5,
@@ -150,6 +153,20 @@ test('current ABI 5/revision 3 addon and manifest agree exactly and reject revis
   const signatureDrift = structuredClone(manifest);
   signatureDrift.capabilitySignatures.plan_win32_service_resource = ['name', 'serviceRole'];
   assert.equal(validateBuildManifest(signatureDrift, packageJson, addonBytes), false);
+});
+
+test('build gate rejects hidden or substituted exports before invoking addon code', () => {
+  const { addon } = loadCurrentAddon();
+  const descriptors = Object.getOwnPropertyDescriptors(addon);
+  const stale = { value: assert.fail, enumerable: false };
+  const extra = { ...descriptors, set_role_acl: stale };
+  assert.equal(hasExactNativeExports(Object.create(null, extra)), false);
+  delete extra.set_exact_role_acl;
+  assert.equal(hasExactNativeExports(Object.create(null, extra)), false);
+  for (const invalid of [{ get: assert.fail }, { value: async () => {} }, { value: function* () {} },
+    { value: new Proxy(assert.fail, {}) }]) {
+    assert.equal(hasExactNativeExports(Object.create(null, { ...descriptors, native_control_contract: invalid })), false);
+  }
 });
 
 test('Win32 plan, create, and configure share one exact Launch payload', () => {

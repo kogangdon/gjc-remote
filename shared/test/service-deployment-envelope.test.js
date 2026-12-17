@@ -6,9 +6,11 @@ import {
   APPLICATION_DEPLOYMENT_REPOSITORY,
   DEPLOYMENT_ENVELOPE_LIMITS,
   DEPLOYMENT_SIGNATURE_DOMAINS,
+  LINUX_FIRST_INSTALL_SCOPE_ROOT_IDS,
   SHAWL_UPSTREAM,
   applicationDeploymentManifestFingerprint,
   assertFirstServiceInstallCompatible,
+  assertFirstServiceInstallSdkContentCompatible,
   assertReleaseTransitionCompatible,
   buildApplicationDeploymentManifest,
   buildBundleInventory,
@@ -585,6 +587,94 @@ test("first-install daemon compatibility requires the observed SDK contract to m
   }), /SDK external-state contract/);
 });
 
+function linuxFirstInstallReceipt(sdk, phase = "candidate") {
+  const receipt = firstInstallScopeReceipt({ component: "daemon",
+    observedRetainedFormats: { "daemon-app-session": [], "workspace-lifecycle": [] },
+    sdkExternalStateContractFingerprint: sdk.sdkExternalStateContractFingerprint });
+  receipt.coverage = "linux-effective-roots";
+  const required = new Set(["daemon-home-root", "daemon-host-state-root", "daemon-workdir-root", "service-authority-catalog"]);
+  receipt.rootObservations = [...LINUX_FIRST_INSTALL_SCOPE_ROOT_IDS, `daemon-sdk-${phase}`].sort().map((rootId) => {
+    const exists = required.has(rootId) || rootId === `daemon-sdk-${phase}`;
+    return { rootId, profile: rootId === "service-authority-catalog" ? "config" :
+      rootId === `daemon-sdk-${phase}` ? "sdk-install" : "retained-state",
+    pathFingerprint: sha256(rootId), rootIdentityFingerprint: exists ? hex("d") : null,
+    absenceFingerprint: exists ? null : hex("e"), listingFingerprint: exists ? hex("f") : null,
+    entryCount: 0, markerBytes: 0 };
+  });
+  return rehashFirstInstallReceipt(receipt);
+}
+
+function rehashFirstInstallReceipt(receipt) {
+  receipt.receiptFingerprint = canonicalJsonHash(Object.fromEntries(Object.entries(receipt)
+    .filter(([key]) => key !== "receiptFingerprint")));
+  return receipt;
+}
+
+test("Linux first-install requires complete effective roots and one phase-specific SDK subject", () => {
+  const sdk = sdkExternalStateContractFixture();
+  const candidate = applicationManifest({ deploymentCompatibility: compatibility({
+    sdkFingerprint: sdk.sdkExternalStateContractFingerprint }) }).manifest;
+  const verify = (scopeReceipt, patch = {}) => assertFirstServiceInstallCompatible({ candidate, component: "daemon",
+    scopeReceipt, observedRetainedFormats: scopeReceipt.observedRetainedFormats, observedSdkContract: sdk, ...patch });
+  for (const phase of ["candidate", "published"]) {
+    assert.equal(verify(linuxFirstInstallReceipt(sdk, phase)), candidate);
+  }
+  const missingRoot = linuxFirstInstallReceipt(sdk);
+  missingRoot.rootObservations = missingRoot.rootObservations.filter((root) => root.rootId !== "daemon-sdk-cache-root");
+  assert.throws(() => verify(rehashFirstInstallReceipt(missingRoot)), /effective root coverage/);
+  const noSdk = linuxFirstInstallReceipt(sdk);
+  noSdk.rootObservations = noSdk.rootObservations.filter((root) => root.rootId !== "daemon-sdk-candidate");
+  assert.throws(() => verify(rehashFirstInstallReceipt(noSdk)), /effective root coverage/);
+  const bothSdk = linuxFirstInstallReceipt(sdk);
+  bothSdk.rootObservations.push({ ...bothSdk.rootObservations.find((root) => root.rootId === "daemon-sdk-candidate"),
+    rootId: "daemon-sdk-published" });
+  bothSdk.rootObservations.sort((left, right) => left.rootId.localeCompare(right.rootId, "en"));
+  assert.throws(() => verify(rehashFirstInstallReceipt(bothSdk)), /effective root coverage/);
+  const absent = linuxFirstInstallReceipt(sdk);
+  const host = absent.rootObservations.find((root) => root.rootId === "daemon-host-state-root");
+  Object.assign(host, { rootIdentityFingerprint: null, absenceFingerprint: hex("a"), listingFingerprint: null });
+  assert.throws(() => verify(rehashFirstInstallReceipt(absent)), /required root absent/);
+  const wrongRole = linuxFirstInstallReceipt(sdk);
+  wrongRole.rootObservations.find((root) => root.rootId === "daemon-sdk-candidate").profile = "retained-state";
+  assert.throws(() => verify(rehashFirstInstallReceipt(wrongRole)), /root role/);
+  const oldCoverage = linuxFirstInstallReceipt(sdk);
+  oldCoverage.coverage = "declared-roots-only";
+  assert.throws(() => verify(rehashFirstInstallReceipt(oldCoverage)), /scope receipt fields/);
+  assert.throws(() => verify(linuxFirstInstallReceipt(sdk), { candidate: applicationManifest({ architecture: "arm64" }).manifest }),
+    /target\/component/);
+  assert.throws(() => verify(linuxFirstInstallReceipt(sdk), { component: "bot" }), /target\/component/);
+  const unreadable = linuxFirstInstallReceipt(sdk);
+  unreadable.observedRetainedFormats["daemon-app-session"] = ["session-future"];
+  assert.throws(() => verify(rehashFirstInstallReceipt(unreadable)), /candidate cannot read/);
+});
+
+test("Linux SDK candidate/publication content relation has no cross-copy physical identity requirement", () => {
+  const manifest = applicationManifest().manifest;
+  const subject = { manifestFingerprint: manifest.manifestFingerprint,
+    inventorySha256: manifest.inventory.sha256, treeFingerprint: manifest.inventory.treeFingerprint,
+    closureFingerprint: hex("1"), resolutionFingerprint: hex("2"),
+    sdkExternalStateContractFingerprint: manifest.compatibility.roles.daemon.sdkExternalStateContractFingerprint,
+    pathSource: { packageRoot: "node_modules/@gajae-code/utils", packageVersion: "0.20.0",
+      packageSha256: hex("3"), dirsSha256: hex("4"), envFileSha256: hex("5") } };
+  const published = structuredClone(subject);
+  assert.equal(assertFirstServiceInstallSdkContentCompatible({ manifest, candidate: subject, published }), published);
+  for (const key of ["closureFingerprint", "resolutionFingerprint"]) {
+    assert.throws(() => assertFirstServiceInstallSdkContentCompatible({ manifest, candidate: subject,
+      published: { ...published, [key]: hex("a") } }), /candidate\/publication mismatch/);
+  }
+  assert.throws(() => assertFirstServiceInstallSdkContentCompatible({ manifest, candidate: subject,
+    published: { ...published, inventorySha256: hex("a") } }), /signed subject relation/);
+  assert.throws(() => assertFirstServiceInstallSdkContentCompatible({ manifest, candidate: subject,
+    published: { ...published, pathSource: { ...published.pathSource, dirsSha256: hex("a") } } }), /candidate\/publication mismatch/);
+  assert.throws(() => assertFirstServiceInstallSdkContentCompatible({ manifest,
+    candidate: { ...subject, inode: "1" }, published: { ...published, inode: "2" } }), /subject schema/);
+  let reads = 0;
+  const getter = Object.defineProperty({ ...published }, "closureFingerprint", { enumerable: true,
+    get() { reads += 1; return hex("1"); } });
+  assert.throws(() => assertFirstServiceInstallSdkContentCompatible({ manifest, candidate: subject, published: getter }), /subject schema/);
+  assert.equal(reads, 0);
+});
+
 test("opaque SDK compatibility fingerprint binds package, integrity, schema, and audited source contracts", () => {
   const contract = buildSdkExternalStateContract({
     packageName: "@gajae-code/coding-agent",
@@ -1024,13 +1114,15 @@ test("status receipt has closed truthful dimensions and never upgrades startup e
 });
 
 function linuxNativeIdentity(profile, inode = "1") {
+  const artifact = /^service-(staging|release)-/.test(profile);
   return {
     profile,
     kind: "linux-service-object-v1",
     device: "1",
     inode,
-    mode: profile.endsWith("directory") ? 16832 : 33152,
-    owner: "uid:1000",
+    mode: artifact ? (profile.endsWith("directory") ? 0o40750 : 0o100640) :
+      (profile.endsWith("directory") ? 16832 : 33152),
+    owner: artifact ? "uid:0" : "uid:1000",
     securitySha256: hex("a"),
   };
 }

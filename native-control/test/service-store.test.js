@@ -18,8 +18,11 @@ import {
 import {
   SERVICE_STORE_NAMESPACES,
   buildServiceArtifactBinding,
+  buildServiceArtifactCleanup,
+  buildServiceArtifactScratchCleanup,
   buildServiceCandidateProof,
   buildServiceFinalProof,
+  buildServiceJournalHead,
   buildServiceManualCleanup,
   buildServiceManifest,
   buildServiceOldProof,
@@ -38,7 +41,11 @@ import {
   serviceConfigurationFingerprint,
   serviceRolesFingerprint,
   buildServiceTrialBoundary,
+  validateServiceReferenceRecord,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
+import { capabilitySignatures, serviceCapabilities } from '../src/capabilities.js';
+import { createServiceNativeFactory } from '../src/service-native.js';
+import { createServiceLifecycle } from '../src/service-lifecycle.js';
 import { assertPinnedDeploymentManifest as assertProductionPinnedDeploymentManifest } from '../src/deployment-provenance.js';
 import { createPinnedDeploymentInstallation } from '../test-fixtures/pinned-deployment-installation.mjs';
 
@@ -47,7 +54,8 @@ const pinnedInstallation = await createPinnedDeploymentInstallation({
   includeStore: true,
 });
 after(() => pinnedInstallation.dispose());
-const { SERVICE_STORE_LAYOUT, createServiceStore, getServiceCleanupEvidenceInternal, projectServiceCleanupInternal } = pinnedInstallation.store;
+const { SERVICE_STORE_LAYOUT, createServiceStore, getServiceCleanupEvidenceInternal, projectServiceCleanupInternal, runWithServiceStatusCheckpointsInternal } = pinnedInstallation.store;
+const { createServiceDriverCallsInternal, observeServiceCleanupOutcomeInternal, recordServiceCleanupOutcomeInternal } = pinnedInstallation.store;
 
 // This suite is an in-memory metadata model. It is explicitly not filesystem,
 // lock-kernel, ACL, durability, systemd, SCM, Shawl, or disposable-host evidence.
@@ -118,6 +126,9 @@ class FakeServiceNative {
     this.artifactReaderReceiptFault = null;
     this.activeArtifactReaders = 0;
     this.directoryFault = null;
+    this.locationIntentFault = null;
+    this.locationResultFault = null;
+    this.sharedTemplateBytes = Buffer.from('daemon-template');
     this.facade = Object.freeze({
       open_service_root: this.open_service_root.bind(this),
       open_service_directory: this.open_service_directory.bind(this),
@@ -143,15 +154,16 @@ class FakeServiceNative {
     });
   }
 
-  open_linux_service_scope(roles, serviceKey, access) {
-    if (access !== 'read-existing' || serviceKey !== null) throw nativeError('SERVICE_INVALID', 'open_linux_service_scope');
-    return { handle: this.handle('linux-scope', { bytes: Buffer.from('daemon-template') }), writes: 0 };
+  open_linux_service_scope(serviceKey, access) {
+    if (arguments.length !== 2 || access !== 'read-existing' || serviceKey !== null) throw nativeError('SERVICE_INVALID', 'open_linux_service_scope');
+    return { handle: this.handle('linux-scope', { bytes: Buffer.from(this.sharedTemplateBytes) }), writes: 0 };
   }
 
   read_linux_service_object(scope, objectKind) {
-    if (scope?.kind !== 'linux-scope' || objectKind !== 'daemon-template') throw nativeError('SERVICE_INVALID', 'read_linux_service_object');
+    if (arguments.length !== 2 || scope?.kind !== 'linux-scope' || objectKind !== 'daemon-template') throw nativeError('SERVICE_INVALID', 'read_linux_service_object');
     const bytes = Buffer.from(scope.node.bytes);
-    return { snapshot: { state: 'file', bytes, facts: this.facts(this.identity('service-control-file'), bytes) }, writes: 0 };
+    return { snapshot: { objectKind, state: 'file', bytes,
+      facts: { ...this.facts(this.identity('service-control-file'), bytes), owner: 'uid:0', mode: 0o100644 } }, writes: 0 };
   }
 
   identity(profile) {
@@ -167,13 +179,20 @@ class FakeServiceNative {
         securitySha256: sha256(Buffer.from(`security:${profile}:${this.identityCounter}`)),
       };
     }
+    const artifactMode = {
+      'service-staging-directory': 0o40750,
+      'service-release-directory': 0o40750,
+      'service-staging-file': 0o100640,
+      'service-release-file': 0o100440,
+      'service-release-executable': 0o100550,
+    }[profile];
     return {
       profile,
       kind: 'linux-service-object-v1',
       device: '1',
       inode: String(this.identityCounter),
-      mode: profile.endsWith('directory') ? 16832 : 33152,
-      owner: linuxRoles.management.value,
+      mode: artifactMode ?? (profile.endsWith('directory') ? 16832 : 33152),
+      owner: artifactMode === undefined ? linuxRoles.management.value : linuxRoles.system.value,
       securitySha256: sha256(Buffer.from(`security:${profile}:${this.identityCounter}`)),
     };
   }
@@ -750,7 +769,7 @@ class FakeServiceNative {
     if (arguments.length !== 3) {
       throw nativeError('SERVICE_INVALID', 'plan_service_artifact_location');
     }
-    if (this.platform !== 'win32') {
+    if (this.platform === 'linux' && rootKind !== 'releases') {
       throw nativeError('SERVICE_UNSUPPORTED', 'plan_service_artifact_location');
     }
     const components = relativePath.split('/');
@@ -761,9 +780,11 @@ class FakeServiceNative {
       throw nativeError('SERVICE_INVALID', 'plan_service_artifact_location');
     }
     const root = this.roots.get(rootKind) ?? null;
-    const absoluteRoot = root?.binding.rootPath ?? (rootKind === 'shawl'
-      ? 'C:\\gjc-remote\\supervisors\\shawl'
-      : 'C:\\gjc-remote\\releases');
+    const absoluteRoot = root?.binding.rootPath ?? (this.platform === 'linux'
+      ? '/opt/gjc-remote/releases'
+      : rootKind === 'shawl'
+        ? 'C:\\gjc-remote\\supervisors\\shawl'
+        : 'C:\\gjc-remote\\releases');
     let existingDirectoryIdentity = root?.node.identity ?? null;
     let missingSegments = [artifactFingerprint, ...components];
     let current = root?.node ?? null;
@@ -794,7 +815,8 @@ class FakeServiceNative {
     const anchorIdentityFingerprint = sha256(Buffer.from(
       JSON.stringify(existingDirectoryIdentity ?? { rootKind, absoluteRoot }),
     ));
-    const absolutePath = `${absoluteRoot.replace(/[\\/]$/, '')}\\${artifactFingerprint}\\${components.join('\\')}`;
+    const separator = this.platform === 'win32' ? '\\' : '/';
+    const absolutePath = `${absoluteRoot.replace(/[\\/]$/, '')}${separator}${artifactFingerprint}${separator}${components.join(separator)}`;
     const intent = {
       schemaVersion: 1,
       rootKind,
@@ -817,14 +839,14 @@ class FakeServiceNative {
       writes: 0,
     };
     this.calls.push(`plan-location:${rootKind}:${artifactFingerprint}:${relativePath}`);
-    return intent;
+    return this.locationIntentFault === null ? intent : this.locationIntentFault(intent);
   }
 
   resolve_service_artifact_location(directory, relativePath, expectedFileSha256) {
     if (arguments.length !== 3) {
       throw nativeError('SERVICE_INVALID', 'resolve_service_artifact_location');
     }
-    if (this.platform !== 'win32') {
+    if (this.platform === 'linux' && directory?.node?.rootKind !== 'releases') {
       throw nativeError('SERVICE_UNSUPPORTED', 'resolve_service_artifact_location');
     }
     this.assertHandle(directory);
@@ -856,15 +878,18 @@ class FakeServiceNative {
       throw nativeError('SERVICE_STALE', 'resolve_service_artifact_location', 0, true);
     }
     const rootPath = this.roots.get(directory.node.rootKind).binding.rootPath;
-    return {
+    const separator = this.platform === 'win32' ? '\\' : '/';
+    const result = {
       schemaVersion: 1,
       publishedPath: relativePath,
-      absolutePath: `${rootPath.replace(/[\\/]$/, '')}\\${directory.node.name}\\${components.join('\\')}`,
+      absolutePath: `${rootPath.replace(/[\\/]$/, '')}${separator}${directory.node.name}${separator}${components.join(separator)}`,
       directoryIdentity: clone(parent.identity),
       fileIdentity: clone(file.identity),
       fileSha256: file.facts.sha256,
       writes: 0,
     };
+    this.calls.push(`resolve-location:${directory.node.name}:${relativePath}`);
+    return this.locationResultFault === null ? result : this.locationResultFault(result);
   }
 
   assertHandle(handle) {
@@ -959,7 +984,7 @@ class FakeServiceNative {
     return clone(node.identity);
   }
 
-  seedApplicationPublication(manifest) {
+  seedApplicationPublication(manifest, deployment = null) {
     const identity = this.seedPublication(
       'releases',
       manifest.archive.sha256,
@@ -967,9 +992,11 @@ class FakeServiceNative {
     const target = this.roots.get('releases').node.entries.get(
       manifest.archive.sha256,
     );
-    const { inventory, bytes } = applicationInventory(
-      manifest.target.platform,
-    );
+    const { inventory, bytes } = deployment === null
+      ? applicationInventory(manifest.target.platform)
+      : { inventory: deployment.inventory, bytes: deployment.inventoryBytes };
+    assert.equal(bytes.length, manifest.inventory.byteLength);
+    assert.equal(sha256(bytes), manifest.inventory.sha256);
     const put = (path, record, content) => {
       const segments = path.split('/');
       let parent = target;
@@ -989,22 +1016,16 @@ class FakeServiceNative {
         ? 'service-release-executable'
         : 'service-release-file';
       const file = this.file(content, profile);
-      file.facts = {
-        ...file.facts,
-        size: record.size,
-        sha256: record.sha256,
-      };
+      assert.equal(file.bytes.length, record.size);
+      assert.equal(sha256(file.bytes), record.sha256);
       parent.entries.set(segments.at(-1), file);
     };
     const inventoryFile = this.file(bytes, 'service-release-file');
-    inventoryFile.facts = {
-      ...inventoryFile.facts,
-      size: bytes.length,
-      sha256: sha256(bytes),
-    };
     target.entries.set('bundle-files.json', inventoryFile);
     for (const record of inventory.payloadEntries) {
-      put(record.path, record, applicationPayloadBytes(record.path));
+      put(record.path, record, deployment === null
+        ? applicationPayloadBytes(record.path)
+        : deployment.files.get(record.path));
     }
     return identity;
   }
@@ -1231,7 +1252,7 @@ function committedScratchResidue({ admitCurrentMetadata = false, deployment = re
     manifest: session.readManifest('current'),
     resource: session.readResourceProof('current'),
   } : null;
-  const identity = fake.seedApplicationPublication(deployment.manifest);
+  const identity = fake.seedApplicationPublication(deployment.manifest, deployment);
   const transactionId = 'tx-scratch-residue';
   const transactionNonce = '6'.repeat(32);
   const configuration = linuxBotConfiguration;
@@ -1732,6 +1753,7 @@ function publishCommittedInstallation(session, deploymentManifest, identity, {
   component = 'bot',
   serviceKey = 'bot',
   retainedEnvelopes = [],
+  reserveSequence = false,
 } = {}) {
   const configuration = component === 'bot' ? linuxBotConfiguration : {
     runtimePath: '/usr/bin/bun',
@@ -1793,9 +1815,16 @@ function publishCommittedInstallation(session, deploymentManifest, identity, {
   for (const envelope of retainedEnvelopes) {
     session.retainDeploymentEnvelope({ ...envelope, transaction });
   }
+  if (reserveSequence) {
+    session.reserveApplicationSequence({
+      manifest: deploymentManifest, transaction,
+      currentSequence: session.readApplicationFloor().floor.committedSequence,
+    });
+  }
   session.publishResourceProof('current', resource, session.readResourceProof('current'));
   session.publishManifest('current', manifest, session.readManifest('current'));
   const publication = session.observeApplicationPublication(deploymentManifest, identity);
+  if (reserveSequence) session.commitApplicationSequence({ manifest: deploymentManifest, transaction, publication });
   const artifacts = [publication.binding];
   if (component === 'daemon') artifacts.push(session.createSharedTemplateBinding());
   const slot = buildServiceReferenceSlot({
@@ -2015,10 +2044,7 @@ function committedUpdateModel() {
   const fake = new FakeServiceNative();
   const store = bootstrap(fake);
   const originalDeployment = applicationManifest();
-  const originalIdentity = fake.seedPublication(
-    'releases',
-    originalDeployment.archive.sha256,
-  );
+  const originalIdentity = fake.seedApplicationPublication(originalDeployment);
   let session = store.openMutation();
   const installed = publishCommittedInstallation(
     session,
@@ -2031,10 +2057,7 @@ function committedUpdateModel() {
     version: '2.0.0',
     archiveHash: hash('5'),
   });
-  const updateIdentity = fake.seedPublication(
-    'releases',
-    updateDeployment.archive.sha256,
-  );
+  const updateIdentity = fake.seedApplicationPublication(updateDeployment);
   session = store.openMutation();
   const updated = publishCommittedSuccessor(
     session,
@@ -2330,23 +2353,51 @@ function publishCommittedWindowsInstallation(
   return { resource, manifest, transaction, committed, application, supervisor, slot };
 }
 
-function storeFor(fake, target = { component: 'bot' }) {
+function storeFor(fake, target = { component: 'bot' }, architecture = 'x64') {
   const platform = fake.platform;
   return createServiceStore({
     native: fake.facade,
     roles: platform === 'win32' ? windowsRoles : linuxRoles,
     target,
     platform,
-    architecture: 'x64',
+    architecture,
   });
 }
 
-function bootstrap(fake, target = { component: 'bot' }) {
-  const store = storeFor(fake, target);
+function bootstrap(fake, target = { component: 'bot' }, architecture = 'x64') {
+  const store = storeFor(fake, target, architecture);
   const session = store.bootstrap();
   session.close();
   return store;
 }
+
+test('Linux package V3: neither a legacy batch callback nor caller-owned acquisition objects authorize a store', () => {
+  const { createLinuxInstallStoreInternal } = pinnedInstallation.store;
+  const target = { component: 'daemon', hostId: 'daemon sibling' };
+  const fake = new FakeServiceNative();
+  const options = { native: fake.facade, roles: linuxRoles, target, platform: 'linux', architecture: 'x64' };
+  let calls = 0;
+  const unexpected = () => { ++calls; };
+  const candidate = Object.freeze({ evidenceProfile: 'linux-package-v3', archiveSha256: hash('4') });
+  const source = { kind: 'offline', applicationArchivePath: '/model/archive' };
+  const context = Object.freeze({
+    candidate, compatibility: { verifyCandidate: unexpected },
+    binding: { serviceKey: deriveServiceInstanceKey(target.hostId), source },
+    request: { target, roles: linuxRoles, source }, checkpoint: unexpected, preparedState: unexpected,
+  });
+  const session = Object.freeze({
+    begin: unexpected, consume: unexpected, seal: unexpected, publish: unexpected, close: unexpected,
+  });
+  for (const args of [[unexpected], [unexpected, context], [Object.freeze({ writeBatch: unexpected }), context],
+    [new Proxy(session, {}), context], [session, context]]) {
+    assert.throws(() => createLinuxInstallStoreInternal(options, ...args), {
+      code: 'SERVICE_INVALID', operation: 'create_service_store', writes: 0,
+    });
+  }
+  assert.equal(calls, 0);
+  assert.equal(fake.totalWrites, 0);
+  assert.deepEqual(fake.calls, []);
+});
 
 function expectCode(fn, code) {
   assert.throws(fn, (error) => {
@@ -2354,6 +2405,127 @@ function expectCode(fn, code) {
     assert.ok(Number.isSafeInteger(error.writes));
     return true;
   });
+}
+
+function bindModelServiceNative(fake) {
+  const backend = fake.facade;
+  const nativeCalls = [];
+  const addon = Object.fromEntries([...serviceCapabilities, 'read_win32_boot_clock'].map((name) => [name, (...args) => {
+    const signature = capabilitySignatures[name];
+    assert.equal(args.length, signature.length, `${name} native arity`);
+    const rolesIndex = signature.indexOf('roles');
+    if (rolesIndex !== -1) {
+      assert.deepEqual(args[rolesIndex], linuxRoles);
+      assert.equal(Object.isFrozen(args[rolesIndex]), true);
+      args.splice(rolesIndex, 1);
+    }
+    nativeCalls.push({ name, args: [...args] });
+    assert.equal(typeof backend[name], 'function', `unexpected modeled native capability: ${name}`);
+    return backend[name](...args);
+  }]));
+  fake.facade = createServiceNativeFactory(() => addon)({ roles: linuxRoles });
+  return { native: fake.facade, nativeCalls };
+}
+
+async function daemonFirstInstallReferenceModel(failure = null) {
+  const fake = new FakeServiceNative();
+  const { native, nativeCalls } = bindModelServiceNative(fake);
+  const target = { component: 'daemon', hostId: 'bound-reference-first-install' };
+  const deployment = realArchiveApplication();
+  const store = storeFor(fake, target);
+  const manifest = deployment.manifest;
+  const trial = { resourceFingerprint: hash('e'), resourceDescriptor: { dropinSha256: hash('d') } };
+  const final = { resourceFingerprint: hash('f'), resourceDescriptor: { dropinSha256: hash('c') } };
+  const interrupted = Object.assign(new Error(`modeled interruption: ${failure}`), { code: 'SERVICE_PENDING' });
+  let session;
+  let provisional;
+  let acquisitionClosed = false;
+  const append = (phase) => {
+    const previous = session.readJournal().entries.at(-1);
+    return session.appendJournal(nextJournal(previous, phase, 'observed'));
+  };
+  const lifecycle = createServiceLifecycle({
+    platform: 'linux', architecture: 'x64', native, store,
+    acquisition(context) {
+      session = context.session;
+      return {
+        readManifests: () => ({ application: manifest, shawl: null, applicationPublication: null,
+          signedEntrypoint: Object.freeze({ path: manifest.entrypoints.daemon,
+            sha256: sha256(deployment.files.get(manifest.entrypoints.daemon)),
+            size: deployment.files.get(manifest.entrypoints.daemon).length }) }),
+        reserve({ transaction, currentApplicationSequence, currentShawlSequence }) {
+          assert.equal(currentShawlSequence, null);
+          session.retainDeploymentEnvelope({ ...signedEnvelope('application', manifest), transaction });
+          return session.reserveApplicationSequence({ manifest, transaction, currentSequence: currentApplicationSequence });
+        },
+        async publish({ transaction }) {
+          // Exercise the production handoff using the exact retained head,
+          // then real archive/tree/store writes rather than a caller seed.
+          assert.deepEqual(transaction, session.readJournal().entries.at(-1));
+          assert.equal(transaction.phase, 'sequence-reserved');
+          const access = session.openArtifactAccess({ purpose: 'application', manifest, transaction });
+          let publication;
+          try {
+            await access.stageAsset([deployment.archive]);
+            access.prepareCandidate(deployment.inventoryBytes);
+            for (const [path, bytes] of deployment.files) {
+              await access.writeCandidateFile(path, [bytes]);
+            }
+            publication = access.publishCandidate();
+          } finally {
+            access.close();
+          }
+          session.commitApplicationSequence({ manifest, transaction, publication });
+          return { application: { manifest, publication } };
+        },
+        close() {
+          acquisitionClosed = true;
+        },
+      };
+    },
+    compatibility: () => { assert.equal(session.readJournal().entries.length, 0); },
+    observeApplication: () => assert.fail('the modeled driver does not execute an application'),
+    planResource: ({ release }) => {
+      assert.equal(release.entrypointPath, `/opt/gjc-remote/releases/${manifest.archive.sha256}/${manifest.entrypoints.daemon}`);
+      return { trial, final };
+    },
+    driver: {
+      writes: 0,
+      probeInitialInstall: () => ({ platformPhase: 'absent' }),
+      probe: () => ({ platformPhase: 'final', resourceFingerprint: final.resourceFingerprint }),
+      publishSuppressedResource() {
+        assert.equal(session.readReferences().present, false);
+        append('resource-published');
+        return trial;
+      },
+      startTrial() {
+        provisional = session.readReferences();
+        assert.equal(provisional.present, true);
+        assert.equal(provisional.value.serviceGeneration, 0);
+        assert.equal(provisional.value.current, null);
+        assert.deepEqual(provisional.value.provisional.artifacts.map((artifact) => artifact.artifactKind), ['application', 'shared-template']);
+        if (failure === 'after-provisional') throw interrupted;
+        append('trial-start-observed');
+        return trial;
+      },
+      runStartupGate() { append('startup-observed'); },
+      armFinalRestart() {
+        if (failure === 'replaced-template') fake.sharedTemplateBytes = Buffer.from('replaced-template');
+        append('activation-observed');
+      },
+      enableFinal: () => final,
+    },
+  });
+  const request = {
+    schemaVersion: 1, target, roles: linuxRoles,
+    configuration: { runtimePath: '/usr/bin/bun', workingDirectory: '/srv/daemon', homeDirectory: '/var/lib/daemon', logDirectory: '/var/log/daemon' },
+    source: { kind: 'offline', applicationManifestPath: '/model/manifest', applicationSignaturePath: '/model/signature', applicationArchivePath: '/model/archive' },
+    expected: { serviceGeneration: 0, resourceProof: null, applicationSequenceFloor: 0 },
+  };
+  let result = null;
+  let error = null;
+  try { result = await lifecycle.install(request); } catch (caught) { error = caught; }
+  return { fake, native, nativeCalls, store, deployment, result, error, session, provisional, acquisitionClosed };
 }
 
 function admittedInitialCurrentPair() {
@@ -2980,10 +3152,7 @@ test('model: retained envelope reads follow live reference or pending-floor auth
   const store = bootstrap(fake);
   const firstManifest = applicationManifest();
   const firstEnvelope = signedEnvelope('application', firstManifest);
-  const firstIdentity = fake.seedPublication(
-    'releases',
-    firstManifest.archive.sha256,
-  );
+  const firstIdentity = fake.seedApplicationPublication(firstManifest);
   let session = store.openMutation();
   const installed = publishCommittedInstallation(
     session,
@@ -3021,10 +3190,7 @@ test('model: retained envelope reads follow live reference or pending-floor auth
     archiveHash: hash('5'),
   });
   const secondEnvelope = signedEnvelope('application', secondManifest);
-  const secondIdentity = fake.seedPublication(
-    'releases',
-    secondManifest.archive.sha256,
-  );
+  const secondIdentity = fake.seedApplicationPublication(secondManifest);
   session = store.openMutation();
   const updated = publishCommittedSuccessor(
     session,
@@ -3060,10 +3226,7 @@ test('model: retained envelope reads follow live reference or pending-floor auth
     version: '3.0.0',
     archiveHash: hash('6'),
   });
-  const thirdIdentity = fake.seedPublication(
-    'releases',
-    thirdManifest.archive.sha256,
-  );
+  const thirdIdentity = fake.seedApplicationPublication(thirdManifest);
   session = store.openMutation();
   publishCommittedSuccessor(
     session,
@@ -3132,10 +3295,7 @@ test('model: retained envelope reads follow live reference or pending-floor auth
   const provisionalFake = new FakeServiceNative();
   const provisionalStore = bootstrap(provisionalFake);
   const provisionalCurrentManifest = applicationManifest();
-  const provisionalCurrentIdentity = provisionalFake.seedPublication(
-    'releases',
-    provisionalCurrentManifest.archive.sha256,
-  );
+  const provisionalCurrentIdentity = provisionalFake.seedApplicationPublication(provisionalCurrentManifest);
   session = provisionalStore.openMutation();
   const provisionalInstalled = publishCommittedInstallation(
     session,
@@ -3152,10 +3312,7 @@ test('model: retained envelope reads follow live reference or pending-floor auth
     'application',
     provisionalManifest,
   );
-  const provisionalIdentity = provisionalFake.seedPublication(
-    'releases',
-    provisionalManifest.archive.sha256,
-  );
+  const provisionalIdentity = provisionalFake.seedApplicationPublication(provisionalManifest);
   const provisionalTransaction = successorFixture(
     provisionalInstalled,
     provisionalManifest,
@@ -3206,10 +3363,7 @@ test('model: retained envelope loss, corruption, namespace drift, and CAS races 
   const lostFake = new FakeServiceNative();
   const lostStore = bootstrap(lostFake);
   const lostManifest = applicationManifest();
-  const lostIdentity = lostFake.seedPublication(
-    'releases',
-    lostManifest.archive.sha256,
-  );
+  const lostIdentity = lostFake.seedApplicationPublication(lostManifest);
   const lostEnvelope = signedEnvelope('application', lostManifest);
   let session = lostStore.openMutation();
   publishCommittedInstallation(
@@ -3239,10 +3393,7 @@ test('model: retained envelope loss, corruption, namespace drift, and CAS races 
   const corruptStore = bootstrap(corruptFake);
   const corruptManifest = applicationManifest();
   const corruptEnvelope = signedEnvelope('application', corruptManifest);
-  const corruptIdentity = corruptFake.seedPublication(
-    'releases',
-    corruptManifest.archive.sha256,
-  );
+  const corruptIdentity = corruptFake.seedApplicationPublication(corruptManifest);
   session = corruptStore.openMutation();
   publishCommittedInstallation(
     session,
@@ -3536,6 +3687,9 @@ test('model: artifact access is retained-envelope, exact-phase, brand, fence, an
   }));
   assert.equal(marker.scratchIdentity.profile, 'service-staging-directory');
   assert.equal(marker.stagingRootIdentity.profile, 'service-staging-directory');
+  assert.equal(marker.scratchIdentity.owner, linuxRoles.system.value);
+  assert.equal(marker.stagingRootIdentity.owner, linuxRoles.system.value);
+  assert.equal(scratch.entries.get('transaction.json').facts.owner, linuxRoles.system.value);
   assert.deepEqual(marker.roles, linuxRoles);
   const writesAfterOpen = session.writes;
   expectCode(
@@ -3727,7 +3881,7 @@ test('model: artifact access accepts an exact committed logical-transaction repl
   const fake = new FakeServiceNative();
   const store = bootstrap(fake);
   const manifest = applicationManifest({ sequence: 4, version: '4.0.0' });
-  const identity = fake.seedPublication('releases', manifest.archive.sha256);
+  const identity = fake.seedApplicationPublication(manifest);
   const prepared = transactionFixture({
     transactionId: 'tx-artifact-committed-replay',
     transactionNonce: '6'.repeat(32),
@@ -4129,6 +4283,17 @@ test('model: final cleanup-intent CAS failure retains recovery authority until e
     SERVICE_STORE_LAYOUT.artifactCleanup,
   ));
   assert.equal(intent.phase, 'root-removing');
+  assert.equal(intent.artifactRootIdentity.owner, linuxRoles.system.value);
+  assert.equal(intent.artifactBinding.directoryIdentity.owner, linuxRoles.system.value);
+  assert.equal(intent.artifactLockIdentity.owner, linuxRoles.management.value);
+  assert.throws(() => buildServiceArtifactCleanup({
+    ...intent,
+    artifactRootIdentity: { ...intent.artifactRootIdentity, owner: linuxRoles.management.value },
+  }), /INVALID/);
+  assert.throws(() => buildServiceArtifactCleanup({
+    ...intent,
+    artifactLockIdentity: { ...intent.artifactLockIdentity, owner: linuxRoles.system.value },
+  }), /INVALID/);
   model.session.close();
   const recovery = model.store.openMutation();
   await recovery.recoverPublishedArtifactCollection();
@@ -4474,8 +4639,14 @@ test('model: committed-residue scratch collection re-inspects the archive, remov
     assert.equal(intent.assetSize, model.deployment.archive.length);
     assert.equal(intent.assetSha256, sha256(model.deployment.archive));
     assert.equal(typeof intent.markerFingerprint, 'string');
-    assert.ok(intent.markerFacts);
-    assert.ok(intent.candidateIdentity);
+    assert.equal(intent.artifactLockIdentity.owner, linuxRoles.management.value);
+    for (const field of ['stagingRootIdentity', 'scratchIdentity', 'markerFacts', 'assetFacts', 'candidateIdentity']) {
+      assert.equal(intent[field].owner, linuxRoles.system.value);
+      assert.throws(() => buildServiceArtifactScratchCleanup({
+        ...intent,
+        [field]: { ...intent[field], owner: linuxRoles.management.value },
+      }), /INVALID/);
+    }
     assert.equal(Object.hasOwn(intent, 'files'), false);
     assert.equal(Object.hasOwn(intent, 'payloadEntries'), false);
     assert.equal(Object.hasOwn(intent, 'artifactBinding'), false);
@@ -4786,6 +4957,243 @@ test('model: bootstrap records fixed namespaces, floors, registration, and nativ
     'close:lock:artifact',
   ]);
   assert.equal(fake.calls.at(-1), 'close:root:control');
+});
+
+test('model: Linux first-install CONTROL binding is frozen data from the original live session', () => {
+  const fake = new FakeServiceNative();
+  const session = storeFor(fake, { component: 'daemon', hostId: 'host-state-fixture' }).bootstrap();
+  const writes = session.writes;
+  const binding = session.getVerifiedLinuxControlRootBinding();
+  const root = fake.roots.get('control').binding;
+  assert.deepEqual(binding, {
+    platform: 'linux', path: '/var/lib/gjc-remote/service-control',
+    device: root.identity.device, inode: root.identity.inode,
+    rootNonce: root.rootNonce, roles: linuxRoles,
+  });
+  assert.equal(Object.isFrozen(binding), true);
+  assert.equal(Object.isFrozen(binding.roles), true);
+  assert.equal(Object.values(binding.roles).every(Object.isFrozen), true);
+  assert.equal(session.writes, writes);
+  assert.throws(() => { binding.roles.daemon.value = 'uid:9'; }, TypeError);
+  assert.throws(() => pinnedInstallation.store.getVerifiedLinuxControlRootBindingInternal({
+    getVerifiedLinuxControlRootBinding: session.getVerifiedLinuxControlRootBinding,
+  }), (error) => error.code === 'SERVICE_INVALID' && error.writes === 0);
+  expectCode(() => session.getVerifiedLinuxControlRootBinding('extra'), 'SERVICE_ACCESS_DENIED');
+  session.close();
+  expectCode(() => session.getVerifiedLinuxControlRootBinding(), 'SERVICE_STALE');
+});
+
+test('model: fixed host-state preparer rejects fake, closed, read-only and non-install sessions before helper', () => {
+  const { createLinuxHostStatePreparerInternal } = pinnedInstallation.hostState;
+  let helpers = 0;
+  const preparer = createLinuxHostStatePreparerInternal({ runFixedHelper() { helpers += 1; } });
+  let getters = 0;
+  const fakeSession = Object.freeze({ getVerifiedLinuxControlRootBinding() { getters += 1; } });
+  const fake = new FakeServiceNative();
+  const store = bootstrap(fake, { component: 'daemon', hostId: 'host-state-fixture' });
+  const closed = store.openMutation();
+  closed.close();
+  const readOnly = store.openReadOnly();
+  const botFake = new FakeServiceNative();
+  const bot = storeFor(botFake).bootstrap();
+  const recoveryFake = new FakeServiceNative();
+  const recoveryStore = bootstrap(recoveryFake, { component: 'daemon', hostId: 'recovery-fixture' });
+  const pending = recoveryStore.openMutation();
+  pending.appendJournal(transactionFixture({ component: 'daemon', serviceKey: recoveryStore.serviceKey }));
+  pending.close();
+  const recovery = recoveryStore.openRecovery();
+  for (const session of [fakeSession, closed, readOnly, bot, recovery]) {
+    assert.throws(() => preparer.prepare(session), (error) => {
+      assert.equal(error.writes, 0);
+      assert.equal(error.ambiguous, false);
+      assert.deepEqual(error.cleanup, { temporary: 'absent', descriptors: 'closed' });
+      return true;
+    });
+    assert.equal(helpers, 0);
+  }
+  assert.equal(getters, 0, 'a structural method is never consulted');
+  readOnly.close();
+  bot.close();
+  recovery.close();
+});
+
+test('model: host-state preparer refuses changed CONTROL identity and a prepared transaction before helper', async (t) => {
+  const { createLinuxHostStatePreparerInternal } = pinnedInstallation.hostState;
+  for (const change of ['identity', 'initial path', 'prepared']) {
+    await t.test(change, () => {
+      const fake = new FakeServiceNative();
+      if (change === 'initial path') {
+        const native = fake.facade;
+        fake.facade = Object.freeze({ ...native, open_service_root(...args) {
+          const result = native.open_service_root(...args);
+          // The live session receives a cloned binding. Changing only the
+          // fake's future binding after bootstrap cannot change that snapshot.
+          result.rootBinding.rootPath = '/tmp/not-the-control-root';
+          return result;
+        } });
+      }
+      const store = storeFor(fake, { component: 'daemon', hostId: 'host-state-fixture' });
+      const session = store.bootstrap();
+      let helpers = 0;
+      const preparer = createLinuxHostStatePreparerInternal({ runFixedHelper(binding) {
+        helpers += 1;
+        return preparedHostStateReply(binding);
+      } });
+      try {
+        if (change === 'identity') fake.roots.get('control').node.identity.device = '999';
+        else if (change === 'prepared') {
+          session.appendJournal(transactionFixture({ component: 'daemon', serviceKey: store.serviceKey }));
+        }
+        const writes = session.writes;
+        const nativeWrites = fake.totalWrites;
+        const rootOpens = fake.calls.filter((call) => call.startsWith('root:')).length;
+        assert.throws(() => preparer.prepare(session), (error) => {
+          assert.equal(error.code, 'SERVICE_STALE');
+          assert.equal(error.operation, 'prepare_linux_host_state');
+          assert.equal(error.writes, 0);
+          assert.equal(error.ambiguous, change === 'identity');
+          assert.deepEqual(error.cleanup, { temporary: 'absent', descriptors: 'closed' });
+          return true;
+        });
+        assert.equal(helpers, 0);
+        assert.equal(session.writes, writes);
+        assert.equal(fake.totalWrites, nativeWrites);
+        assert.equal(fake.calls.filter((call) => call.startsWith('root:')).length, rootOpens);
+      } finally { session.close(); }
+    });
+  }
+});
+
+test('model: host-state preparer propagates retained native CONTROL revalidation failure before helper', () => {
+  const { createLinuxHostStatePreparerInternal } = pinnedInstallation.hostState;
+  const fake = new FakeServiceNative();
+  const native = fake.facade;
+  let drifted = false;
+  let rootChecks = 0;
+  fake.facade = Object.freeze({ ...native, list_service_directory(...args) {
+    if (drifted && args[0].kind === 'root') {
+      rootChecks += 1;
+      // Native listing refuses moved/replaced retained paths and witnesses;
+      // this metadata-only fake otherwise has no filesystem naming model.
+      throw nativeError('SERVICE_STALE', 'list_service_directory', 0, true);
+    }
+    return native.list_service_directory(...args);
+  } });
+  const session = storeFor(fake, { component: 'daemon', hostId: 'host-state-fixture' }).bootstrap();
+  let helpers = 0;
+  const preparer = createLinuxHostStatePreparerInternal({ runFixedHelper(binding) {
+    helpers += 1;
+    return preparedHostStateReply(binding);
+  } });
+  try {
+    const writes = session.writes;
+    const nativeWrites = fake.totalWrites;
+    const rootOpens = fake.calls.filter((call) => call.startsWith('root:')).length;
+    drifted = true;
+    assert.throws(() => preparer.prepare(session), (error) => {
+      assert.equal(error.code, 'SERVICE_STALE');
+      assert.equal(error.operation, 'prepare_linux_host_state');
+      assert.equal(error.writes, 0);
+      assert.equal(error.ambiguous, true);
+      assert.deepEqual(error.cleanup, { temporary: 'absent', descriptors: 'closed' });
+      return true;
+    });
+    assert.equal(rootChecks, 1);
+    assert.equal(helpers, 0);
+    assert.equal(session.writes, writes);
+    assert.equal(fake.totalWrites, nativeWrites);
+    assert.equal(fake.calls.filter((call) => call.startsWith('root:')).length, rootOpens);
+  } finally { session.close(); }
+});
+
+test('model: host-state preparer exposes no path, command, fd or options authority', () => {
+  const { createLinuxHostStatePreparerInternal } = pinnedInstallation.hostState;
+  let helpers = 0;
+  const runFixedHelper = () => { helpers += 1; };
+  for (const key of ['path', 'command', 'fd', 'options']) {
+    expectCode(() => createLinuxHostStatePreparerInternal({ runFixedHelper, [key]: 'not-authority' }), 'SERVICE_INVALID');
+  }
+  const fake = new FakeServiceNative();
+  const session = storeFor(fake, { component: 'daemon', hostId: 'host-state-fixture' }).bootstrap();
+  const preparer = createLinuxHostStatePreparerInternal({ runFixedHelper });
+  assert.throws(() => preparer.prepare(session, { path: '/tmp/not-authority' }), (error) => error.writes === 0);
+  expectCode(() => preparer.prepare(session), 'SERVICE_STALE');
+  assert.equal(helpers, 0);
+  session.close();
+});
+
+function preparedHostStateReply(binding, changes = {}) {
+  return {
+    schemaVersion: 1, status: 'prepared', path: '/var/lib/gjc-remote/host-state',
+    device: '1', inode: '900', owner: binding.roles.daemon.value,
+    mode: 16832, writes: 7, ambiguous: false,
+    cleanup: { temporary: 'removed', descriptors: 'closed' }, ...changes,
+  };
+}
+
+test('model: fixed host-state preparation is one-shot per authentic session and returns an independent write delta', () => {
+  const { createLinuxHostStatePreparerInternal } = pinnedInstallation.hostState;
+  const fake = new FakeServiceNative();
+  const session = storeFor(fake, { component: 'daemon', hostId: 'host-state-fixture' }).bootstrap();
+  const storeWrites = session.writes;
+  let helpers = 0;
+  const runFixedHelper = function (binding) {
+    helpers += 1;
+    assert.equal(arguments.length, 1);
+    assert.deepEqual(Object.keys(binding).sort(), ['device', 'inode', 'path', 'platform', 'roles', 'rootNonce']);
+    assert.equal(Object.isFrozen(binding), true);
+    return preparedHostStateReply(binding);
+  };
+  const preparer = createLinuxHostStatePreparerInternal({ runFixedHelper });
+  const result = preparer.prepare(session);
+  assert.deepEqual(result, {
+    path: '/var/lib/gjc-remote/host-state', device: '1', inode: '900',
+    owner: linuxRoles.daemon.value, mode: 16832, writes: 7, ambiguous: false,
+    cleanup: { temporary: 'removed', descriptors: 'closed' },
+  });
+  assert.equal(Object.isFrozen(result), true);
+  assert.equal(Object.isFrozen(result.cleanup), true);
+  assert.equal(session.writes, storeWrites, 'host counts are not folded into the store ledger');
+  assert.throws(() => preparer.prepare(session), (error) => error.code === 'SERVICE_STALE' && error.writes === 0);
+  const secondOwner = createLinuxHostStatePreparerInternal({ runFixedHelper });
+  assert.throws(() => secondOwner.prepare(session), (error) => error.code === 'SERVICE_STALE' && error.writes === 0);
+  assert.equal(helpers, 1);
+  session.close();
+});
+
+test('model: host-state failures retain write lower bounds and never retry or expose private errors', () => {
+  const { createLinuxHostStatePreparerInternal } = pinnedInstallation.hostState;
+  const cases = [
+    { reply: () => ({ schemaVersion: 1, status: 'refused', code: 'SERVICE_ALREADY_EXISTS',
+      writes: 5, ambiguous: false, cleanup: { temporary: 'retained', descriptors: 'closed' } }), writes: 5, ambiguous: false },
+    { reply: () => ({ schemaVersion: 1, status: 'refused', code: 'SERVICE_MANUAL_CLEANUP',
+      writes: 7, ambiguous: true, cleanup: { temporary: 'removed', descriptors: 'uncertain' } }), writes: 7, ambiguous: true },
+    { reply: () => { throw Object.assign(new Error('private OS detail'), { writes: 4 }); }, writes: 4, ambiguous: true },
+    { reply: () => { throw new Error('private response lost'); }, writes: 0, ambiguous: true },
+    { reply: (binding) => preparedHostStateReply(binding, { owner: binding.roles.management.value }), writes: 7, ambiguous: true },
+    { reply: (binding) => preparedHostStateReply(binding, { writes: 1 }), writes: 1, ambiguous: true },
+    { reply: (binding) => preparedHostStateReply(binding, { cleanup: { temporary: 'retained', descriptors: 'closed' } }), writes: 7, ambiguous: true },
+    { reply: () => Object.defineProperty({}, 'writes', { get() { throw new Error('must not read getter'); } }), writes: 0, ambiguous: true },
+  ];
+  for (const fixture of cases) {
+    const fake = new FakeServiceNative();
+    const session = storeFor(fake, { component: 'daemon', hostId: 'host-state-fixture' }).bootstrap();
+    let helpers = 0;
+    const preparer = createLinuxHostStatePreparerInternal({ runFixedHelper(binding) {
+      helpers += 1;
+      return fixture.reply(binding);
+    } });
+    assert.throws(() => preparer.prepare(session), (error) => {
+      assert.equal(error.writes, fixture.writes);
+      assert.equal(error.ambiguous, fixture.ambiguous);
+      assert.equal(error.message.includes('private'), false);
+      assert.equal(Object.hasOwn(error, 'cause'), false);
+      return true;
+    });
+    assert.throws(() => preparer.prepare(session), (error) => error.code === 'SERVICE_STALE' && error.writes === 0);
+    assert.equal(helpers, 1);
+    session.close();
+  }
 });
 
 test('model: partial bootstrap, lost floor, and recreated root never reinitialize sequence zero', () => {
@@ -5149,7 +5557,7 @@ test('model: sibling committed application is reusable above this service and id
     candidateManifestFingerprint: manifest.manifestFingerprint,
     releaseSequence: manifest.releaseSequence,
   });
-  const identity = linuxFake.seedPublication('releases', manifest.archive.sha256);
+  const identity = linuxFake.seedApplicationPublication(manifest);
   const daemon = daemonStore.openMutation();
   daemon.reserveApplicationSequence({
     manifest,
@@ -5268,7 +5676,7 @@ test('model: recovery resolves floor authority across exact retained journal pha
   const fake = new FakeServiceNative();
   const store = bootstrap(fake);
   const manifest = applicationManifest({ sequence: 4, version: '4.0.0' });
-  const identity = fake.seedPublication('releases', manifest.archive.sha256);
+  const identity = fake.seedApplicationPublication(manifest);
   const prepared = transactionFixture({
     transactionId: 'tx-integrated-floor',
     transactionNonce: '4'.repeat(32),
@@ -5580,7 +5988,7 @@ test('model: sequence commit requires same-session re-opened immutable publicati
   const store = bootstrap(fake);
   const manifest = applicationManifest({ sequence: 3, version: '3.0.0' });
   const retained = applicationManifest({ sequence: 1, version: '1.0.0', archiveHash: hash('8') });
-  const identity = fake.seedPublication('releases', manifest.archive.sha256);
+  const identity = fake.seedApplicationPublication(manifest);
   let session = store.openMutation();
   const tx = transactionFixture({
     transactionId: 'tx-commit',
@@ -5609,8 +6017,8 @@ test('model: sequence commit requires same-session re-opened immutable publicati
 
   const rollbackFake = new FakeServiceNative();
   const rollbackStore = bootstrap(rollbackFake);
-  const rollbackIdentity = rollbackFake.seedPublication('releases', manifest.archive.sha256);
-  const rollbackRetainedIdentity = rollbackFake.seedPublication('releases', retained.archive.sha256);
+  const rollbackIdentity = rollbackFake.seedApplicationPublication(manifest);
+  const rollbackRetainedIdentity = rollbackFake.seedApplicationPublication(retained);
   session = rollbackStore.openMutation();
   session.reserveApplicationSequence({ manifest, transaction: tx, currentSequence: 0 });
   const publication = session.observeApplicationPublication(manifest, rollbackIdentity);
@@ -5677,6 +6085,434 @@ test('model: sequence commit requires same-session re-opened immutable publicati
     publication: retainedPublication,
   }).retainedSequence, 1);
   assert.equal(session.readApplicationFloor().floor.floorFingerprint, before);
+  session.close();
+});
+
+test('model: Linux signed relative entrypoints bind exact POSIX locations and inventory digests without writes', () => {
+  for (const architecture of ['x64', 'arm64']) {
+    for (const component of ['bot', 'daemon']) {
+      const fake = new FakeServiceNative();
+      const target = component === 'bot' ? { component } : { component, hostId: 'artifact location daemon' };
+      const store = bootstrap(fake, target, architecture);
+      const manifest = applicationManifest({ architecture });
+      const session = store.openMutation();
+      const relativePath = manifest.entrypoints[component];
+      const beforeWrites = session.writes;
+      const beforeNativeWrites = fake.totalWrites;
+      const intent = session.planArtifactLocation({ purpose: 'application', manifest, relativePath });
+      assert.equal(Object.isFrozen(intent), true);
+      assert.equal(intent.absoluteRoot, '/opt/gjc-remote/releases');
+      assert.equal(intent.absolutePath, `/opt/gjc-remote/releases/${manifest.archive.sha256}/${relativePath}`);
+      assert.equal(intent.existingDirectoryIdentity, null);
+      assert.equal(session.writes, beforeWrites);
+      assert.equal(fake.totalWrites, beforeNativeWrites);
+
+      const planCalls = fake.calls.filter((call) => call.startsWith('plan-location:')).length;
+      expectCode(() => session.planArtifactLocation({
+        purpose: 'application', manifest: clone(manifest), relativePath,
+      }), 'DEPLOYMENT_PINNED_PROVENANCE_REQUIRED');
+      for (const invalidPath of [
+        relativePath.toUpperCase(), `../${relativePath}`, `/${relativePath}`,
+        `./${relativePath}`, relativePath.replace('/', '//'),
+        relativePath.replace('/', '/../../'), relativePath.replaceAll('/', '\\'),
+        `${relativePath}\0`,
+      ]) {
+        expectCode(() => session.planArtifactLocation({
+          purpose: 'application', manifest, relativePath: invalidPath,
+        }), 'SERVICE_SCOPE_MISMATCH');
+      }
+      expectCode(() => session.planArtifactLocation({
+        purpose: 'application', manifest, relativePath, absoluteRoot: '/tmp/caller-root',
+      }), 'SERVICE_INVALID');
+      expectCode(() => session.planArtifactLocation({
+        purpose: 'shawl', manifest, relativePath,
+      }), 'SERVICE_UNSUPPORTED');
+      assert.equal(fake.calls.filter((call) => call.startsWith('plan-location:')).length, planCalls);
+
+      const identity = fake.seedApplicationPublication(manifest);
+      const publication = session.observeApplicationPublication(manifest, identity);
+      const location = publication.locations.find((entry) => entry.publishedPath === relativePath);
+      const record = applicationInventory('linux').inventory.payloadEntries.find((entry) => entry.path === relativePath);
+      assert.equal(location.absolutePath, intent.absolutePath);
+      assert.equal(location.fileSha256, record.sha256);
+      assert.equal(location.fileIdentity.kind, 'linux-service-object-v1');
+      assert.equal(location.fileIdentity.owner, linuxRoles.system.value);
+      assert.equal(location.directoryIdentity.owner, linuxRoles.system.value);
+      assert.equal(publication.binding.directoryIdentity.owner, linuxRoles.system.value);
+      assert.notDeepEqual(location.directoryIdentity, publication.binding.directoryIdentity,
+        'the location identifies the immediate containing directory, not the release root');
+      assert.deepEqual(location.binding, publication.binding);
+      assert.equal(Object.isFrozen(location), true);
+      assert.equal(Object.isFrozen(publication.locations), true);
+      assert.equal(session.writes, beforeWrites);
+      assert.equal(fake.totalWrites, beforeNativeWrites);
+      session.close();
+    }
+  }
+
+  for (const capability of ['plan_service_artifact_location', 'resolve_service_artifact_location']) {
+    const fake = new FakeServiceNative();
+    const native = { ...fake.facade };
+    delete native[capability];
+    expectCode(() => createServiceStore({
+      native, roles: linuxRoles, target: { component: 'bot' }, platform: 'linux', architecture: 'x64',
+    }), 'SERVICE_INVALID');
+  }
+});
+
+test('model: Linux second-component reuse reads positive protected locations and rechecks the existing signed tree', async () => {
+  for (const firstComponent of ['bot', 'daemon']) {
+    const fake = new FakeServiceNative();
+    const firstTarget = firstComponent === 'bot'
+      ? { component: 'bot' }
+      : { component: 'daemon', hostId: 'reuse first daemon' };
+    const firstStore = bootstrap(fake, firstTarget);
+    const deployment = realArchiveApplication();
+    const manifest = deployment.manifest;
+    const identity = fake.seedApplicationPublication(manifest, deployment);
+    const first = firstStore.openMutation();
+    publishCommittedInstallation(first, manifest, identity, {
+      component: firstComponent,
+      serviceKey: firstComponent === 'bot' ? 'bot' : deriveServiceInstanceKey(firstTarget.hostId),
+      reserveSequence: true,
+    });
+    first.close();
+
+    const component = firstComponent === 'bot' ? 'daemon' : 'bot';
+    const target = component === 'bot'
+      ? { component }
+      : { component, hostId: 'reuse second daemon' };
+    const second = storeFor(fake, target).openMutation();
+    const beforeRead = second.writes;
+    const beforeNativeRead = fake.totalWrites;
+    const beforePlanCalls = fake.calls.filter((call) => call.startsWith('plan-location:')).length;
+    const beforeReadCalls = fake.calls.length;
+    const publication = second.readApplicationPublication({ manifest });
+    assert.ok(publication, 'the other component has a committed reference to this exact release');
+    assert.deepEqual(fake.calls.slice(beforeReadCalls).filter((call) => call.startsWith('root:releases:')),
+      ['root:releases:read-existing']);
+    assert.equal(publication.binding.directoryIdentity.owner, linuxRoles.system.value);
+    assert.equal(Object.isFrozen(publication), true);
+    assert.equal(second.writes, beforeRead);
+    assert.equal(fake.totalWrites, beforeNativeRead);
+    assert.equal(fake.calls.filter((call) => call.startsWith('plan-location:')).length, beforePlanCalls);
+    const location = publication.locations.find((entry) => entry.publishedPath === manifest.entrypoints[component]);
+    assert.equal(location.absolutePath, `/opt/gjc-remote/releases/${manifest.archive.sha256}/${manifest.entrypoints[component]}`);
+    assert.equal(location.fileSha256, sha256(deployment.files.get(manifest.entrypoints[component])));
+    expectCode(() => second.planArtifactLocation({
+      purpose: 'application', manifest, relativePath: manifest.entrypoints[component],
+    }), 'SERVICE_PENDING');
+
+    const prepared = transactionFixture({
+      component, serviceKey: component === 'bot' ? 'bot' : deriveServiceInstanceKey(target.hostId),
+      transactionId: 'tx-second-component-reuse', transactionNonce: 'b'.repeat(32),
+      candidateManifestFingerprint: manifest.manifestFingerprint,
+      releaseSequence: manifest.releaseSequence, releaseTreeFingerprint: manifest.inventory.treeFingerprint,
+    });
+    second.appendJournal(prepared);
+    second.retainDeploymentEnvelope({ ...signedEnvelope('application', manifest), transaction: prepared });
+    const currentSequence = second.readApplicationFloor().floor.committedSequence;
+    assert.equal(currentSequence, manifest.releaseSequence);
+    second.reserveApplicationSequence({ manifest, transaction: prepared, currentSequence });
+    const reserved = nextJournal(prepared, 'sequence-reserved', 'observed');
+    second.appendJournal(reserved);
+    const access = second.openArtifactAccess({ purpose: 'application', manifest, transaction: reserved });
+    await access.stageAsset([deployment.archive]);
+    access.prepareCandidate(deployment.inventoryBytes);
+    for (const [path, bytes] of deployment.files) await access.writeCandidateFile(path, [bytes]);
+    const beforePublish = second.writes;
+    const published = access.publishCandidate();
+    assert.deepEqual(published, publication);
+    assert.equal(second.writes, beforePublish, 'existing immutable publication is verified rather than replaced');
+    assert.deepEqual(access.publishCandidate(), publication,
+      'an idempotent replay retains the successful reused disposition and verified receipt');
+    assert.equal(second.writes, beforePublish);
+    assert.equal(fake.calls.some((call) => call === `artifact-publish:${manifest.archive.sha256}`), false);
+    access.close();
+    second.commitApplicationSequence({ manifest, transaction: reserved, publication: published });
+    second.close();
+  }
+});
+
+test('model: Linux staging races cannot turn late unreferenced reuse or a replacement publication into commit authority', async () => {
+  for (const expectedReuse of [false, true]) {
+    const fake = new FakeServiceNative();
+    const store = bootstrap(fake);
+    const deployment = realArchiveApplication();
+    const manifest = deployment.manifest;
+    if (expectedReuse) {
+      const identity = fake.seedApplicationPublication(manifest, deployment);
+      const first = store.openMutation();
+      publishCommittedInstallation(first, manifest, identity, { reserveSequence: true });
+      first.close();
+    }
+    const hostId = expectedReuse ? 'replaced reuse daemon' : 'late target daemon';
+    const component = 'daemon';
+    const serviceKey = deriveServiceInstanceKey(hostId);
+    const session = storeFor(fake, { component, hostId }).openMutation();
+    const previous = session.readApplicationPublication({ manifest });
+    assert.equal(previous !== null, expectedReuse);
+    if (!expectedReuse) {
+      assert.equal(fake.roots.has('releases'), false);
+      session.planArtifactLocation({ purpose: 'application', manifest, relativePath: manifest.entrypoints.daemon });
+      session.planArtifactLocation({ purpose: 'application', manifest, relativePath: manifest.nativeControl.manifestPath });
+    }
+    const prepared = transactionFixture({
+      component, serviceKey, transactionId: 'tx-staging-location-race', transactionNonce: 'c'.repeat(32),
+      candidateManifestFingerprint: manifest.manifestFingerprint,
+      releaseSequence: manifest.releaseSequence, releaseTreeFingerprint: manifest.inventory.treeFingerprint,
+    });
+    session.appendJournal(prepared);
+    session.retainDeploymentEnvelope({ ...signedEnvelope('application', manifest), transaction: prepared });
+    session.reserveApplicationSequence({
+      manifest, transaction: prepared,
+      currentSequence: session.readApplicationFloor().floor.committedSequence,
+    });
+    const reserved = nextJournal(prepared, 'sequence-reserved', 'observed');
+    session.appendJournal(reserved);
+    const access = session.openArtifactAccess({ purpose: 'application', manifest, transaction: reserved });
+    await access.stageAsset([deployment.archive]);
+    if (expectedReuse) {
+      // The formerly verified target disappears while the candidate is
+      // staged. A new publication must not inherit its positive receipt.
+      fake.roots.get('releases').node.entries.delete(manifest.archive.sha256);
+    } else {
+      // Correct bytes and release profiles appear after the absence intent,
+      // but no committed reference authorized adopting this target.
+      fake.seedApplicationPublication(manifest, deployment);
+    }
+    access.prepareCandidate(deployment.inventoryBytes);
+    for (const [path, bytes] of deployment.files) await access.writeCandidateFile(path, [bytes]);
+    const floorBefore = session.readApplicationFloor().floor;
+    const beforeWrites = session.writes;
+    const beforeNativeWrites = fake.totalWrites;
+    let publication = null;
+    assert.ok(beforeWrites > 0);
+    assert.throws(() => { publication = access.publishCandidate(); }, (error) => {
+      assert.equal(error.code, 'SERVICE_MANUAL_CLEANUP');
+      assert.equal(error.operation, 'publish_service_candidate');
+      assert.equal(error.ambiguous, true);
+      assert.equal(error.writes, session.writes);
+      assert.ok(error.writes >= beforeWrites);
+      return true;
+    });
+    assert.equal(publication, null, 'refusal returns no receipt for sequence commit');
+    assert.deepEqual(session.readApplicationFloor().floor, floorBefore);
+    assert.equal(fake.calls.includes(`artifact-publish:${manifest.archive.sha256}`), false);
+    if (expectedReuse) {
+      assert.ok(session.writes > beforeWrites, 'candidate sealing effects remain counted without publishing a replacement');
+      assert.ok(fake.totalWrites > beforeNativeWrites);
+      assert.equal(fake.roots.get('releases').node.entries.has(manifest.archive.sha256), false,
+        'a missing expected reuse target is refused before native publication');
+    } else {
+      assert.equal(session.writes, beforeWrites);
+      assert.equal(fake.totalWrites, beforeNativeWrites);
+    }
+    access.close();
+    session.close();
+  }
+});
+
+test('model: Linux positive reuse lookup never adopts an unreferenced existing file or accepts caller location authority', () => {
+  const fake = new FakeServiceNative();
+  const store = bootstrap(fake);
+  const manifest = applicationManifest();
+  const session = store.openMutation();
+  const beforeWrites = session.writes;
+  const beforeNativeWrites = fake.totalWrites;
+  assert.equal(session.readApplicationPublication({ manifest }), null);
+  fake.seedApplicationPublication(manifest);
+  assert.equal(session.readApplicationPublication({ manifest }), null,
+    'even matching bytes under a content-addressed name need a committed protected reference');
+  expectCode(() => session.planArtifactLocation({
+    purpose: 'application', manifest, relativePath: manifest.entrypoints.bot,
+  }), 'SERVICE_PENDING');
+  expectCode(() => session.readApplicationPublication({ manifest: clone(manifest) }), 'DEPLOYMENT_PINNED_PROVENANCE_REQUIRED');
+  expectCode(() => session.readApplicationPublication({ manifest, directoryIdentity: fake.identity('service-release-directory') }), 'SERVICE_INVALID');
+  expectCode(() => session.readApplicationPublication({ manifest }, '/tmp/releases'), 'SERVICE_INVALID');
+  assert.equal(session.writes, beforeWrites);
+  assert.equal(fake.totalWrites, beforeNativeWrites);
+  session.close();
+});
+
+test('model: Linux positive reuse requires the source reference to remain a committed protected service', () => {
+  const fake = new FakeServiceNative();
+  const store = bootstrap(fake);
+  const manifest = applicationManifest();
+  const identity = fake.seedApplicationPublication(manifest);
+  const first = store.openMutation();
+  const installed = publishCommittedInstallation(first, manifest, identity);
+  const update = applicationManifest({ sequence: 2, version: '2.0.0', archiveHash: hash('5') });
+  first.appendJournal(successorFixture(installed, update).transaction);
+  first.close();
+  const second = storeFor(fake, { component: 'daemon', hostId: 'reuse pending source' }).openMutation();
+  const beforeWrites = second.writes;
+  const beforeNativeWrites = fake.totalWrites;
+  expectCode(() => second.readApplicationPublication({ manifest }), 'SERVICE_PENDING');
+  assert.equal(second.writes, beforeWrites);
+  assert.equal(fake.totalWrites, beforeNativeWrites);
+  second.close();
+});
+
+test('model: Linux positive reuse refuses stale source identities, wrong signed trees, and changed publication files', () => {
+  const cases = [
+    ['release root replaced', (fake, release) => { release.identity = fake.identity('service-release-directory'); }, 'SERVICE_STALE'],
+    ['management-owned retained file', (_fake, release) => {
+      release.entries.get('daemon').entries.get('src').entries.get('daemon.js').identity.owner = linuxRoles.management.value;
+    }, 'SERVICE_MANUAL_CLEANUP'],
+    ['signed file changed', (_fake, release) => { release.entries.get('daemon').entries.get('src').entries.get('daemon.js').bytes = Buffer.from('foreign'); }, 'SERVICE_STALE'],
+    ['signed parent replaced', (_fake, release) => { release.entries.get('daemon').entries.get('src').reparse = true; }, 'SERVICE_STALE'],
+  ];
+  for (const [_name, mutate, code] of cases) {
+    const fake = new FakeServiceNative();
+    const store = bootstrap(fake);
+    const manifest = applicationManifest();
+    const identity = fake.seedApplicationPublication(manifest);
+    const first = store.openMutation();
+    publishCommittedInstallation(first, manifest, identity);
+    first.close();
+    const second = storeFor(fake, { component: 'daemon', hostId: 'reuse refused daemon' }).openMutation();
+    const release = fake.roots.get('releases').node.entries.get(manifest.archive.sha256);
+    const beforeWrites = second.writes;
+    const beforeNativeWrites = fake.totalWrites;
+    mutate(fake, release);
+    expectCode(() => second.readApplicationPublication({ manifest }), code);
+    assert.equal(second.writes, beforeWrites);
+    assert.equal(fake.totalWrites, beforeNativeWrites);
+    second.close();
+  }
+
+  const fake = new FakeServiceNative();
+  const store = bootstrap(fake);
+  const manifest = applicationManifest();
+  const identity = fake.seedApplicationPublication(manifest);
+  const first = store.openMutation();
+  publishCommittedInstallation(first, manifest, identity);
+  first.close();
+  const second = storeFor(fake, { component: 'daemon', hostId: 'reuse replaced daemon' }).openMutation();
+  const fields = clone(manifest);
+  delete fields.manifestFingerprint;
+  fields.inventory.treeFingerprint = hash('e');
+  const wrongTree = pinnedInstallation.verifyManifest(buildApplicationDeploymentManifest(fields));
+  expectCode(() => second.readApplicationPublication({ manifest: wrongTree }), 'SERVICE_MANUAL_CLEANUP');
+  const publication = second.readApplicationPublication({ manifest });
+  assert.ok(publication);
+  second.appendJournal(transactionFixture({
+    component: 'daemon', serviceKey: deriveServiceInstanceKey('reuse replaced daemon'),
+    candidateManifestFingerprint: manifest.manifestFingerprint, releaseSequence: manifest.releaseSequence,
+  }));
+  const release = fake.roots.get('releases').node.entries.get(manifest.archive.sha256);
+  const parent = release.entries.get('daemon').entries.get('src');
+  parent.entries.set('daemon.js', fake.file(Buffer.from(parent.entries.get('daemon.js').bytes), 'service-release-file'));
+  const beforeWrites = second.writes;
+  const beforeNativeWrites = fake.totalWrites;
+  assert.ok(beforeWrites > 0);
+  assert.throws(() => second.observeApplicationPublication(manifest, identity),
+    (error) => error.code === 'SERVICE_STALE' && error.writes === beforeWrites);
+  assert.equal(second.writes, beforeWrites);
+  assert.equal(fake.totalWrites, beforeNativeWrites);
+  second.close();
+});
+
+test('model: Linux native location intents reject alternate roots, aliases, traversal, and foreign identities', () => {
+  const mutations = [
+    (intent) => ({ ...intent, absoluteRoot: '/tmp/releases' }),
+    (intent) => ({ ...intent, absolutePath: intent.absolutePath.replace('/opt/', '/OPT/') }),
+    (intent) => ({ ...intent, absolutePath: intent.absolutePath.replace('/bot/', '/Bot/') }),
+    (intent) => ({ ...intent, absolutePath: intent.absolutePath.replace('/releases/', '/releases/extra/') }),
+    (intent) => ({ ...intent, absolutePath: intent.absolutePath.replace('/bot/', '/bot/../bot/') }),
+    (intent) => ({ ...intent, absolutePath: intent.absolutePath.replace('/bot/', '/bot//') }),
+    (intent) => ({ ...intent, absolutePath: intent.absolutePath.replaceAll('/', '\\') }),
+    (intent) => ({ ...intent, missingSegments: ['..', 'bot.js'] }),
+    ...[linuxRoles.bot, linuxRoles.management].map(({ value }) => (intent) => ({ ...intent, existingDirectoryIdentity: {
+      profile: 'service-release-directory', kind: 'linux-service-object-v1',
+      device: '1', inode: '10', mode: 0o40750, owner: value,
+      securitySha256: hash('9'),
+    } })),
+  ];
+  for (const mutate of mutations) {
+    const fake = new FakeServiceNative();
+    const store = bootstrap(fake);
+    const manifest = applicationManifest();
+    const session = store.openMutation();
+    const beforeWrites = session.writes;
+    const beforeNativeWrites = fake.totalWrites;
+    fake.locationIntentFault = mutate;
+    assert.throws(() => session.planArtifactLocation({
+      purpose: 'application', manifest, relativePath: manifest.entrypoints.bot,
+    }), (error) => error.code === 'SERVICE_MANUAL_CLEANUP' &&
+      error.writes === beforeWrites && error.ambiguous === true);
+    assert.equal(fake.totalWrites, beforeNativeWrites);
+    session.close();
+  }
+});
+
+test('model: Linux published-location divergence preserves prior effects and refuses authority', () => {
+  const mutations = [
+    (location) => ({ ...location, absolutePath: location.absolutePath.replace('/bot/', '/Bot/') }),
+    (location) => ({ ...location, absolutePath: location.absolutePath.replace('/releases/', '/releases/elsewhere/') }),
+    (location) => ({ ...location, absolutePath: location.absolutePath.replace('/bot/', '/bot/../bot/') }),
+    (location) => ({ ...location, publishedPath: location.publishedPath.toUpperCase() }),
+    (location) => ({ ...location, fileSha256: hash('f') }),
+    (location) => ({ ...location, fileIdentity: { ...location.fileIdentity, owner: linuxRoles.bot.value } }),
+    (location) => ({ ...location, fileIdentity: { ...location.fileIdentity, owner: linuxRoles.management.value } }),
+    (location) => ({ ...location, directoryIdentity: { ...location.directoryIdentity, owner: linuxRoles.management.value } }),
+    (location) => ({ ...location, fileIdentity: { ...location.fileIdentity, profile: 'service-release-executable' } }),
+    (location) => ({ ...location, fileIdentity: { ...location.fileIdentity, kind: 'win32-service-object-v1' } }),
+  ];
+  for (const mutate of mutations) {
+    const fake = new FakeServiceNative();
+    const store = bootstrap(fake);
+    const manifest = applicationManifest();
+    const session = store.openMutation();
+    session.planArtifactLocation({ purpose: 'application', manifest, relativePath: manifest.entrypoints.bot });
+    session.appendJournal(transactionFixture({
+      candidateManifestFingerprint: manifest.manifestFingerprint,
+      releaseSequence: manifest.releaseSequence,
+    }));
+    const identity = fake.seedApplicationPublication(manifest);
+    const beforeWrites = session.writes;
+    const beforeNativeWrites = fake.totalWrites;
+    assert.ok(beforeWrites > 0, 'refusal must preserve existing durable effects');
+    fake.locationResultFault = mutate;
+    assert.throws(() => session.observeApplicationPublication(manifest, identity),
+      (error) => error.code === 'SERVICE_MANUAL_CLEANUP' &&
+        error.writes === beforeWrites && error.ambiguous === true);
+    assert.equal(session.writes, beforeWrites);
+    assert.equal(fake.totalWrites, beforeNativeWrites);
+    session.close();
+  }
+});
+
+test('model: Linux retained publication receipts recheck signed inventory, native bytes, and containing directories', () => {
+  const fake = new FakeServiceNative();
+  const store = bootstrap(fake);
+  const manifest = applicationManifest();
+  const identity = fake.seedApplicationPublication(manifest);
+  const session = store.openMutation();
+  publishCommittedInstallation(session, manifest, identity, {
+    retainedEnvelopes: [signedEnvelope('application', manifest)],
+  });
+  const receipt = session.readPublicationReceipt({ slot: 'current', artifactKind: 'application' });
+  assert.deepEqual(receipt.locations.map((location) => location.publishedPath), [
+    manifest.entrypoints.bot, manifest.nativeControl.manifestPath,
+  ]);
+  const beforeWrites = session.writes;
+  const beforeNativeWrites = fake.totalWrites;
+  const release = fake.roots.get('releases').node.entries.get(manifest.archive.sha256);
+  const parent = release.entries.get('bot').entries.get('src');
+  const file = parent.entries.get('bot.js');
+  const bytes = file.bytes;
+  file.bytes = Buffer.from('changed-after-publication');
+  expectCode(() => session.readPublicationReceipt({ slot: 'current', artifactKind: 'application' }), 'SERVICE_STALE');
+  file.bytes = bytes;
+  parent.reparse = true;
+  expectCode(() => session.readPublicationReceipt({ slot: 'current', artifactKind: 'application' }), 'SERVICE_STALE');
+  parent.reparse = false;
+  release.entries.get('bundle-files.json').bytes = Buffer.from('{}');
+  expectCode(() => session.readPublicationReceipt({ slot: 'current', artifactKind: 'application' }), 'SERVICE_MANUAL_CLEANUP');
+  assert.equal(session.writes, beforeWrites);
+  assert.equal(fake.totalWrites, beforeNativeWrites);
   session.close();
 });
 
@@ -5951,9 +6787,9 @@ test('model: current/previous/provisional references require observed artifacts 
   const previousManifest = applicationManifest({ sequence: 1, version: '1.0.0', archiveHash: hash('4') });
   const manifest = applicationManifest({ sequence: 2, version: '2.0.0', archiveHash: hash('5') });
   const candidateManifest = applicationManifest({ sequence: 3, version: '3.0.0', archiveHash: hash('6') });
-  const previousIdentity = fake.seedPublication('releases', previousManifest.archive.sha256);
-  const identity = fake.seedPublication('releases', manifest.archive.sha256);
-  const candidateIdentity = fake.seedPublication('releases', candidateManifest.archive.sha256);
+  const previousIdentity = fake.seedApplicationPublication(previousManifest);
+  const identity = fake.seedApplicationPublication(manifest);
+  const candidateIdentity = fake.seedApplicationPublication(candidateManifest);
   const bot = botStore.openMutation();
   const previousApplication = bot.observeApplicationPublication(previousManifest, previousIdentity).binding;
   const application = bot.observeApplicationPublication(manifest, identity).binding;
@@ -6046,7 +6882,7 @@ test('model: current/previous/provisional references require observed artifacts 
     version: '6.0.0',
     archiveHash: sharedArchiveHash,
   });
-  const sharedIdentity = inventoryFake.seedPublication('releases', sharedArchiveHash);
+  const sharedIdentity = inventoryFake.seedApplicationPublication(botDeployment);
   const inventoryBot = inventoryBotStore.openMutation();
   publishCommittedInstallation(inventoryBot, botDeployment, sharedIdentity, {
     transactionId: 'tx-inventory-bot',
@@ -6077,10 +6913,7 @@ test('model: current/previous/provisional references require observed artifacts 
     version: '7.0.0',
     archiveHash: hash('8'),
   });
-  const unrelatedIdentity = inventoryFake.seedPublication(
-    'releases',
-    unrelatedDeployment.archive.sha256,
-  );
+  const unrelatedIdentity = inventoryFake.seedApplicationPublication(unrelatedDeployment);
   const unrelated = scanner.observeApplicationPublication(
     unrelatedDeployment,
     unrelatedIdentity,
@@ -6115,7 +6948,7 @@ test('model: surviving committed journal refuses lost current metadata and lost 
   const lostCurrentFake = new FakeServiceNative();
   const lostCurrentStore = bootstrap(lostCurrentFake);
   const deployment = applicationManifest();
-  const identity = lostCurrentFake.seedPublication('releases', deployment.archive.sha256);
+  const identity = lostCurrentFake.seedApplicationPublication(deployment);
   const installed = lostCurrentStore.openMutation();
   publishCommittedInstallation(installed, deployment, identity);
   installed.close();
@@ -6129,10 +6962,7 @@ test('model: surviving committed journal refuses lost current metadata and lost 
     sequence: 2,
     version: '2.0.0',
   });
-  const referenceIdentity = lostReferenceFake.seedPublication(
-    'releases',
-    referenceDeployment.archive.sha256,
-  );
+  const referenceIdentity = lostReferenceFake.seedApplicationPublication(referenceDeployment);
   const referenceInstalled = lostReferenceStore.openMutation();
   publishCommittedInstallation(
     referenceInstalled,
@@ -6225,10 +7055,7 @@ test('model: generation-three update and rollback recovery rotate older previous
     version: '3.0.0',
     archiveHash: hash('6'),
   });
-  const thirdIdentity = updateModel.fake.seedPublication(
-    'releases',
-    thirdDeployment.archive.sha256,
-  );
+  const thirdIdentity = updateModel.fake.seedApplicationPublication(thirdDeployment);
   const recoveredUpdate = recoverCommittedSuccessor(
     updateModel.store,
     updateModel.updated,
@@ -6533,10 +7360,7 @@ test('model: recovery rejects update-as-uninstall and unrelated observed provisi
   const fake = new FakeServiceNative();
   const store = bootstrap(fake);
   const originalDeployment = applicationManifest();
-  const originalIdentity = fake.seedPublication(
-    'releases',
-    originalDeployment.archive.sha256,
-  );
+  const originalIdentity = fake.seedApplicationPublication(originalDeployment);
   let session = store.openMutation();
   const installed = publishCommittedInstallation(
     session,
@@ -6555,14 +7379,8 @@ test('model: recovery rejects update-as-uninstall and unrelated observed provisi
     version: '3.0.0',
     archiveHash: hash('6'),
   });
-  const candidateIdentity = fake.seedPublication(
-    'releases',
-    candidateDeployment.archive.sha256,
-  );
-  const unrelatedIdentity = fake.seedPublication(
-    'releases',
-    unrelatedDeployment.archive.sha256,
-  );
+  const candidateIdentity = fake.seedApplicationPublication(candidateDeployment);
+  const unrelatedIdentity = fake.seedApplicationPublication(unrelatedDeployment);
   const successor = successorFixture(installed, candidateDeployment, {
     transactionId: 'tx-reference-recovery',
     transactionNonce: '7'.repeat(32),
@@ -6625,10 +7443,7 @@ test('model: recovery copies and restores exact O records with predecessor prove
   const fake = new FakeServiceNative();
   const store = bootstrap(fake);
   const originalDeployment = applicationManifest();
-  const originalIdentity = fake.seedPublication(
-    'releases',
-    originalDeployment.archive.sha256,
-  );
+  const originalIdentity = fake.seedApplicationPublication(originalDeployment);
   let session = store.openMutation();
   const installed = publishCommittedInstallation(
     session,
@@ -6787,7 +7602,7 @@ test('model: tombstone and manual-cleanup block normal mutation; only recovery e
   const fake = new FakeServiceNative();
   const store = bootstrap(fake);
   const deployment = applicationManifest();
-  const identity = fake.seedPublication('releases', deployment.archive.sha256);
+  const identity = fake.seedApplicationPublication(deployment);
   let session = store.openMutation();
   const installedService = publishCommittedInstallation(session, deployment, identity);
   session.close();
@@ -6855,7 +7670,7 @@ test('model: tombstone and manual-cleanup block normal mutation; only recovery e
   const manualFake = new FakeServiceNative();
   const manualStore = bootstrap(manualFake);
   const initialDeployment = applicationManifest();
-  const initialIdentity = manualFake.seedPublication('releases', initialDeployment.archive.sha256);
+  const initialIdentity = manualFake.seedApplicationPublication(initialDeployment);
   let normal = manualStore.openMutation();
   const installed = publishCommittedInstallation(normal, initialDeployment, initialIdentity);
   normal.close();
@@ -6952,11 +7767,215 @@ test('model: shared-template binding rejects caller-supplied digest authority', 
   const daemonStore = storeFor(fake, { component: 'daemon', hostId: 'binding authority' });
   const session = daemonStore.openMutation();
   expectCode(() => session.createSharedTemplateBinding(hash('9')), 'SERVICE_INVALID');
+  expectCode(() => fake.facade.open_linux_service_scope(linuxRoles, null, 'read-existing'), 'SERVICE_INVALID');
   const binding = session.createSharedTemplateBinding();
   assert.equal(binding.artifactKind, 'shared-template');
   assert.equal(binding.artifactFingerprint, sha256(Buffer.from('daemon-template')));
   session.close();
+  const bot = store.openMutation();
+  expectCode(() => bot.createSharedTemplateBinding(), 'SERVICE_INVALID');
+  bot.close();
+  const windows = bootstrap(new FakeServiceNative('win32')).openMutation();
+  expectCode(() => windows.createSharedTemplateBinding(), 'SERVICE_INVALID');
+  windows.close();
 });
+
+function preparedLinuxPackageTransaction() {
+  return buildServiceTransaction({
+    ...transactionFixture({ component: 'daemon' }),
+    schemaVersion: 3, evidenceProfile: 'linux-package-v3', publicationEvidence: null,
+  });
+}
+
+test('Linux package V3: stock mutation refuses a valid package transaction without creating journal entries', () => {
+  const fake = new FakeServiceNative();
+  const stock = bootstrap(fake, { component: 'daemon', hostId: 'daemon sibling' });
+  const session = stock.openMutation();
+  try {
+    const writes = fake.totalWrites;
+    const prepared = preparedLinuxPackageTransaction();
+    assert.throws(() => session.appendJournal(prepared), {
+      code: 'SERVICE_UNSUPPORTED', operation: 'append_service_journal', writes: session.writes,
+    });
+    assert.deepEqual(session.readJournal().entries, []);
+    assert.equal(fake.totalWrites, writes);
+  } finally { session.close(); }
+});
+
+// Model only the bytes found on reopen. A journal cannot mint an installation
+// session, publish an artifact or stand in for a signed deployment.
+function linuxPackageHistory(failure) {
+  const fake = new FakeServiceNative();
+  const target = { component: 'daemon', hostId: 'daemon sibling' };
+  const stock = bootstrap(fake, target);
+  const status = pinnedInstallation.store.createLinuxPackageStatusStoreInternal({
+    native: fake.facade, roles: linuxRoles, target, platform: 'linux', architecture: 'x64',
+  });
+  const prepared = preparedLinuxPackageTransaction();
+  const evidence = {
+    scratchIdentity: { ...fake.identity('service-staging-directory'), mode: 0o40700 },
+    sourceIdentity: fake.identity('service-release-directory'),
+    destinationRootIdentity: fake.identity('service-release-directory'),
+    layoutSha256: hash('1'), archiveSha256: hash('2'), floorFingerprint: hash('3'), expectedAbsent: true,
+  };
+  const entries = [prepared];
+  function append(phase, substep = 'observed', publicationEvidence = null) {
+    const previous = entries.at(-1);
+    entries.push(buildServiceTransaction({
+      ...previous, phase, substep, publicationEvidence,
+      previousJournalFingerprint: previous.transactionFingerprint,
+    }));
+  }
+  append('sequence-reserved');
+  append('publication-intent', 'intent', evidence);
+  if (failure !== 'after-intent') {
+    append('publication-observed', 'observed', failure === 'changed-layout'
+      ? { ...evidence, layoutSha256: hash('4') } : evidence);
+  }
+  if (['skip-trial', 'skip-startup', 'attempted-commit'].includes(failure)) {
+    append('release-published');
+    append('transition-marker-intent', 'intent');
+    append('resource-published');
+    if (failure !== 'skip-trial') append('trial-start-observed');
+    if (failure !== 'skip-startup') append('startup-observed');
+    append('activation-observed');
+    append('committed', failure === 'attempted-commit' ? 'action' : 'observed');
+  }
+  for (const [index, entry] of entries.entries()) {
+    fake.putRaw('transaction', entry.serviceKey,
+      `entry-${String(index + 1).padStart(16, '0')}.json`, canonicalJsonBytes(entry));
+  }
+  const sequence = failure === 'during-settlement' ? entries.length - 1 : entries.length;
+  const { serviceKey, component, platform, architecture, serviceGeneration, transactionId,
+    transactionNonce, transactionFingerprint, previousJournalFingerprint } = entries[sequence - 1];
+  const head = buildServiceJournalHead({
+    sequence, serviceKey, component, platform, architecture, serviceGeneration, transactionId,
+    transactionNonce, transactionFingerprint, previousJournalFingerprint,
+  });
+  fake.putRaw('transaction', serviceKey, SERVICE_STORE_LAYOUT.journalHead, canonicalJsonBytes(head));
+  return { fake, stock, status };
+}
+
+for (const failure of ['after-intent', 'during-settlement', 'after-observed']) {
+  test(`Linux package V3: ${failure} remains pending and cannot be opened as stock V1`, () => {
+    const { fake, stock, status } = linuxPackageHistory(failure);
+    const writes = fake.totalWrites;
+    for (const name of ['bootstrap', 'openMutation', 'openRecovery']) assert.equal(Object.hasOwn(status, name), false);
+    assert.throws(() => status.openReadOnly(), {
+      code: 'SERVICE_PENDING', operation: 'validate_package_settlement', writes: 0,
+    });
+    for (const name of ['openReadOnly', 'openMutation', 'openRecovery']) {
+      assert.throws(() => stock[name](), {
+        code: 'SERVICE_UNSUPPORTED', operation: 'read_service_journal', writes: 0,
+      });
+    }
+    assert.equal(fake.totalWrites, writes);
+  });
+}
+
+for (const failure of ['changed-layout', 'skip-trial', 'skip-startup', 'attempted-commit']) {
+  test(`Linux package V3: rehashed ${failure} history is refused before settlement`, () => {
+    const { fake, status } = linuxPackageHistory(failure);
+    const writes = fake.totalWrites;
+    assert.throws(() => status.openReadOnly(), {
+      code: 'SERVICE_MANUAL_CLEANUP', operation: 'read_service_journal', writes: 0,
+    });
+    assert.equal(fake.totalWrites, writes);
+  });
+}
+
+test('Linux model: first daemon install commits real application/template refs through the roles-bound facade', {
+  skip: process.platform !== 'linux' && 'the real factory validates the host platform role kind',
+}, async () => {
+  const model = await daemonFirstInstallReferenceModel();
+  assert.equal(model.error, null);
+  assert.equal(model.result.operation, 'install');
+  assert.equal(model.result.serviceGeneration, 1);
+  assert.ok(model.result.writes > 0);
+  assert.equal(model.acquisitionClosed, true);
+  const session = model.store.openReadOnly();
+  const current = session.readManifest('current');
+  const resource = session.readResourceProof('current');
+  const references = session.readReferences();
+  const journal = session.readJournal();
+  assert.equal(journal.entries.at(-1).phase, 'committed');
+  assert.equal(current.value.manifestFingerprint, journal.entries.at(-1).final.manifestFingerprint);
+  assert.equal(resource.value.resourceProof, journal.entries.at(-1).final.resourceProof);
+  assert.equal(references.value.serviceGeneration, 1);
+  assert.equal(references.value.provisional, null);
+  assert.equal(references.value.previous, null);
+  assert.deepEqual(references.value.current, model.provisional.value.provisional);
+  assert.equal(references.value.current.transactionId, model.result.transactionId);
+  assert.deepEqual(references.value.current.artifacts.map((artifact) => artifact.artifactKind), ['application', 'shared-template']);
+  assert.equal(references.value.current.artifacts[0].manifestFingerprint, model.deployment.manifest.manifestFingerprint);
+  assert.equal(references.value.current.artifacts[1].artifactFingerprint, sha256(model.fake.sharedTemplateBytes));
+  validateServiceReferenceRecord(references.value);
+  session.close();
+
+  const scopes = model.nativeCalls.filter(({ name }) => name === 'open_linux_service_scope');
+  assert.equal(scopes.length, 2, 'template is observed at provisional publication and checked again before promotion');
+  assert.ok(scopes.every(({ args }) => same(args, [null, 'read-existing'])));
+  const handles = model.fake.ownedHandles.filter((handle) => handle.kind === 'linux-scope');
+  assert.equal(handles.length, 2);
+  for (const handle of handles) {
+    assert.equal(handle.closed, true);
+    assert.equal(model.fake.closeAttempts.filter((entry) => entry === handle).length, 1);
+  }
+
+  const beforeCalls = model.nativeCalls.length;
+  const beforeWrites = model.fake.totalWrites;
+  expectCode(() => model.native.open_linux_service_scope(linuxRoles, null, 'read-existing'), 'SERVICE_INVALID');
+  expectCode(() => model.native.open_linux_service_scope(null), 'SERVICE_INVALID');
+  expectCode(() => model.native.read_linux_service_object({}, 'daemon-template', linuxRoles), 'SERVICE_INVALID');
+  assert.equal(model.nativeCalls.length, beforeCalls, 'wrong public arity is refused before native dispatch');
+  assert.equal(model.fake.totalWrites, beforeWrites);
+
+  const mutation = model.store.openMutation();
+  const expected = mutation.readReferences();
+  const malformed = clone(expected.value);
+  malformed.current.artifacts.reverse();
+  delete malformed.current.slotFingerprint;
+  malformed.current.slotFingerprint = canonicalJsonHash(malformed.current);
+  delete malformed.referenceRecordFingerprint;
+  malformed.referenceRecordFingerprint = canonicalJsonHash(malformed);
+  assert.throws(() => validateServiceReferenceRecord(malformed), /service reference artifact order/);
+  const writes = mutation.writes;
+  expectCode(() => mutation.publishReferences(malformed, expected), 'SERVICE_INVALID');
+  assert.equal(mutation.writes, writes);
+  assert.deepEqual(mutation.readReferences().value, expected.value);
+  mutation.close();
+});
+
+for (const failure of ['after-provisional', 'replaced-template']) {
+  test(`Linux model: first daemon install ${failure} preserves provisional authority without committing`, {
+    skip: process.platform !== 'linux' && 'the real factory validates the host platform role kind',
+  }, async () => {
+    const model = await daemonFirstInstallReferenceModel(failure);
+    assert.equal(model.result, null);
+    assert.equal(model.error.code, failure === 'after-provisional' ? 'SERVICE_PENDING' : 'SERVICE_SCOPE_MISMATCH');
+    assert.ok(model.error.writes > 0);
+    assert.equal(model.error.writes, model.session.writes);
+    assert.equal(model.acquisitionClosed, true);
+    const recovery = model.store.openRecovery();
+    const journal = recovery.readJournal();
+    const references = recovery.readReferences();
+    assert.notEqual(journal.entries.at(-1).phase, 'committed');
+    assert.equal(journal.entries.some((entry) => entry.phase === 'committed'), false);
+    assert.equal(references.value.serviceGeneration, 0);
+    assert.equal(references.value.current, null);
+    assert.deepEqual(references.value.provisional, model.provisional.value.provisional);
+    assert.equal(references.value.provisional.transactionId, journal.entries[0].transactionId);
+    assert.deepEqual(references.value.provisional.artifacts.map((artifact) => artifact.artifactKind), ['application', 'shared-template']);
+    if (failure === 'replaced-template') {
+      assert.notEqual(references.value.provisional.artifacts[1].artifactFingerprint, sha256(model.fake.sharedTemplateBytes));
+      assert.equal(recovery.readManualCleanup().present, true);
+    } else {
+      assert.equal(recovery.readManifest('current').present, false);
+      assert.equal(recovery.readManualCleanup().present, false);
+    }
+    recovery.close();
+  });
+}
 
 test('Linux model: actual store admits update/rollback startup service proofs against provisional metadata', () => {
   for (const operation of ['update', 'rollback']) {
@@ -7663,6 +8682,47 @@ for (const publication of ['confirmed', 'rejected-before-reparent', 'ambiguous-b
   }
 }
 
+for (const consumed of [false, true]) {
+  test(`model: an uncertain retained ancestor blocks replacement, publication and session close (consumed=${consumed})`, async () => {
+    let leaf;
+    const model = committedScratchResidue({ configureNative(fake) {
+      const base = fake.facade;
+      fake.facade = Object.freeze({ ...base,
+        close_service_handle(handle) {
+          if (handle !== leaf) return base.close_service_handle(handle);
+          if (consumed) base.close_service_handle(handle);
+          else fake.closeAttempts.push(handle);
+          throw nativeError('SERVICE_IO_FAILED', 'close_service_handle', 0, true);
+        },
+      });
+    } });
+    const { fake, session, deployment } = model;
+    const access = session.openArtifactAccess({
+      purpose: 'application', manifest: deployment.manifest, transaction: model.reserved,
+    });
+    await access.stageAsset([deployment.archive]);
+    access.prepareCandidate(deployment.inventoryBytes);
+    await access.writeCandidateFile('bot/src/bot.js', [deployment.files.get('bot/src/bot.js')]);
+    leaf = fake.ownedHandles.findLast((handle) => !handle.closed && handle.node?.name === 'src');
+    assert.equal(leaf.parent.node.name, 'bot');
+    const start = fake.closeAttempts.length;
+    const writes = session.writes;
+    await assert.rejects(access.writeCandidateFile('lib/data', [deployment.files.get('lib/data')]),
+      { code: 'SERVICE_MANUAL_CLEANUP', ambiguous: true });
+    for (let i = 0; i < 2; ++i) {
+      expectCode(() => access.publishCandidate(), 'SERVICE_MANUAL_CLEANUP');
+      expectCode(() => access.close(), 'SERVICE_MANUAL_CLEANUP');
+      expectCode(() => session.close(), 'SERVICE_PENDING');
+      const report = getServiceCleanupEvidenceInternal(session).cleanup;
+      assert.equal(report.attemptedUnconfirmed, 1);
+      assert.ok(report.blockedUnattempted >= 3);
+      assert.equal(session.writes, writes);
+      assert.equal(leaf.closed, consumed);
+      assert.deepEqual(fake.closeAttempts.slice(start), [leaf]);
+    }
+  });
+}
+
 test('model: large flat payload cleanup uses linear active-dependency work while retaining history', async () => {
   const flatPayloadEntries = 2048;
   const model = committedScratchResidue({ deployment: realArchiveApplication({ flatPayloadEntries }) });
@@ -7817,20 +8877,22 @@ for (const primary of [Object.freeze(new Error('frozen primary /private')), Obje
 test('model: cleanup projection is bounded, enum-only and refuses unsafe/overflow counts', () => {
   let reads = 0;
   const failures = Array.from({ length: 10 }, (_, index) => ({
-    resource: index === 0 ? 'DIRECTORY' : '/private/path', operation: 'arbitrary-message',
-    code: index === 0 ? 'SERVICE_IO_FAILED' : 'SERVICE_SECRET_PAYLOAD', state: 'ATTEMPTED_UNCONFIRMED',
+    resourceKind: index === 0 ? 'DIRECTORY' : '/private/path', acquisitionIndex: index,
+    outcome: 'ATTEMPTED_UNCONFIRMED', stage: 'arbitrary-message',
+    reason: index === 0 ? 'SERVICE_IO_FAILED' : 'SERVICE_SECRET_PAYLOAD',
     message: '/private/path', stack: 'secret stack', cause: { secret: true }, handle: { secret: true },
   }));
-  Object.defineProperty(failures[1], 'code', { get() { reads += 1; throw new Error('must not read'); } });
+  Object.defineProperty(failures[1], 'reason', { get() { reads += 1; throw new Error('must not read'); } });
   const report = projectServiceCleanupInternal({ total: 12, closed: 2, blockedUnattempted: 0, attemptedUnconfirmed: 10, failures });
   assert.equal(report.failures.length, 8);
   assert.equal(report.omittedFailures, 2);
   assert.equal(reads, 0);
-  assert.equal(report.failures[0].code, 'SERVICE_IO_FAILED');
-  assert.equal(report.failures[1].code, 'UNKNOWN');
+  assert.equal(report.failures[0].reason, 'SERVICE_IO_FAILED');
+  assert.equal(report.failures[1].reason, 'UNKNOWN');
   for (const failure of report.failures) {
-    assert.deepEqual(Object.keys(failure), ['resource', 'operation', 'code', 'state']);
-    for (const value of Object.values(failure)) assert.match(value, /^[A-Z_]{1,48}$/);
+    assert.deepEqual(Object.keys(failure), ['resourceKind', 'acquisitionIndex', 'outcome', 'stage', 'reason']);
+    assert.ok(Number.isSafeInteger(failure.acquisitionIndex) && failure.acquisitionIndex >= 0);
+    for (const key of ['resourceKind', 'outcome', 'stage', 'reason']) assert.match(failure[key], /^[A-Z_]{1,48}$/);
   }
   assert.equal(JSON.stringify(report).includes('private'), false);
   assert.equal(JSON.stringify(report).includes('secret'), false);
@@ -7841,6 +8903,34 @@ test('model: cleanup projection is bounded, enum-only and refuses unsafe/overflo
     blockedUnattempted: 1, attemptedUnconfirmed: 0, failures: [{}] }), 'SERVICE_MANUAL_CLEANUP');
   expectCode(() => projectServiceCleanupInternal({ total: 2, closed: 0, blockedUnattempted: 0, attemptedUnconfirmed: 2,
     failures: [{}], omittedFailures: 0 }), 'SERVICE_MANUAL_CLEANUP');
+});
+
+test('model: cleanup projection refuses unsafe acquisition ordinals even beyond its summary cap', () => {
+  const counts = { total: 1, closed: 0, blockedUnattempted: 0, attemptedUnconfirmed: 1 };
+  for (const acquisitionIndex of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 1]) {
+    expectCode(() => projectServiceCleanupInternal({ ...counts, failures: [{ acquisitionIndex }] }), 'SERVICE_MANUAL_CLEANUP');
+  }
+  const failures = Array.from({ length: 9 }, (_, acquisitionIndex) => ({ acquisitionIndex }));
+  failures[8].acquisitionIndex = Number.MAX_SAFE_INTEGER + 1;
+  expectCode(() => projectServiceCleanupInternal({ total: 9, closed: 0, blockedUnattempted: 0,
+    attemptedUnconfirmed: 9, failures }), 'SERVICE_MANUAL_CLEANUP');
+  const boundary = projectServiceCleanupInternal({ total: Number.MAX_SAFE_INTEGER,
+    closed: Number.MAX_SAFE_INTEGER - 1, blockedUnattempted: 0, attemptedUnconfirmed: 1,
+    failures: [{ acquisitionIndex: Number.MAX_SAFE_INTEGER - 1 }] });
+  assert.equal(boundary.failures[0].acquisitionIndex, Number.MAX_SAFE_INTEGER - 1);
+});
+
+test('model: an unproven acquisition ordinal is omitted without erasing cleanup uncertainty', () => {
+  let reads = 0;
+  const failure = { resourceKind: 'UNKNOWN', outcome: 'ATTEMPTED_UNCONFIRMED',
+    stage: 'CLOSE_SERVICE_STORE', reason: 'SERVICE_IO_FAILED' };
+  Object.defineProperty(failure, 'acquisitionIndex', { get() { reads += 1; throw new Error('private ordinal getter'); } });
+  const report = projectServiceCleanupInternal({ total: 1, closed: 0, blockedUnattempted: 0,
+    attemptedUnconfirmed: 1, failures: [failure] });
+  assert.equal(reads, 0);
+  assert.equal(report.attemptedUnconfirmed, 1);
+  assert.deepEqual(report.failures, []);
+  assert.equal(report.omittedFailures, 1);
 });
 
 test('model: native primary translation keeps its cause/writes while private cleanup accounts for later writes', () => {
@@ -7901,6 +8991,268 @@ test('model: bootstrap tracks a returned root before a post-acquisition validati
   assert.equal(evidence.cleanup.closed, 1);
 });
 
+test('model: status CHECK refuses before the first protected native call', () => {
+  const fake = new FakeServiceNative();
+  const store = bootstrap(fake);
+  const before = fake.calls.length;
+  runWithServiceStatusCheckpointsInternal(() => false, () => {
+    expectCode(() => store.openReadOnly(), 'SERVICE_ABORTED');
+  });
+  assert.equal(fake.calls.length, before);
+  assert.equal(getServiceCleanupEvidenceInternal(store).cleanup.total, 0);
+});
+
+for (const operation of ['open_service_root', 'acquire_service_lock', 'open_service_directory']) {
+  test(`model: AFTER CHECK registers ${operation} ownership before cancellation`, () => {
+    const fake = new FakeServiceNative();
+    const store = bootstrap(fake);
+    const ownedBefore = fake.ownedHandles.length;
+    const closesBefore = fake.closeAttempts.length;
+    const checks = [];
+    runWithServiceStatusCheckpointsInternal((event) => {
+      checks.push(event);
+      assert.ok(Object.isFrozen(event));
+      assert.deepEqual(Object.keys(event), ['operation', 'phase']);
+      return event.operation !== operation || event.phase !== 'AFTER';
+    }, () => expectCode(() => store.openReadOnly(), 'SERVICE_ABORTED'));
+    const acquired = fake.ownedHandles.slice(ownedBefore);
+    assert.ok(acquired.length > 0);
+    assert.ok(acquired.every((handle) => handle.closed));
+    assert.equal(fake.closeAttempts.length - closesBefore, acquired.length);
+    assert.deepEqual(checks.at(-1), { operation, phase: 'AFTER' });
+    assert.equal(checks.some((event) => event.operation === 'close_service_handle'), false);
+    const evidence = getServiceCleanupEvidenceInternal(store);
+    assert.equal(evidence.hasPrimary, true);
+    assert.equal(evidence.cleanup.closed, acquired.length);
+    assert.equal(evidence.cleanup.attemptedUnconfirmed, 0);
+    assert.equal(evidence.cleanup.blockedUnattempted, 0);
+  });
+}
+
+for (const primary of [Object.freeze(new Error('private CHECK failure')), undefined, null, false, 0, '']) {
+  test(`model: CHECK failure retains exact primary ${String(primary)} while closing its returned handle`, () => {
+    const fake = new FakeServiceNative();
+    const store = bootstrap(fake);
+    const ownedBefore = fake.ownedHandles.length;
+    runWithServiceStatusCheckpointsInternal((event) => {
+      if (event.phase === 'AFTER') throw primary;
+      return true;
+    }, () => {
+      let rejected = false;
+      try { store.openReadOnly(); } catch (error) { rejected = true; assert.strictEqual(error, primary); }
+      assert.equal(rejected, true);
+    });
+    const acquired = fake.ownedHandles.slice(ownedBefore);
+    assert.equal(acquired.length, 1);
+    assert.equal(acquired[0].closed, true);
+    assert.equal(getServiceCleanupEvidenceInternal(store).cleanup.closed, 1);
+  });
+}
+
+test('model: AFTER CHECK records returned writes before revoking forward admission', () => {
+  const fake = new FakeServiceNative();
+  bootstrap(fake);
+  const base = fake.facade;
+  fake.facade = Object.freeze({ ...base, open_service_root: (...args) => {
+    const result = base.open_service_root(...args);
+    return { ...result, writes: 2 };
+  } });
+  const store = storeFor(fake);
+  runWithServiceStatusCheckpointsInternal((event) => event.phase !== 'AFTER', () => {
+    assert.throws(() => store.openReadOnly(), (error) => error.code === 'SERVICE_ABORTED' && error.writes === 2);
+  });
+  assert.equal(getServiceCleanupEvidenceInternal(store).writes, 2);
+  assert.equal(getServiceCleanupEvidenceInternal(store).cleanup.closed, 1);
+});
+
+test('model: canceled acquisition with a failed close retains uncertainty and never retries', () => {
+  const fake = new FakeServiceNative();
+  bootstrap(fake);
+  const ownedBefore = fake.ownedHandles.length;
+  let closes = 0;
+  fake.facade = Object.freeze({ ...fake.facade, close_service_handle() {
+    closes += 1;
+    throw nativeError('SERVICE_IO_FAILED', 'close_service_handle', 0, true);
+  } });
+  const store = storeFor(fake);
+  const primary = Object.freeze(new Error('private CHECK primary'));
+  runWithServiceStatusCheckpointsInternal((event) => {
+    if (event.phase === 'AFTER') throw primary;
+    return true;
+  }, () => assert.throws(() => store.openReadOnly(), (error) => error === primary));
+  assert.equal(fake.ownedHandles.length - ownedBefore, 1);
+  assert.equal(closes, 1);
+  const evidence = getServiceCleanupEvidenceInternal(store);
+  assert.equal(evidence.hasPrimary, true);
+  assert.equal(evidence.cleanup.closed, 0);
+  assert.equal(evidence.cleanup.attemptedUnconfirmed, 1);
+});
+
+for (const primary of [Object.freeze(new Error('private observed CHECK primary')), undefined, null, false, 0, '']) {
+  for (const closeWrites of [0, 3, null]) {
+    test(`model: actual Calls publishes final acquisition cleanup to its fresh observer (${String(primary)}, close writes=${closeWrites})`, () => {
+      const fake = new FakeServiceNative();
+      bootstrap(fake);
+      const base = fake.facade;
+      let closes = 0;
+      fake.facade = Object.freeze({ ...base,
+        open_service_root: (...args) => ({ ...base.open_service_root(...args), writes: 2 }),
+        close_service_handle() {
+          closes += 1;
+          if (closeWrites === null) throw new Error('private unknown close writes');
+          throw nativeError('SERVICE_IO_FAILED', 'close_service_handle', closeWrites, true);
+        },
+      });
+      const store = storeFor(fake);
+      const descriptors = primary ? Object.getOwnPropertyDescriptors(primary) : null;
+      const observation = observeServiceCleanupOutcomeInternal(store, () => store.openReadOnly());
+      assert.equal(observation.evidence(), null);
+      let initial;
+      let acquired;
+      let rejected = false;
+      runWithServiceStatusCheckpointsInternal((event) => {
+        if (event.phase === 'BEFORE') initial = observation.evidence();
+        else {
+          acquired = observation.evidence();
+          throw primary;
+        }
+        return true;
+      }, () => {
+        try { observation.run(); } catch (error) { rejected = true; assert.strictEqual(error, primary); }
+      });
+      assert.equal(rejected, true);
+      assert.deepEqual(initial, { hasPrimary: false, writes: 0, cleanup: null });
+      assert.equal(Object.isFrozen(initial), true);
+      assert.deepEqual(acquired, { hasPrimary: false, writes: 2, cleanup: null });
+      const evidence = observation.evidence();
+      assert.equal(evidence.hasPrimary, true);
+      assert.equal(evidence.writes, closeWrites === null ? null : 2 + closeWrites);
+      assert.equal(evidence.cleanup.total, 1);
+      assert.equal(evidence.cleanup.closed, 0);
+      assert.equal(evidence.cleanup.blockedUnattempted, 0);
+      assert.equal(evidence.cleanup.attemptedUnconfirmed, 1);
+      assert.equal(closes, 1);
+      assert.deepEqual(evidence, getServiceCleanupEvidenceInternal(store));
+      assert.equal(JSON.stringify(evidence).includes('private'), false);
+      assert.deepEqual(initial, { hasPrimary: false, writes: 0, cleanup: null }, 'later cleanup must not mutate an earlier snapshot');
+      if (primary) {
+        assert.deepEqual(Object.getOwnPropertyDescriptors(primary), descriptors);
+        assert.deepEqual(getServiceCleanupEvidenceInternal(primary), evidence);
+      }
+    });
+  }
+}
+
+test('model: actual Calls absent acquisition replaces stale outcome only inside its matching observer', () => {
+  const fake = new FakeServiceNative();
+  const store = storeFor(fake);
+  recordServiceCleanupOutcomeInternal(store, true, new Error('old primary'), [new Error('old cleanup')], null, 7);
+  const unrelated = {};
+  const outer = observeServiceCleanupOutcomeInternal(unrelated, () => inner.run());
+  const inner = observeServiceCleanupOutcomeInternal(store, () => store.openReadOnly());
+  assert.equal(inner.evidence(), null);
+  assert.equal(outer.run(), null);
+  const evidence = inner.evidence();
+  assert.equal(evidence.hasPrimary, false);
+  assert.equal(evidence.writes, 0);
+  assert.equal(evidence.cleanup.total, 0);
+  assert.equal(evidence.cleanup.attemptedUnconfirmed, 0);
+  assert.equal(outer.evidence(), null);
+  const idle = observeServiceCleanupOutcomeInternal(store, () => undefined);
+  idle.run();
+  assert.equal(idle.evidence(), null, 'no publish means no fresh evidence, even with a prior store outcome');
+});
+
+test('model: concurrent actual Calls observers retain distinct final cleanup snapshots for the same store', async () => {
+  const fake = new FakeServiceNative();
+  bootstrap(fake);
+  const base = fake.facade;
+  let closes = 0;
+  fake.facade = Object.freeze({ ...base, close_service_handle(handle) {
+    if (++closes === 1) throw nativeError('SERVICE_IO_FAILED', 'close_service_handle', 3, true);
+    return base.close_service_handle(handle);
+  } });
+  const store = storeFor(fake);
+  const primary = Object.freeze(new Error('shared CHECK primary'));
+  const invoke = async () => {
+    await Promise.resolve();
+    return runWithServiceStatusCheckpointsInternal((event) => {
+      if (event.phase === 'AFTER') throw primary;
+      return true;
+    }, () => store.openReadOnly());
+  };
+  const first = observeServiceCleanupOutcomeInternal(store, invoke);
+  const second = observeServiceCleanupOutcomeInternal(store, invoke);
+  const outcomes = await Promise.allSettled([first.run(), second.run()]);
+  for (const outcome of outcomes) {
+    assert.equal(outcome.status, 'rejected');
+    assert.equal(outcome.reason, primary);
+  }
+  assert.equal(first.evidence().hasPrimary, true);
+  assert.equal(first.evidence().writes, 3);
+  assert.equal(first.evidence().cleanup.attemptedUnconfirmed, 1);
+  assert.equal(second.evidence().hasPrimary, true);
+  assert.equal(second.evidence().writes, 0);
+  assert.equal(second.evidence().cleanup.closed, 1);
+  assert.equal(second.evidence().cleanup.attemptedUnconfirmed, 0);
+  assert.equal(first.evidence().cleanup.attemptedUnconfirmed, 1, 'later store/error aliases must not replace the first dispatch snapshot');
+});
+
+test('model: driver Calls publishes post-construction writes and final uncertain cleanup into a fresh observer', () => {
+  const subject = {};
+  const primary = Object.freeze(new Error('private driver primary'));
+  const calls = createServiceDriverCallsInternal({
+    open_linux_service_scope() { return { handle: {}, writes: 2 }; },
+    close_service_handle() { throw nativeError('SERVICE_IO_FAILED', 'close_service_handle', 3, true); },
+  }, subject);
+  let acquired;
+  const observation = observeServiceCleanupOutcomeInternal(subject, () => calls.withScopeSpan('probe', () => {
+    calls.invoke('open_linux_service_scope');
+    acquired = observation.evidence();
+    throw primary;
+  }));
+  assert.equal(observation.evidence(), null);
+  assert.throws(() => observation.run(), (error) => error === primary);
+  assert.equal(acquired.writes, 2);
+  const evidence = observation.evidence();
+  assert.equal(evidence.hasPrimary, true);
+  assert.equal(evidence.writes, 5);
+  assert.equal(evidence.cleanup.attemptedUnconfirmed, 1);
+  assert.deepEqual(evidence, getServiceCleanupEvidenceInternal(subject));
+  assert.deepEqual(evidence, getServiceCleanupEvidenceInternal(primary));
+});
+
+test('model: stopped CHECK context cannot admit forward work again', () => {
+  const fake = new FakeServiceNative();
+  const store = bootstrap(fake);
+  let checks = 0;
+  runWithServiceStatusCheckpointsInternal(() => ++checks > 1, () => {
+    let first;
+    try { store.openReadOnly(); } catch (error) { first = error; }
+    assert.equal(first.code, 'SERVICE_ABORTED');
+    assert.throws(() => store.openReadOnly(), (error) => error === first);
+  });
+  assert.equal(checks, 1);
+});
+
+test('model: CHECK context follows async continuations without stopping another operation', async () => {
+  const fake = new FakeServiceNative();
+  const store = bootstrap(fake);
+  let admittedChecks = 0;
+  await Promise.all([
+    runWithServiceStatusCheckpointsInternal(() => false, async () => {
+      await Promise.resolve();
+      expectCode(() => store.openReadOnly(), 'SERVICE_ABORTED');
+    }),
+    runWithServiceStatusCheckpointsInternal(() => { admittedChecks += 1; return true; }, async () => {
+      await Promise.resolve();
+      const session = store.openReadOnly();
+      session?.close();
+    }),
+  ]);
+  assert.ok(admittedChecks > 0);
+});
+
 for (const accessorBacked of [false, true]) {
   for (const ambiguous of [false, true]) {
     test(`model: native translation preserves ${accessorBacked ? 'accessor' : 'inherited'} metadata and cause (ambiguous=${ambiguous})`, () => {
@@ -7956,3 +9308,83 @@ for (const accessorBacked of [false, true]) {
     });
   }
 }
+
+test('model: nested driver spans reuse dependency edges and leave successful outer work admitted', () => {
+  const subject = {};
+  const closed = [];
+  const borrowed = {};
+  const calls = createServiceDriverCallsInternal({
+    open_linux_service_scope(parent) { return { handle: { parent }, writes: 0 }; },
+    close_service_handle(handle) { closed.push(handle); },
+  }, subject);
+  let root; let child;
+  calls.withScopeSpan('outer', () => {
+    root = calls.invoke('open_linux_service_scope', borrowed).handle;
+    calls.withScopeSpan('inner', () => { child = calls.invoke('open_linux_service_scope', root).handle; });
+    assert.deepEqual(closed, [child]);
+    assert.equal(calls.invoke('open_linux_service_scope', root).writes, 0);
+  });
+  assert.equal(closed.at(-1), root);
+  assert.equal(closed.includes(borrowed), false);
+  assert.equal(new Set(closed).size, 3);
+  calls.withScopeSpan('successor', () => calls.invoke('open_linux_service_scope', borrowed));
+  assert.equal(getServiceCleanupEvidenceInternal(subject).cleanup.closed, 4);
+});
+
+test('model: nested uncertainty blocks its parent, closes independent scopes and fences forward work', () => {
+  const subject = {};
+  const attempted = [];
+  let child;
+  const calls = createServiceDriverCallsInternal({
+    open_linux_service_scope(parent) { return { handle: { parent }, writes: 0 }; },
+    close_service_handle(handle) {
+      attempted.push(handle);
+      if (handle === child) throw Object.assign(new Error('private close'), { code: 'SERVICE_IO_FAILED', writes: 2 });
+    },
+  }, subject);
+  let root; let independent;
+  assert.throws(() => calls.withScopeSpan('outer', () => {
+    root = calls.invoke('open_linux_service_scope').handle;
+    independent = calls.invoke('open_linux_service_scope').handle;
+    calls.withScopeSpan('inner', () => { child = calls.invoke('open_linux_service_scope', root).handle; });
+  }), (error) => error.code === 'SERVICE_MANUAL_CLEANUP');
+  assert.deepEqual(attempted, [child, independent]);
+  const evidence = getServiceCleanupEvidenceInternal(subject);
+  assert.equal(evidence.cleanup.total, 3);
+  assert.equal(evidence.cleanup.closed, 1);
+  assert.equal(evidence.cleanup.blockedUnattempted, 1);
+  assert.equal(evidence.cleanup.attemptedUnconfirmed, 1);
+  assert.equal(evidence.writes, 2);
+  expectCode(() => calls.invoke('open_linux_service_scope'), 'SERVICE_PENDING');
+  expectCode(() => calls.withScopeSpan('again', () => {}), 'SERVICE_PENDING');
+  assert.deepEqual(attempted, [child, independent]);
+});
+
+test('model: combined cleanup projection deduplicates constituent reports and retains bounded failures', () => {
+  const makeOwner = (count) => {
+    const subject = {};
+    const calls = createServiceDriverCallsInternal({
+      open_linux_service_scope() { return { handle: {}, writes: 0 }; },
+      close_service_handle() { throw Object.assign(new Error('private close'), { code: 'SERVICE_IO_FAILED', writes: 1 }); },
+    }, subject);
+    expectCode(() => calls.withScopeSpan('probe', () => {
+      for (let index = 0; index < count; index += 1) calls.invoke('open_linux_service_scope');
+    }), 'SERVICE_MANUAL_CLEANUP');
+    return subject;
+  };
+  const session = makeOwner(5);
+  const driver = makeOwner(6);
+  const previousOperation = {};
+  recordServiceCleanupOutcomeInternal(previousOperation, false, undefined, [], session, 11, driver);
+  const subject = {};
+  const evidence = recordServiceCleanupOutcomeInternal(subject, false, undefined, [previousOperation, session, driver], session, 11, driver);
+  assert.equal(evidence.writes, 11);
+  assert.equal(evidence.cleanup.total, 11);
+  assert.equal(evidence.cleanup.attemptedUnconfirmed, 11);
+  assert.equal(evidence.cleanup.failures.length, 8);
+  assert.equal(evidence.cleanup.omittedFailures, 3);
+  assert.equal(JSON.stringify(evidence).includes('private'), false);
+  const sameOwner = recordServiceCleanupOutcomeInternal({}, false, undefined, [driver], driver, 6, driver);
+  assert.equal(sameOwner.cleanup.total, 6);
+  assert.equal(sameOwner.writes, 6);
+});

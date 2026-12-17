@@ -16,7 +16,7 @@ import {
   bundleTreeFingerprint,
 } from '@gjc-remote/shared/deployment-envelope';
 import { canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
-import { consumeApplicationArchive, inspectApplicationArchive } from '../src/service-archive.js';
+import { consumeApplicationArchive, inspectApplicationArchive, openLinuxFirstInstallArchive } from '../src/service-archive.js';
 
 const INVENTORY_PATH = 'bundle-files.json';
 const BLOCK = 512;
@@ -102,7 +102,7 @@ function header(path, size, { type = 'File', mode = 0o644 } = {}) {
 
 function rawEntry(path, bytes, options = {}) {
   const body = Buffer.from(bytes);
-  const block = header(path, options.declaredSize ?? body.length);
+  const block = header(path, options.declaredSize ?? body.length, { mode: options.mode });
   if (options.typeByte !== undefined) {
     block[156] = typeof options.typeByte === 'string' ? options.typeByte.charCodeAt(0) : options.typeByte;
     if (options.linkpath !== undefined) block.write(options.linkpath, 157, 100, 'utf8');
@@ -275,6 +275,167 @@ async function refuses(action, code) {
     return true;
   });
 }
+
+function firstInstallFixture(files = defaultFiles()) {
+  const inventory = inventoryFor(files);
+  const inventoryBytes = canonicalJsonBytes(inventory);
+  const entries = [
+    rawEntry(INVENTORY_PATH, inventoryBytes),
+    ...inventory.payloadEntries.map(({ path, executablePolicy }) =>
+      rawEntry(path, files.find((file) => file.path === path).bytes, {
+        mode: executablePolicy === 'required' ? 0o755 : 0o644,
+      })),
+  ];
+  return { ...manualFixture({ files, inventory, inventoryBytes, entries }), entries };
+}
+
+function openFirstInstall({ manifest, archive }) {
+  return settlesWithin(openLinuxFirstInstallArchive({ manifest, chunks: chunks(archive, [archive.length]) }));
+}
+
+async function drainPayload(record, parts) {
+  const chunks = [];
+  for await (const part of parts) {
+    assert.ok(part.length <= 1024 * 1024);
+    chunks.push(part);
+  }
+  const bytes = Buffer.concat(chunks);
+  assert.equal(bytes.length, record.size);
+  return bytes;
+}
+
+test('first install keeps expectations separate and streams authenticated inventory then structural payload once', async () => {
+  const fixture = firstInstallFixture();
+  const reader = await openFirstInstall(fixture);
+  assert.ok(Object.isFrozen(reader.inspection));
+  assert.ok(Object.isFrozen(reader.inspection.files));
+  assert.ok(reader.inspection.files.every(Object.isFrozen));
+  assert.equal(reader.inspection.files[0].path, INVENTORY_PATH);
+  assert.deepEqual(reader.inspection.files.slice(1), fixture.inventory.payloadEntries);
+  await refuses(consume(fixture, reader.inspection, drainPayload), 'SERVICE_ARCHIVE_INSPECTION_INVALID');
+  const records = [];
+  const work = reader.consume(async (record, parts) => {
+    assert.ok(Object.isFrozen(record));
+    records.push(record);
+    const bytes = await drainPayload(record, parts);
+    assert.deepEqual(bytes, record.path === INVENTORY_PATH
+      ? fixture.inventoryBytes
+      : fixture.files.find((file) => file.path === record.path).bytes);
+  });
+  await refuses(reader.consume(drainPayload), 'SERVICE_ARCHIVE_INPUT_INVALID');
+  await settlesWithin(work);
+  assert.deepEqual(records, reader.inspection.files.map(({ path, size }) => ({ path, size })));
+  await reader.close();
+});
+
+test('first install authenticates canonical inventory first, before exposing expectations', async () => {
+  const fixture = firstInstallFixture();
+  const [inventory, first, ...rest] = fixture.entries;
+  await refuses(openFirstInstall(fixtureWithTar(fixture, tarBytes([first, inventory, ...rest]))),
+    'SERVICE_ARCHIVE_INVENTORY_INVALID');
+  const altered = Buffer.from(fixture.tar);
+  altered[BLOCK] ^= 1;
+  await refuses(openFirstInstall(fixtureWithTar(fixture, altered)), 'SERVICE_ARCHIVE_INVENTORY_INVALID');
+  await refuses(openFirstInstall(manualFixture({ inventoryBytes: Buffer.concat([fixture.inventoryBytes, Buffer.from(' ')]) })),
+    'SERVICE_ARCHIVE_INVENTORY_INVALID');
+});
+
+test('first install pauses before a malformed payload header in the same inflated chunk and can cancel', async () => {
+  const fixture = firstInstallFixture();
+  fixture.tar[fixture.entries[0].length] ^= 1;
+  const damaged = fixtureWithTar(fixture, fixture.tar);
+  const paused = await openFirstInstall(damaged);
+  await settlesWithin(Promise.all([paused.close(), paused.close()]));
+  await refuses(paused.consume(drainPayload), 'SERVICE_ARCHIVE_INPUT_INVALID');
+  const reader = await openFirstInstall(damaged);
+  await refuses(settlesWithin(reader.consume(drainPayload)), 'SERVICE_ARCHIVE_HEADER_INVALID');
+});
+
+test('first install enforces expected mode, order, size and terminal framing on resume', async () => {
+  const fixture = firstInstallFixture();
+  const [inventory, first, second, ...rest] = fixture.entries;
+  const wrongMode = Buffer.from(first);
+  wrongMode.write('0000755', 100, 'ascii');
+  checksumHeader(wrongMode.subarray(0, BLOCK));
+  const wrongSize = rawEntry(fixture.inventory.payloadEntries[1].path, Buffer.from('x'), { mode: 0o755 });
+  for (const [tar, code] of [
+    [tarBytes([inventory, wrongMode, second, ...rest]), 'SERVICE_ARCHIVE_ENTRY_INVALID'],
+    [tarBytes([inventory, second, first, ...rest]), 'SERVICE_ARCHIVE_INSPECTION_INVALID'],
+    [tarBytes([inventory, first, wrongSize, ...rest]), 'SERVICE_ARCHIVE_INSPECTION_INVALID'],
+    [fixture.tar.subarray(0, -BLOCK), 'SERVICE_ARCHIVE_TAR_INVALID'],
+  ]) {
+    const reader = await openFirstInstall(fixtureWithTar(fixture, tar));
+    await refuses(settlesWithin(reader.consume(async (_, parts) => {
+      for await (const part of parts) void part;
+    })), code);
+  }
+});
+
+test('first install does not attest ordinary file contents, while full inspection rejects a digest mismatch', async () => {
+  const path = 'assets/note.txt';
+  const fixture = firstInstallFixture([...defaultFiles(), { path, bytes: Buffer.from('a'), executablePolicy: 'forbidden' }]);
+  const entries = fixture.entries.slice();
+  entries[1 + fixture.inventory.payloadEntries.findIndex((file) => file.path === path)] =
+    rawEntry(path, Buffer.from('b'), { mode: 0o644 });
+  const inconsistent = fixtureWithTar(fixture, tarBytes(entries));
+  await refuses(inspect(inconsistent), 'SERVICE_ARCHIVE_PAYLOAD_INVALID');
+  const reader = await openFirstInstall(inconsistent);
+  let observed;
+  await settlesWithin(reader.consume(async (record, parts) => {
+    const bytes = await drainPayload(record, parts);
+    if (record.path === path) observed = { record, bytes };
+  }));
+  assert.deepEqual(observed, { record: { path, size: 1 }, bytes: Buffer.from('b') });
+  await reader.close();
+});
+
+test('first install still rejects a compressed digest mismatch even with identical tar bytes', async () => {
+  const fixture = firstInstallFixture();
+  fixture.archive[8] = fixture.archive[8] === 0 ? 2 : 0;
+  await refuses((async () => {
+    const reader = await openFirstInstall(fixture);
+    await settlesWithin(reader.consume(drainPayload));
+  })(), 'SERVICE_ARCHIVE_HASH_INVALID');
+});
+
+test('first install preserves writer failures and refuses incomplete consumers', async () => {
+  const fixture = firstInstallFixture();
+  const failed = await openFirstInstall(fixture);
+  const reason = Object.assign(new Error('writer failed'), { ambiguous: true, writes: 1 });
+  await assert.rejects(settlesWithin(failed.consume(async () => { throw reason; })), (error) => error === reason);
+  await failed.close();
+  const incomplete = await openFirstInstall(fixture);
+  await refuses(settlesWithin(incomplete.consume(async () => {})), 'SERVICE_ARCHIVE_CONSUMER_INCOMPLETE');
+  const abandoned = await openFirstInstall(fixture);
+  await refuses(settlesWithin(abandoned.consume(async (record, parts) => {
+    if (record.path === INVENTORY_PATH) await drainPayload(record, parts);
+  })), 'SERVICE_ARCHIVE_CONSUMER_INCOMPLETE');
+});
+
+test('first install can retire a paused reader with a pending source read and rejects a bad gzip trailer', async () => {
+  const fixture = firstInstallFixture();
+  const pending = deferred();
+  let reads = 0;
+  let returns = 0;
+  const paused = await settlesWithin(openLinuxFirstInstallArchive({
+    manifest: fixture.manifest,
+    chunks: {
+      [Symbol.asyncIterator]() { return this; },
+      async next() { return reads++ === 0 ? { value: fixture.archive, done: false } : pending.promise; },
+      async return() {
+        returns += 1;
+        pending.resolve({ done: true });
+        return { done: true };
+      },
+    },
+  }));
+  await settlesWithin(paused.close());
+  assert.equal(returns, 1);
+  const archive = Buffer.from(fixture.archive);
+  archive[archive.length - 8] ^= 1;
+  const reader = await openFirstInstall(fixtureWithArchive(fixture, archive));
+  await refuses(settlesWithin(reader.consume(drainPayload)), 'SERVICE_ARCHIVE_GZIP_INVALID');
+});
 
 async function portableTarFixture() {
   const longPath = `assets/${'portable-segment-'.repeat(8)}한글.txt`;

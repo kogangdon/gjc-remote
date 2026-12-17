@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { types } from 'node:util';
 import {
   canonicalJsonBytes,
   canonicalJsonHash,
@@ -15,6 +16,14 @@ import {
 
 const ARTIFACT_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 const ARTIFACT_CHUNK_BYTES = 1024 * 1024;
+const PACKAGE_PROFILE = 'linux-package-v3';
+const INSTALL_KEYS = Object.freeze([
+  'intent', 'observed', 'check', 'begin', 'consume', 'close', 'deliver', 'verify',
+]);
+const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
+const bufferGetter = Object.getOwnPropertyDescriptor(typedArray, 'buffer').get;
+const lengthGetter = Object.getOwnPropertyDescriptor(typedArray, 'byteLength').get;
+const resizableGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable')?.get;
 const MARKER_LIMITS = Object.freeze({
   maxBytes: 1024 * 1024,
   maxDepth: 64,
@@ -149,6 +158,11 @@ function dataValues(value, keys) {
   }
 }
 
+function synchronous(callback) {
+  return typeof callback === 'function' && !types.isProxy(callback) &&
+    !types.isAsyncFunction(callback) && !types.isGeneratorFunction(callback);
+}
+
 function capturedFailure(value) {
   if (value === null ||
       (typeof value !== 'object' && typeof value !== 'function')) {
@@ -270,7 +284,46 @@ function relativeSegments(path) {
   return segments;
 }
 
-function directExpected(expected, prefix) {
+function packageChunkLength(bytes) {
+  if (types.isProxy(bytes) || !types.isUint8Array(bytes) ||
+      Object.getPrototypeOf(bytes) !== Buffer.prototype) return -1;
+  const backing = bufferGetter.call(bytes);
+  if (types.isSharedArrayBuffer(backing) || resizableGetter?.call(backing)) return -1;
+  return lengthGetter.call(bytes);
+}
+
+// Signed names only. Skip descendants as a contiguous UTF-8 sorted range;
+// a directory's own listing, identities and content must still be read live.
+function indexedChildren(expected, prefix, { paths, from, to }) {
+  const children = new Map();
+  const base = prefix.length === 0 ? '' : `${prefix}/`;
+  for (let index = from; index < to;) {
+    const path = paths[index];
+    if (!path.startsWith(base)) return null;
+    const slash = path.indexOf('/', base.length);
+    const name = path.slice(base.length, slash === -1 ? path.length : slash);
+    if (!name || children.has(name)) return null;
+    if (slash === -1) {
+      children.set(name, { kind: 'file', record: expected.get(path) });
+      index += 1;
+      continue;
+    }
+    const directory = path.slice(0, slash + 1);
+    let low = index + 1;
+    let high = to;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (paths[middle].startsWith(directory)) low = middle + 1;
+      else high = middle;
+    }
+    children.set(name, { kind: 'directory', range: { paths, from: index, to: low } });
+    index = low;
+  }
+  return children;
+}
+
+function directExpected(expected, prefix, range = null) {
+  if (range !== null) return indexedChildren(expected, prefix, range);
   const children = new Map();
   const start = prefix.length === 0 ? 0 : prefix.length + 1;
   for (const [path, record] of expected) {
@@ -329,6 +382,9 @@ function scratchMarker({
   const logicalTransaction = Object.fromEntries(
     LOGICAL_TRANSACTION_KEYS.map((key) => [key, transaction[key]]),
   );
+  const profile = transaction.schemaVersion === 3 && transaction.evidenceProfile === PACKAGE_PROFILE
+    ? { schemaVersion: 3, evidenceProfile: PACKAGE_PROFILE } : {};
+  Object.assign(logicalTransaction, profile);
   if (canonicalJsonHash(logicalTransaction, MARKER_LIMITS) !==
       transactionIdentity) {
     return null;
@@ -338,6 +394,7 @@ function scratchMarker({
   const marker = {
     schemaVersion: 1,
     kind: 'service-artifact-transaction-marker',
+    ...profile,
     purpose,
     component,
     serviceKey,
@@ -374,6 +431,7 @@ function factsMatchIdentity(facts, identity) {
 class ArtifactAccessState {
   constructor(values) {
     this.bridge = values.bridge;
+    this.install = values.install;
     this.purpose = values.purpose;
     this.manifestAuthority = values.manifest;
     this.manifest = cloneJson(values.manifest, {
@@ -403,10 +461,15 @@ class ArtifactAccessState {
     this.expected = null;
     this.inventoryBytes = null;
     this.inventory = null;
-    this.written = new Set();
+    this.written = new Map();
     this.candidateDirectories = new Map();
+    this.reuseWritePath = this.platform === 'linux' && this.purpose === 'application';
+    this.writeParents = [];
+    this.writeCloseUnconfirmed = false;
+    this.expectedRange = null;
     this.candidateSealed = false;
-    this.published = false;
+    this.publicationDisposition = null;
+    this.publicationIdentity = null;
     this.assetName = this.purpose === 'application' ? 'archive' : 'raw-shawl';
     this.publicationName = this.purpose === 'application'
       ? this.manifest.archive.sha256
@@ -425,7 +488,9 @@ class ArtifactAccessState {
     try {
       this.openScratch();
     } catch (error) {
-      try { this.close(); } catch {}
+      try { this.close(); } catch {
+        if (this.install) this.markManual(OPERATIONS.close);
+      }
       throw error;
     }
   }
@@ -505,7 +570,7 @@ class ArtifactAccessState {
       );
       created = true;
     } else {
-      if (entry.identity.profile !== 'service-staging-directory') {
+      if (this.install || entry.identity.profile !== 'service-staging-directory') {
         this.markManual(operation);
       }
       this.scratch = this.bridge.openDirectory(
@@ -549,6 +614,8 @@ class ArtifactAccessState {
       }
     }
     const scratchEntries = this.bridge.listDirectory(this.scratch.handle, operation).entries;
+    if (this.install && (scratchEntries.length !== 1 ||
+        scratchEntries[0].name !== 'transaction.json')) this.markManual(operation);
     const allowed = new Set(['transaction.json', this.assetName, 'candidate']);
     if (scratchEntries.some(({ name, identity }) =>
       !allowed.has(name) ||
@@ -587,6 +654,37 @@ class ArtifactAccessState {
 
   closeNative(handle, operation) {
     if (handle !== null && handle !== undefined) this.bridge.closeHandle(handle, operation);
+  }
+
+  closeWriteHandle(handle, operation) {
+    // A failed close may already have consumed the native wrapper. Keep the
+    // dependency chain fenced rather than retrying or reporting a clean close.
+    if (this.writeCloseUnconfirmed) this.markManual(operation);
+    try {
+      this.closeNative(handle, operation);
+    } catch {
+      this.writeCloseUnconfirmed = true;
+      this.markManual(operation);
+    }
+  }
+
+  discardFailedWriter(operation) {
+    if (this.writer === null) return;
+    if (this.reuseWritePath) {
+      this.closeWriteHandle(this.writer, operation);
+    } else {
+      // Without retained parents the original write failure is already
+      // reported as ambiguous; the store owns the native close evidence.
+      try { this.closeNative(this.writer, operation); } catch {}
+    }
+    this.writer = null;
+  }
+
+  releaseWriteParents(keep, operation) {
+    while (this.writeParents.length > keep) {
+      this.closeWriteHandle(this.writeParents.at(-1).handle, operation);
+      this.writeParents.pop();
+    }
   }
 
   exactFile(
@@ -790,10 +888,7 @@ class ArtifactAccessState {
       try {
         if (typeof iterator.return === 'function') await iterator.return();
       } catch {}
-      if (this.writer !== null) {
-        try { this.closeNative(this.writer, operation); } catch {}
-        this.writer = null;
-      }
+      this.discardFailedWriter(operation);
       this.poisoned = true;
       this.fail('SERVICE_MANUAL_CLEANUP', operation, true);
     }
@@ -966,7 +1061,8 @@ class ArtifactAccessState {
   }
 
   expectedInventory(inventoryBytes, operation) {
-    const bytes = copyBytes(inventoryBytes, DEPLOYMENT_ENVELOPE_LIMITS.inventoryBytes);
+    const bytes = this.install ? inventoryBytes
+      : copyBytes(inventoryBytes, DEPLOYMENT_ENVELOPE_LIMITS.inventoryBytes);
     if (bytes === null || bytes.length !== this.manifest.inventory.byteLength ||
         createHash('sha256').update(bytes).digest('hex') !== this.manifest.inventory.sha256) {
       this.fail('SERVICE_INVALID', operation);
@@ -1011,7 +1107,7 @@ class ArtifactAccessState {
     const operation = OPERATIONS.prepare;
     this.ensureOpen(operation);
     if (this.expected !== null) this.fail('SERVICE_PENDING', operation);
-    if (this.assetFacts === null) {
+    if (!this.install && this.assetFacts === null) {
       const facts = this.exactFile(
         this.scratch.handle,
         this.assetName,
@@ -1027,6 +1123,12 @@ class ArtifactAccessState {
       this.inventoryBytes = prepared.bytes;
       this.inventory = prepared.inventory;
       this.expected = prepared.expected;
+      if (this.reuseWritePath) {
+        // The inventory file itself was inserted first. Sort a private copy
+        // so every directory's descendants occupy one contiguous interval.
+        const paths = [...this.expected.keys()].sort(utf8Compare);
+        this.expectedRange = { paths, from: 0, to: paths.length };
+      }
     } else {
       if (inventoryBytes !== null) this.fail('SERVICE_INVALID', operation);
       this.expected = new Map([['shawl.exe', Object.freeze({
@@ -1045,7 +1147,7 @@ class ArtifactAccessState {
         null,
         operation,
       );
-      if (this.purpose === 'application') {
+      if (this.purpose === 'application' && !this.install) {
         const record = this.expected.get(APPLICATION_BUNDLE_INVENTORY_PATH);
         try {
           const begun = this.bridge.beginWrite(
@@ -1080,17 +1182,14 @@ class ArtifactAccessState {
           if (finished.facts.size !== record.size || finished.facts.sha256 !== record.sha256) {
             this.markManual(operation);
           }
-          this.written.add(APPLICATION_BUNDLE_INVENTORY_PATH);
+          this.written.set(record.path, null);
         } catch {
-          if (this.writer !== null) {
-            try { this.closeNative(this.writer, operation); } catch {}
-            this.writer = null;
-          }
+          this.discardFailedWriter(operation);
           this.poisoned = true;
           this.fail('SERVICE_MANUAL_CLEANUP', operation, true);
         }
       }
-    } else if (entry.identity.profile === 'service-release-directory') {
+    } else if (!this.install && entry.identity.profile === 'service-release-directory') {
       this.candidate = this.bridge.openDirectory(
         this.scratch.handle,
         'candidate',
@@ -1100,7 +1199,7 @@ class ArtifactAccessState {
       );
       this.verifyTree(this.candidate.handle, '', true, operation);
       this.candidateSealed = true;
-      for (const path of this.expected.keys()) this.written.add(path);
+      for (const path of this.expected.keys()) this.written.set(path, null);
     } else {
       this.markManual(operation);
     }
@@ -1112,72 +1211,229 @@ class ArtifactAccessState {
   }
 
   openParentForPath(segments, operation) {
-    const handles = [];
-    let parent = this.candidate.handle;
-    let prefix = '';
-    let createFailed = false;
-    try {
-      for (const name of segments.slice(0, -1)) {
-        prefix = prefix.length === 0 ? name : `${prefix}/${name}`;
-        const identity = this.candidateDirectories.get(prefix) ?? null;
-        let opened;
-        if (identity === null) {
-          try {
-            opened = this.bridge.openDirectory(
-              parent,
-              name,
-              'create-new',
-              null,
-              operation,
-            );
-          } catch (error) {
-            createFailed = true;
-            throw error;
+    // Retain only the last path, never a tree of handles. Each native child
+    // open and beginWrite still validates the held/named chain and its lock.
+    const parents = this.writeParents;
+    let depth = 0;
+    while (depth < parents.length && depth < segments.length - 1 &&
+           parents[depth].name === segments[depth]) depth += 1;
+    this.releaseWriteParents(depth, operation);
+    let parent = parents.at(-1)?.handle ?? this.candidate.handle;
+    let prefix = parents.at(-1)?.prefix ?? '';
+    for (; depth < segments.length - 1; depth += 1) {
+      const name = segments[depth];
+      prefix = depth === 0 ? name : `${prefix}/${name}`;
+      const identity = this.candidateDirectories.get(prefix) ?? null;
+      const access = identity === null ? 'create-new' : 'write-existing';
+      let child;
+      try {
+        child = this.bridge.openDirectory(parent, name, access, identity, operation);
+      } catch (error) {
+        if (!this.reuseWritePath) {
+          // A partial one-shot open has no caller-owned path yet. Attempt
+          // every acquired ancestor and preserve the original cleanup policy.
+          let cleanupFailed = false;
+          while (parents.length) {
+            try { this.closeNative(parents.pop().handle, operation); }
+            catch { cleanupFailed = true; }
           }
-          handles.push(opened);
-          this.candidateDirectories.set(prefix, opened.identity);
-        } else {
-          opened = this.bridge.openDirectory(
-            parent,
-            name,
-            'write-existing',
-            identity,
-            operation,
-          );
-          handles.push(opened);
+          if (cleanupFailed) this.markManual(operation);
         }
-        parent = opened.handle;
+        if (access === 'create-new') this.markManual(operation);
+        this.failCaptured(error, operation);
       }
-      return { parent, handles };
-    } catch (error) {
-      let cleanupFailed = false;
-      for (let index = handles.length - 1; index >= 0; index -= 1) {
-        try {
-          this.closeNative(handles[index].handle, operation);
-        } catch {
-          cleanupFailed = true;
-        }
-      }
-      if (cleanupFailed || createFailed) this.markManual(operation);
-      this.failCaptured(error, operation);
+      parent = child.handle;
+      parents.push({ name, prefix, handle: parent });
+      if (identity === null) this.candidateDirectories.set(prefix, child.identity);
     }
+    return parent;
+  }
+
+  async beginPackage(size, chunks) {
+    const operation = OPERATIONS.prepare;
+    if (!Number.isSafeInteger(size) || size < 1 || size > INVENTORY_LIMITS.maxBytes ||
+        size !== this.manifest.inventory.byteLength) this.fail('SERVICE_INVALID', operation);
+    // Concatenate into one private, exactly sized allocation. Never retain
+    // parser slabs or pad a short delivery to the declared length.
+    const inventory = Buffer.alloc(size);
+    let offset = 0;
+    for await (const part of chunks) {
+      this.install.check();
+      const length = packageChunkLength(part);
+      if (length <= 0 || length > size - offset) this.fail('SERVICE_INVALID', operation);
+      inventory.set(part, offset);
+      offset += length;
+    }
+    if (offset !== size) this.fail('SERVICE_INVALID', operation);
+    this.install.check();
+    this.prepareCandidate(inventory);
+    const destination = this.openDestination(operation, true);
+    if (!destination || this.findEntry(destination.handle, this.publicationName, operation)) {
+      this.markManual(operation);
+    }
+    this.install.check();
+    const begun = this.install.begin(this.candidate.handle, {
+      scratchIdentity: this.scratch.identity,
+      sourceIdentity: this.candidate.identity,
+      destinationRootIdentity: destination.rootBinding.identity,
+      files: this.expected.size,
+      bytes: size + this.inventory.unpackedPayloadBytes,
+    });
+    if (typeof begun?.then === 'function') this.markManual(operation);
+    return inventory;
+  }
+
+  async streamPackageFile(record, chunks, capture) {
+    const operation = OPERATIONS.write;
+    const { path, size, profile } = record;
+    const segments = path.split('/');
+    const parentHandle = this.openParentForPath(segments, operation);
+    const name = segments.at(-1);
+    const executable = profile === 'service-release-executable';
+    let offset = 0;
+    const consume = (data) => {
+      this.install.check();
+      const final = offset + data.length === size;
+      capture?.set(data, offset);
+      const identity = this.install.consume({ parentHandle, name, size, executable, offset, data, final });
+      if (final) {
+        if (identity?.kind !== 'linux-service-object-v1' || identity.profile !== profile) {
+          this.markManual(operation);
+        }
+        this.written.set(path, Object.freeze({ ...identity }));
+      } else if (identity !== null) this.markManual(operation);
+      offset += data.length;
+    };
+    let empty = false;
+    for await (const part of chunks) {
+      const length = packageChunkLength(part);
+      if (size === 0 && length === 0 && !empty) {
+        empty = true;
+        continue;
+      }
+      if (length <= 0 || length > size - offset) this.fail('SERVICE_INVALID', operation);
+      for (let start = 0; start < length; start += ARTIFACT_CHUNK_BYTES) {
+        consume(Buffer.prototype.subarray.call(part, start, start + ARTIFACT_CHUNK_BYTES));
+      }
+    }
+    if (offset !== size) this.fail('SERVICE_INVALID', operation);
+    if (size === 0) consume(Buffer.alloc(0));
+  }
+
+  async installPackage() {
+    const operation = OPERATIONS.write;
+    const { install } = this;
+    install.check();
+    const { linuxCaptureLimit, SERVICE_COMPATIBILITY_LIMITS } = await import('./service-compatibility.js');
+    install.check();
+    const captured = new Map();
+    let remaining = SERVICE_COMPATIBILITY_LIMITS.markerBytes;
+    let records;
+    let consumerFailure;
+    let delivering = true;
+    const receive = async (record, chunks) => {
+      if (!delivering || consumerFailure) this.fail('SERVICE_STALE', operation);
+      install.check();
+      const item = types.isProxy(record) ? null : dataValues(record, ['path', 'size']);
+      if (!item || typeof chunks?.[Symbol.asyncIterator] !== 'function') {
+        this.fail('SERVICE_INVALID', operation);
+      }
+      let capture = null;
+      if (!records) {
+        if (item.path !== APPLICATION_BUNDLE_INVENTORY_PATH) this.fail('SERVICE_INVALID', operation);
+        chunks = [await this.beginPackage(item.size, chunks)];
+        records = this.expected.values();
+      }
+      const expected = records.next().value;
+      if (!expected || item.path !== expected.path || item.size !== expected.size) {
+        this.fail('SERVICE_SCOPE_MISMATCH', operation);
+      }
+      if (item.path !== APPLICATION_BUNDLE_INVENTORY_PATH) {
+        const limit = linuxCaptureLimit(item.path);
+        if (limit !== null) {
+          if (!item.size || item.size > limit || item.size > remaining ||
+              captured.size >= SERVICE_COMPATIBILITY_LIMITS.inventoryEntries) {
+            this.fail('SERVICE_INVALID', operation);
+          }
+          remaining -= item.size;
+          capture = Buffer.alloc(item.size);
+          captured.set(item.path, capture);
+        }
+      }
+      await this.streamPackageFile(expected, chunks, capture);
+    };
+    try {
+      await install.deliver(async (record, chunks) => {
+        try { await receive(record, chunks); }
+        catch (error) {
+          consumerFailure = error;
+          throw error;
+        }
+      });
+    } catch (error) {
+      // The archive parser bounds consumer exceptions. Do not lose an
+      // ambiguous native failure, or mask an uncertain descriptor close.
+      if (capturedFailure(error)?.ambiguous) throw error;
+      throw consumerFailure ?? error;
+    } finally {
+      delivering = false;
+    }
+    if (consumerFailure) throw consumerFailure;
+    install.check();
+    this.releaseWriteParents(0, operation);
+    if (!records || !records.next().done || this.written.size !== this.expected.size ||
+        this.written.size !== this.manifest.archive.entryCount) this.fail('SERVICE_INVALID', operation);
+    const { entries, nativeMetadata } = await install.verify(captured);
+    install.check();
+    const critical = new Set();
+    for (const entry of entries) {
+      const signed = this.expected.get(entry.path);
+      if (!signed || signed.size !== entry.size || signed.sha256 !== entry.sha256 ||
+          critical.has(entry.path)) this.markManual(operation);
+      critical.add(entry.path);
+    }
+    if (!critical.has(APPLICATION_BUNDLE_INVENTORY_PATH)) this.markManual(operation);
+    for (const path of captured.keys()) if (!critical.has(path)) this.markManual(operation);
+    const publication = this.publishPackage(this.destinationRoot, critical);
+    return Object.freeze({ publication, nativeMetadata });
   }
 
   async writeCandidateFile(path, chunks) {
     const operation = OPERATIONS.write;
     this.ensureOpen(operation);
+    try {
+      return await this.writeCandidate(path, chunks, operation);
+    } catch (failure) {
+      if (this.reuseWritePath && !this.writeCloseUnconfirmed) this.releaseWriteParents(0, operation);
+      throw failure;
+    } finally {
+      if (!this.reuseWritePath) {
+        // One-shot paths retire at the original per-file boundary, with
+        // the bridge's own close error and no reuse after an exception.
+        const parents = this.writeParents;
+        this.writeParents = [];
+        for (let i = parents.length - 1; i >= 0; --i) {
+          this.closeNative(parents[i].handle, operation);
+        }
+      }
+    }
+  }
+
+  async writeCandidate(path, chunks, operation) {
     if (this.expected === null || this.candidate === null) {
       this.fail('SERVICE_PENDING', operation);
     }
     const segments = relativeSegments(path);
     const expected = segments === null ? null : this.expected.get(path);
     if (expected === undefined || expected === null) this.fail('SERVICE_INVALID', operation);
+    const replay = this.candidateSealed || this.written.has(path);
+    if (replay) this.releaseWriteParents(0, operation);
     const iterator = iteratorFor(chunks);
     if (iterator === null) this.fail('SERVICE_INVALID', operation);
-    if (this.candidateSealed || this.written.has(path)) {
+    if (replay) {
       await this.consumeExactIterator(iterator, expected, operation);
       this.verifyExpectedPath(path, expected, operation);
-      this.written.add(path);
+      this.written.set(path, null);
       return Object.freeze({ path, size: expected.size, sha256: expected.sha256 });
     }
     const prefetchedIterator = await this.preflightIterator(
@@ -1185,16 +1441,10 @@ class ArtifactAccessState {
       expected,
       operation,
     );
-    let opened;
     try {
-      opened = this.openParentForPath(segments, operation);
-    } catch (error) {
-      try { await prefetchedIterator.return(); } catch {}
-      throw error;
-    }
-    try {
+      const parent = this.openParentForPath(segments, operation);
       await this.writeStream(
-        opened.parent,
+        parent,
         segments.at(-1),
         expected,
         expected.profile,
@@ -1202,15 +1452,11 @@ class ArtifactAccessState {
         operation,
         prefetchedIterator,
       );
-      this.written.add(path);
+      this.written.set(path, null);
       return Object.freeze({ path, size: expected.size, sha256: expected.sha256 });
     } catch (error) {
       try { await prefetchedIterator.return(); } catch {}
       throw error;
-    } finally {
-      for (let index = opened.handles.length - 1; index >= 0; index -= 1) {
-        this.closeNative(opened.handles[index].handle, operation);
-      }
     }
   }
 
@@ -1247,8 +1493,8 @@ class ArtifactAccessState {
     }
   }
 
-  verifyTree(directory, prefix, sealed, operation) {
-    const direct = directExpected(this.expected, prefix);
+  verifyTree(directory, prefix, sealed, operation, range = this.expectedRange) {
+    const direct = directExpected(this.expected, prefix, range);
     if (direct === null) this.markManual(operation);
     const listing = this.bridge.listDirectory(directory, operation);
     if (listing.entries.length !== direct.size) this.markManual(operation);
@@ -1285,15 +1531,15 @@ class ArtifactAccessState {
         const childPrefix = prefix.length === 0
           ? entry.name
           : `${prefix}/${entry.name}`;
-        this.verifyTree(child.handle, childPrefix, sealed, operation);
+        this.verifyTree(child.handle, childPrefix, sealed, operation, expected.range);
       } finally {
         this.closeNative(child.handle, operation);
       }
     }
   }
 
-  sealTree(directory, identity, prefix, operation) {
-    const direct = directExpected(this.expected, prefix);
+  sealTree(directory, identity, prefix, operation, range = this.expectedRange) {
+    const direct = directExpected(this.expected, prefix, range);
     const listing = this.bridge.listDirectory(directory, operation);
     if (direct === null || listing.entries.length !== direct.size) this.markManual(operation);
     const observed = listing.entries.map(({ name }) => name);
@@ -1326,7 +1572,7 @@ class ArtifactAccessState {
         const childPrefix = prefix.length === 0
           ? entry.name
           : `${prefix}/${entry.name}`;
-        this.sealTree(child.handle, child.identity, childPrefix, operation);
+        this.sealTree(child.handle, child.identity, childPrefix, operation, expected.range);
       } finally {
         this.closeNative(child.handle, operation);
       }
@@ -1355,10 +1601,11 @@ class ArtifactAccessState {
     return this.destinationRoot;
   }
 
-  observeExistingTarget(destination, operation, disposition) {
+  observeExistingTarget(destination, operation, disposition, expectedIdentity = null) {
     const entry = this.findEntry(destination.handle, this.publicationName, operation);
     if (entry === null) return null;
-    if (entry.identity.profile !== 'service-release-directory') this.markManual(operation);
+    if (entry.identity.profile !== 'service-release-directory' ||
+        (expectedIdentity !== null && !compareFacts(entry.identity, expectedIdentity))) this.markManual(operation);
     const target = this.bridge.openDirectory(
       destination.handle,
       this.publicationName,
@@ -1367,8 +1614,9 @@ class ArtifactAccessState {
       operation,
     );
     try {
+      if (expectedIdentity !== null && !compareFacts(target.identity, expectedIdentity)) this.markManual(operation);
       this.verifyTree(target.handle, '', true, operation);
-      return this.bridge.observePublication(
+      const observed = this.bridge.observePublication(
         this.purpose,
         this.manifestAuthority,
         target.identity,
@@ -1376,20 +1624,130 @@ class ArtifactAccessState {
         disposition,
         this.inventory,
       );
+      this.publicationIdentity = cloneJson(target.identity);
+      return observed;
     } finally {
       this.closeNative(target.handle, operation);
+    }
+  }
+
+  // Walk signed subranges through retained creation identities. The one
+  // listing of each directory sees its children in their final profiles.
+  sealPackage(directory, prefix, range, layout, checkpoint, critical) {
+    const operation = OPERATIONS.publish;
+    const { handle, identity } = directory;
+    const direct = directExpected(this.expected, prefix, range);
+    if (!direct || identity.profile !== 'service-staging-directory') this.markManual(operation);
+    const base = prefix === '' ? '' : `${prefix}/`;
+    const names = [...direct.keys()].sort(utf8Compare);
+    for (const name of names) {
+      const expected = direct.get(name);
+      if (expected.kind !== 'directory') continue;
+      checkpoint();
+      const path = base + name;
+      const original = this.candidateDirectories.get(path);
+      if (!original) this.markManual(operation);
+      const child = this.bridge.openDirectory(handle, name, 'write-existing', original, operation);
+      try {
+        if (!compareFacts(child.identity, original)) this.markManual(operation);
+        expected.sealed = this.sealPackage(child, path, expected.range, layout, checkpoint, critical);
+      } finally {
+        this.closeWriteHandle(child.handle, operation);
+      }
+    }
+    checkpoint();
+    const listing = this.bridge.listDirectory(handle, operation);
+    if (!compareFacts(listing.directoryIdentity, identity) ||
+        listing.entries.length !== names.length) this.markManual(operation);
+    for (const [index, entry] of listing.entries.entries()) {
+      if (entry.name !== names[index]) this.markManual(operation);
+      const expected = direct.get(entry.name);
+      const file = expected.kind === 'file';
+      if (file) {
+        const record = expected.record;
+        if (entry.size !== record.size || entry.identity.profile !== record.profile ||
+            !compareFacts(this.written.get(record.path), entry.identity)) {
+          this.markManual(operation);
+        }
+        if (critical.delete(record.path)) {
+          checkpoint();
+          this.exactFile(handle, entry.name, record, record.profile, operation, null, entry);
+          checkpoint();
+        }
+      } else if (!compareFacts(entry.identity, expected.sealed)) {
+        this.markManual(operation);
+      }
+      layout.update(canonicalJsonBytes([base + entry.name, file ? entry.size : null, entry.identity]))
+        .update('\n');
+    }
+    if (prefix === '' && critical.size !== 0) this.markManual(operation);
+    checkpoint();
+    const sealed = this.bridge.sealDirectory(handle, identity, operation).identity;
+    checkpoint();
+    if (sealed.kind !== 'linux-service-object-v1' || sealed.profile !== 'service-release-directory' ||
+        sealed.device !== identity.device || sealed.inode !== identity.inode ||
+        sealed.owner !== identity.owner) this.markManual(operation);
+    return sealed;
+  }
+
+  publishPackage(destination, critical) {
+    const operation = OPERATIONS.publish;
+    const checkpoint = () => {
+      const deadlineMs = this.install.check();
+      if (typeof deadlineMs?.then === 'function') this.fail('SERVICE_INVALID', operation);
+      return deadlineMs;
+    };
+    try {
+      checkpoint();
+      if (this.findEntry(destination.handle, this.publicationName, operation)) this.markManual(operation);
+      const layout = createHash('sha256');
+      const sourceIdentity = this.sealPackage(this.candidate, '', this.expectedRange, layout, checkpoint, critical);
+      layout.update(canonicalJsonBytes(['', null, sourceIdentity])).update('\n');
+      const info = cloneJson({
+        scratchIdentity: this.scratch.identity,
+        sourceIdentity,
+        destinationRootIdentity: destination.rootBinding.identity,
+        layoutSha256: layout.digest('hex'),
+      });
+      checkpoint();
+      if (this.findEntry(destination.handle, this.publicationName, operation)) this.markManual(operation);
+      // The barrier receipt describes the held root at return. Re-observe
+      // its name under the still-locked scratch before recording intent.
+      const source = this.findEntry(this.scratch.handle, 'candidate', operation);
+      if (!compareFacts(source?.identity, sourceIdentity)) this.markManual(operation);
+      if (typeof this.install.intent(info)?.then === 'function') this.markManual(operation);
+      const deadlineMs = checkpoint();
+      // Native rechecks the same cutoff after its blocking lock/path checks.
+      // Once renamed, settlement is not interruptible.
+      const published = this.bridge.publishDirectory(
+        this.candidate.handle, destination.handle, this.publicationName, sourceIdentity, operation, deadlineMs,
+      );
+      const target = this.findEntry(destination.handle, this.publicationName, operation);
+      if (!compareFacts(published.identity, info.sourceIdentity) ||
+          !compareFacts(target?.identity, info.sourceIdentity) ||
+          this.findEntry(this.scratch.handle, 'candidate', operation)) this.markManual(operation);
+      if (typeof this.install.observed(info)?.then === 'function') this.markManual(operation);
+      return this.bridge.observePublication(
+        this.purpose, this.manifestAuthority, info.sourceIdentity, operation, 'published', this.inventory,
+      );
+    } catch (error) {
+      // A partial seal, intent or rename cannot be resumed by this access.
+      this.poisoned = true;
+      throw error;
     }
   }
 
   publishCandidate() {
     const operation = OPERATIONS.publish;
     this.ensureOpen(operation);
+    this.releaseWriteParents(0, operation);
     if (this.expected === null) this.fail('SERVICE_PENDING', operation);
-    if (this.published) {
+    if (this.publicationDisposition !== null) {
       const observed = this.observeExistingTarget(
         this.destinationRoot,
         operation,
-        'published',
+        this.publicationDisposition,
+        this.publicationIdentity,
       );
       if (observed === null) this.markManual(operation);
       return observed;
@@ -1403,7 +1761,7 @@ class ArtifactAccessState {
     const destination = this.openDestination(operation, true);
     const reused = this.observeExistingTarget(destination, operation, 'reused');
     if (reused !== null) {
-      this.published = true;
+      this.publicationDisposition = 'reused';
       return reused;
     }
     if (destination === null) this.markManual(operation);
@@ -1430,9 +1788,9 @@ class ArtifactAccessState {
     this.verifyTree(this.candidate.handle, '', true, operation);
     this.closeNative(this.candidate.handle, operation);
     this.candidate = null;
-    const observed = this.observeExistingTarget(destination, operation, 'published');
+    const observed = this.observeExistingTarget(destination, operation, 'published', published.identity);
     if (observed === null) this.markManual(operation);
-    this.published = true;
+    this.publicationDisposition = 'published';
     return observed;
   }
 
@@ -1449,6 +1807,7 @@ class ArtifactAccessState {
         first ??= error;
       }
     }
+    if (this.writeCloseUnconfirmed) this.markManual(OPERATIONS.close);
     if (this.writer !== null) {
       try {
         this.closeNative(this.writer, OPERATIONS.close);
@@ -1457,6 +1816,7 @@ class ArtifactAccessState {
         first ??= error;
       }
     }
+    this.releaseWriteParents(0, OPERATIONS.close);
     for (const property of ['candidate', 'destinationRoot', 'scratch', 'stagingRoot']) {
       const retained = this[property];
       if (retained === null) continue;
@@ -1472,6 +1832,8 @@ class ArtifactAccessState {
     this.inventoryBytes = null;
     this.inventory = null;
     this.expected = null;
+    this.expectedRange = null;
+    this.written.clear();
     this.candidateDirectories.clear();
     this.onClose();
   }
@@ -2922,15 +3284,23 @@ export function createScratchArtifactCollectorInternal(input) {
 // Private store assembly seam. The package entrypoint does not export it;
 // ServiceStore supplies the captured, fence-bound bridge only after pinned
 // provenance and exact active-transaction admission.
-export function createServiceArtifactAccessInternal(input) {
+function artifactValues(input, install, validArguments) {
   const values = dataValues(input, ACCESS_KEYS);
   const bridgeValues = values === null
     ? null
     : dataValues(values.bridge, BRIDGE_KEYS);
-  if (values === null || !['application', 'shawl'].includes(values.purpose) ||
+  if (!validArguments || values === null || !['application', 'shawl'].includes(values.purpose) ||
       bridgeValues === null ||
       BRIDGE_KEYS.some((key) => typeof bridgeValues[key] !== 'function') ||
       !plain(values.manifest) || !plain(values.transaction) ||
+      (install === null
+        ? values.transaction.schemaVersion !== 1 || Object.hasOwn(values.transaction, 'evidenceProfile') ||
+          Object.hasOwn(values.transaction, 'publicationEvidence')
+        : values.purpose !== 'application' ||
+          values.component !== 'daemon' || values.platform !== 'linux' || values.architecture !== 'x64' ||
+          values.transaction.operation !== 'install' || values.transaction.old?.disposition !== 'absent' ||
+          values.transaction.schemaVersion !== 3 || values.transaction.evidenceProfile !== PACKAGE_PROFILE ||
+          values.transaction.publicationEvidence !== null) ||
       !isHex64(values.transactionIdentity) || !plain(values.roles) ||
       !isHex64(values.rolesFingerprint) || typeof values.onClose !== 'function' ||
       values.transaction.component !== values.component ||
@@ -2945,13 +3315,37 @@ export function createServiceArtifactAccessInternal(input) {
   values.bridge = Object.freeze(Object.fromEntries(
     BRIDGE_KEYS.map((key) => [key, bridgeValues[key]]),
   ));
+  values.install = install;
+  return values;
+}
+
+export async function installLinuxPackageInternal(input, install) {
+  const hooks = types.isProxy(install) ? null : dataValues(install, INSTALL_KEYS);
+  const valid = arguments.length === 2 && hooks !== null && INSTALL_KEYS.every((key) =>
+    key === 'deliver' || key === 'verify'
+      ? typeof hooks[key] === 'function' && !types.isProxy(hooks[key]) && !types.isGeneratorFunction(hooks[key])
+      : synchronous(hooks[key]));
+  let values;
   let state;
   try {
+    values = artifactValues(input, hooks, valid);
+    hooks.check();
     state = new ArtifactAccessState(values);
-  } catch (error) {
-    try { state?.close(); } catch {}
-    throw error;
+    return await state.installPackage();
+  } finally {
+    // The native session can retain the active writer and the original
+    // candidate root. Retire it first, once, even on partial admission.
+    let uncertain = false;
+    try { uncertain = valid && typeof hooks.close()?.then === 'function'; }
+    catch { uncertain = true; }
+    try { state?.close(); }
+    catch { uncertain = true; }
+    if (uncertain) values?.bridge.fail('SERVICE_MANUAL_CLEANUP', OPERATIONS.close, true);
   }
+}
+
+export function createServiceArtifactAccessInternal(input) {
+  const state = new ArtifactAccessState(artifactValues(input, null, arguments.length === 1));
   return Object.freeze({
     async stageAsset(chunks) {
       if (arguments.length !== 1) state.fail('SERVICE_INVALID', OPERATIONS.stage);

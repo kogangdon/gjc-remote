@@ -155,7 +155,7 @@ export async function createPinnedDeploymentInstallation({
     }
     for (const name of [
       'deployment-provenance.js',
-      ...(includeStore ? ['service-artifacts.js', 'service-store.js'] : []),
+      ...(includeStore ? ['service-artifacts.js', 'service-store.js', 'service-linux-host-state.js', 'service-linux-install-candidate.js'] : []),
       ...(includeTransport ? ['service-transport.js'] : []),
       ...(includeOffline ? ['service-offline-source.js'] : []),
       ...(includeReleaseBuilder ? ['service-sdk-contract.js', 'service-production-closure.js', 'service-bootstrap-policy.js'] : []),
@@ -194,6 +194,7 @@ export async function createPinnedDeploymentInstallation({
     }
     const provenance = await import(pathToFileURL(join(source, 'deployment-provenance.js')).href);
     const store = includeStore ? await import(pathToFileURL(join(source, 'service-store.js')).href) : null;
+    const hostState = includeStore ? await import(pathToFileURL(join(source, 'service-linux-host-state.js')).href) : null;
     const transport = includeTransport ? await import(pathToFileURL(join(source, 'service-transport.js')).href) : null;
     const offline = includeOffline ? await import(pathToFileURL(join(source, 'service-offline-source.js')).href) : null;
     const nativeProvenance = includeNativeProvenance
@@ -252,6 +253,7 @@ export async function createPinnedDeploymentInstallation({
     return Object.freeze({
       provenance,
       store,
+      hostState,
       transport,
       offline,
       nativeProvenance,

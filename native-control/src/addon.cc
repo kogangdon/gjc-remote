@@ -1,10 +1,19 @@
 #include <node_api.h>
 
+#if defined(GJC_INSTALL_SESSION_V3) && (!defined(__linux__) || !defined(__x86_64__) || GJC_INSTALL_SESSION_V3 != 1)
+#error GJC_INSTALL_SESSION_V3 requires Linux x64
+#endif
+
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <filesystem>
+#ifdef GJC_INSTALL_SESSION_V3
+#include <charconv>
+#include <string_view>
+#include <sys/utsname.h>
+#endif
 #include <string>
 #include <vector>
 #include <atomic>
@@ -1010,7 +1019,16 @@ int OpenDirectoryNoFollow(const std::string& path) {
       if (!SafeName(component)) { close(fd); errno = EINVAL; return -1; }
       int next = openat(fd, component.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
       if (next < 0) { close(fd); return -1; }
-      close(fd); fd = next;
+#ifdef GJC_INSTALL_SESSION_V3
+      if (close(fd) != 0) {
+        close(next);
+        errno = EIO;
+        return -1;
+      }
+#else
+      close(fd);
+#endif
+      fd = next;
     }
     if (end == std::string::npos) break;
     start = end + 1;
@@ -1021,6 +1039,29 @@ bool OpenParentNoFollow(const std::string& path, int* parent_fd, std::string* na
   std::string parent;
   if (!SplitParent(path, &parent, name)) { errno = EINVAL; return false; }
   *parent_fd = OpenDirectoryNoFollow(parent);
+#ifdef GJC_INSTALL_SESSION_V3
+  // Legacy pathname APIs (including direct ACL and exclusive-create) have
+  // no install authority. Resolve the opened parent, not caller spelling.
+  if (*parent_fd >= 0) {
+    const std::string proc = "/proc/self/fd/" + std::to_string(*parent_fd);
+    std::array<char, 4097> buffer{};
+    const ssize_t length = readlink(proc.c_str(), buffer.data(), buffer.size());
+    bool denied = length <= 0 || length >= static_cast<ssize_t>(buffer.size());
+    if (!denied) {
+      const std::string resolved = std::string(buffer.data(), length) + "/" + *name;
+      constexpr std::string_view staging = "/opt/gjc-remote/.staging/";
+      if (resolved.compare(0, staging.size(), staging) == 0) {
+        const auto slash = resolved.find('/', staging.size());
+        denied = slash != std::string::npos &&
+            (resolved.substr(slash) == "/candidate" || resolved.compare(slash, 11, "/candidate/") == 0);
+      }
+    }
+    if (denied) {
+      close(std::exchange(*parent_fd, -1));
+      errno = EACCES;
+    }
+  }
+#endif
   return *parent_fd >= 0;
 }
 mode_t RoleMode(RoleProfile profile, size_t role, bool directory) {
@@ -1105,16 +1146,42 @@ bool VerifyExactRoleAcl(int fd, const std::string& manager, const std::string& b
   for (size_t i = 0; i < 4; ++i) if (static_cast<ssize_t>(i) != owner_role && !seen[i]) ok = false;
   return ok && seen_user_object && seen_group && seen_mask && seen_other && count == 7;
 }
+bool LookupPrincipal(uid_t principal, struct passwd* record,
+                     std::vector<char>* buffer) {
+  struct passwd* result = nullptr;
+  buffer->resize(4096);
+  for (;;) {
+    const int error = getpwuid_r(principal, record, buffer->data(), buffer->size(), &result);
+    if (error == 0) return result != nullptr && record->pw_uid == principal;
+    if (error != ERANGE || buffer->size() >= 1024 * 1024) return false;
+    buffer->resize(buffer->size() * 2);
+  }
+}
+
+// One read-only OS-anchor sweep, at most four non-system roles. Only UID
+// presence is reusable: never retain groups, object facts or access decisions.
+class AnchorAccounts {
+ public:
+  bool Resolved(uid_t uid) {
+    for (size_t i = 0; i < count_; ++i) {
+      if (uids_[i] == uid) return true;
+    }
+    struct passwd record{};
+    if (count_ == uids_.size() || !LookupPrincipal(uid, &record, &buffer_)) return false;
+    uids_[count_++] = uid;
+    return true;
+  }
+
+ private:
+  std::array<uid_t, 4> uids_{};
+  size_t count_ = 0;
+  std::vector<char> buffer_;
+};
+
 bool PrincipalGroups(uid_t principal, std::vector<gid_t>* groups) {
   struct passwd record{};
-  struct passwd* result = nullptr;
-  std::vector<char> buffer(4096);
-  for (;;) {
-    const int error = getpwuid_r(principal, &record, buffer.data(), buffer.size(), &result);
-    if (error == 0 && result != nullptr) break;
-    if (error != ERANGE || buffer.size() >= 1024 * 1024) return false;
-    buffer.resize(buffer.size() * 2);
-  }
+  std::vector<char> buffer;
+  if (!LookupPrincipal(principal, &record, &buffer)) return false;
   int count = 16;
   for (;;) {
     groups->resize(static_cast<size_t>(count));
@@ -1128,7 +1195,8 @@ bool PrincipalGroups(uid_t principal, std::vector<gid_t>* groups) {
   }
 }
 
-bool PrincipalCanAccess(int fd, uid_t principal, mode_t requested, bool exact_role_acl) {
+bool PrincipalCanAccess(int fd, uid_t principal, mode_t requested,
+                        bool exact_role_acl, AnchorAccounts* accounts = nullptr) {
   struct stat st{};
   if (fstat(fd, &st) != 0 || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) return false;
   acl_t acl = acl_get_fd(fd);
@@ -1217,6 +1285,18 @@ bool PrincipalCanAccess(int fd, uid_t principal, mode_t requested, bool exact_ro
   if (!exact_role_acl && selected_named_user && (requested & S_IWUSR) != 0 &&
       (named_user_bits & S_IWUSR) != 0) return false;
   if (selected_named_user) return ((named_user_bits & mask) & requested) == requested;
+
+  // On a simple anchor such as 0755, group membership cannot change
+  // traversal. Still require a resolvable role, even on an equal grant.
+  if (accounts && S_ISDIR(st.st_mode) && !exact_role_acl &&
+      !has_named_entries && !seen_mask &&
+      (requested == S_IXUSR || requested == (S_IRUSR | S_IXUSR))) {
+    const bool group_allows = (group_object_bits & requested) == requested;
+    const bool other_allows = (other_bits & requested) == requested;
+    if (group_allows == other_allows) {
+      return group_allows && accounts->Resolved(principal);
+    }
+  }
 
   std::vector<gid_t> principal_groups;
   if (!PrincipalGroups(principal, &principal_groups)) return false;
@@ -1416,11 +1496,6 @@ napi_value VerifyExactRoleAclMethod(napi_env env, napi_callback_info info) {
   napi_value result;
   napi_get_boolean(env, verified, &result);
   return result;
-}
-
-napi_value SetRoleAcl(napi_env env, napi_callback_info) {
-  Refuse(env, "set_role_acl", "single-principal ACL replacement is unsafe; use set_exact_role_acl");
-  return nullptr;
 }
 
 napi_value SetExactRoleAcl(napi_env env, napi_callback_info info) {
@@ -5716,7 +5791,31 @@ bool ServiceProfileOwned(ServiceAclProfile profile) {
       profile != ServiceAclProfile::PreservedContainerDirectory;
 }
 
+#ifdef __linux__
+bool LinuxArtifactProfile(ServiceAclProfile profile) {
+  return profile == ServiceAclProfile::StagingDirectory ||
+      profile == ServiceAclProfile::StagingFile ||
+      profile == ServiceAclProfile::ReleaseDirectory ||
+      profile == ServiceAclProfile::ReleaseFile ||
+      profile == ServiceAclProfile::ReleaseExecutable;
+}
+
+bool LinuxArtifactMutationActor(const InventoryRoles& roles) {
+  return roles.system == 0 && getuid() == 0 && geteuid() == 0;
+}
+
+bool LinuxArtifactMetadataSafe(const struct stat& metadata) {
+  return metadata.st_uid == 0 &&
+      !(metadata.st_mode & (S_ISUID | S_ISGID | S_ISVTX | S_IWGRP | S_IWOTH)) &&
+      (S_ISDIR(metadata.st_mode) ||
+       (S_ISREG(metadata.st_mode) && metadata.st_nlink == 1));
+}
+#endif
+
 size_t ServiceProfileOwner(ServiceAclProfile profile) {
+#ifdef __linux__
+  if (LinuxArtifactProfile(profile)) return 4;
+#endif
   if (profile == ServiceAclProfile::BotLogDirectory ||
       profile == ServiceAclProfile::BotRetainedDirectory ||
       profile == ServiceAclProfile::BotRetainedFile) return 1;
@@ -5728,15 +5827,31 @@ size_t ServiceProfileOwner(ServiceAclProfile profile) {
 
 uint8_t ServiceRoleMode(ServiceAclProfile profile, size_t role) {
   const bool directory = ServiceProfileDirectory(profile);
-  if (profile == ServiceAclProfile::ControlDirectory ||
-      profile == ServiceAclProfile::ControlFile ||
-      profile == ServiceAclProfile::StagingDirectory ||
+  if (profile == ServiceAclProfile::StagingDirectory ||
       profile == ServiceAclProfile::StagingFile) {
-    return role == 0 || role == 2 || role == 4
-        ? static_cast<uint8_t>(directory ? 7 : 6) : 0;
+    if (role == 4) return directory ? 7 : 6;
+#ifdef GJC_INSTALL_SESSION_V3
+    // No non-root traversal while candidate files acquire their release ACL.
+    if (directory) return 0;
+#endif
+#ifdef __linux__
+    if (role == 0 || role == 2) return directory ? 5 : 4;
+#else
+    if (role == 0 || role == 2) return directory ? 7 : 6;
+#endif
+    return 0;
   }
   if (profile == ServiceAclProfile::ReleaseDirectory) {
+#ifdef __linux__
+    return role == 4 ? 7 : 5;
+#else
     return role == 0 || role == 2 || role == 4 ? 7 : 5;
+#endif
+  }
+  if (profile == ServiceAclProfile::ControlDirectory ||
+      profile == ServiceAclProfile::ControlFile) {
+    return role == 0 || role == 2 || role == 4
+        ? static_cast<uint8_t>(directory ? 7 : 6) : 0;
   }
   if (profile == ServiceAclProfile::InternalContainerDirectory) {
     return role == 0 || role == 2 || role == 4 ? 7 : 5;
@@ -5955,10 +6070,40 @@ bool ServiceActorAuthorized(const InventoryRoles& roles) {
       actor == roles.system;
 }
 
+uint8_t PosixServiceAclMask(ServiceAclProfile profile) {
+  uint8_t mask = 0;
+  for (size_t role = 0; role < 5; ++role) {
+#ifdef __linux__
+    if (LinuxArtifactProfile(profile) && role == ServiceProfileOwner(profile)) {
+      continue;
+    }
+#endif
+    mask |= ServiceRoleMode(profile, role);
+  }
+  return mask;
+}
+
+#ifdef GJC_INSTALL_SESSION_V3
+enum class ServiceAclSync { Immediate, InstallSession };
+#endif
+
 bool BuildPosixServiceAcl(int fd, const InventoryRoles& roles,
                           ServiceAclProfile profile, bool apply,
-                          bool* mutated = nullptr) {
+                          bool* mutated = nullptr
+#ifdef GJC_INSTALL_SESSION_V3
+                          , ServiceAclSync sync = ServiceAclSync::Immediate
+#endif
+                          ) {
   if (mutated) *mutated = false;
+#ifdef GJC_INSTALL_SESSION_V3
+  if (sync == ServiceAclSync::InstallSession &&
+      (!apply || !mutated ||
+       (profile != ServiceAclProfile::StagingFile &&
+        profile != ServiceAclProfile::StagingDirectory &&
+        profile != ServiceAclProfile::ReleaseDirectory &&
+        profile != ServiceAclProfile::ReleaseFile &&
+        profile != ServiceAclProfile::ReleaseExecutable))) return false;
+#endif
   struct stat metadata{};
   if (fstat(fd, &metadata) != 0 ||
       ServiceProfileDirectory(profile) != static_cast<bool>(S_ISDIR(metadata.st_mode)) ||
@@ -5969,10 +6114,19 @@ bool BuildPosixServiceAcl(int fd, const InventoryRoles& roles,
     roles.management, roles.bot, roles.recovery, roles.daemon, roles.system,
   };
   const size_t owner_role = ServiceProfileOwner(profile);
-  if (apply && fchown(fd, values[owner_role], static_cast<gid_t>(-1)) != 0) {
-    return false;
+  bool change_owner = apply;
+#ifdef __linux__
+  if (LinuxArtifactProfile(profile)) {
+    // Never adopt an inode that could already have a non-root writer.
+    if (roles.system != 0 || !LinuxArtifactMetadataSafe(metadata) ||
+        (apply && !LinuxArtifactMutationActor(roles))) return false;
+    change_owner = false;
   }
-  if (apply && mutated) *mutated = true;
+#endif
+  if (change_owner) {
+    if (fchown(fd, values[owner_role], static_cast<gid_t>(-1)) != 0) return false;
+    if (mutated) *mutated = true;
+  }
   if (fstat(fd, &metadata) != 0 || metadata.st_uid != values[owner_role]) {
     return false;
   }
@@ -6001,15 +6155,12 @@ bool BuildPosixServiceAcl(int fd, const InventoryRoles& roles,
       }
     }
     add(ACL_GROUP_OBJ, nullptr, 0);
-    uint8_t mask = 0;
-    for (size_t role = 0; role < 5; ++role) {
-      mask |= ServiceRoleMode(profile, role);
-    }
-    add(ACL_MASK, nullptr, mask);
+    add(ACL_MASK, nullptr, PosixServiceAclMask(profile));
     add(ACL_OTHER, nullptr, 0);
     if (!ok || acl_valid(acl) != 0 || acl_set_fd(fd, acl) != 0) {
       ok = false;
     }
+    if (ok && mutated) *mutated = true;
     acl_free(acl);
     if (ok && ServiceProfileDirectory(profile)) {
 #ifdef __linux__
@@ -6021,6 +6172,10 @@ bool BuildPosixServiceAcl(int fd, const InventoryRoles& roles,
       ok = false;
 #endif
     }
+#ifdef GJC_INSTALL_SESSION_V3
+    // Session callers immediately capture and check the ACL on this fd.
+    if (sync == ServiceAclSync::InstallSession) return ok;
+#endif
     if (ok && fsync(fd) != 0) ok = false;
     if (!ok) return false;
   }
@@ -6067,11 +6222,7 @@ bool BuildPosixServiceAcl(int fd, const InventoryRoles& roles,
       valid = !seen_group && mode == 0;
       seen_group = true;
     } else if (tag == ACL_MASK) {
-      uint8_t expected = 0;
-      for (size_t role = 0; role < 5; ++role) {
-        expected |= ServiceRoleMode(profile, role);
-      }
-      valid = !seen_mask && mode == expected;
+      valid = !seen_mask && mode == PosixServiceAclMask(profile);
       seen_mask = true;
     } else if (tag == ACL_OTHER) {
       valid = !seen_other && mode == 0;
@@ -6110,6 +6261,12 @@ napi_value SetExactServiceAcl(napi_env env, napi_callback_info info) {
     ServiceError(env, "SERVICE_INVALID", "set_exact_service_acl");
     return nullptr;
   }
+#ifdef __linux__
+  if (LinuxArtifactProfile(profile) && !LinuxArtifactMutationActor(roles)) {
+    ServiceError(env, "SERVICE_ACCESS_DENIED", "set_exact_service_acl");
+    return nullptr;
+  }
+#endif
 #ifdef _WIN32
   WindowsPathParts parts;
   if (!ParseWindowsPath(path, &parts)) {
@@ -10510,6 +10667,10 @@ bool ServiceStoreRolesFingerprint(const InventoryRoles& roles,
   return ValidServiceFingerprint(*result);
 }
 
+#ifdef GJC_INSTALL_SESSION_V3
+struct InstallSession;
+#endif
+
 struct ServiceStoreHandle {
   napi_env env = nullptr;
   ServiceStoreHandleKind kind = ServiceStoreHandleKind::Directory;
@@ -10519,6 +10680,12 @@ struct ServiceStoreHandle {
   bool lock_held = false;
   bool poisoned = false;
   bool completed = false;
+#ifdef GJC_INSTALL_SESSION_V3
+  bool install_fresh = false;
+  napi_ref service_lock_weak = nullptr;
+  std::weak_ptr<InstallSession> install_session;
+  std::string install_layout_state;
+#endif
   uint32_t children = 0;
   int lock_rank = 0;
   uint64_t stream_offset = 0;
@@ -10582,6 +10749,7 @@ const napi_type_tag kServiceStoreHandleTypeTag = {
 thread_local std::vector<ServiceStoreHandle*> gServiceStoreLocks;
 #ifdef __linux__
 bool VerifyLinuxTrustedSystemdDirectory(int directory);
+bool RevalidateLinuxSystemdScope(ServiceStoreHandle* scope);
 #endif
 bool RevalidateServiceArtifactStream(ServiceStoreHandle* handle);
 bool RevalidateServiceExternalRoot(ServiceStoreHandle* handle);
@@ -10617,6 +10785,21 @@ void ReleaseServiceStoreReferences(ServiceStoreHandle* handle) {
     handle->lock_ref = nullptr;
   }
 }
+
+#ifdef GJC_INSTALL_SESSION_V3
+// Device equality alone does not reject a bind mount.
+bool InstallSameMount(int parent, int child, const char* name = nullptr) {
+  struct statx base{}, held{}, named{};
+  return statx(parent, "", AT_EMPTY_PATH, STATX_MNT_ID, &base) == 0 &&
+      (base.stx_mask & STATX_MNT_ID) &&
+      statx(child, "", AT_EMPTY_PATH, STATX_MNT_ID, &held) == 0 &&
+      (held.stx_mask & STATX_MNT_ID) && base.stx_mnt_id == held.stx_mnt_id &&
+      (!name || (statx(parent, name, AT_SYMLINK_NOFOLLOW, STATX_MNT_ID, &named) == 0 &&
+                 (named.stx_mask & STATX_MNT_ID) && named.stx_mnt_id == base.stx_mnt_id));
+}
+
+void InstallHandleRetired(ServiceStoreHandle* handle, bool released);
+#endif
 
 bool CloseServiceStoreNative(ServiceStoreHandle* handle,
                              bool finalizing = false) {
@@ -10668,6 +10851,13 @@ bool CloseServiceStoreNative(ServiceStoreHandle* handle,
   }
 #endif
   handle->closed = true;
+#ifdef GJC_INSTALL_SESSION_V3
+  InstallHandleRetired(handle, released);
+  if (handle->service_lock_weak) {
+    napi_delete_reference(handle->env, handle->service_lock_weak);
+    handle->service_lock_weak = nullptr;
+  }
+#endif
   ReleaseServiceStoreReferences(handle);
   return released;
 }
@@ -10765,6 +10955,25 @@ ServiceAclProfile ServiceStoreRootProfile(const std::string& root_kind) {
   if (root_kind == "control") return ServiceAclProfile::ControlDirectory;
   if (root_kind == "staging") return ServiceAclProfile::StagingDirectory;
   return ServiceAclProfile::ReleaseDirectory;
+}
+
+bool ServiceOptRoot(const std::string& root_kind) {
+#ifdef __linux__
+  return root_kind == "staging" || root_kind == "releases";
+#else
+  (void)root_kind;
+  return false;
+#endif
+}
+
+ServiceAclProfile ServiceContainerProfile(const std::string& root_kind) {
+  return ServiceOptRoot(root_kind) ? ServiceAclProfile::ReleaseDirectory
+                                   : ServiceAclProfile::InternalContainerDirectory;
+}
+
+ServiceAclProfile ServiceWitnessProfile(const std::string& root_kind) {
+  return ServiceOptRoot(root_kind) ? ServiceAclProfile::ReleaseFile
+                                   : ServiceAclProfile::ControlFile;
 }
 
 ServiceAclProfile ServiceStoreDirectoryProfile(
@@ -10939,6 +11148,9 @@ bool CreateServiceStoreDirectory(
     HANDLE* result
 #else
     int* result
+#ifdef GJC_INSTALL_SESSION_V3
+    , ServiceAclSync sync = ServiceAclSync::Immediate
+#endif
 #endif
     ) {
 #ifdef _WIN32
@@ -10957,14 +11169,38 @@ bool CreateServiceStoreDirectory(
   }
   *result = created;
 #else
+#ifdef __linux__
+  if (LinuxArtifactProfile(profile) && !LinuxArtifactMutationActor(roles)) {
+    errno = EACCES;
+    return false;
+  }
+#endif
   if (mkdirat(parent, name.c_str(), 0700) != 0) return false;
   ++*writes;
   int created = openat(parent, name.c_str(),
       O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+#ifdef GJC_INSTALL_SESSION_V3
+  if (sync == ServiceAclSync::InstallSession && created >= 0) {
+    struct stat held{}, named{};
+    if (profile != ServiceAclProfile::StagingDirectory ||
+        !InstallSameMount(parent, created, name.c_str()) ||
+        fstat(created, &held) != 0 ||
+        fstatat(parent, name.c_str(), &named, AT_SYMLINK_NOFOLLOW) != 0 ||
+        held.st_dev != named.st_dev || held.st_ino != named.st_ino ||
+        !S_ISDIR(named.st_mode) || !LinuxArtifactMetadataSafe(named)) {
+      close(created);
+      return false;
+    }
+  }
+#endif
   bool acl_mutated = false;
   const bool acl_applied = created >= 0 &&
       BuildPosixServiceAcl(
-          created, roles, profile, true, &acl_mutated);
+          created, roles, profile, true, &acl_mutated
+#ifdef GJC_INSTALL_SESSION_V3
+          , sync
+#endif
+          );
   if (acl_mutated) ++*writes;
   if (!acl_applied) {
     if (created >= 0) close(created);
@@ -11023,6 +11259,12 @@ bool CreateServiceStoreFile(
   }
   if (!bytes.empty()) ++*writes;
 #else
+#ifdef __linux__
+  if (LinuxArtifactProfile(profile) && !LinuxArtifactMutationActor(roles)) {
+    errno = EACCES;
+    return false;
+  }
+#endif
   int created = openat(parent, name.c_str(),
       O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (created < 0) return false;
@@ -11047,7 +11289,13 @@ bool CreateServiceStoreFile(
     }
     offset += static_cast<size_t>(count);
   }
-  if (!written || fsync(created) != 0 || lseek(created, 0, SEEK_SET) < 0) {
+  bool needs_sync = true;
+#ifdef __linux__
+  // BuildPosixServiceAcl already synced this fd before the write loop.
+  needs_sync = profile != ServiceAclProfile::StagingFile || !bytes.empty();
+#endif
+  if (!written || (needs_sync && fsync(created) != 0) ||
+      lseek(created, 0, SEEK_SET) < 0) {
     close(created);
     return false;
   }
@@ -11230,18 +11478,18 @@ bool VerifyWindowsBootstrapAnchor(
 bool LinuxAclHasNoNonOwnerWrite(acl_t acl);
 #endif
 
-bool VerifyBootstrapAnchor(
 #ifdef _WIN32
+bool VerifyBootstrapAnchor(
     HANDLE directory,
-#else
-    int directory,
-#endif
     const InventoryRoles& roles,
     bool operating_system_anchor = false) {
-#ifdef _WIN32
   return VerifyWindowsBootstrapAnchor(
       directory, roles, operating_system_anchor);
+}
 #else
+bool VerifyBootstrapAnchor(
+    int directory, const InventoryRoles& roles,
+    bool operating_system_anchor = false, AnchorAccounts* accounts = nullptr) {
   (void)operating_system_anchor;
   struct stat metadata{};
   if (fstat(directory, &metadata) != 0 ||
@@ -11262,10 +11510,45 @@ bool VerifyBootstrapAnchor(
       : errno == ENODATA;
   if (defaults) acl_free(defaults);
   return safe && defaults_safe &&
-      PrincipalCanAccess(directory, roles.bot, S_IXUSR, false) &&
-      PrincipalCanAccess(directory, roles.daemon, S_IXUSR, false);
+      PrincipalCanAccess(directory, roles.bot, S_IXUSR, false, accounts) &&
+      PrincipalCanAccess(directory, roles.daemon, S_IXUSR, false, accounts);
+}
+#endif
+
+#ifdef __linux__
+bool LinuxArtifactAnchorPermissions(int directory, const InventoryRoles& roles,
+                                    AnchorAccounts* accounts = nullptr) {
+  struct stat metadata{};
+  return fstat(directory, &metadata) == 0 &&
+      !(metadata.st_mode & (S_ISUID | S_ISGID | S_ISVTX | S_IWGRP | S_IWOTH)) &&
+      HasEmptyInventoryDefaultAcl(directory) &&
+      PrincipalCanAccess(directory, roles.management, S_IRUSR | S_IXUSR, false, accounts) &&
+      PrincipalCanAccess(directory, roles.recovery, S_IRUSR | S_IXUSR, false, accounts);
+}
+
+bool LinuxArtifactAnchorsSafe(int opt, const InventoryRoles& roles,
+                              AnchorAccounts* accounts = nullptr) {
+  int root = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (root < 0) return false;
+  const bool safe = VerifyBootstrapAnchor(root, roles, true, accounts) &&
+      LinuxArtifactAnchorPermissions(root, roles, accounts) &&
+      LinuxArtifactAnchorPermissions(opt, roles, accounts);
+#ifdef GJC_INSTALL_SESSION_V3
+  return close(root) == 0 && safe;
+#else
+  close(root);
+  return safe;
 #endif
 }
+
+bool VerifyLinuxBaseAnchors(int anchor, const InventoryRoles& roles,
+                            const std::string& root_kind, bool create) {
+  AnchorAccounts resolved;
+  auto* accounts = create ? nullptr : &resolved;
+  return VerifyBootstrapAnchor(anchor, roles, true, accounts) &&
+      (!ServiceOptRoot(root_kind) || LinuxArtifactAnchorsSafe(anchor, roles, accounts));
+}
+#endif
 
 enum class ServiceContainerState {
   Ready, Absent, AccessDenied, IoFailed, ManualCleanup,
@@ -11807,6 +12090,26 @@ bool ServiceStoreOpenRelativeFile(
 #endif
 }
 
+bool ServiceStoreOpenWitness(
+    const std::string& root_kind,
+#ifdef _WIN32
+    HANDLE parent, const std::string& name, HANDLE* result
+#else
+    int parent, const std::string& name, int* result
+#endif
+    ) {
+#ifdef __linux__
+  if (ServiceOptRoot(root_kind)) {
+    *result = openat(parent, name.c_str(),
+        O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    return *result >= 0;
+  }
+#else
+  (void)root_kind;
+#endif
+  return ServiceStoreOpenRelativeFile(parent, name, false, result);
+}
+
 bool ServiceStoreOpenRelativeFileForDelete(
 #ifdef _WIN32
     HANDLE parent, const std::string& name, HANDLE* result
@@ -12009,8 +12312,13 @@ ServiceContainerState PrepareServiceBaseContainer(
             : ServiceContainerState::IoFailed;
 #endif
   }
+#ifdef __linux__
+  const bool anchor_verified = VerifyLinuxBaseAnchors(anchor, roles, root_kind, create);
+#else
+  const bool anchor_verified = VerifyBootstrapAnchor(anchor, roles, true);
+#endif
   ServiceStoreIdentity anchor_identity;
-  if (!VerifyBootstrapAnchor(anchor, roles, true) ||
+  if (!anchor_verified ||
       !CaptureExternalAncestorIdentity(
           anchor, &anchor_identity)) {
 #ifdef _WIN32
@@ -12030,8 +12338,8 @@ ServiceContainerState PrepareServiceBaseContainer(
   const int container_error =
       container_present ? 0 : errno;
 #endif
-  const bool witness_present = ServiceStoreOpenRelativeFile(
-      anchor, spec.witness_name, false, &witness);
+  const bool witness_present = ServiceStoreOpenWitness(
+      root_kind, anchor, spec.witness_name, &witness);
 #ifdef _WIN32
   const DWORD witness_error =
       witness_present ? ERROR_SUCCESS : GetLastError();
@@ -12069,21 +12377,33 @@ ServiceContainerState PrepareServiceBaseContainer(
   const std::string pending_name =
       ".gjc-service-" + spec.identity + ".pending";
   if (container_present && witness_present) {
+#ifdef __linux__
+    struct stat pending{};
+    if (ServiceOptRoot(root_kind) &&
+        (fstatat(anchor, pending_name.c_str(), &pending, AT_SYMLINK_NOFOLLOW) == 0 ||
+         errno != ENOENT)) {
+      close(container);
+      close(witness);
+      close(anchor);
+      return ServiceContainerState::ManualCleanup;
+    }
+#endif
     std::vector<uint8_t> bytes;
     ServiceStoreIdentity witness_identity;
     std::string disposition, nonce;
     const bool exact = CaptureServiceStoreIdentity(
-            witness, roles, ServiceAclProfile::ControlFile,
+            witness, roles, ServiceWitnessProfile(root_kind),
             &witness_identity) &&
         ServiceStoreReadBytes(
             witness, 64 * 1024, &bytes) &&
         ServiceContainerWitnessNonce(
             std::string(bytes.begin(), bytes.end()), spec,
             roles_fingerprint, &disposition, &nonce) &&
+        (!ServiceOptRoot(root_kind) || disposition == "managed") &&
         (disposition == "managed"
             ? CaptureServiceStoreIdentity(
                 container, roles,
-                ServiceAclProfile::InternalContainerDirectory,
+                ServiceContainerProfile(root_kind),
                 container_identity)
             : VerifyBootstrapAnchor(container, roles) &&
                 CaptureExternalAncestorIdentity(
@@ -12096,6 +12416,11 @@ ServiceContainerState PrepareServiceBaseContainer(
     CloseHandle(container);
     CloseHandle(witness);
     CloseHandle(anchor);
+#elif defined(GJC_INSTALL_SESSION_V3)
+    const bool container_closed = close(container) == 0;
+    const bool witness_closed = close(witness) == 0;
+    const bool anchor_closed = close(anchor) == 0;
+    if (!container_closed || !witness_closed || !anchor_closed) return ServiceContainerState::ManualCleanup;
 #else
     close(container);
     close(witness);
@@ -12105,6 +12430,13 @@ ServiceContainerState PrepareServiceBaseContainer(
                  : ServiceContainerState::ManualCleanup;
   }
   if (container_present && witness_absent) {
+#ifdef __linux__
+    if (ServiceOptRoot(root_kind)) {
+      close(container);
+      close(anchor);
+      return ServiceContainerState::ManualCleanup;
+    }
+#endif
     ServiceStoreIdentity external_identity;
     ServiceStoreIdentity orphan_managed_identity;
     bool lifecycle_evidence = false;
@@ -12459,6 +12791,9 @@ ServiceContainerState PrepareServiceBaseContainer(
   ServiceStoreIdentity mutation_identity;
   const bool same_anchor = VerifyBootstrapAnchor(
           mutation_anchor, roles, true) &&
+#ifdef __linux__
+      (!ServiceOptRoot(root_kind) || LinuxArtifactAnchorsSafe(mutation_anchor, roles)) &&
+#endif
       CaptureExternalAncestorIdentity(
           mutation_anchor, &mutation_identity) &&
       SameServicePhysicalIdentity(
@@ -12497,8 +12832,8 @@ ServiceContainerState PrepareServiceBaseContainer(
       errno == ENOENT;
 #endif
   const bool witness_still_absent =
-      !ServiceStoreOpenRelativeFile(
-          anchor, spec.witness_name, false, &raced_witness);
+      !ServiceStoreOpenWitness(
+          root_kind, anchor, spec.witness_name, &raced_witness);
 #ifdef _WIN32
   const bool witness_not_found = witness_still_absent &&
       GetLastError() == ERROR_FILE_NOT_FOUND;
@@ -12554,7 +12889,7 @@ ServiceContainerState PrepareServiceBaseContainer(
 #else
           temporary,
 #endif
-          roles, ServiceAclProfile::InternalContainerDirectory,
+          roles, ServiceContainerProfile(root_kind),
           &created_identity, writes, &container) ||
       !FlushServiceStoreDirectory(anchor)) {
 #ifdef _WIN32
@@ -12594,7 +12929,7 @@ ServiceContainerState PrepareServiceBaseContainer(
 #else
           spec.witness_name,
 #endif
-          roles, ServiceAclProfile::ControlFile,
+          roles, ServiceWitnessProfile(root_kind),
           witness_bytes, &witness_identity, writes, &witness) ||
       !FlushServiceStoreDirectory(anchor)) {
 #ifdef _WIN32
@@ -12637,16 +12972,16 @@ ServiceContainerState PrepareServiceBaseContainer(
           anchor, spec.name, false, &observed) &&
       CaptureServiceStoreIdentity(
           observed, roles,
-          ServiceAclProfile::InternalContainerDirectory,
+          ServiceContainerProfile(root_kind),
           &observed_identity) &&
       SameServiceStoreIdentity(
           observed_identity, created_identity) &&
-      ServiceStoreOpenRelativeFile(
-          anchor, spec.witness_name, false,
+      ServiceStoreOpenWitness(
+          root_kind, anchor, spec.witness_name,
           &observed_witness) &&
       CaptureServiceStoreIdentity(
           observed_witness, roles,
-          ServiceAclProfile::ControlFile,
+          ServiceWitnessProfile(root_kind),
           &observed_witness_identity) &&
       SameServiceStoreIdentity(
           observed_witness_identity, witness_identity) &&
@@ -13436,6 +13771,11 @@ bool RevalidateServiceStoreRoot(ServiceStoreHandle* root) {
   if (!ServiceStoreNativeHandleOpen(root) ||
       root->kind != ServiceStoreHandleKind::Root ||
       root->root != root) return false;
+#ifdef __linux__
+  if (ServiceOptRoot(root->root_kind) &&
+      root->access == ServiceStoreAccess::Write &&
+      !LinuxArtifactMutationActor(root->roles)) return false;
+#endif
   ServiceStoreIdentity held;
   if (!CaptureServiceStoreIdentity(
           root->object, root->roles, root->profile, &held) ||
@@ -13510,13 +13850,12 @@ bool RevalidateServiceStoreRoot(ServiceStoreHandle* root) {
             named_parent_identity, root->binding_parent_identity);
   } else {
     const bool managed =
-        prepared_base.profile ==
-            ServiceAclProfile::InternalContainerDirectory;
+        prepared_base.profile == ServiceContainerProfile(root->root_kind);
     parent_named =
         (managed
             ? CaptureServiceStoreIdentity(
                 named_parent, root->roles,
-                ServiceAclProfile::InternalContainerDirectory,
+                prepared_base.profile,
                 &named_parent_identity)
             : VerifyBootstrapAnchor(named_parent, root->roles) &&
                 CaptureExternalAncestorIdentity(
@@ -13530,7 +13869,15 @@ bool RevalidateServiceStoreRoot(ServiceStoreHandle* root) {
   CloseHandle(named_parent);
   HANDLE named_root = INVALID_HANDLE_VALUE;
 #else
+#ifdef GJC_INSTALL_SESSION_V3
+  if (ServiceOptRoot(root->root_kind)) {
+    parent_named = parent_named && InstallSameMount(root->binding_parent, named_parent) &&
+        InstallSameMount(root->binding_parent, root->object, root->name.c_str());
+  }
+  if (close(named_parent) != 0) return false;
+#else
   close(named_parent);
+#endif
   int named_root = -1;
 #endif
   if (!parent_named ||
@@ -13539,6 +13886,8 @@ bool RevalidateServiceStoreRoot(ServiceStoreHandle* root) {
           root->identity, &named_root)) return false;
 #ifdef _WIN32
   CloseHandle(named_root);
+#elif defined(GJC_INSTALL_SESSION_V3)
+  if (close(named_root) != 0) return false;
 #else
   close(named_root);
 #endif
@@ -13555,6 +13904,8 @@ bool RevalidateServiceStoreRoot(ServiceStoreHandle* root) {
     }
 #ifdef _WIN32
     CloseHandle(child);
+#elif defined(GJC_INSTALL_SESSION_V3)
+    if (close(child) != 0) return false;
 #else
     close(child);
 #endif
@@ -13565,15 +13916,15 @@ bool RevalidateServiceStoreRoot(ServiceStoreHandle* root) {
 #else
   int witness = -1;
 #endif
-  if (!ServiceStoreOpenRelativeFile(
-          root->binding_parent, root->witness_name,
-          false, &witness)) {
+  if (!ServiceStoreOpenWitness(
+          root->root_kind, root->binding_parent, root->witness_name,
+          &witness)) {
     return false;
   }
   ServiceStoreIdentity witness_identity;
   std::vector<uint8_t> witness_bytes;
   const bool witness_valid = CaptureServiceStoreIdentity(
-          witness, root->roles, ServiceAclProfile::ControlFile,
+          witness, root->roles, ServiceWitnessProfile(root->root_kind),
           &witness_identity) &&
       SameServiceStoreIdentity(
           witness_identity, root->witness_identity) &&
@@ -13582,6 +13933,8 @@ bool RevalidateServiceStoreRoot(ServiceStoreHandle* root) {
           root->witness_bytes;
 #ifdef _WIN32
   CloseHandle(witness);
+#elif defined(GJC_INSTALL_SESSION_V3)
+  if (close(witness) != 0) return false;
 #else
   close(witness);
 #endif
@@ -13606,20 +13959,7 @@ bool RevalidateServiceStoreHandle(ServiceStoreHandle* handle) {
   }
   if (handle->kind == ServiceStoreHandleKind::LinuxScope) {
 #ifdef __linux__
-    ServiceStoreIdentity held;
-    int named = OpenDirectoryNoFollow("/etc/systemd/system");
-    ServiceStoreIdentity named_identity;
-    const bool valid = CapturePhysicalDirectoryIdentity(
-            handle->object, &held) &&
-        VerifyLinuxTrustedSystemdDirectory(handle->object) &&
-        SamePhysicalDirectoryIdentity(held, handle->identity) &&
-        named >= 0 &&
-        VerifyLinuxTrustedSystemdDirectory(named) &&
-        CapturePhysicalDirectoryIdentity(named, &named_identity) &&
-        SamePhysicalDirectoryIdentity(
-            named_identity, handle->identity);
-    if (named >= 0) close(named);
-    return valid;
+    return RevalidateLinuxSystemdScope(handle);
 #else
     return false;
 #endif
@@ -13627,9 +13967,19 @@ bool RevalidateServiceStoreHandle(ServiceStoreHandle* handle) {
   if (handle->kind == ServiceStoreHandleKind::Root) {
     return RevalidateServiceStoreRoot(handle);
   }
-  if (!handle->root || !RevalidateServiceStoreRoot(handle->root)) {
-    return false;
-  }
+  if (!handle->root) return false;
+#ifdef __linux__
+  // Directory recursion reaches this exact root once, before validating
+  // each held and named directory on unwind. Locks still prove their own root.
+  const bool root_via_parent = handle->kind == ServiceStoreHandleKind::Directory;
+  if (root_via_parent &&
+      (!handle->parent || handle->parent->root != handle->root ||
+       (handle->parent->kind != ServiceStoreHandleKind::Root &&
+        handle->parent->kind != ServiceStoreHandleKind::Directory))) return false;
+#else
+  constexpr bool root_via_parent = false;
+#endif
+  if (!root_via_parent && !RevalidateServiceStoreRoot(handle->root)) return false;
   if (handle->kind == ServiceStoreHandleKind::Directory) {
     if (!handle->parent ||
         !RevalidateServiceStoreHandle(handle->parent)) return false;
@@ -13647,6 +13997,14 @@ bool RevalidateServiceStoreHandle(ServiceStoreHandle* handle) {
             handle->identity, &named)) return false;
 #ifdef _WIN32
     CloseHandle(named);
+#elif defined(GJC_INSTALL_SESSION_V3)
+    if (handle->root_kind == "staging" || handle->root_kind == "releases") {
+      const bool same_mount = InstallSameMount(handle->parent->object, handle->object) &&
+          InstallSameMount(handle->parent->object, named);
+      if (close(named) != 0 || !same_mount) return false;
+    } else {
+      close(named);
+    }
 #else
     close(named);
 #endif
@@ -13678,6 +14036,8 @@ bool RevalidateServiceStoreHandle(ServiceStoreHandle* handle) {
       ServiceStoreReadBytes(named, 0, &empty);
 #ifdef _WIN32
   CloseHandle(named);
+#elif defined(GJC_INSTALL_SESSION_V3)
+  if (close(named) != 0) return false;
 #else
   close(named);
 #endif
@@ -13703,6 +14063,8 @@ bool RevalidateServiceStoreHandle(ServiceStoreHandle* handle) {
           handle->witness_bytes;
 #ifdef _WIN32
   CloseHandle(witness);
+#elif defined(GJC_INSTALL_SESSION_V3)
+  if (close(witness) != 0) return false;
 #else
   close(witness);
 #endif
@@ -13794,6 +14156,13 @@ napi_value OpenServiceRoot(napi_env env, napi_callback_info info) {
 #ifndef _WIN32
   if (root_kind == "shawl") {
     ServiceError(env, "SERVICE_UNSUPPORTED", "open_service_root");
+    return nullptr;
+  }
+#endif
+#ifdef __linux__
+  if (ServiceOptRoot(root_kind) && access == ServiceStoreAccess::Write &&
+      !LinuxArtifactMutationActor(roles)) {
+    ServiceError(env, "SERVICE_ACCESS_DENIED", "open_service_root");
     return nullptr;
   }
 #endif
@@ -13912,11 +14281,9 @@ napi_value OpenServiceRoot(napi_env env, napi_callback_info info) {
                 parent_identity, prepared_shawl_parent)
           :
 #endif
-            (prepared_base.profile ==
-                    ServiceAclProfile::InternalContainerDirectory
+            (prepared_base.profile == ServiceContainerProfile(root_kind)
                 ? CaptureServiceStoreIdentity(
-                    parent, roles,
-                    ServiceAclProfile::InternalContainerDirectory,
+                    parent, roles, prepared_base.profile,
                     &parent_identity)
                 : VerifyBootstrapAnchor(parent, roles) &&
                     CaptureExternalAncestorIdentity(
@@ -13941,8 +14308,8 @@ napi_value OpenServiceRoot(napi_env env, napi_callback_info info) {
 #else
   const int root_error = root_present ? 0 : errno;
 #endif
-  const bool witness_present = ServiceStoreOpenRelativeFile(
-      parent, witness_name, false, &witness);
+  const bool witness_present = ServiceStoreOpenWitness(
+      root_kind, parent, witness_name, &witness);
 #ifdef _WIN32
   const DWORD witness_error =
       witness_present ? ERROR_SUCCESS : GetLastError();
@@ -14106,7 +14473,7 @@ napi_value OpenServiceRoot(napi_env env, napi_callback_info info) {
 #else
             witness_name,
 #endif
-            roles, ServiceAclProfile::ControlFile, bytes,
+            roles, ServiceWitnessProfile(root_kind), bytes,
             &witness_identity, &writes, &witness) ||
         !FlushServiceStoreDirectory(parent)) {
 #ifdef _WIN32
@@ -14167,7 +14534,7 @@ napi_value OpenServiceRoot(napi_env env, napi_callback_info info) {
             root_handle, roles, ServiceStoreRootProfile(root_kind),
             &root_identity) ||
         !CaptureServiceStoreIdentity(
-            witness, roles, ServiceAclProfile::ControlFile,
+            witness, roles, ServiceWitnessProfile(root_kind),
             &witness_identity)) {
 #ifdef _WIN32
       CloseHandle(witness);
@@ -14744,6 +15111,14 @@ napi_value AcquireServiceLock(napi_env env, napi_callback_info info) {
                  "acquire_service_lock", writes, true);
     return nullptr;
   }
+#ifdef GJC_INSTALL_SESSION_V3
+  if (scope == "service-key" && mode == "exclusive" &&
+      napi_create_reference(env, wrapped, 0, &handle->service_lock_weak) != napi_ok) {
+    CloseServiceStoreNative(handle);
+    ServiceError(env, "SERVICE_MANUAL_CLEANUP", "acquire_service_lock", writes, true);
+    return nullptr;
+  }
+#endif
   gServiceStoreLocks.push_back(handle);
   napi_value result;
   napi_create_object(env, &result);
@@ -14754,6 +15129,10 @@ napi_value AcquireServiceLock(napi_env env, napi_callback_info info) {
   ServiceSetUint32(env, result, "writes", writes);
   return result;
 }
+
+#ifdef GJC_INSTALL_SESSION_V3
+#include "service-install-batch-linux.inc"
+#endif
 
 bool CloseWin32LogObserverValue(napi_env env, napi_value value);
 
@@ -14776,6 +15155,16 @@ napi_value CloseServiceHandle(napi_env env, napi_callback_info info) {
     napi_get_undefined(env, &result);
     return result;
   }
+#ifdef GJC_INSTALL_SESSION_V3
+  auto session = handle->install_session.lock();
+  if (session && !session->closed &&
+      (handle == session->root || handle == session->lock ||
+       handle == session->service || handle == session->file.parent)) {
+    session->failed = true;
+    ServiceError(env, "SERVICE_PENDING", "close_service_handle");
+    return nullptr;
+  }
+#endif
   if (handle->children != 0 ||
       (handle->kind == ServiceStoreHandleKind::Lock &&
        (!gServiceStoreLocks.empty() &&
@@ -14784,6 +15173,12 @@ napi_value CloseServiceHandle(napi_env env, napi_callback_info info) {
     return nullptr;
   }
   if (!CloseServiceStoreNative(handle)) {
+#ifdef GJC_INSTALL_SESSION_V3
+    if (session || InstallCandidateDirectory(handle)) {
+      ServiceError(env, "SERVICE_MANUAL_CLEANUP", "close_service_handle", 0, true);
+      return nullptr;
+    }
+#endif
     ServiceError(env, "SERVICE_IO_FAILED", "close_service_handle");
     return nullptr;
   }
@@ -14909,6 +15304,17 @@ napi_value OpenServiceDirectory(napi_env env, napi_callback_info info) {
 #endif
   uint32_t writes = 0;
   ServiceStoreIdentity identity;
+#ifdef GJC_INSTALL_SESSION_V3
+  const bool interior = InstallCandidateDirectory(parent);
+  auto session = parent->install_session.lock();
+  InstallStep step(interior ? session.get() : nullptr);
+  if ((IsInstallCandidateName(parent, name) && !create) ||
+      (interior && (!session || lock != session->lock ||
+                    !session->AllowDirectory(parent, name, create, expected)))) {
+    ServiceError(env, "SERVICE_ACCESS_DENIED", "open_service_directory");
+    return nullptr;
+  }
+#endif
   if (create) {
     const ServiceAclProfile profile =
         ServiceStoreDirectoryProfile(parent);
@@ -14920,8 +15326,14 @@ napi_value OpenServiceDirectory(napi_env env, napi_callback_info info) {
             name,
 #endif
             parent->roles, profile, &identity, &writes,
-            &directory) ||
+            &directory
+#ifdef GJC_INSTALL_SESSION_V3
+            , interior ? ServiceAclSync::InstallSession : ServiceAclSync::Immediate
+            ) || (!interior && !FlushServiceStoreDirectory(parent->object))) {
+#else
+            ) ||
         !FlushServiceStoreDirectory(parent->object)) {
+#endif
 #ifdef _WIN32
       const DWORD failure = GetLastError();
       if (directory != INVALID_HANDLE_VALUE) CloseHandle(directory);
@@ -14998,6 +15410,23 @@ napi_value OpenServiceDirectory(napi_env env, napi_callback_info info) {
     handle->bound_service_key = name;
   }
   handle->object = directory;
+#ifdef GJC_INSTALL_SESSION_V3
+  // This open file description samples the superblock error cursor before
+  // any payload writes. A write-existing handle cannot replace it.
+  handle->install_fresh = create;
+  if (interior) handle->install_session = session;
+  if (create && IsInstallCandidateName(parent, name)) {
+    // Bind admission to the same lock object that authorized creation.
+    if (napi_create_reference(env, args[4], 1, &handle->lock_ref) != napi_ok) {
+      close(directory);
+      delete handle;
+      ServiceError(env, "SERVICE_MANUAL_CLEANUP", "open_service_directory", writes, true);
+      return nullptr;
+    }
+    handle->lock = lock;
+    ++lock->children;
+  }
+#endif
   ++parent->children;
   if (napi_create_reference(
           env, args[0], 1, &handle->parent_ref) != napi_ok) {
@@ -15015,7 +15444,11 @@ napi_value OpenServiceDirectory(napi_env env, napi_callback_info info) {
                  "open_service_directory", writes, writes != 0);
     return nullptr;
   }
-  if (!RevalidateServiceStoreHandle(handle)) {
+  if (!RevalidateServiceStoreHandle(handle)
+#ifdef GJC_INSTALL_SESSION_V3
+      || (interior && !session->AcceptDirectory(handle, create))
+#endif
+      ) {
     CloseServiceStoreNative(handle);
     ServiceError(env, "SERVICE_MANUAL_CLEANUP",
                  "open_service_directory", writes, true);
@@ -15028,6 +15461,9 @@ napi_value OpenServiceDirectory(napi_env env, napi_callback_info info) {
       env, result, "identity",
       ServiceStoreIdentityValue(env, identity));
   ServiceSetUint32(env, result, "writes", writes);
+#ifdef GJC_INSTALL_SESSION_V3
+  step.complete = true;
+#endif
   return result;
 }
 
@@ -15382,9 +15818,25 @@ bool HashRetainedServiceArtifact(
   Sha256 hash;
   valid = valid && hash.Ready();
   uint64_t total = 0;
+  size_t buffer_size = kServiceArtifactChunkMax;
+#ifndef _WIN32
+  struct stat before{}, after{};
+  valid = valid && fstat(handle, &before) == 0 &&
+      S_ISREG(before.st_mode) && before.st_size >= 0 &&
+      static_cast<uint64_t>(before.st_size) <= maximum &&
+      lseek(handle, 0, SEEK_SET) >= 0;
+#ifdef __linux__
+  if (valid && !external) {
+    // Probe EOF even on an empty file, but reject growth on the first
+    // excess read rather than scanning a changed file with a tiny buffer.
+    maximum = static_cast<uint64_t>(before.st_size);
+    buffer_size = std::clamp<uint64_t>(maximum, 1, kServiceArtifactChunkMax);
+  }
+#endif
+#endif
   std::vector<uint8_t> buffer;
   try {
-    buffer.resize(kServiceArtifactChunkMax);
+    buffer.resize(buffer_size);
   } catch (...) {
     return false;
   }
@@ -15444,11 +15896,6 @@ bool HashRetainedServiceArtifact(
       SetFilePointer(handle, 0, nullptr, FILE_BEGIN) !=
           INVALID_SET_FILE_POINTER;
 #else
-  struct stat before{}, after{};
-  valid = valid && fstat(handle, &before) == 0 &&
-      S_ISREG(before.st_mode) && before.st_size >= 0 &&
-      static_cast<uint64_t>(before.st_size) <= maximum &&
-      lseek(handle, 0, SEEK_SET) >= 0;
   while (valid) {
     const ssize_t read_bytes =
         read(handle, buffer.data(), buffer.size());
@@ -15884,6 +16331,14 @@ bool RevalidateServiceArtifactStream(ServiceStoreHandle* handle) {
         retained_state == handle->stream_state));
 #ifdef _WIN32
   CloseHandle(named);
+#elif defined(GJC_INSTALL_SESSION_V3)
+  if (InstallCandidateDirectory(handle->parent)) {
+    const bool same_mount = InstallSameMount(handle->parent->object, handle->object) &&
+        InstallSameMount(handle->parent->object, named);
+    if (close(named) != 0 || !same_mount) return false;
+  } else {
+    close(named);
+  }
 #else
   close(named);
 #endif
@@ -16031,6 +16486,12 @@ napi_value BeginServiceArtifactWrite(
   ServiceStoreIdentity identity;
   const std::vector<uint8_t> empty;
   uint32_t writes = 0;
+#ifdef GJC_INSTALL_SESSION_V3
+  if (InstallCandidateDirectory(parent)) {
+    ServiceError(env, "SERVICE_INVALID", "begin_service_artifact_write");
+    return nullptr;
+  }
+#endif
   if (!CreateServiceStoreFile(
           parent->object,
 #ifdef _WIN32
@@ -16232,8 +16693,10 @@ napi_value FinishServiceArtifactWrite(
   }
   uint32_t writes = 0;
   bool acl_mutated = false;
+  ServiceStoreFileFacts facts;
+  bool valid;
 #ifdef _WIN32
-  bool valid = FlushFileBuffers(writer->object) != FALSE;
+  valid = FlushFileBuffers(writer->object) != FALSE;
   if (valid && final_profile != writer->profile) {
     valid = ApplyWindowsServiceFileAcl(
         writer->object, writer->roles, final_profile,
@@ -16242,14 +16705,17 @@ napi_value FinishServiceArtifactWrite(
   }
   valid = valid && FlushFileBuffers(writer->object) != FALSE;
 #else
-  bool valid = fsync(writer->object) == 0;
+  valid = fsync(writer->object) == 0;
   if (valid && final_profile != writer->profile) {
     valid = BuildPosixServiceAcl(
         writer->object, writer->roles, final_profile, true,
         &acl_mutated);
     if (acl_mutated) ++writes;
   }
+#ifndef __linux__
   valid = valid && fsync(writer->object) == 0;
+#endif
+  // On Linux the content sync above and any ACL apply each sync this fd.
 #endif
   ServiceStoreIdentity final_identity;
   valid = valid && CaptureServiceStoreIdentity(
@@ -16261,7 +16727,6 @@ napi_value FinishServiceArtifactWrite(
     valid = RevalidateServiceArtifactStream(writer) &&
         FlushServiceStoreDirectory(writer->parent->object);
   }
-  ServiceStoreFileFacts facts;
   valid = valid && HashRetainedServiceArtifact(
       writer->object, writer->parent, false,
       kServiceArtifactMaxBytes, &facts) &&
@@ -16384,6 +16849,9 @@ napi_value OpenServiceArtifactReader(
   }
   reader->env = env;
   reader->kind = ServiceStoreHandleKind::ArtifactReader;
+#ifdef GJC_INSTALL_SESSION_V3
+  reader->install_session = parent->install_session;
+#endif
   reader->access = ServiceStoreAccess::Read;
   reader->root_kind = parent->root_kind;
   reader->root_nonce = parent->root_nonce;
@@ -17631,6 +18099,11 @@ bool ServiceObservationFixedRootIdentity(
 }
 #endif
 
+#ifdef __linux__
+#include "service-artifact-location-linux.inc"
+#include "service-external-observation-linux.inc"
+#endif
+
 napi_value PlanServiceArtifactLocation(
     napi_env env, napi_callback_info info) {
   napi_value args[4];
@@ -17949,6 +18422,16 @@ napi_value PlanServiceArtifactLocation(
                    intent_fingerprint);
   ServiceSetUint32(env, result, "writes", 0);
   return result;
+#elif defined(__linux__)
+  try {
+    return PlanLinuxServiceArtifactLocation(
+        env, root_kind, artifact_fingerprint, relative_path, roles,
+        location_components);
+  } catch (...) {
+    ServiceObservationError(
+        env, "SERVICE_IO_FAILED", "plan_service_artifact_location", "io");
+    return nullptr;
+  }
 #else
   ServiceObservationError(
       env, "SERVICE_UNSUPPORTED", "plan_service_artifact_location",
@@ -18254,6 +18737,15 @@ napi_value ResolveServiceArtifactLocation(
   ServiceSetString(env, result, "fileSha256", file_facts.sha256);
   ServiceSetUint32(env, result, "writes", 0);
   return result;
+#elif defined(__linux__)
+  try {
+    return ResolveLinuxServiceArtifactLocation(
+        env, directory, relative_path, expected_sha256, components);
+  } catch (...) {
+    ServiceObservationError(
+        env, "SERVICE_IO_FAILED", "resolve_service_artifact_location", "io");
+    return nullptr;
+  }
 #else
   ServiceObservationError(
       env, "SERVICE_UNSUPPORTED", "resolve_service_artifact_location",
@@ -18493,6 +18985,15 @@ napi_value OpenServiceExternalRoot(
   }
   ServiceSetUint32(env, result, "writes", 0);
   return result;
+#elif defined(__linux__)
+  try {
+    return OpenLinuxServiceExternalRoot(
+        env, absolute_path, profile, external_profile, roles);
+  } catch (...) {
+    ServiceObservationError(
+        env, "SERVICE_IO_FAILED", "open_service_external_root", "io");
+    return nullptr;
+  }
 #else
   ServiceObservationError(
       env, "SERVICE_UNSUPPORTED", "open_service_external_root",
@@ -19092,6 +19593,16 @@ napi_value ReadServiceExternalObject(
   napi_set_named_property(env, result, "entries", value);
   ServiceSetUint32(env, result, "writes", 0);
   return result;
+#elif defined(__linux__)
+  try {
+    return ReadLinuxServiceExternalObject(
+        env, external_root, relative_path, mode, maximum);
+  } catch (...) {
+    external_root->poisoned = true;
+    ServiceObservationError(
+        env, "SERVICE_IO_FAILED", "read_service_external_object", "io");
+    return nullptr;
+  }
 #else
   ServiceObservationError(
       env, "SERVICE_UNSUPPORTED", "read_service_external_object",
@@ -19736,6 +20247,9 @@ napi_value RemoveServiceArtifactFileExact(
   ServiceStoreFileFacts expected;
   if (!InventoryArgs(env, info, 4, args) ||
       !ServiceStoreHandleArg(env, args[0], &parent) ||
+#ifdef GJC_INSTALL_SESSION_V3
+      InstallCandidateDirectory(parent) ||
+#endif
       (parent->kind != ServiceStoreHandleKind::Root &&
        parent->kind != ServiceStoreHandleKind::Directory) ||
       (parent->root_kind != "staging" &&
@@ -19916,6 +20430,9 @@ napi_value RemoveServiceArtifactFileExact(
 struct ServiceStoreDirectoryEntry {
   std::string name;
   ServiceStoreIdentity identity;
+#ifdef GJC_INSTALL_SESSION_V3
+  uint64_t size = 0;
+#endif
 };
 
 bool EnumerateServiceStoreDirectory(
@@ -19957,6 +20474,12 @@ napi_value SealServiceDirectory(
                  "seal_service_directory");
     return nullptr;
   }
+#ifdef GJC_INSTALL_SESSION_V3
+  if (InstallCandidateDirectory(directory) || IsInstallCandidateName(directory, "candidate")) {
+    ServiceError(env, "SERVICE_ACCESS_DENIED", "seal_service_directory");
+    return nullptr;
+  }
+#endif
   ServiceSealedClosure before_closure;
   bool overflow = false;
   if (!VerifyCompleteSealedServiceSubtree(
@@ -20185,6 +20708,9 @@ napi_value PublishServiceFileAtomic(napi_env env,
   bool expected_present = false;
   if (!InventoryArgs(env, info, 5, args) ||
       !ServiceStoreHandleArg(env, args[0], &parent) ||
+#ifdef GJC_INSTALL_SESSION_V3
+      InstallCandidateDirectory(parent) ||
+#endif
       (parent->kind != ServiceStoreHandleKind::Root &&
        parent->kind != ServiceStoreHandleKind::Directory) ||
       parent->access != ServiceStoreAccess::Write ||
@@ -20227,6 +20753,21 @@ napi_value PublishServiceFileAtomic(napi_env env,
                  "publish_service_file_atomic");
     return nullptr;
   }
+#ifdef GJC_INSTALL_SESSION_V3
+  // The intent and its head use the pinned service-key lock. Bind both
+  // writes to the original sealed description, not just its named ACL.
+  // After rename, settlement must not be skipped because time ran out.
+  auto session = lock->install_session.lock();
+  if (session && !session->closed && session->sealed && !session->published &&
+      (!session->Authorized() || !InstallLayoutCurrent(session->root) ||
+       !InstallPublicationInTime(session->deadline))) {
+    session->failed = true;
+    ServiceError(env, InstallPublicationInTime(session->deadline)
+        ? "SERVICE_STALE" : "SERVICE_ACQUISITION_DEADLINE_EXCEEDED",
+        "publish_service_file_atomic", 0, true);
+    return nullptr;
+  }
+#endif
 #ifdef _WIN32
   HANDLE candidate = INVALID_HANDLE_VALUE;
 #else
@@ -20584,22 +21125,42 @@ bool EnumerateServiceStoreDirectory(
         O_RDONLY | O_CLOEXEC | O_NOFOLLOW |
             (S_ISDIR(metadata.st_mode) ? O_DIRECTORY : 0));
     ServiceStoreIdentity identity;
-    const bool valid = child >= 0 &&
+    bool valid = child >= 0 &&
         (S_ISDIR(metadata.st_mode)
             ? CaptureAllowedServiceDirectoryIdentity(
                 child, directory, &identity)
             : CaptureAllowedServiceFileIdentity(
                 child, directory, &identity));
+#ifdef GJC_INSTALL_SESSION_V3
+    uint64_t size = 0;
+    if (directory->root_kind == "staging") {
+      valid = valid && InstallUtf8(name) && LinuxArtifactMetadataSafe(metadata) &&
+          identity.device == metadata.st_dev && identity.inode == metadata.st_ino &&
+          identity.mode == metadata.st_mode &&
+          InstallSameMount(directory->object, child, name.c_str()) &&
+          (S_ISDIR(metadata.st_mode) ||
+           (ServiceArtifactNativeFileSize(child, &size) && size <= kServiceArtifactMaxBytes &&
+            metadata.st_size == static_cast<off_t>(size)));
+      if (child >= 0 && close(child) != 0) valid = false;
+    } else
+#endif
     if (child >= 0) close(child);
     if (!valid) {
       closedir(stream);
       return false;
     }
     entries->push_back({name, identity});
+#ifdef GJC_INSTALL_SESSION_V3
+    entries->back().size = size;
+#endif
     errno = 0;
   }
   const int read_error = errno;
+#ifdef GJC_INSTALL_SESSION_V3
+  if (closedir(stream) != 0 && directory->root_kind == "staging") return false;
+#else
   closedir(stream);
+#endif
   if (read_error != 0) return false;
 #endif
   std::sort(entries->begin(), entries->end(),
@@ -20865,6 +21426,20 @@ napi_value ListServiceDirectory(napi_env env,
                  "list_service_directory");
     return nullptr;
   }
+#ifdef GJC_INSTALL_SESSION_V3
+  const bool candidate = InstallCandidateDirectory(directory);
+  auto session = directory->install_session.lock();
+  InstallStep step(candidate ? session.get() : nullptr);
+  std::string before;
+  if (candidate) {
+    if (!session || !directory->install_layout_state.empty() ||
+        lock != session->lock || !session->ReadyToSeal(directory) ||
+        !ServiceDirectoryStateToken(directory->object, &before)) {
+      ServiceError(env, "SERVICE_STALE", "list_service_directory", 0, true);
+      return nullptr;
+    }
+  }
+#endif
   std::vector<ServiceStoreDirectoryEntry> entries;
   bool overflow = false;
   if (!EnumerateServiceStoreDirectory(
@@ -20874,6 +21449,32 @@ napi_value ListServiceDirectory(napi_env env,
         "list_service_directory", 0, true);
     return nullptr;
   }
+#ifdef GJC_INSTALL_SESSION_V3
+  // The controller compares this direct listing to creation receipts before
+  // sealing the same handle. Only a stable, closed, release-only listing can
+  // authorize the transition. No descendant is traversed again.
+  if (candidate) {
+    std::string after;
+    if (!ServiceDirectoryStateToken(directory->object, &after) || before != after ||
+        !ServiceLockAuthorizes(directory, lock, false)) {
+      ServiceError(env, "SERVICE_STALE", "list_service_directory", 0, true);
+      return nullptr;
+    }
+    if (directory->children == 0 && lock->exclusive && !entries.empty() &&
+        std::all_of(entries.begin(), entries.end(), [](const auto& entry) {
+          return entry.identity.profile == ServiceAclProfile::ReleaseDirectory ||
+              entry.identity.profile == ServiceAclProfile::ReleaseFile ||
+              entry.identity.profile == ServiceAclProfile::ReleaseExecutable;
+        })) {
+      directory->install_layout_state = std::move(after);
+    }
+    step.complete = !directory->install_layout_state.empty();
+    if (!step.complete) {
+      ServiceError(env, "SERVICE_STALE", "list_service_directory", 0, true);
+      return nullptr;
+    }
+  }
+#endif
   napi_value result, values;
   napi_create_object(env, &result);
   napi_set_named_property(
@@ -20884,6 +21485,11 @@ napi_value ListServiceDirectory(napi_env env,
     napi_value entry;
     napi_create_object(env, &entry);
     ServiceSetString(env, entry, "name", entries[index].name);
+#ifdef GJC_INSTALL_SESSION_V3
+    if (candidate && S_ISREG(entries[index].identity.mode)) {
+      ServiceSetDouble(env, entry, "size", static_cast<double>(entries[index].size));
+    }
+#endif
     napi_set_named_property(
         env, entry, "identity",
         ServiceStoreIdentityValue(env, entries[index].identity));
@@ -20923,6 +21529,9 @@ napi_value RemoveServiceObjectExact(
       parent->access != ServiceStoreAccess::Write ||
       !InventoryString(env, args[1], &name) ||
       !ValidServiceStoreComponent(name) ||
+#ifdef GJC_INSTALL_SESSION_V3
+      InstallCandidateDirectory(parent) || IsInstallCandidateName(parent, name) ||
+#endif
       parent->namespace_name == "floor" ||
       parent->namespace_name == "tombstone" ||
       parent->namespace_name == "locks" ||
@@ -21194,6 +21803,9 @@ napi_value PublishServiceDirectoryNoReplace(
       destination->access != ServiceStoreAccess::Write ||
       !InventoryString(env, args[2], &name) ||
       !ValidServiceFingerprint(name) ||
+#ifdef GJC_INSTALL_SESSION_V3
+      InstallCandidateDirectory(source) || IsInstallCandidateName(source, "candidate") ||
+#endif
       !ServiceStoreIdentityArg(env, args[3], &expected) ||
       !SameServiceStoreIdentity(source->identity, expected) ||
       !ServiceStoreHandleArg(env, args[4], &lock) ||
@@ -21361,24 +21973,7 @@ bool LinuxAclHasNoNonOwnerWrite(acl_t acl) {
   return true;
 }
 
-bool VerifyLinuxTrustedSystemdDirectory(int directory) {
-  struct stat metadata{};
-  if (directory < 0 || fstat(directory, &metadata) != 0 ||
-      !S_ISDIR(metadata.st_mode) || metadata.st_uid != 0 ||
-      (metadata.st_mode & 0022) != 0) return false;
-  acl_t access = acl_get_fd(directory);
-  const bool access_valid = LinuxAclHasNoNonOwnerWrite(access);
-  if (access) acl_free(access);
-  if (!access_valid) return false;
-  const std::string descriptor =
-      "/proc/self/fd/" + std::to_string(directory);
-  acl_t defaults =
-      acl_get_file(descriptor.c_str(), ACL_TYPE_DEFAULT);
-  if (!defaults) return errno == ENODATA;
-  const bool default_valid = LinuxAclHasNoNonOwnerWrite(defaults);
-  acl_free(defaults);
-  return default_valid;
-}
+#include "service-linux-systemd-policy.inc"
 
 napi_value LinuxParentIdentityValue(
     napi_env env, const ServiceStoreIdentity& identity) {
@@ -21413,32 +22008,20 @@ napi_value OpenLinuxServiceScope(napi_env env,
        !ServiceStoreServiceKey(service_key)) ||
       !ServiceActorAuthorized(roles) ||
       (access_text == "mutate" &&
-       (geteuid() != roles.system || roles.system != 0))) {
+       (!LinuxSystemdMutationActor() || roles.system != 0))) {
     ServiceError(env, "SERVICE_INVALID",
-                 "open_linux_service_scope");
-    return nullptr;
-  }
-  int directory = OpenDirectoryNoFollow("/etc/systemd/system");
-  ServiceStoreIdentity identity;
-  if (directory < 0 ||
-      !VerifyLinuxTrustedSystemdDirectory(directory) ||
-      !CapturePhysicalDirectoryIdentity(directory, &identity)) {
-    if (directory >= 0) close(directory);
-    ServiceError(env, "SERVICE_ACCESS_DENIED",
                  "open_linux_service_scope");
     return nullptr;
   }
   std::string roles_fingerprint;
   if (!ServiceStoreRolesFingerprint(
           roles, &roles_fingerprint)) {
-    close(directory);
     ServiceError(env, "SERVICE_CRYPTO_UNAVAILABLE",
                  "open_linux_service_scope");
     return nullptr;
   }
   auto* handle = new (std::nothrow) ServiceStoreHandle();
   if (!handle) {
-    close(directory);
     ServiceError(env, "SERVICE_IO_FAILED",
                  "open_linux_service_scope");
     return nullptr;
@@ -21452,8 +22035,18 @@ napi_value OpenLinuxServiceScope(napi_env env,
   handle->roles_fingerprint = roles_fingerprint;
   handle->service_key =
       service_key_present ? service_key : "";
-  handle->identity = identity;
-  handle->object = directory;
+  bool opened = false;
+  try {
+    opened = OpenLinuxSystemdScope(handle);
+  } catch (...) {
+    opened = false;
+  }
+  if (!opened) {
+    CloseServiceStoreNative(handle, true);
+    delete handle;
+    ServiceError(env, "SERVICE_ACCESS_DENIED", "open_linux_service_scope");
+    return nullptr;
+  }
   napi_value wrapped = WrapServiceStoreHandle(env, handle);
   if (!wrapped) {
     ServiceError(env, "SERVICE_IO_FAILED",
@@ -21465,7 +22058,7 @@ napi_value OpenLinuxServiceScope(napi_env env,
   napi_set_named_property(env, result, "handle", wrapped);
   napi_set_named_property(
       env, result, "parentIdentity",
-      LinuxParentIdentityValue(env, identity));
+      LinuxParentIdentityValue(env, handle->identity));
   ServiceSetUint32(env, result, "writes", 0);
   return result;
 #else
@@ -21485,8 +22078,6 @@ struct LinuxServiceObjectSpec {
   std::string parent_name;
   std::string leaf_name;
   std::string link_target;
-  bool owned_parent = false;
-  bool global_directory = false;
 };
 
 bool ResolveLinuxServiceObject(const ServiceStoreHandle* scope,
@@ -21511,7 +22102,6 @@ bool ResolveLinuxServiceObject(const ServiceStoreHandle* scope,
       spec->parent_name.clear();
     } else {
       spec->leaf_name = "50-gjc-release.conf";
-      spec->owned_parent = true;
     }
     return true;
   }
@@ -21519,7 +22109,6 @@ bool ResolveLinuxServiceObject(const ServiceStoreHandle* scope,
       scope->service_key.empty()) {
     spec->type = LinuxServiceObjectType::Directory;
     spec->leaf_name = "multi-user.target.wants";
-    spec->global_directory = true;
     return true;
   }
   if (kind == "enablement-link" &&
@@ -21533,7 +22122,6 @@ bool ResolveLinuxServiceObject(const ServiceStoreHandle* scope,
     spec->link_target = scope->service_key == "bot"
         ? "/etc/systemd/system/gjc-remote-bot.service"
         : "/etc/systemd/system/gjc-remote-daemon@.service";
-    spec->global_directory = true;
     return true;
   }
   return false;
@@ -21610,7 +22198,6 @@ struct LinuxServiceObjectSnapshot {
   std::string state;
   ServiceStoreIdentity parent_identity;
   bool container_present = false;
-  bool container_owned = false;
   ServiceStoreIdentity container_identity;
   ServiceStoreIdentity directory_identity;
   ServiceStoreFileFacts file_facts;
@@ -21619,65 +22206,66 @@ struct LinuxServiceObjectSnapshot {
   std::string target;
 };
 
-bool ReadLinuxOwnedServiceFile(
+bool ReadLinuxSystemdFile(
     int parent, const std::string& name,
-    const InventoryRoles& roles,
     ServiceStoreFileFacts* facts,
     std::vector<uint8_t>* bytes, bool* absent) {
   *absent = false;
-  int file = openat(parent, name.c_str(),
-      O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  if (file < 0) {
+  if (!VerifyLinuxTrustedSystemdDirectory(parent)) return false;
+  struct stat pre_open{};
+  if (fstatat(parent, name.c_str(), &pre_open, AT_SYMLINK_NOFOLLOW) != 0) {
     if (errno == ENOENT) {
-      *absent = true;
-      return true;
+      struct stat named{};
+      *absent = fstatat(parent, name.c_str(), &named, AT_SYMLINK_NOFOLLOW) != 0 &&
+          errno == ENOENT;
+      return *absent && VerifyLinuxTrustedSystemdDirectory(parent);
     }
     return false;
   }
+  if (!LinuxSystemdPolicyMetadata(pre_open, false)) return false;
+  LinuxSystemdDescriptor file(openat(parent, name.c_str(),
+      O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW));
   struct stat before{}, after{}, named{};
-  bool valid = fstat(file, &before) == 0 &&
-      S_ISREG(before.st_mode) &&
+  bool valid = fstat(file.value, &before) == 0 &&
+      SameLinuxSystemdMetadata(pre_open, before) &&
+      LinuxSystemdPolicyMetadata(before, false) &&
       before.st_size >= 0 &&
       static_cast<uint64_t>(before.st_size) <=
           kInventoryMaxBytes &&
-      CaptureServiceStoreIdentity(
-          file, roles, ServiceAclProfile::ControlFile,
-          &facts->identity) &&
+      CaptureLinuxSystemdIdentity(file.value, false, &facts->identity) &&
       ServiceStoreReadBytes(
-          file, kInventoryMaxBytes, bytes) &&
+          file.value, kInventoryMaxBytes, bytes) &&
       HashServiceStoreBytes(*bytes, &facts->sha256) &&
-      fstat(file, &after) == 0 &&
+      fstat(file.value, &after) == 0 &&
       fstatat(parent, name.c_str(), &named,
               AT_SYMLINK_NOFOLLOW) == 0 &&
-      before.st_dev == after.st_dev &&
-      before.st_ino == after.st_ino &&
-      before.st_size == after.st_size &&
-      before.st_mtim.tv_sec == after.st_mtim.tv_sec &&
-      before.st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
-      before.st_ctim.tv_sec == after.st_ctim.tv_sec &&
-      before.st_ctim.tv_nsec == after.st_ctim.tv_nsec &&
-      after.st_dev == named.st_dev &&
-      after.st_ino == named.st_ino &&
-      S_ISREG(named.st_mode);
+      SameLinuxSystemdMetadata(before, after) &&
+      SameLinuxSystemdMetadata(after, named);
+  ServiceStoreIdentity after_identity;
+  valid = valid && CaptureLinuxSystemdIdentity(file.value, false, &after_identity) &&
+      SameServicePhysicalIdentity(facts->identity, after_identity) &&
+      VerifyLinuxTrustedSystemdDirectory(parent);
   facts->size = bytes->size();
-  close(file);
-  return valid;
+  const bool closed = file.Close();
+  return valid && closed;
 }
 
 bool ReadLinuxSymlink(int parent, const std::string& name,
                       LinuxSymlinkFacts* facts,
                       std::string* target, bool* absent) {
   *absent = false;
+  if (!VerifyLinuxTrustedSystemdDirectory(parent)) return false;
   struct stat before{}, after{};
   if (fstatat(parent, name.c_str(), &before,
               AT_SYMLINK_NOFOLLOW) != 0) {
     if (errno == ENOENT) {
       *absent = true;
-      return true;
+      return VerifyLinuxTrustedSystemdDirectory(parent);
     }
     return false;
   }
-  if (!S_ISLNK(before.st_mode) || before.st_uid != 0 ||
+  if (before.st_mode != (S_IFLNK | 0777) || before.st_uid != 0 ||
+      before.st_gid != 0 || before.st_nlink != 1 ||
       before.st_size < 0 || before.st_size > 4096) return false;
   std::array<char, 4097> buffer{};
   const ssize_t length = readlinkat(
@@ -21686,12 +22274,9 @@ bool ReadLinuxSymlink(int parent, const std::string& name,
       length >= static_cast<ssize_t>(buffer.size() - 1) ||
       fstatat(parent, name.c_str(), &after,
               AT_SYMLINK_NOFOLLOW) != 0 ||
-      before.st_dev != after.st_dev ||
-      before.st_ino != after.st_ino ||
-      before.st_size != after.st_size ||
-      before.st_mtim.tv_sec != after.st_mtim.tv_sec ||
-      before.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
-      !S_ISLNK(after.st_mode)) return false;
+      length != after.st_size ||
+      !SameLinuxSystemdMetadata(before, after) ||
+      !VerifyLinuxTrustedSystemdDirectory(parent)) return false;
   target->assign(buffer.data(), static_cast<size_t>(length));
   facts->device = static_cast<uint64_t>(after.st_dev);
   facts->inode = static_cast<uint64_t>(after.st_ino);
@@ -21706,35 +22291,63 @@ bool OpenLinuxObjectContainer(
     int* parent, ServiceStoreIdentity* identity,
     bool* parent_absent) {
   *parent_absent = false;
-  if (spec.parent_name.empty()) {
-    *parent = dup(scope->object);
-    if (*parent < 0 ||
-        !CapturePhysicalDirectoryIdentity(*parent, identity)) {
-      if (*parent >= 0) close(*parent);
-      return false;
-    }
-    return true;
-  }
-  *parent = openat(scope->object, spec.parent_name.c_str(),
-      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  *parent = -1;
+  if (!RevalidateServiceStoreHandle(scope)) return false;
+  *parent = spec.parent_name.empty()
+      ? fcntl(scope->object, F_DUPFD_CLOEXEC, 0)
+      : openat(scope->object, spec.parent_name.c_str(),
+          O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
   if (*parent < 0) {
-    if (errno == ENOENT) {
-      *parent_absent = true;
-      return true;
+    if (errno == ENOENT && !spec.parent_name.empty()) {
+      struct stat named{};
+      *parent_absent = fstatat(scope->object, spec.parent_name.c_str(), &named,
+          AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT;
+      return *parent_absent && RevalidateServiceStoreHandle(scope);
     }
     return false;
   }
-  const bool valid = spec.owned_parent
-      ? CaptureServiceStoreIdentity(
-          *parent, scope->roles,
-          ServiceAclProfile::ControlDirectory, identity)
-      : VerifyLinuxTrustedSystemdDirectory(*parent) &&
-          CapturePhysicalDirectoryIdentity(*parent, identity);
+  const bool valid = CaptureLinuxSystemdIdentity(*parent, true, identity) &&
+      (spec.parent_name.empty()
+          ? SameServicePhysicalIdentity(*identity, scope->identity)
+          : LinuxSystemdNamedIdentityMatches(
+              scope->object, spec.parent_name, *identity, true)) &&
+      RevalidateServiceStoreHandle(scope);
   if (!valid) {
-    close(*parent);
-    *parent = -1;
+    close(std::exchange(*parent, -1));
   }
   return valid;
+}
+
+bool RevalidateLinuxObjectContainer(
+    ServiceStoreHandle* scope, const LinuxServiceObjectSpec& spec,
+    int parent, const ServiceStoreIdentity& expected) {
+  ServiceStoreIdentity actual;
+  return RevalidateServiceStoreHandle(scope) &&
+      CaptureLinuxSystemdIdentity(parent, true, &actual) &&
+      SameServicePhysicalIdentity(actual, expected) &&
+      (spec.parent_name.empty()
+          ? SameServicePhysicalIdentity(actual, scope->identity)
+          : LinuxSystemdNamedIdentityMatches(
+              scope->object, spec.parent_name, actual, true));
+}
+
+bool VerifyLinuxSystemdLinkTarget(
+    ServiceStoreHandle* scope, const LinuxServiceObjectSpec& spec) {
+  const char* name = spec.link_target == "/etc/systemd/system/gjc-remote-bot.service"
+      ? "gjc-remote-bot.service"
+      : spec.link_target == "/etc/systemd/system/gjc-remote-daemon@.service"
+          ? "gjc-remote-daemon@.service" : nullptr;
+  if (!name || !RevalidateServiceStoreHandle(scope)) return false;
+  struct stat named{};
+  if (fstatat(scope->object, name, &named, AT_SYMLINK_NOFOLLOW) != 0 ||
+      !LinuxSystemdPolicyMetadata(named, false)) return false;
+  LinuxSystemdDescriptor target(openat(scope->object, name,
+      O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW));
+  ServiceStoreIdentity identity;
+  const bool valid = CaptureLinuxSystemdIdentity(target.value, false, &identity) &&
+      LinuxSystemdNamedIdentityMatches(scope->object, name, identity, false);
+  const bool closed = target.Close();
+  return valid && closed && RevalidateServiceStoreHandle(scope);
 }
 
 bool ReadLinuxServiceObjectSnapshot(
@@ -21758,42 +22371,43 @@ bool ReadLinuxServiceObjectSnapshot(
     return RevalidateServiceStoreHandle(scope);
   }
   snapshot->container_present = !spec.parent_name.empty();
-  snapshot->container_owned = spec.owned_parent;
   bool absent = false;
   bool valid = false;
   if (spec.type == LinuxServiceObjectType::File) {
-    valid = ReadLinuxOwnedServiceFile(
-        parent, spec.leaf_name, scope->roles,
+    valid = ReadLinuxSystemdFile(
+        parent, spec.leaf_name,
         &snapshot->file_facts, &snapshot->bytes, &absent);
     snapshot->state = absent ? "absent" : "file";
   } else if (spec.type == LinuxServiceObjectType::Directory) {
-    int directory = openat(parent, spec.leaf_name.c_str(),
-        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (directory < 0 && errno == ENOENT) {
-      absent = true;
-      valid = true;
-    } else if (directory >= 0) {
-      valid = spec.global_directory
-          ? VerifyLinuxTrustedSystemdDirectory(directory) &&
-              CapturePhysicalDirectoryIdentity(
-                  directory, &snapshot->directory_identity)
-          : CaptureServiceStoreIdentity(
-              directory, scope->roles,
-              ServiceAclProfile::ControlDirectory,
-              &snapshot->directory_identity);
-      close(directory);
+    LinuxSystemdDescriptor directory(openat(parent, spec.leaf_name.c_str(),
+        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    if (directory.value < 0 && errno == ENOENT) {
+      struct stat named{};
+      absent = fstatat(parent, spec.leaf_name.c_str(), &named,
+          AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT;
+      valid = absent;
+    } else if (directory.value >= 0) {
+      valid = CaptureLinuxSystemdIdentity(
+              directory.value, true, &snapshot->directory_identity) &&
+          LinuxSystemdNamedIdentityMatches(
+              parent, spec.leaf_name, snapshot->directory_identity, true);
     }
+    const bool closed = directory.Close();
+    valid = valid && closed;
     snapshot->state = absent ? "absent" : "directory";
   } else {
     valid = ReadLinuxSymlink(
         parent, spec.leaf_name, &snapshot->link_facts,
         &snapshot->target, &absent);
     valid = valid && (absent ||
-        snapshot->target == spec.link_target);
+        (snapshot->target == spec.link_target &&
+         VerifyLinuxSystemdLinkTarget(scope, spec)));
     snapshot->state = absent ? "absent" : "symlink";
   }
-  close(parent);
-  return valid && RevalidateServiceStoreHandle(scope);
+  valid = valid && RevalidateLinuxObjectContainer(
+      scope, spec, parent, snapshot->container_identity);
+  const bool closed = close(parent) == 0;
+  return valid && closed && RevalidateServiceStoreHandle(scope);
 }
 
 napi_value LinuxServiceObjectSnapshotValue(
@@ -21810,11 +22424,7 @@ napi_value LinuxServiceObjectSnapshotValue(
   napi_set_named_property(
       env, result, "containerIdentity",
       snapshot.container_present
-          ? (snapshot.container_owned
-              ? ServiceStoreIdentityValue(
-                  env, snapshot.container_identity)
-              : LinuxParentIdentityValue(
-                  env, snapshot.container_identity))
+          ? LinuxParentIdentityValue(env, snapshot.container_identity)
           : null_value);
   if (snapshot.state == "file") {
     napi_create_buffer_copy(
@@ -21829,11 +22439,7 @@ napi_value LinuxServiceObjectSnapshotValue(
     napi_set_named_property(env, result, "bytes", null_value);
     napi_set_named_property(
         env, result, "facts",
-        snapshot.object_kind == "enablement-directory"
-            ? LinuxParentIdentityValue(
-                env, snapshot.directory_identity)
-            : ServiceStoreIdentityValue(
-                env, snapshot.directory_identity));
+        LinuxParentIdentityValue(env, snapshot.directory_identity));
     napi_set_named_property(env, result, "target", null_value);
   } else if (snapshot.state == "symlink") {
     napi_set_named_property(env, result, "bytes", null_value);
@@ -21877,6 +22483,36 @@ napi_value ReadLinuxServiceObject(napi_env env,
     return nullptr;
   }
   LinuxServiceObjectSnapshot snapshot;
+  if (object_kind == "daemon-instance-unit" || object_kind == "bot-dropin-directory" ||
+      object_kind == "daemon-template-dropin-directory") {
+    // Inspect occupation only, without following the leaf (including dangling
+    // symlinks). This selector is deliberately absent from the shared mutable
+    // object resolver: callers may never read contents, publish, or remove it.
+    const bool bot = object_kind == "bot-dropin-directory";
+    const bool shared = object_kind == "daemon-template-dropin-directory";
+    if ((shared ? !scope->service_key.empty() :
+         bot ? scope->service_key != "bot" : !ValidServiceInstanceKey(scope->service_key)) ||
+        !RevalidateServiceStoreHandle(scope)) {
+      ServiceError(env, "SERVICE_INVALID", "read_linux_service_object");
+      return nullptr;
+    }
+    const std::string name = shared ? "gjc-remote-daemon@.service.d" :
+        bot ? "gjc-remote-bot.service.d" :
+        "gjc-remote-daemon@" + scope->service_key + ".service";
+    struct stat facts{};
+    if (fstatat(scope->object, name.c_str(), &facts, AT_SYMLINK_NOFOLLOW) == 0) {
+      ServiceError(env, "SERVICE_PENDING", "read_linux_service_object");
+      return nullptr;
+    }
+    if (errno != ENOENT || !RevalidateServiceStoreHandle(scope)) {
+      ServiceError(env, "SERVICE_STALE", "read_linux_service_object", 0, true);
+      return nullptr;
+    }
+    snapshot.object_kind = object_kind;
+    snapshot.parent_identity = scope->identity;
+    snapshot.state = "absent";
+    return LinuxServiceObjectResultValue(env, snapshot, 0);
+  }
   if (!ReadLinuxServiceObjectSnapshot(
           scope, object_kind, &snapshot)) {
     ServiceError(env, "SERVICE_STALE",
@@ -21921,15 +22557,8 @@ bool LinuxServiceSnapshotMatchesValue(
           parent, actual.parent_identity)) return false;
   if (actual.container_present) {
     ServiceStoreIdentity container;
-    const bool parsed = actual.container_owned
-        ? ServiceStoreIdentityArg(env, captured[3], &container)
-        : LinuxParentIdentityArg(env, captured[3], &container);
-    if (!parsed ||
-        (actual.container_owned
-            ? !SameServiceStoreIdentity(
-                container, actual.container_identity)
-            : !LinuxPhysicalIdentityMatches(
-                container, actual.container_identity))) {
+    if (!LinuxParentIdentityArg(env, captured[3], &container) ||
+        !LinuxPhysicalIdentityMatches(container, actual.container_identity)) {
       return false;
     }
   } else if (!ServiceStoreNull(env, captured[3])) {
@@ -21947,18 +22576,9 @@ bool LinuxServiceSnapshotMatchesValue(
   }
   if (actual.state == "directory") {
     ServiceStoreIdentity directory;
-    const bool parsed =
-        actual.object_kind == "enablement-directory"
-            ? LinuxParentIdentityArg(
-                env, captured[5], &directory)
-            : ServiceStoreIdentityArg(
-                env, captured[5], &directory);
-    return ServiceStoreNull(env, captured[4]) && parsed &&
-        (actual.object_kind == "enablement-directory"
-            ? LinuxPhysicalIdentityMatches(
-                directory, actual.directory_identity)
-            : SameServiceStoreIdentity(
-                directory, actual.directory_identity)) &&
+    return ServiceStoreNull(env, captured[4]) &&
+        LinuxParentIdentityArg(env, captured[5], &directory) &&
+        LinuxPhysicalIdentityMatches(directory, actual.directory_identity) &&
         ServiceStoreNull(env, captured[6]);
   }
   if (actual.state == "symlink") {
@@ -21981,6 +22601,7 @@ bool LinuxServiceMutationLock(
     ServiceStoreHandle* scope, const std::string& object_kind,
     ServiceStoreHandle* lock) {
   if (!scope || !lock ||
+      !LinuxSystemdMutationActor() || scope->roles.system != 0 ||
       scope->kind != ServiceStoreHandleKind::LinuxScope ||
       scope->access != ServiceStoreAccess::Write ||
       lock->kind != ServiceStoreHandleKind::Lock ||
@@ -21998,72 +22619,81 @@ bool LinuxServiceMutationLock(
       lock->service_key == scope->service_key;
 }
 
-bool CreateLinuxGlobalEnablementDirectory(
+bool CreateLinuxSystemdDirectory(
     int parent, const std::string& name,
-    ServiceStoreIdentity* identity, uint32_t* writes) {
-  if (mkdirat(parent, name.c_str(), 0755) != 0) return false;
+    ServiceStoreIdentity* identity, uint32_t* writes, int* result) {
+  *result = -1;
+  if (!LinuxSystemdMutationActor() ||
+      !VerifyLinuxTrustedSystemdDirectory(parent) ||
+      mkdirat(parent, name.c_str(), 0700) != 0) return false;
   ++*writes;
   int directory = openat(parent, name.c_str(),
       O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
   if (directory < 0) return false;
-  bool configured = fchown(directory, 0, 0) == 0 &&
-      fchmod(directory, 0755) == 0;
-  acl_t access = configured
-      ? acl_from_text("u::rwx,g::r-x,o::r-x") : nullptr;
-  configured = configured && access &&
-      acl_set_fd(directory, access) == 0;
-  if (access) acl_free(access);
-  const std::string descriptor =
-      "/proc/self/fd/" + std::to_string(directory);
-  if (configured &&
-      acl_delete_def_file(descriptor.c_str()) != 0 &&
-      errno != ENODATA) configured = false;
-  if (configured) ++*writes;
-  configured = configured &&
-      VerifyLinuxTrustedSystemdDirectory(directory) &&
-      CapturePhysicalDirectoryIdentity(directory, identity);
-  close(directory);
-  return configured;
+  *result = directory;
+  return ApplyLinuxSystemdPolicy(directory, true, writes) &&
+      CaptureLinuxSystemdIdentity(directory, true, identity) &&
+      LinuxSystemdNamedIdentityMatches(parent, name, *identity, true);
 }
 
-bool PublishLinuxOwnedFile(
+bool CreateLinuxSystemdFile(
+    int parent, const std::string& name, const std::vector<uint8_t>& bytes,
+    ServiceStoreIdentity* identity, uint32_t* writes, int* result) {
+  *result = -1;
+  if (!LinuxSystemdMutationActor() ||
+      !VerifyLinuxTrustedSystemdDirectory(parent)) return false;
+  *result = openat(parent, name.c_str(),
+      O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (*result < 0) return false;
+  ++*writes;
+  if (!ApplyLinuxSystemdPolicy(*result, false, writes)) return false;
+  size_t offset = 0;
+  while (offset < bytes.size()) {
+    const ssize_t count = write(*result, bytes.data() + offset, bytes.size() - offset);
+    if (count < 0 && errno == EINTR) continue;
+    if (count <= 0) return false;
+    offset += static_cast<size_t>(count);
+  }
+  if (!bytes.empty()) ++*writes;
+  return fsync(*result) == 0 && lseek(*result, 0, SEEK_SET) >= 0 &&
+      CaptureLinuxSystemdIdentity(*result, false, identity) &&
+      LinuxSystemdNamedIdentityMatches(parent, name, *identity, false);
+}
+
+bool PublishLinuxSystemdFile(
     ServiceStoreHandle* scope, int parent,
     const std::string& name, const std::vector<uint8_t>& bytes,
     const LinuxServiceObjectSnapshot& before,
-    bool replace, uint32_t* writes) {
+    bool replace, ServiceStoreFileFacts* published, uint32_t* writes, int* created) {
   std::string temporary;
   if (!ServiceStoreTemporaryName(
           &temporary, "linux-unit")) return false;
   ServiceStoreIdentity candidate_identity;
-  int candidate = -1;
-  if (!CreateServiceStoreFile(
-          parent, temporary, scope->roles,
-          ServiceAclProfile::ControlFile, bytes,
-          &candidate_identity, writes, &candidate)) {
+  if (!CreateLinuxSystemdFile(parent, temporary, bytes,
+          &candidate_identity, writes, created) ||
+      !RevalidateServiceStoreHandle(scope)) {
     return false;
   }
-  close(candidate);
   const bool renamed = RenameAt2(
       parent, temporary, name, replace ? 2u : 1u) == 0;
   if (!renamed) return false;
   ++*writes;
-  ServiceStoreFileFacts published;
   std::vector<uint8_t> published_bytes;
   bool absent = false;
-  if (!ReadLinuxOwnedServiceFile(
-          parent, name, scope->roles,
-          &published, &published_bytes, &absent) ||
+  if (!ReadLinuxSystemdFile(
+          parent, name,
+          published, &published_bytes, &absent) ||
       absent || published_bytes != bytes ||
       !SameServiceStoreIdentity(
-          published.identity, candidate_identity)) {
+          published->identity, candidate_identity)) {
     return false;
   }
   if (replace) {
     ServiceStoreFileFacts displaced;
     std::vector<uint8_t> displaced_bytes;
     bool displaced_absent = false;
-    if (!ReadLinuxOwnedServiceFile(
-            parent, temporary, scope->roles,
+    if (!ReadLinuxSystemdFile(
+            parent, temporary,
             &displaced, &displaced_bytes, &displaced_absent) ||
         displaced_absent ||
         displaced_bytes != before.bytes ||
@@ -22080,8 +22710,14 @@ bool PublishLinuxOwnedFile(
 bool CreateLinuxServiceSymlink(
     int parent, const LinuxServiceObjectSpec& spec,
     LinuxSymlinkFacts* facts, uint32_t* writes) {
-  if (symlinkat(spec.link_target.c_str(), parent,
+  if (!LinuxSystemdMutationActor() ||
+      !VerifyLinuxTrustedSystemdDirectory(parent) ||
+      symlinkat(spec.link_target.c_str(), parent,
                 spec.leaf_name.c_str()) != 0) return false;
+  ++*writes;
+  if (fchownat(parent, spec.leaf_name.c_str(), 0, 0, AT_SYMLINK_NOFOLLOW) != 0) {
+    return false;
+  }
   ++*writes;
   bool absent = false;
   std::string target;
@@ -22089,6 +22725,23 @@ bool CreateLinuxServiceSymlink(
           parent, spec.leaf_name, facts, &target, &absent) &&
       !absent && target == spec.link_target &&
       fsync(parent) == 0;
+}
+
+bool LinuxPublishedServiceObjectMatches(
+    const LinuxServiceObjectSpec& spec,
+    const LinuxServiceObjectSnapshot& published,
+    const LinuxServiceObjectSnapshot& actual) {
+  if (spec.type == LinuxServiceObjectType::File) {
+    return actual.state == "file" && actual.bytes == published.bytes &&
+        SameServiceStoreFileFacts(actual.file_facts, published.file_facts);
+  }
+  if (spec.type == LinuxServiceObjectType::Directory) {
+    return actual.state == "directory" &&
+        SameServicePhysicalIdentity(actual.directory_identity,
+                                    published.directory_identity);
+  }
+  return actual.state == "symlink" && actual.target == published.target &&
+      SameLinuxSymlinkFacts(actual.link_facts, published.link_facts);
 }
 #endif
 
@@ -22161,30 +22814,49 @@ napi_value PublishLinuxServiceObject(
   }
   uint32_t writes = 0;
   bool changed = false;
+  int created = -1;
+  LinuxServiceObjectSnapshot published;
+  if (!RevalidateLinuxObjectContainer(scope, spec, parent, parent_identity) ||
+      !SameServicePhysicalIdentity(parent_identity,
+          before.container_present ? before.container_identity : before.parent_identity) ||
+      !LinuxServiceMutationLock(scope, object_kind, lock)) {
+    if (parent >= 0) close(parent);
+    ServiceError(env, "SERVICE_STALE", "publish_linux_service_object");
+    return nullptr;
+  }
   if (spec.type == LinuxServiceObjectType::File) {
-    changed = PublishLinuxOwnedFile(
+    published.bytes = bytes;
+    changed = PublishLinuxSystemdFile(
         scope, parent, spec.leaf_name, bytes,
-        before, !expected_null, &writes);
+        before, !expected_null, &published.file_facts, &writes, &created);
   } else if (spec.type == LinuxServiceObjectType::Directory) {
-    ServiceStoreIdentity identity;
-    if (spec.global_directory) {
-      changed = CreateLinuxGlobalEnablementDirectory(
-          parent, spec.leaf_name, &identity, &writes);
-    } else {
-      int created = -1;
-      changed = CreateServiceStoreDirectory(
-          parent, spec.leaf_name, scope->roles,
-          ServiceAclProfile::ControlDirectory,
-          &identity, &writes, &created);
-      if (created >= 0) close(created);
-    }
+    changed = CreateLinuxSystemdDirectory(
+        parent, spec.leaf_name, &published.directory_identity, &writes, &created);
     changed = changed && fsync(parent) == 0;
   } else {
-    LinuxSymlinkFacts facts;
-    changed = CreateLinuxServiceSymlink(
-        parent, spec, &facts, &writes);
+    published.target = spec.link_target;
+    changed = VerifyLinuxSystemdLinkTarget(scope, spec) &&
+        CreateLinuxServiceSymlink(parent, spec, &published.link_facts, &writes);
   }
-  if (parent >= 0) close(parent);
+  LinuxServiceObjectSnapshot after;
+  bool observed = changed &&
+      ReadLinuxServiceObjectSnapshot(scope, object_kind, &after) &&
+      LinuxPublishedServiceObjectMatches(spec, published, after);
+  if (observed && spec.type != LinuxServiceObjectType::Symlink) {
+    const bool directory = spec.type == LinuxServiceObjectType::Directory;
+    const ServiceStoreIdentity& expected = directory
+        ? published.directory_identity : published.file_facts.identity;
+    ServiceStoreIdentity held;
+    observed = created >= 0 &&
+        CaptureLinuxSystemdIdentity(created, directory, &held) &&
+        SameServicePhysicalIdentity(held, expected) &&
+        LinuxSystemdNamedIdentityMatches(parent, spec.leaf_name, held, directory);
+  }
+  observed = observed &&
+      RevalidateLinuxObjectContainer(scope, spec, parent, parent_identity) &&
+      LinuxServiceMutationLock(scope, object_kind, lock);
+  if (created >= 0 && close(created) != 0) changed = false;
+  if (parent >= 0 && close(parent) != 0) changed = false;
   if (!changed) {
     ServiceError(env,
         writes == 0 ? "SERVICE_IO_FAILED"
@@ -22193,16 +22865,7 @@ napi_value PublishLinuxServiceObject(
         writes != 0);
     return nullptr;
   }
-  LinuxServiceObjectSnapshot after;
-  if (!ReadLinuxServiceObjectSnapshot(
-          scope, object_kind, &after) ||
-      (spec.type == LinuxServiceObjectType::File &&
-       (after.state != "file" || after.bytes != bytes)) ||
-      (spec.type == LinuxServiceObjectType::Directory &&
-       after.state != "directory") ||
-      (spec.type == LinuxServiceObjectType::Symlink &&
-       (after.state != "symlink" ||
-        after.target != spec.link_target))) {
+  if (!observed) {
     ServiceError(env, "SERVICE_MANUAL_CLEANUP",
                  "publish_linux_service_object", writes, true);
     return nullptr;
@@ -22236,17 +22899,19 @@ bool LinuxDirectoryEmpty(int directory) {
     errno = 0;
   }
   const bool valid = !empty || errno == 0;
-  closedir(stream);
-  return valid && empty;
+  const bool closed = closedir(stream) == 0;
+  return valid && empty && closed;
 }
 
-bool RemoveLinuxOwnedFile(
+bool RemoveLinuxSystemdFile(
     ServiceStoreHandle* scope, int parent,
     const LinuxServiceObjectSpec& spec,
     const LinuxServiceObjectSnapshot& expected,
     uint32_t* writes) {
   std::string quarantine;
-  if (!ServiceStoreTemporaryName(
+  if (!LinuxSystemdMutationActor() ||
+      !VerifyLinuxTrustedSystemdDirectory(parent) ||
+      !RevalidateServiceStoreHandle(scope) || !ServiceStoreTemporaryName(
           &quarantine, "linux-remove")) return false;
   if (RenameAt2(parent, spec.leaf_name,
                 quarantine, 1) != 0) return false;
@@ -22254,15 +22919,17 @@ bool RemoveLinuxOwnedFile(
   ServiceStoreFileFacts moved;
   std::vector<uint8_t> bytes;
   bool absent = false;
-  if (!ReadLinuxOwnedServiceFile(
-          parent, quarantine, scope->roles,
+  if (!ReadLinuxSystemdFile(
+          parent, quarantine,
           &moved, &bytes, &absent) ||
       absent || bytes != expected.bytes ||
       !SameServiceStoreFileFacts(
           moved, expected.file_facts)) {
     return false;
   }
-  if (unlinkat(parent, quarantine.c_str(), 0) != 0) return false;
+  if (!RevalidateServiceStoreHandle(scope) ||
+      !LinuxSystemdNamedIdentityMatches(parent, quarantine, moved.identity, false) ||
+      unlinkat(parent, quarantine.c_str(), 0) != 0) return false;
   ++*writes;
   struct stat probe{};
   return fstatat(parent, spec.leaf_name.c_str(), &probe,
@@ -22275,7 +22942,8 @@ bool RemoveLinuxServiceSymlink(
     const LinuxServiceObjectSnapshot& expected,
     uint32_t* writes) {
   std::string quarantine;
-  if (!ServiceStoreTemporaryName(
+  if (!LinuxSystemdMutationActor() ||
+      !VerifyLinuxTrustedSystemdDirectory(parent) || !ServiceStoreTemporaryName(
           &quarantine, "linux-unlink")) return false;
   if (RenameAt2(parent, spec.leaf_name,
                 quarantine, 1) != 0) return false;
@@ -22343,24 +23011,29 @@ napi_value RemoveLinuxServiceObject(
   }
   uint32_t writes = 0;
   bool removed = false;
+  if (!RevalidateLinuxObjectContainer(scope, spec, parent, parent_identity) ||
+      !SameServicePhysicalIdentity(parent_identity,
+          before.container_present ? before.container_identity : before.parent_identity) ||
+      !LinuxServiceMutationLock(scope, object_kind, lock)) {
+    if (parent >= 0) close(parent);
+    ServiceError(env, "SERVICE_STALE", "remove_linux_service_object");
+    return nullptr;
+  }
   if (spec.type == LinuxServiceObjectType::File) {
-    removed = RemoveLinuxOwnedFile(
+    removed = RemoveLinuxSystemdFile(
         scope, parent, spec, before, &writes);
   } else if (spec.type == LinuxServiceObjectType::Symlink) {
     removed = RemoveLinuxServiceSymlink(
         parent, spec, before, &writes);
   } else {
-    int directory = openat(parent, spec.leaf_name.c_str(),
-        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    LinuxSystemdDescriptor directory(openat(parent, spec.leaf_name.c_str(),
+        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
     ServiceStoreIdentity identity;
-    const bool exact = directory >= 0 &&
-        CaptureServiceStoreIdentity(
-            directory, scope->roles,
-            ServiceAclProfile::ControlDirectory, &identity) &&
-        SameServiceStoreIdentity(
+    const bool exact = CaptureLinuxSystemdIdentity(directory.value, true, &identity) &&
+        SameServicePhysicalIdentity(
             identity, before.directory_identity) &&
-        LinuxDirectoryEmpty(directory);
-    if (directory >= 0) close(directory);
+        LinuxSystemdNamedIdentityMatches(parent, spec.leaf_name, identity, true) &&
+        LinuxDirectoryEmpty(directory.value);
     if (exact) {
       std::string quarantine;
       if (ServiceStoreTemporaryName(
@@ -22368,28 +23041,37 @@ napi_value RemoveLinuxServiceObject(
           RenameAt2(parent, spec.leaf_name,
                     quarantine, 1) == 0) {
         ++writes;
-        int moved = openat(parent, quarantine.c_str(),
-            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        LinuxSystemdDescriptor moved(openat(parent, quarantine.c_str(),
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         ServiceStoreIdentity moved_identity;
-        const bool moved_exact = moved >= 0 &&
-            CaptureServiceStoreIdentity(
-                moved, scope->roles,
-                ServiceAclProfile::ControlDirectory,
-                &moved_identity) &&
-            SameServiceStoreIdentity(
+        const bool moved_exact = CaptureLinuxSystemdIdentity(
+                moved.value, true, &moved_identity) &&
+            SameServicePhysicalIdentity(
                 moved_identity, before.directory_identity) &&
-            LinuxDirectoryEmpty(moved);
-        if (moved >= 0) close(moved);
+            LinuxSystemdNamedIdentityMatches(parent, quarantine, identity, true) &&
+            LinuxDirectoryEmpty(moved.value) &&
+            RevalidateLinuxObjectContainer(scope, spec, parent, parent_identity) &&
+            LinuxServiceMutationLock(scope, object_kind, lock);
         if (moved_exact &&
             unlinkat(parent, quarantine.c_str(),
                      AT_REMOVEDIR) == 0) {
           ++writes;
           removed = fsync(parent) == 0;
         }
+        const bool closed = moved.Close();
+        removed = removed && closed;
       }
     }
+    const bool closed = directory.Close();
+    removed = removed && closed;
   }
-  close(parent);
+  LinuxServiceObjectSnapshot after;
+  const bool observed = removed &&
+      ReadLinuxServiceObjectSnapshot(scope, object_kind, &after) &&
+      after.state == "absent" &&
+      RevalidateLinuxObjectContainer(scope, spec, parent, parent_identity) &&
+      LinuxServiceMutationLock(scope, object_kind, lock);
+  if (close(parent) != 0) removed = false;
   if (!removed) {
     ServiceError(env,
         writes == 0 ? "SERVICE_STALE"
@@ -22398,10 +23080,7 @@ napi_value RemoveLinuxServiceObject(
         writes != 0);
     return nullptr;
   }
-  LinuxServiceObjectSnapshot after;
-  if (!ReadLinuxServiceObjectSnapshot(
-          scope, object_kind, &after) ||
-      after.state != "absent") {
+  if (!observed) {
     ServiceError(env, "SERVICE_MANUAL_CLEANUP",
                  "remove_linux_service_object", writes, true);
     return nullptr;
@@ -22623,12 +23302,23 @@ napi_value NativeControlContract(napi_env env, napi_callback_info) {
     "read_win32_boot_clock",
     "observe_self_process_epoch",
     "read_self_service_config",
+#ifdef GJC_INSTALL_SESSION_V3
+    "begin_install_v3",
+    "consume_install_v3",
+    "seal_install_v3",
+    "publish_install_v3",
+    "close_install_v3",
+#endif
   };
   napi_value result, value, array, signatures;
   napi_create_object(env, &result);
   napi_create_uint32(env, 5, &value); napi_set_named_property(env, result, "contractVersion", value);
   napi_create_uint32(env, 3, &value); napi_set_named_property(env, result, "contractRevision", value);
   napi_create_uint32(env, 8, &value); napi_set_named_property(env, result, "napi", value);
+#ifdef GJC_INSTALL_SESSION_V3
+  ServiceSetUint32(env, result, "controllerSessionVersion", 3);
+  ServiceSetString(env, result, "controllerDurability", "syncfs-v2");
+#endif
   napi_create_array_with_length(env, sizeof(capabilities) / sizeof(capabilities[0]), &array);
   for (uint32_t i = 0; i < sizeof(capabilities) / sizeof(capabilities[0]); ++i) {
     napi_create_string_utf8(env, capabilities[i], NAPI_AUTO_LENGTH, &value);
@@ -22732,11 +23422,26 @@ napi_value NativeControlContract(napi_env env, napi_callback_info) {
   signature("read_win32_boot_clock", {});
   signature("observe_self_process_epoch", {});
   signature("read_self_service_config", {});
+#ifdef GJC_INSTALL_SESSION_V3
+  signature("begin_install_v3", {"originalRoot", "artifactLock", "binding"});
+  signature("consume_install_v3", {"session", "frame"});
+  signature("seal_install_v3", {"session", "directoryHandle", "expectedIdentity"});
+  signature("publish_install_v3", {"session", "destinationHandle", "intentBinding"});
+  signature("close_install_v3", {"session"});
+#endif
   napi_set_named_property(env, result, "capabilitySignatures", signatures);
   return result;
 }
 
 napi_value Init(napi_env env, napi_value exports) {
+#ifdef GJC_INSTALL_SESSION_V3
+  struct utsname kernel{};
+  if (uname(&kernel) != 0 || !InstallSyncKernel(kernel.release)) {
+    napi_throw_error(env, "ERR_NATIVE_CONTROL_INIT",
+        "Linux package installation requires a stable Linux kernel >= 5.17");
+    return nullptr;
+  }
+#endif
 #ifdef _WIN32
   if (!InventoryFileIdVectorsValid()) {
     napi_throw_error(env, "ERR_NATIVE_CONTROL_INIT",
@@ -22759,7 +23464,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"open_verified_parent", nullptr, OpenVerifiedParent, nullptr, nullptr, nullptr, napi_default, nullptr}, {"open_no_follow", nullptr, OpenNoFollowMethod, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"read_identity", nullptr, ReadIdentity, nullptr, nullptr, nullptr, napi_default, nullptr}, {"read_acl", nullptr, ReadAcl, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"path_exists_no_follow", nullptr, PathExistsNoFollow, nullptr, nullptr, nullptr, napi_default, nullptr},
-    {"set_role_acl", nullptr, SetRoleAcl, nullptr, nullptr, nullptr, napi_default, nullptr}, {"set_exact_role_acl", nullptr, SetExactRoleAcl, nullptr, nullptr, nullptr, napi_default, nullptr}, {"verify_exact_role_acl", nullptr, VerifyExactRoleAclMethod, nullptr, nullptr, nullptr, napi_default, nullptr}, {"read_verified_bytes", nullptr, ReadVerifiedBytes, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"set_exact_role_acl", nullptr, SetExactRoleAcl, nullptr, nullptr, nullptr, napi_default, nullptr}, {"verify_exact_role_acl", nullptr, VerifyExactRoleAclMethod, nullptr, nullptr, nullptr, napi_default, nullptr}, {"read_verified_bytes", nullptr, ReadVerifiedBytes, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"create_exclusive_temp", nullptr, CreateExclusiveTemp, nullptr, nullptr, nullptr, napi_default, nullptr}, {"flush_file", nullptr, FlushFile, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"flush_directory_or_volume", nullptr, FlushDirectoryOrVolume, nullptr, nullptr, nullptr, napi_default, nullptr}, {"replace_existing_atomic", nullptr, ReplaceExistingAtomic, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"create_absent_exclusive", nullptr, CreateAbsentExclusive, nullptr, nullptr, nullptr, napi_default, nullptr}, {"ensure_control_directory", nullptr, EnsureControlDirectory, nullptr, nullptr, nullptr, napi_default, nullptr}, {"acquire_native_lock", nullptr, AcquireNativeLock, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -22835,7 +23540,14 @@ napi_value Init(napi_env env, napi_value exports) {
     {"read_win32_service_log_observer", nullptr, ReadWin32ServiceLogObserver, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"read_win32_boot_clock", nullptr, ReadWin32BootClock, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"observe_self_process_epoch", nullptr, ObserveSelfProcessEpoch, nullptr, nullptr, nullptr, napi_default, nullptr},
-    {"read_self_service_config", nullptr, ReadSelfServiceConfig, nullptr, nullptr, nullptr, napi_default, nullptr}
+    {"read_self_service_config", nullptr, ReadSelfServiceConfig, nullptr, nullptr, nullptr, napi_default, nullptr},
+#ifdef GJC_INSTALL_SESSION_V3
+    {"begin_install_v3", nullptr, BeginInstallV3, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"consume_install_v3", nullptr, ConsumeInstallV3, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"seal_install_v3", nullptr, SealInstallV3, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"publish_install_v3", nullptr, PublishInstallV3, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"close_install_v3", nullptr, CloseInstallV3, nullptr, nullptr, nullptr, napi_default, nullptr},
+#endif
   };
   napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods);
   return exports;

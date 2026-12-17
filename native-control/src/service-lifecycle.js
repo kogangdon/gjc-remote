@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import {
+  LINUX_PACKAGE_PROFILE,
   SERVICE_OPERATIONS,
   buildServiceCandidateProof,
   buildServiceFinalProof,
@@ -18,10 +19,13 @@ import {
   serviceConfigurationFingerprint,
   serviceKeyForTarget,
   serviceRolesFingerprint,
+  validateServiceArtifactBinding,
   validateServiceLifecycleRequest,
+  validateServiceNativeIdentity,
+  validateServiceTransaction,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { canonicalJsonHash } from '@gjc-remote/shared/strict-json';
-import { recordServiceCleanupOutcomeInternal } from './service-store.js';
+import { observeServiceCleanupOutcomeInternal, recordServiceCleanupOutcomeInternal } from './service-store.js';
 
 const MUTATIONS = new Set(['install', 'update', 'rollback', 'uninstall']);
 const MANUAL_REASONS = new Set([
@@ -37,6 +41,7 @@ const MANUAL_REASONS = new Set([
 ]);
 const HEX = /^[0-9a-f]{64}$/;
 const NONCE = /^[0-9a-f]{32}$/;
+const LINUX_RELEASE_ROOT = '/opt/gjc-remote/releases';
 const SAFE_ERROR_CODE = /^(?:SERVICE|DEPLOYMENT|NATIVE|RELEASE|INVENTORY)_[A-Z0-9_]{1,63}$/;
 const plain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
 const hash = (v) => canonicalJsonHash(v);
@@ -63,8 +68,9 @@ async function settleLifecycleCleanup(subject, session, acquisition, primary, op
   const failures = [];
   try { await acquisition?.close?.(); } catch (error) { failures.push(error); }
   try { required(session, 'close', 'close_service_store'); } catch (error) { failures.push(error); }
-  recordServiceCleanupOutcomeInternal(subject, primary.hasPrimary, primary.value, failures, session, writesOf(session, driver));
-  if (!primary.hasPrimary && failures.length !== 0) {
+  const evidence = recordServiceCleanupOutcomeInternal(subject, primary.hasPrimary, primary.value, failures, session, writesOf(session, driver), driver);
+  if (!primary.hasPrimary && (failures.length !== 0 || evidence.writes === null ||
+      evidence.cleanup?.blockedUnattempted > 0 || evidence.cleanup?.attemptedUnconfirmed > 0)) {
     fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, driver));
   }
 }
@@ -76,10 +82,37 @@ function validWindowsRelativePath(value) {
     !value.includes('\0') && value.split('/').every((segment) =>
       segment.length > 0 && segment !== '.' && segment !== '..');
 }
+function validRelativeEntrypoint(value, platform) {
+  return platform === 'win32' ? validWindowsRelativePath(value) :
+    typeof value === 'string' && value.length > 0 &&
+    Buffer.byteLength(value, 'utf8') <= 4096 && !/[\\\0]/.test(value) &&
+    !/^[A-Za-z]:/.test(value) && value.split('/').length <= 64 &&
+    value.split('/').every((segment) => segment.length > 0 &&
+      segment !== '.' && segment !== '..');
+}
 function sameWindowsPath(left, right) {
   return typeof left === 'string' && typeof right === 'string' &&
     left.replaceAll('/', '\\').toLowerCase() ===
       right.replaceAll('/', '\\').toLowerCase();
+}
+function sameArtifactPath(left, right, platform) {
+  return platform === 'win32' ? sameWindowsPath(left, right) :
+    typeof left === 'string' && left === right;
+}
+function validArtifactAbsolutePath(value, platform) {
+  return typeof value === 'string' && !value.includes('\0') &&
+    (platform === 'win32'
+      ? value.length <= 32768 && path.win32.isAbsolute(value)
+      : Buffer.byteLength(value, 'utf8') < 4096 &&
+        !value.includes('\\') && path.posix.isAbsolute(value) &&
+        path.posix.normalize(value) === value);
+}
+function matchesArtifactPath(value, fingerprint, relativePath, platform) {
+  return validArtifactAbsolutePath(value, platform) && (platform === 'win32'
+    ? value.toLowerCase().endsWith(
+      `\\${fingerprint}\\${relativePath.replaceAll('/', '\\')}`.toLowerCase(),
+    )
+    : value === `${LINUX_RELEASE_ROOT}/${fingerprint}/${relativePath}`);
 }
 function validAbsoluteEntrypoint(v, platform) {
   return typeof v === 'string' && v.length > 0 &&
@@ -127,6 +160,12 @@ function safeErrorCode(error) {
     return typeof code === 'string' && SAFE_ERROR_CODE.test(code) ? code : null;
   } catch { return null; }
 }
+function knownWritesFrom(value) {
+  try {
+    const count = value?.writes;
+    return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+  } catch { return 0; }
+}
 function safeErrorAmbiguous(error) {
   try { return error?.ambiguous === true; } catch { return false; }
 }
@@ -172,42 +211,21 @@ function releaseFingerprint(value) {
     value?.manifest?.manifestFingerprint ?? null;
 }
 
-/* Windows entrypoints remain signed component-relative names here. Lifecycle
+/* Entrypoints remain signed component-relative names here. Lifecycle
  * planning resolves only an intent; launch paths come from observed location
- * receipts. Linux keeps its existing absolute-root normalization. */
-function normalizeEntrypoint(value, component, publication, platform) {
+ * receipts, never an absolute manifest path or the controller's cwd. */
+function normalizeEntrypoint(value, component, platform) {
   const manifest = value?.manifest ?? value?.application ?? value?.applicationManifest ?? value;
-  if (platform === 'win32') {
-    const signedPath = manifest?.entrypoints?.[component];
-    if (!validWindowsRelativePath(signedPath) ||
-        (value?.entrypointPath !== undefined && value.entrypointPath !== signedPath) ||
-        (manifest?.entrypointPath !== undefined && manifest.entrypointPath !== signedPath)) {
-      fail('SERVICE_SCOPE_MISMATCH', 'acquire_release');
-    }
-    return signedPath;
+  const signedPath = manifest?.entrypoints?.[component];
+  if (!validRelativeEntrypoint(signedPath, platform) ||
+      (value?.entrypointPath !== undefined && value.entrypointPath !== signedPath) ||
+      (manifest?.entrypointPath !== undefined && manifest.entrypointPath !== signedPath)) {
+    fail('SERVICE_SCOPE_MISMATCH', 'acquire_release');
   }
-  const configured = value?.entrypointPath ?? manifest?.entrypointPath ??
-    manifest?.entrypoints?.[component] ?? manifest?.configuration?.entrypointPath;
-  if (typeof configured !== 'string' || configured.length === 0) fail('SERVICE_INVALID', 'acquire_release');
-  const isAbsolute = platform === 'win32' ? /^(?:[A-Za-z]:[\\/]|\\\\)/.test(configured) : configured.startsWith('/');
-  if (isAbsolute) return configured;
-  // A relative entrypoint is meaningful only after publication has returned
-  // an authenticated root binding.  Never resolve it against a manifest path
-  // or the controller's cwd: those values are not proof of the installed
-  // release directory.
-  const root = publication?.publishedPath;
-  if (!validAbsoluteEntrypoint(root, platform)) fail('SERVICE_PENDING', 'acquire_release');
-  const resolved = platform === 'win32'
-    ? path.win32.resolve(root, configured.replaceAll('/', '\\'))
-    : path.posix.resolve(root, configured);
-  const prefix = platform === 'win32' ? path.win32.resolve(root) : path.posix.resolve(root);
-  const folded = platform === 'win32' ? resolved.toLowerCase() : resolved;
-  const foldedPrefix = platform === 'win32' ? prefix.toLowerCase() : prefix;
-  if (folded !== foldedPrefix && !folded.startsWith(`${foldedPrefix}${platform === 'win32' ? '\\' : '/'}`)) fail('SERVICE_INVALID', 'acquire_release');
-  return resolved;
+  return signedPath;
 }
 
-function normalizeRelease(value, request, platform, publication = null) {
+function normalizeRelease(value, request, platform) {
   if (!plain(value)) fail('SERVICE_INVALID', 'acquire_release');
   const manifest = value.manifest ?? value.application ?? value.applicationManifest ?? value;
   const applicationManifestFingerprint = releaseFingerprint(value) ?? releaseFingerprint(manifest);
@@ -220,7 +238,7 @@ function normalizeRelease(value, request, platform, publication = null) {
   if (!validHash(applicationManifestFingerprint) || (platform === 'win32' && !validHash(shawlManifestFingerprint)) ||
       !Number.isSafeInteger(releaseSequence) || releaseSequence < 1 || !validHash(releaseTreeFingerprint) ||
       !validHash(compatibilityFingerprint)) fail('SERVICE_INVALID', 'acquire_release');
-  const entrypointPath = normalizeEntrypoint(value, request.target.component, publication, platform);
+  const entrypointPath = normalizeEntrypoint(value, request.target.component, platform);
   return Object.freeze({
     manifest, shawlManifest: shawl, applicationManifestFingerprint, shawlManifestFingerprint,
     releaseSequence, releaseTreeFingerprint, compatibilityFingerprint, entrypointPath,
@@ -247,9 +265,9 @@ function exactPlain(value, keys) {
     keys.every((key) => Object.hasOwn(value, key));
 }
 
-function signedEntrypoint(manifest, component, operation) {
+function signedEntrypoint(manifest, component, operation, platform = manifest?.target?.platform ?? 'win32') {
   const value = manifest?.entrypoints?.[component];
-  if (!validWindowsRelativePath(value)) fail('SERVICE_SCOPE_MISMATCH', operation);
+  if (!validRelativeEntrypoint(value, platform)) fail('SERVICE_SCOPE_MISMATCH', operation);
   return value;
 }
 
@@ -265,6 +283,7 @@ function planShawlLocation(session, manifest, operation) {
 }
 
 function planArtifactIntent(session, purpose, manifest, relativePath, operation) {
+  const platform = session.platform ?? manifest?.target?.platform;
   const artifactFingerprint = purpose === 'application'
     ? manifest?.archive?.sha256
     : manifest?.executable?.sha256;
@@ -278,22 +297,19 @@ function planArtifactIntent(session, purpose, manifest, relativePath, operation)
       !validHash(artifactFingerprint) ||
       intent.artifactFingerprint !== artifactFingerprint ||
       intent.relativePath !== relativePath ||
-      typeof intent.absoluteRoot !== 'string' ||
-      !path.win32.isAbsolute(intent.absoluteRoot) ||
-      typeof intent.absolutePath !== 'string' ||
-      !path.win32.isAbsolute(intent.absolutePath) ||
-      intent.absoluteRoot.length > 32768 || intent.absolutePath.length > 32768 ||
-      intent.absoluteRoot.includes('\0') || intent.absolutePath.includes('\0') ||
+      !validArtifactAbsolutePath(intent.absoluteRoot, platform) ||
+      !validArtifactAbsolutePath(intent.absolutePath, platform) ||
       !validHash(intent.anchorIdentityFingerprint) ||
       !validHash(intent.intentFingerprint) ||
       !Array.isArray(intent.missingSegments) || intent.missingSegments.length === 0 ||
       intent.missingSegments.some((segment) => typeof segment !== 'string' ||
         segment.length === 0 || segment === '.' || segment === '..' ||
-        /[\\/:\0]/.test(segment)) || intent.writes !== 0) {
+        /[\\/\0]/.test(segment) ||
+        (platform === 'win32' && segment.includes(':'))) || intent.writes !== 0) {
     fail('SERVICE_PENDING', operation);
   }
-  const expectedSuffix = `\\${artifactFingerprint}\\${relativePath.replaceAll('/', '\\')}`;
-  if (!intent.absolutePath.toLowerCase().endsWith(expectedSuffix.toLowerCase())) {
+  if (!matchesArtifactPath(intent.absolutePath, artifactFingerprint, relativePath, platform) ||
+      (platform === 'linux' && (purpose !== 'application' || intent.absoluteRoot !== LINUX_RELEASE_ROOT))) {
     fail('SERVICE_SCOPE_MISMATCH', operation);
   }
   return intent;
@@ -306,7 +322,9 @@ function publishedArtifactLocation(
   relativePath,
   operation,
   intent = null,
+  version = 1,
 ) {
+  const platform = manifest?.target?.platform ?? 'win32';
   const binding = publication?.binding;
   const rootKind = artifactKind === 'application' ? 'releases' : 'shawl';
   const artifactFingerprint = artifactKind === 'application'
@@ -317,8 +335,10 @@ function publishedArtifactLocation(
     : null;
   if (!exactPlain(publication, ['binding', 'locations']) ||
       !Object.isFrozen(publication) || !Object.isFrozen(publication.locations) ||
-      !exactPlain(binding, LOCATION_BINDING_KEYS) ||
-      binding.schemaVersion !== 1 || binding.kind !== 'service-artifact-binding' ||
+      !exactPlain(binding, version === 3
+        ? [...LOCATION_BINDING_KEYS, 'evidenceProfile', 'layoutSha256', 'settlementFingerprint']
+        : LOCATION_BINDING_KEYS) ||
+      binding.schemaVersion !== version || binding.kind !== 'service-artifact-binding' ||
       binding.artifactKind !== artifactKind || binding.rootKind !== rootKind ||
       binding.artifactFingerprint !== artifactFingerprint ||
       binding.manifestFingerprint !== manifest.manifestFingerprint ||
@@ -328,6 +348,10 @@ function publishedArtifactLocation(
       !Array.isArray(publication.locations)) {
     fail('SERVICE_SCOPE_MISMATCH', operation);
   }
+  if (platform === 'linux') {
+    try { validateServiceArtifactBinding(binding, platform); }
+    catch (error) { fail('SERVICE_SCOPE_MISMATCH', operation, 0, error); }
+  }
   const matches = publication.locations.filter((location) =>
     location?.publishedPath === relativePath);
   if (matches.length !== 1) fail('SERVICE_PENDING', operation);
@@ -336,15 +360,11 @@ function publishedArtifactLocation(
       !Object.isFrozen(location) ||
       !same(location.binding, binding) || location.schemaVersion !== 1 ||
       location.publishedPath !== relativePath ||
-      typeof location.absolutePath !== 'string' ||
-      !path.win32.isAbsolute(location.absolutePath) ||
-      location.absolutePath.length > 32768 || location.absolutePath.includes('\0') ||
-      !location.absolutePath.toLowerCase().endsWith(
-        `\\${artifactFingerprint}\\${relativePath.replaceAll('/', '\\')}`.toLowerCase(),
-      ) || !validHash(location.fileSha256) || location.writes !== 0 ||
+      !matchesArtifactPath(location.absolutePath, artifactFingerprint, relativePath, platform) ||
+      !validHash(location.fileSha256) || location.writes !== 0 ||
       !plain(location.directoryIdentity) ||
       location.directoryIdentity.profile !== 'service-release-directory' ||
-      !same(location.directoryIdentity, binding.directoryIdentity) ||
+      (platform === 'win32' && !same(location.directoryIdentity, binding.directoryIdentity)) ||
       !plain(location.fileIdentity) ||
       !['service-release-file', 'service-release-executable'].includes(
         location.fileIdentity.profile,
@@ -352,17 +372,31 @@ function publishedArtifactLocation(
         location.fileSha256 !== manifest.executable.sha256)) {
     fail('SERVICE_PENDING', operation);
   }
+  if (platform === 'linux') {
+    try {
+      validateServiceNativeIdentity(binding.directoryIdentity, platform, 'service-release-directory');
+      validateServiceNativeIdentity(location.directoryIdentity, platform, 'service-release-directory');
+      validateServiceNativeIdentity(location.fileIdentity, platform);
+      if (artifactKind !== 'application' ||
+          location.directoryIdentity.owner !== binding.directoryIdentity.owner ||
+          location.fileIdentity.owner !== binding.directoryIdentity.owner) {
+        fail('SERVICE_PENDING', operation);
+      }
+    } catch (error) {
+      fail('SERVICE_PENDING', operation, 0, error);
+    }
+  }
   if (intent !== null && (!exactPlain(intent, LOCATION_INTENT_KEYS) ||
       intent.relativePath !== relativePath ||
       intent.artifactFingerprint !== binding.artifactFingerprint ||
       intent.rootKind !== binding.rootKind ||
-      !sameWindowsPath(intent.absolutePath, location.absolutePath))) {
+      !sameArtifactPath(intent.absolutePath, location.absolutePath, platform))) {
     fail('SERVICE_STALE', operation);
   }
   return location;
 }
 
-function publishedApplicationLocation(publication, manifest, component, operation, intent = null) {
+function publishedApplicationLocation(publication, manifest, component, operation, intent = null, version = 1) {
   return publishedArtifactLocation(
     publication,
     manifest,
@@ -370,6 +404,7 @@ function publishedApplicationLocation(publication, manifest, component, operatio
     signedEntrypoint(manifest, component, operation),
     operation,
     intent,
+    version,
   );
 }
 
@@ -386,13 +421,14 @@ function publishedShawlLocation(publication, manifest, operation, intent = null)
   );
 }
 
-function releaseFromPublication(release, publication, component, operation, intent = null) {
+function releaseFromPublication(release, publication, component, operation, intent = null, version = 1) {
   const location = publishedApplicationLocation(
     publication,
     release.manifest,
     component,
     operation,
     intent,
+    version,
   );
   return Object.freeze({
     ...release,
@@ -486,6 +522,35 @@ function authenticatedOldRelease(
     shawlPublication,
     operation,
   );
+}
+
+function authenticatedLinuxStatusMetadata(session, current) {
+  const operation = 'status';
+  const fingerprint = current.applicationManifestFingerprint;
+  if (!validHash(fingerprint) ||
+      typeof session.readRetainedDeploymentEnvelope !== 'function') {
+    fail('SERVICE_PENDING', operation);
+  }
+  const retained = required(session, 'readRetainedDeploymentEnvelope', operation, {
+    purpose: 'application', manifestFingerprint: fingerprint,
+  });
+  const manifest = retained?.manifest;
+  if (retained?.purpose !== 'application' ||
+      retained.manifestFingerprint !== fingerprint ||
+      manifest?.manifestFingerprint !== fingerprint) {
+    fail('SERVICE_PENDING', operation);
+  }
+  if (current.component !== session.component || current.serviceKey !== session.serviceKey ||
+      current.platform !== session.platform || current.architecture !== session.architecture ||
+      manifest.target?.platform !== session.platform ||
+      manifest.target?.architecture !== session.architecture) {
+    fail('SERVICE_SCOPE_MISMATCH', operation);
+  }
+  signedEntrypoint(manifest, session.component, operation);
+  // The protected reader authenticates the signature/schema, tuple, retained
+  // service scope and referenced artifact (or pending transaction/floor).
+  // This is metadata authority only: no publication/location or launch path.
+  return Object.freeze({ manifest, applicationManifestFingerprint: fingerprint });
 }
 
 function oldProof(receipt, platform) {
@@ -639,8 +704,8 @@ export class ServiceLifecycle {
   #architecture(request) { return this.#options.architecture ?? request?.architecture ?? (process.arch === 'arm64' ? 'arm64' : 'x64'); }
   #preflight(operation, request) {
     if (!this.#options.store) fail('SERVICE_INVALID', 'open_service_store');
-    // Status is probe-only.  Its store may be absent, and driver construction
-    // is deferred until an existing session proves that a probe is needed.
+    // Status is probe-only. Linux absence uses its narrow manager observer;
+    // mutation-driver construction still requires existing durable evidence.
     if (operation !== 'status' && !this.#options.driver && typeof this.#options.createDriver !== 'function') fail('SERVICE_INVALID', 'create_service_driver');
     if (MUTATIONS.has(operation)) {
       if (!this.#options.native) fail('SERVICE_INVALID', 'create_service_driver');
@@ -665,7 +730,27 @@ export class ServiceLifecycle {
     return required(source, method, 'open_service_store', request);
   }
   #openMutation(operation, request, platform) {
-    try { return this.#open('mutation', request); } catch (error) {
+    const store = this.#options.store;
+    const observed = (open) => {
+      const attempt = observeServiceCleanupOutcomeInternal(store, open);
+      try { return attempt.run(); } catch (error) {
+        const evidence = attempt.evidence();
+        if (evidence !== null) {
+          recordServiceCleanupOutcomeInternal(this, true, error, [], store, evidence.writes);
+          if (evidence.writes === null || evidence.cleanup?.blockedUnattempted > 0 || evidence.cleanup?.attemptedUnconfirmed > 0) {
+            // Preserve the first refusal and its known lower bound; never retry
+            // an apparent virgin store or competing creator after an uncertain close.
+            const uncertain = Object.assign(new Error('service store acquisition failed'), {
+              code: safeErrorCode(error) ?? 'SERVICE_MANUAL_CLEANUP', operation,
+              writes: Math.max(knownWritesFrom(evidence), knownWritesFrom(error)), ambiguous: true,
+            });
+            throw uncertain;
+          }
+        }
+        throw error;
+      }
+    };
+    try { return observed(() => this.#open('mutation', request)); } catch (error) {
       if (operation !== 'install' ||
           !exactZeroWriteError(error, 'SERVICE_STORE_ABSENT', 'open_service_store')) {
         throw error;
@@ -677,12 +762,12 @@ export class ServiceLifecycle {
       }
       let session;
       try {
-        session = required(this.#options.store, 'bootstrap', 'bootstrap_service_store');
+        session = observed(() => required(store, 'bootstrap', 'bootstrap_service_store'));
       } catch (bootstrapError) {
         if (!exactZeroWriteError(bootstrapError, 'SERVICE_ALREADY_EXISTS', 'open_service_root')) {
           throw bootstrapError;
         }
-        return this.#open('mutation', request);
+        return observed(() => this.#open('mutation', request));
       }
       return session;
     }
@@ -783,7 +868,21 @@ export class ServiceLifecycle {
     const platform = this.#platform(request); const architecture = this.#architecture(request);
     try { validateServiceLifecycleRequest(operation, request, { platform, architecture }); } catch (error) { fail('SERVICE_INVALID', operation, 0, error); }
     this.#preflight(operation, request);
+    const checks = this.#options.firstInstallChecks;
+    const installChecks = platform === 'linux' && operation === 'install' && request.target.component === 'daemon'
+      ? checks : undefined;
+    const profile = checks?.evidenceProfile;
+    const packageInstall = profile === LINUX_PACKAGE_PROFILE;
+    if ((installChecks !== undefined && typeof installChecks?.revalidateCompatibility !== 'function') ||
+        (profile !== undefined && (!packageInstall || installChecks === undefined || architecture !== 'x64' ||
+          request.source.kind !== 'offline' || request.expected.applicationSequenceFloor !== 0))) {
+      fail('SERVICE_INVALID', 'recheck_install_compatibility');
+    }
     const session = this.#openMutation(operation, request, platform); let driver = null; let acquisition = null; let tx = null;
+    let finalCompatibilityPending = false;
+    const checkInstallWork = () => {
+      if (installChecks !== undefined) required(installChecks, 'checkpoint', 'check_first_install');
+    };
     const primary = { hasPrimary: false, value: undefined };
     try {
       if (!session || session.component !== request.target.component || session.platform !== platform || session.architecture !== architecture || session.serviceKey !== serviceKeyForTarget(request.target)) fail('SERVICE_SCOPE_MISMATCH', 'open_service_store');
@@ -836,6 +935,7 @@ export class ServiceLifecycle {
       const old = oldProof(current, platform);
       if (operation === 'install' ? (old.disposition !== 'absent' || request.expected.serviceGeneration !== 0 || request.expected.resourceProof !== null) : (old.disposition !== 'stable' || request.expected.serviceGeneration !== old.serviceGeneration || request.expected.resourceProof !== old.resourceProof || (request.expected.currentManifestFingerprint && request.expected.currentManifestFingerprint !== old.manifestFingerprint))) fail('SERVICE_STALE', operation);
       let release = null; let publicationResult = null; let previousEntry = null; let plannedIntents = null;
+      let initialDaemonReferences = null;
       if (operation === 'rollback') {
         if (!request.expected.predecessorManifestFingerprint || !references.present || !references.value?.previous) fail('SERVICE_STALE', operation);
         previousEntry = references.value.previous;
@@ -864,14 +964,14 @@ export class ServiceLifecycle {
             fail('SERVICE_PENDING', operation, writesOf(session, driver), error);
           }
         }
-        release = normalizeRelease({ manifest: retainedManifest, shawlManifest: retainedShawlManifest, applicationManifestFingerprint: retainedManifest.manifestFingerprint, shawlManifestFingerprint: retainedShawlManifest?.manifestFingerprint ?? (platform === 'win32' ? old.shawlManifestFingerprint : null), releaseSequence: retainedManifest.releaseSequence, releaseTreeFingerprint: retainedManifest.inventory?.treeFingerprint ?? retainedManifest.releaseTreeFingerprint, compatibilityFingerprint: retainedManifest.compatibilityFingerprint ?? hash(retainedManifest.compatibility ?? {}), entrypointPath: retainedManifest.entrypointPath ?? retainedManifest.entrypoints?.[request.target.component] }, request, platform, platform === 'win32' ? null : previousEntry);
+        release = normalizeRelease({ manifest: retainedManifest, shawlManifest: retainedShawlManifest, applicationManifestFingerprint: retainedManifest.manifestFingerprint, shawlManifestFingerprint: retainedShawlManifest?.manifestFingerprint ?? (platform === 'win32' ? old.shawlManifestFingerprint : null), releaseSequence: retainedManifest.releaseSequence, releaseTreeFingerprint: retainedManifest.inventory?.treeFingerprint ?? retainedManifest.releaseTreeFingerprint, compatibilityFingerprint: retainedManifest.compatibilityFingerprint ?? hash(retainedManifest.compatibility ?? {}), entrypointPath: retainedManifest.entrypointPath ?? retainedManifest.entrypoints?.[request.target.component] }, request, platform);
+        release = releaseFromPublication(
+          release,
+          previousApplicationPublication,
+          request.target.component,
+          operation,
+        );
         if (platform === 'win32') {
-          release = releaseFromPublication(
-            release,
-            previousApplicationPublication,
-            request.target.component,
-            operation,
-          );
           release = releaseWithShawlPublication(
             release,
             retainedShawlManifest,
@@ -884,37 +984,46 @@ export class ServiceLifecycle {
       } else if (operation !== 'uninstall') {
         acquisition = await this.#acquisition(session, request);
         const manifests = await requiredAsync(acquisition, 'readManifests', 'read_service_acquisition_manifests');
-        release = normalizeRelease({ manifest: manifests.application, shawlManifest: manifests.shawl, applicationManifestFingerprint: manifests.application?.manifestFingerprint, shawlManifestFingerprint: manifests.shawl?.manifestFingerprint, releaseSequence: manifests.application?.releaseSequence, releaseTreeFingerprint: manifests.application?.inventory?.treeFingerprint ?? manifests.application?.releaseTreeFingerprint, compatibilityFingerprint: manifests.application?.compatibilityFingerprint ?? (manifests.application?.compatibility ? hash(manifests.application.compatibility) : null), entrypointPath: manifests.application?.entrypointPath ?? manifests.application?.entrypoints?.[request.target.component] }, request, platform, null);
-        if (platform === 'win32') {
-          const applicationIntent = planApplicationLocation(
-            session,
-            release.manifest,
-            request.target.component,
-            operation,
-          );
-          const shawlManifest = manifests.shawl;
-          const shawlIntent = planShawlLocation(session, shawlManifest, operation);
-          // The launch plan binds the future published paths (write-free
-          // intents) and the signed entrypoint digest proven by the
-          // acquisition's read-only archive inspection. Both are re-proven
-          // against the authenticated publication receipts after publish.
-          const entry = manifests.signedEntrypoint;
-          if (!exactPlain(entry, ['path', 'sha256', 'size']) || !Object.isFrozen(entry) ||
-              entry.path !== signedEntrypoint(release.manifest, request.target.component, operation) ||
-              !validHash(entry.sha256) || !Number.isSafeInteger(entry.size) || entry.size < 0 ||
-              !validHash(shawlManifest?.executable?.sha256)) {
-            fail('SERVICE_PENDING', operation);
+        release = normalizeRelease({ manifest: manifests.application, shawlManifest: manifests.shawl, applicationManifestFingerprint: manifests.application?.manifestFingerprint, shawlManifestFingerprint: manifests.shawl?.manifestFingerprint, releaseSequence: manifests.application?.releaseSequence, releaseTreeFingerprint: manifests.application?.inventory?.treeFingerprint ?? manifests.application?.releaseTreeFingerprint, compatibilityFingerprint: manifests.application?.compatibilityFingerprint ?? (manifests.application?.compatibility ? hash(manifests.application.compatibility) : null), entrypointPath: manifests.application?.entrypointPath ?? manifests.application?.entrypoints?.[request.target.component] }, request, platform);
+        const applicationPublication = platform === 'linux'
+          ? manifests.applicationPublication ?? null
+          : null;
+        if (packageInstall && applicationPublication !== null) fail('SERVICE_STALE', operation);
+        const applicationIntent = applicationPublication === null
+          ? planApplicationLocation(session, release.manifest, request.target.component, operation)
+          : null;
+        const shawlManifest = manifests.shawl;
+        const shawlIntent = platform === 'win32'
+          ? planShawlLocation(session, shawlManifest, operation)
+          : null;
+        // The trial plan binds either a native absence intent or a positive
+        // protected publication to the signed archive's entrypoint digest.
+        // Neither a manifest absolute path nor cwd grants launch authority.
+        const entry = manifests.signedEntrypoint;
+        if (!exactPlain(entry, ['path', 'sha256', 'size']) || !Object.isFrozen(entry) ||
+            entry.path !== signedEntrypoint(release.manifest, request.target.component, operation, platform) ||
+            !validHash(entry.sha256) || !Number.isSafeInteger(entry.size) || entry.size < 0 ||
+            (platform === 'win32' && !validHash(shawlManifest?.executable?.sha256))) {
+          fail('SERVICE_PENDING', operation);
+        }
+        if (applicationPublication !== null) {
+          release = releaseFromPublication(release, applicationPublication, request.target.component, operation);
+          if (release.entrypointSha256 !== entry.sha256 ||
+              applicationPublication.binding.directoryIdentity.owner !== request.roles.system.value) {
+            fail('SERVICE_SCOPE_MISMATCH', operation);
           }
-          plannedIntents = { application: applicationIntent, shawl: shawlIntent };
-          release = Object.freeze({
-            ...release,
+        }
+        plannedIntents = { application: applicationIntent, shawl: shawlIntent };
+        release = Object.freeze({
+          ...release,
+          entrypointPath: applicationIntent === null ? release.entrypointPath : applicationIntent.absolutePath,
+          entrypointSha256: entry.sha256,
+          ...(platform === 'win32' ? {
             shawlManifest,
-            entrypointPath: applicationIntent.absolutePath,
-            entrypointSha256: entry.sha256,
             supervisorPath: shawlIntent.absolutePath,
             supervisorSha256: shawlManifest.executable.sha256,
-          });
-        }
+          } : {}),
+        });
       }
       const beforeResource = operation === 'install' ? null : oldResource.platformResourceFingerprint;
       if (operation !== 'install' && !validHash(beforeResource)) fail('SERVICE_SCOPE_MISMATCH', operation);
@@ -923,12 +1032,20 @@ export class ServiceLifecycle {
       if (operation !== 'uninstall' && (!plain(planned) || Object.keys(planned).length !== 2 || !validPlanPart(planned.trial) || !validPlanPart(planned.final))) fail('SERVICE_INVALID', 'plan_resource');
       const trialResource = operation === 'uninstall' ? beforeResource : planned.trial.resourceFingerprint;
       const finalResource = operation === 'uninstall' ? null : planned.final.resourceFingerprint;
-      // Compatibility is read-only and runs before any transaction exists; a
-      // refused crossing leaves no journal head, provisional metadata or
-      // manual-cleanup marker behind.
+      // Own the driver (and its cleanup ledger) before the first pre-host-state
+      // scope acquisition. A failure here cannot create the daemon directory.
+      if (installChecks !== undefined) {
+        driver = await this.#driver(session, driverRequest, release);
+        checkInstallWork();
+        const baseline = required(driver, 'probeInitialInstall', 'probe_initial_install');
+        if (!plain(baseline) || baseline.platformPhase !== 'absent') fail('SERVICE_STALE', operation, writesOf(session, driver));
+      }
+      // No prepared journal or provisional metadata yet. An admitted host can
+      // already have counted its separate daemon-state initialization writes.
       if (operation !== 'uninstall' && operation !== 'rollback') {
         await this.#options.compatibility({ operation, request, release, old, session });
       }
+      checkInstallWork();
       const generation = old.serviceGeneration + 1;
       const candidate = candidateProof(release, platform, operation === 'uninstall');
       const transactionId = request.transactionId ?? `svc-${Date.now()}-${randomBytes(4).toString('hex')}`;
@@ -940,19 +1057,31 @@ export class ServiceLifecycle {
       const provisionalManifest = operation === 'uninstall' ? null : buildServiceManifest({ serviceKey: session.serviceKey, component: request.target.component, platform, architecture, serviceGeneration: generation, applicationManifestFingerprint: candidate.applicationManifestFingerprint, shawlManifestFingerprint: candidate.shawlManifestFingerprint, predecessorManifestFingerprint: operation === 'install' ? null : old.manifestFingerprint, configuration, configurationFingerprint, roles: request.roles, rolesFingerprint, resourceProof: predictedResource.resourceProof, platformState: phaseState(platform, 'final') });
       const transition = buildServiceTransitionProof({ oldFingerprint: old.oldFingerprint, candidateFingerprint: candidate.candidateFingerprint, expectedBeforeResourceFingerprint: operation === 'install' ? null : beforeResource, expectedAfterResourceFingerprint: operation === 'uninstall' ? null : finalResource, platformResourceFingerprint: operation === 'uninstall' ? beforeResource : trialResource, platformState: phaseState(platform, 'trial') }, platform);
       const final = buildServiceFinalProof({ disposition: operation === 'uninstall' ? 'absent' : 'stable', manifestFingerprint: operation === 'uninstall' ? null : provisionalManifest.manifestFingerprint, resourceProof: operation === 'uninstall' ? null : predictedResource.resourceProof, applicationManifestFingerprint: operation === 'uninstall' ? null : candidate.applicationManifestFingerprint, shawlManifestFingerprint: operation === 'uninstall' ? null : candidate.shawlManifestFingerprint, serviceGeneration: operation === 'uninstall' ? 0 : generation, activation: operation === 'uninstall' ? 'disabled-not-startable' : 'enabled' }, platform);
-      tx = buildServiceTransaction({ transactionId, transactionNonce, operation, component: request.target.component, serviceKey: session.serviceKey, platform, architecture, serviceGeneration: generation, old, candidate, transition, final, phase: 'prepared', substep: 'none', previousJournalFingerprint: journal.head?.present ? journal.head.value.transactionFingerprint : null });
+      const prepared = buildServiceTransaction({
+        ...(packageInstall ? { schemaVersion: 3, evidenceProfile: LINUX_PACKAGE_PROFILE, publicationEvidence: null } : {}),
+        transactionId, transactionNonce, operation, component: request.target.component, serviceKey: session.serviceKey,
+        platform, architecture, serviceGeneration: generation, old, candidate, transition, final, phase: 'prepared',
+        substep: 'none', previousJournalFingerprint: journal.head?.present ? journal.head.value.transactionFingerprint : null,
+      });
+      if (platform !== 'linux' || operation !== 'install') tx = prepared;
       const driverRelease = release ?? (operation === 'uninstall'
         ? authenticatedOldRelease(session, current, platform, operation)
         : null);
       if (platform === 'win32' && (!driverRelease || !validAbsoluteEntrypoint(driverRelease.entrypointPath, platform) || !validHash(driverRelease.applicationManifestFingerprint))) {
         fail('SERVICE_PENDING', operation);
       }
-      driver = await this.#driver(session, driverRequest, driverRelease);
+      driver ??= await this.#driver(session, driverRequest, driverRelease);
       if (typeof driver.probe !== 'function') fail('SERVICE_INVALID', 'probe_mutation');
-      // Driver construction validates the concrete session/lock authority
-      // before the first journal write.  The platform probe itself must run
-      // after the prepared head exists: both native drivers intentionally
-      // require that journal authority for mutation replay checks.
+      // A genuinely absent systemd unit has no complete managed property
+      // view. Admit Linux's scoped physical/manager absence before prepared;
+      // the driver rechecks it at the native publication CAS. All managed
+      // and Windows probes retain their prepared journal authority.
+      const initial = platform === 'linux' && operation === 'install'
+        ? required(driver, 'probeInitialInstall', 'probe_initial_install') : null;
+      if (platform === 'linux' && operation === 'install' &&
+          (!plain(initial) || initial.platformPhase !== 'absent')) fail('SERVICE_STALE', operation);
+      tx = prepared;
+      checkInstallWork();
       this.#append(session, tx, 'prepared', 'none');
       if (operation !== 'uninstall') {
         required(session, 'acceptProvisionalMetadata', 'accept_provisional_metadata', {
@@ -961,7 +1090,7 @@ export class ServiceLifecycle {
           resource: predictedResource,
         });
       }
-      const observed = required(driver, 'probe', 'probe_mutation');
+      const observed = initial ?? required(driver, 'probe', 'probe_mutation');
       // Linux publication/removal uses the raw unit/drop-in CAS; Windows
       // authenticates the complete SCM resource fingerprint instead.
       const expectedCurrentResource = operation === 'install'
@@ -976,35 +1105,86 @@ export class ServiceLifecycle {
         const appFloor = required(session, 'readApplicationFloor', 'read_application_floor');
         const shawlFloor = platform === 'win32' ? required(session, 'readShawlFloor', 'read_shawl_floor') : null;
         await requiredAsync(acquisition, 'reserve', 'reserve_service_acquisition', { transaction: tx, currentApplicationSequence: appFloor.floor.committedSequence, currentShawlSequence: platform === 'win32' ? shawlFloor.floor.committedSequence : null });
+        checkInstallWork();
         this.#append(session, tx, 'sequence-reserved', 'observed');
-        publicationResult = await requiredAsync(acquisition, 'publish', 'publish_service_acquisition', { transaction: buildServiceTransaction({ ...tx, phase: 'sequence-reserved', substep: 'observed', previousJournalFingerprint: session.readJournal().entries.at(-1).transactionFingerprint }) });
-        this.#append(session, tx, 'release-published', 'observed');
-        if (platform === 'win32') {
-          // Published bytes are already committed; any divergence from the
-          // planned launch leaves an owned resource plan that cannot be
-          // trusted automatically.
-          let bound;
+        const reservedJournal = required(session, 'readJournal', 'read_service_journal');
+        const reserved = reservedJournal.entries.at(-1);
+        try { validateServiceTransaction(reserved); }
+        catch (error) { fail('SERVICE_PENDING', operation, writesOf(session, driver), error); }
+        if (reservedJournal.pending !== null || reserved.phase !== 'sequence-reserved' || reserved.substep !== 'observed' ||
+            reservedJournal.head?.present !== true || reservedJournal.head.value.transactionFingerprint !== reserved.transactionFingerprint ||
+            reserved.previousJournalFingerprint !== tx.transactionFingerprint ||
+            !same(reserved, buildServiceTransaction({ ...tx, phase: 'sequence-reserved', substep: 'observed', previousJournalFingerprint: reserved.previousJournalFingerprint }))) {
+          fail('SERVICE_PENDING', operation, writesOf(session, driver));
+        }
+        publicationResult = await requiredAsync(acquisition, 'publish', 'publish_service_acquisition', { transaction: reserved });
+        checkInstallWork();
+        if (packageInstall) {
+          const settled = required(session, 'readJournal', 'read_service_journal');
+          const intent = settled.entries.at(-2);
+          const observed = settled.entries.at(-1);
+          const binding = publicationResult?.application?.publication?.binding;
           try {
+            validateServiceTransaction(intent);
+            validateServiceTransaction(observed);
+            validateServiceArtifactBinding(binding, platform);
+          } catch (error) {
+            fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, driver), error);
+          }
+          const publicationEvidence = intent.publicationEvidence;
+          if (settled.pending !== null || settled.head?.present !== true || settled.entries.length !== 4 ||
+              !same(settled.entries[0], prepared) || !same(settled.entries[1], reserved) ||
+              intent.phase !== 'publication-intent' || intent.schemaVersion !== 3 ||
+              !same(intent, buildServiceTransaction({ ...reserved, phase: 'publication-intent', substep: 'intent',
+                publicationEvidence, previousJournalFingerprint: reserved.transactionFingerprint })) ||
+              !same(observed, buildServiceTransaction({ ...reserved, phase: 'publication-observed', substep: 'observed',
+                publicationEvidence, previousJournalFingerprint: intent.transactionFingerprint })) ||
+              observed.transactionFingerprint !== settled.head.value?.transactionFingerprint ||
+              binding.schemaVersion !== 3 || observed.transactionFingerprint !== binding.settlementFingerprint ||
+              publicationEvidence.archiveSha256 !== release.manifest.archive.sha256 ||
+              publicationEvidence.archiveSha256 !== binding.artifactFingerprint ||
+              publicationEvidence.layoutSha256 !== binding.layoutSha256 ||
+              !same(publicationEvidence.sourceIdentity, binding.directoryIdentity)) {
+            fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, driver));
+          }
+        }
+        this.#append(session, tx, 'release-published', 'observed');
+        // Publication may already have written immutable bytes. Refuse any
+        // divergence before publishing a unit or starting a trial, preserving
+        // the cumulative effects and the durable manual-cleanup boundary.
+        let bound;
+        try {
+          bound = releaseFromPublication(release, publicationResult?.application?.publication, request.target.component, operation, plannedIntents.application, tx.schemaVersion);
+          if (platform === 'win32') {
             bound = releaseWithShawlPublication(
-              releaseFromPublication(release, publicationResult?.application?.publication, request.target.component, operation, plannedIntents.application),
+              bound,
               release.shawlManifest,
               publicationResult?.shawl?.publication,
               operation,
               plannedIntents.shawl,
             );
-          } catch (error) {
-            fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, driver), error);
           }
-          if (bound.entrypointSha256 !== release.entrypointSha256 ||
-              bound.supervisorSha256 !== release.supervisorSha256 ||
-              !sameWindowsPath(bound.entrypointPath, release.entrypointPath) ||
-              !sameWindowsPath(bound.supervisorPath, release.supervisorPath)) {
-            fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, driver));
-          }
-          release = bound;
+        } catch (error) {
+          fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, driver), error);
+        }
+        if (bound.entrypointSha256 !== release.entrypointSha256 ||
+            !sameArtifactPath(bound.entrypointPath, release.entrypointPath, platform) ||
+            (platform === 'linux' && bound.publicationReceipts.application.publication.binding.directoryIdentity.owner !== request.roles.system.value) ||
+            (platform === 'linux' && release.publicationReceipts?.application &&
+              !same(release.publicationReceipts.application.publication,
+                bound.publicationReceipts.application.publication)) ||
+            (platform === 'win32' && (bound.supervisorSha256 !== release.supervisorSha256 ||
+              !sameWindowsPath(bound.supervisorPath, release.supervisorPath)))) {
+          fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, driver));
+        }
+        release = bound;
+        if (installChecks !== undefined) {
+          await requiredAsync(installChecks, 'afterPublication', 'verify_published_compatibility',
+            { session, request, release, publication: publicationResult.application.publication });
         }
       }
       if (operation !== 'rollback' && operation !== 'uninstall' && !acquisition) fail('SERVICE_INVALID', operation);
+      checkInstallWork();
       this.#append(session, tx, 'transition-marker-intent', 'intent');
       if (operation === 'uninstall') {
         await requiredAsync(driver, 'stopAndQuiesce', 'stop_and_quiesce', { expectedResourceFingerprint: beforeResource });
@@ -1022,21 +1202,53 @@ export class ServiceLifecycle {
         if (platform === 'linux') suppressed.siblings = siblings;
         const published = await requiredAsync(driver, 'publishSuppressedResource', 'publish_suppressed_resource', suppressed);
         if (!plain(published) || published.resourceFingerprint !== trialResource || !same(published.resourceDescriptor, planned.trial.resourceDescriptor)) fail('SERVICE_MANUAL_CLEANUP', operation);
+        if (platform === 'linux' && request.target.component === 'daemon' && operation === 'install') {
+          // The suppressed resource has now established the shared template.
+          // Protect the observed application/template pair before starting a
+          // trial; final publication may only promote this exact slot by CAS.
+          const template = required(session, 'createSharedTemplateBinding', 'create_shared_template_binding');
+          const publication = combinePublications(publicationResult?.application?.publication, template);
+          const provisional = buildServiceReferenceSlot({
+            serviceGeneration: generation, transactionId: tx.transactionId,
+            transactionNonce: tx.transactionNonce, artifacts: receiptPublication(publication),
+          }, { platform, component: request.target.component });
+          initialDaemonReferences = required(session, 'publishReferences', 'publish_references', buildServiceReferenceRecord({
+            serviceKey: session.serviceKey, component: request.target.component, platform, architecture,
+            serviceGeneration: old.serviceGeneration, current: null, previous: null, provisional,
+          }), references);
+        }
         if (operation !== 'install') await requiredAsync(driver, 'stopAndQuiesce', 'stop_and_quiesce', { expectedResourceFingerprint: beforeResource });
+        if (installChecks !== undefined) await requiredAsync(installChecks, 'armWitness', 'arm_install_witness', { session, request, release, planned, tx });
+        checkInstallWork();
         const trial = await requiredAsync(driver, 'startTrial', 'start_trial', { expectedResourceFingerprint: trialResource });
         if (!plain(trial) || trial.resourceFingerprint !== trialResource) fail('SERVICE_MANUAL_CLEANUP', operation);
         await requiredAsync(driver, 'runStartupGate', 'run_startup_gate', { trial, observeApplication: this.#options.observeApplication });
+        if (installChecks !== undefined) await requiredAsync(installChecks, 'revalidateWitness', 'recheck_install_witness', trial, 'trial');
+        checkInstallWork();
         if (platform === 'linux') await requiredAsync(driver, 'armFinalRestart', 'arm_final_restart', { release: { entrypointPath: release.entrypointPath, applicationManifestFingerprint: release.applicationManifestFingerprint }, siblings });
         let activation;
         if (platform === 'linux') {
+          if (installChecks !== undefined) await requiredAsync(installChecks, 'revalidateWitness', 'recheck_install_witness', trial, 'final-restart-armed');
+          checkInstallWork();
           activation = await requiredAsync(driver, 'enableFinal', 'enable_final');
         } else {
           await requiredAsync(driver, 'armFinalRestart', 'arm_final_restart');
           activation = await requiredAsync(driver, 'enableFinal', 'enable_final');
         }
+        finalCompatibilityPending = installChecks !== undefined;
+        checkInstallWork();
         if (!plain(activation) || !validHash(activation.resourceFingerprint)) fail('SERVICE_PENDING', operation);
         const activated = activation.resourceFingerprint;
         if (activated !== finalResource || !same(activation.resourceDescriptor, planned.final.resourceDescriptor)) fail('SERVICE_MANUAL_CLEANUP', operation);
+        if (installChecks !== undefined) {
+          // Enablement follows the last witness phase. Recheck the published SDK
+          // after that mutation, before committing any current metadata.
+          if (await requiredAsync(installChecks, 'revalidateCompatibility', 'recheck_install_compatibility') !== true) {
+            fail('SERVICE_STALE', 'recheck_install_compatibility', writesOf(session, driver));
+          }
+          checkInstallWork();
+          finalCompatibilityPending = false;
+        }
         const resource = buildServiceResourceProof({ serviceKey: session.serviceKey, component: request.target.component, platform, architecture, operation, serviceGeneration: generation, applicationManifestFingerprint: candidate.applicationManifestFingerprint, shawlManifestFingerprint: candidate.shawlManifestFingerprint, configurationFingerprint, rolesFingerprint, transactionId: tx.transactionId, transactionNonce: tx.transactionNonce, predecessorResourceProof: old.resourceProof, platformResourceFingerprint: activated, platformState: phaseState(platform, 'final') });
         const manifest = buildServiceManifest({ serviceKey: session.serviceKey, component: request.target.component, platform, architecture, serviceGeneration: generation, applicationManifestFingerprint: candidate.applicationManifestFingerprint, shawlManifestFingerprint: candidate.shawlManifestFingerprint, predecessorManifestFingerprint: operation === 'install' ? null : old.manifestFingerprint, configuration, configurationFingerprint, roles: request.roles, rolesFingerprint, resourceProof: resource.resourceProof, platformState: phaseState(platform, 'final') });
         if (operation !== 'install') {
@@ -1058,16 +1270,16 @@ export class ServiceLifecycle {
             ? required(session, 'createSharedTemplateBinding', 'create_shared_template_binding')
             : fail('SERVICE_PENDING', 'create_shared_template_binding'))
           : null;
-        const refs = referencesFor(tx, { value: manifest, publication: combinePublications(templatePublication, currentPublication) }, operation === 'install' ? null : { value: previousValue, publication: previousPublication });
-        required(session, 'publishReferences', 'publish_references', refs, references);
+        const refs = referencesFor(tx, { value: manifest, publication: combinePublications(currentPublication, templatePublication) }, operation === 'install' ? null : { value: previousValue, publication: previousPublication });
+        required(session, 'publishReferences', 'publish_references', refs, initialDaemonReferences ?? references);
       }
       this.#append(session, tx, 'committed', 'observed');
       return Object.freeze({ operation, transactionId: tx.transactionId, transactionFingerprint: tx.transactionFingerprint, serviceGeneration: generation, writes: writesOf(session, driver) });
     } catch (error) {
       try {
       const errorCode = safeErrorCode(error);
-      if (tx && (safeErrorAmbiguous(error) || errorCode === 'SERVICE_MANUAL_CLEANUP' || errorCode === 'SERVICE_SCOPE_MISMATCH' || errorCode === 'SERVICE_STALE')) await this.#persistManual(session, tx, operation, error, driver);
-      if (error?.name === 'ServiceLifecycleError') throw error;
+      if (tx && (finalCompatibilityPending || safeErrorAmbiguous(error) || errorCode === 'SERVICE_MANUAL_CLEANUP' || errorCode === 'SERVICE_SCOPE_MISMATCH' || errorCode === 'SERVICE_STALE')) await this.#persistManual(session, tx, operation, error, driver);
+      if (!finalCompatibilityPending && error?.name === 'ServiceLifecycleError') throw error;
       const wrapped = new Error(`${operation} failed`);
       wrapped.name = 'ServiceLifecycleError';
       if (errorCode !== null) wrapped.code = errorCode;
@@ -1087,27 +1299,63 @@ export class ServiceLifecycle {
   async update(request) { return this.#mutate('update', request); }
   async rollback(request) { return this.#mutate('rollback', request); }
   async uninstall(request) { return this.#mutate('uninstall', request); }
+  async #absentStatus(request, platform, architecture) {
+    const component = request.target.component;
+    const serviceKey = serviceKeyForTarget(request.target);
+    if (platform === 'linux') {
+      if (typeof this.#options.observeLinuxAbsence !== 'function') fail('SERVICE_PENDING', 'status');
+      const observation = await this.#options.observeLinuxAbsence(Object.freeze({ component, serviceKey }));
+      if (!plain(observation)) fail('SERVICE_PENDING', 'status');
+      const descriptors = Object.getOwnPropertyDescriptors(observation);
+      const writesDescriptor = descriptors.writes;
+      if (writesDescriptor?.enumerable && Object.hasOwn(writesDescriptor, 'value') &&
+          Number.isSafeInteger(writesDescriptor.value) && writesDescriptor.value > 0) {
+        // Positive status writes are refusal evidence, not a zero-write
+        // observation. The CLI marks any positive status count ambiguous.
+        fail('SERVICE_PENDING', 'status', writesDescriptor.value);
+      }
+      const keys = ['component', 'serviceKey', 'manager', 'writes'];
+      if (Reflect.ownKeys(descriptors).length !== keys.length || keys.some((key) =>
+        !descriptors[key]?.enumerable || !Object.hasOwn(descriptors[key], 'value'))) fail('SERVICE_PENDING', 'status');
+      if (descriptors.component.value !== component || descriptors.serviceKey.value !== serviceKey) fail('SERVICE_SCOPE_MISMATCH', 'status');
+      const manager = linuxStatusManager(descriptors.manager.value);
+      if (descriptors.writes.value !== 0 || manager === null || Object.keys(manager).length !== 4 ||
+          manager.LoadState !== 'not-found' || manager.ActiveState !== 'inactive' ||
+          manager.SubState !== 'dead' || manager.MainPID !== '0') fail('SERVICE_PENDING', 'status');
+    }
+    return Object.freeze({
+      ...buildServiceStatusReceipt({
+        component, serviceKey, platform, architecture,
+        serviceGeneration: 0, manifestFingerprint: null, resourceProof: null,
+        transactionFingerprint: null,
+        ownership: 'absent', service: 'missing', activation: 'disabled-not-startable', tree: 'empty',
+        startupEvidence: 'none', connectivityObservation: 'unknown',
+        providerHealth: 'unknown', workspaceHealth: 'unknown',
+        supervisorProvenance: platform === 'linux' ? 'not-applicable' : 'unknown',
+        recovery: 'clean', observedAtMs: this.#options.clock?.() ?? Date.now(),
+      }),
+      writes: 0,
+    });
+  }
   async status(request) {
     const platform = this.#platform(request); const architecture = this.#architecture(request);
     try { validateServiceLifecycleRequest('status', request, { platform, architecture }); } catch (error) { fail('SERVICE_INVALID', 'status', 0, error); }
-    this.#preflight('status', request); const session = this.#open('read-only', request);
+    this.#preflight('status', request);
+    const acquisition = observeServiceCleanupOutcomeInternal(this.#options.store, () => this.#open('read-only', request));
+    let session;
+    try { session = acquisition.run(); } catch (error) {
+      const evidence = acquisition.evidence();
+      if (evidence !== null) recordServiceCleanupOutcomeInternal(this, true, error, [], this.#options.store, evidence.writes);
+      throw error;
+    }
     if (session === null) {
-      recordServiceCleanupOutcomeInternal(this, false, undefined, [], this.#options.store);
-      return Object.freeze({
-        ...buildServiceStatusReceipt({
-          component: request.target.component,
-          serviceKey: serviceKeyForTarget(request.target),
-          platform, architecture,
-          serviceGeneration: 0, manifestFingerprint: null, resourceProof: null,
-          transactionFingerprint: null,
-          ownership: 'absent', service: 'missing', activation: 'disabled-not-startable', tree: 'empty',
-          startupEvidence: 'none', connectivityObservation: 'unknown',
-          providerHealth: 'unknown', workspaceHealth: 'unknown',
-          supervisorProvenance: platform === 'linux' ? 'not-applicable' : 'unknown',
-          recovery: 'clean', observedAtMs: this.#options.clock?.() ?? Date.now(),
-        }),
-        writes: 0,
-      });
+      const evidence = acquisition.evidence();
+      let hasPrimary = false; let primary;
+      try { return await this.#absentStatus(request, platform, architecture); }
+      catch (error) { hasPrimary = true; primary = error; throw error; }
+      finally {
+        recordServiceCleanupOutcomeInternal(this, hasPrimary, primary, [], evidence === null ? null : this.#options.store, evidence === null ? 0 : evidence.writes);
+      }
     }
     let hasPrimary = false; let primary; let driver = null;
     try {
@@ -1120,30 +1368,19 @@ export class ServiceLifecycle {
         ? session.readStartupProof()
         : { present: false, value: null };
       const manual = typeof session.readManualCleanup === 'function' ? session.readManualCleanup() : { present: false, value: null };
-      // A bootstrapped store can legitimately have no service journal yet.
-      // Do not construct a mutation driver merely to report the canonical
-      // absent state; status remains strictly read-only.
+      // Empty protected state is not manager absence. Linux must query the
+      // exact target even after bootstrap, without constructing a mutation
+      // driver or acquiring configuration/launch authority.
       if (!manifest.present && !resource.present &&
           journal.entries.length === 0 && journal.pending === null) {
-        return Object.freeze({
-          ...buildServiceStatusReceipt({
-            component: request.target.component,
-            serviceKey: session.serviceKey,
-            platform, architecture,
-            serviceGeneration: 0, manifestFingerprint: null, resourceProof: null,
-            transactionFingerprint: null,
-            ownership: 'absent', service: 'missing', activation: 'disabled-not-startable', tree: 'empty',
-            startupEvidence: 'none', connectivityObservation: 'unknown',
-            providerHealth: 'unknown', workspaceHealth: 'unknown',
-            supervisorProvenance: platform === 'linux' ? 'not-applicable' : 'unknown', recovery: 'clean',
-            observedAtMs: this.#options.clock?.() ?? Date.now(),
-          }),
-          writes: 0,
-        });
+        if (platform === 'linux' && (manual.present || startup.present)) fail(manual.present ? 'SERVICE_MANUAL_CLEANUP' : 'SERVICE_PENDING', 'status');
+        return await this.#absentStatus(request, platform, architecture);
       }
       const persistedConfiguration = manifest.present ? manifest.value.configuration : undefined;
       const statusRelease = manifest.present
-        ? authenticatedOldRelease(session, manifest, platform, 'status')
+        ? platform === 'linux'
+          ? authenticatedLinuxStatusMetadata(session, manifest.value)
+          : authenticatedOldRelease(session, manifest, platform, 'status')
         : null;
       if (platform === 'win32' && (!statusRelease || !validHash(statusRelease.applicationManifestFingerprint))) fail('SERVICE_PENDING', 'status');
       const statusRequest = persistedConfiguration && !request.configuration
@@ -1172,9 +1409,10 @@ export class ServiceLifecycle {
       try { required(session, 'close', 'close_service_store'); } catch (error) {
         cleanupFailed = true; cleanupError = error;
       }
-      recordServiceCleanupOutcomeInternal(this, hasPrimary, primary, cleanupFailed ? [cleanupError] : [], session, writesOf(session, driver));
+      const evidence = recordServiceCleanupOutcomeInternal(this, hasPrimary, primary, cleanupFailed ? [cleanupError] : [], session, writesOf(session, driver), driver);
       if (!hasPrimary) {
-        if (cleanupFailed) fail('SERVICE_MANUAL_CLEANUP', 'status', writesOf(session, driver));
+        if (cleanupFailed || evidence.writes === null || evidence.cleanup?.blockedUnattempted > 0 ||
+            evidence.cleanup?.attemptedUnconfirmed > 0) fail('SERVICE_MANUAL_CLEANUP', 'status', writesOf(session, driver));
         // Status may never return its prepared zero-write receipt after a
         // store/driver (including cleanup) actually recorded protected writes.
         if (writesOf(session, driver) !== 0) fail('SERVICE_MANUAL_CLEANUP', 'status', writesOf(session, driver));
@@ -1263,7 +1501,13 @@ export class ServiceLifecycle {
           releaseTreeFingerprint: transaction.candidate.releaseTreeFingerprint,
           compatibilityFingerprint: transaction.candidate.compatibilityFingerprint,
           entrypointPath: retainedManifest.entrypointPath ?? retainedManifest.entrypoints?.[transaction.component],
-        }, request, platform, platform === 'win32' ? null : candidatePublication);
+        }, request, platform);
+        if (platform === 'linux') {
+          if (candidatePublication === null) fail('SERVICE_PENDING', 'recover');
+          candidateRelease = releaseFromPublication(
+            candidateRelease, candidatePublication, transaction.component, 'recover',
+          );
+        }
         if (platform === 'win32') {
           if (candidatePublication === null || candidateShawlPublication === null ||
               retainedShawl === null) {

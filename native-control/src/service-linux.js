@@ -53,11 +53,18 @@
 // referenced, never created or rewritten here.
 
 import { createHash } from 'node:crypto';
+import { types } from 'node:util';
+import { createServiceDriverCallsInternal } from './service-store.js';
+import { linuxServiceAbsenceArgv, parseLinuxServiceAbsenceResult } from './service-linux-absence-probe.js';
+import {
+  FIRST_INSTALL_KEY, FIRST_INSTALL_NETWORK, FIRST_INSTALL_CONFIGURATION, renderFirstInstallNetworkTemplate,
+} from './service-linux-first-install-scope.js';
 import { readFileSync } from 'node:fs';
 import {
   canonicalJson,
   canonicalJsonHash,
   isHex64,
+  parseStrictJson,
 } from '@gjc-remote/shared/strict-json';
 import {
   SERVICE_LIFECYCLE_LIMITS,
@@ -66,13 +73,19 @@ import {
   buildServicePlatformState,
   buildServiceStartupProof,
   buildServiceTransaction,
+  serviceConfigurationFingerprint,
+  serviceRolesFingerprint,
   validateServiceKey,
+  validateServiceReferenceRecord,
+  validateServiceResourceProof,
   validateServiceRoles,
+  validateServiceTransaction,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
 
 export const LINUX_DRIVER_LIMITS = Object.freeze({
   showBytes: 64 * 1024,
   journalCursorBytes: 16 * 1024,
+  journalRecords: 256,
   argvElementBytes: 4096,
   startupWindowMs: SERVICE_LIFECYCLE_LIMITS.startupWindowMs,
   stopDeadlineMs: 35_000,
@@ -179,6 +192,48 @@ const SHOW_PROPERTIES = Object.freeze([
   'NeedDaemonReload',
 ]);
 const SHOW_PROPERTY_SET = new Set(SHOW_PROPERTIES);
+const INSTALL_SHOW_PROPERTIES = new Set([...SHOW_PROPERTIES, 'Id', 'ConditionTimestampMonotonic',
+  'AssertTimestampMonotonic', 'ExecMainStartTimestampMonotonic', 'NRestarts']);
+const INSTALL_BUS_PROPERTIES = [
+  ['Id', 's'], ['Conditions', 'a(sbbsi)'], ['Asserts', 'a(sbbsi)'],
+  ['ConditionTimestampMonotonic', 't'], ['AssertTimestampMonotonic', 't'],
+  ['ConditionResult', 'b'], ['AssertResult', 'b'], ['InvocationID', 'ay'],
+  ['ActiveState', 's'], ['SubState', 's'],
+];
+
+// Offline systemd 255 --system --test model for the exact G004 template
+// and fixed network/configuration. These are implicit edges, not a set of
+// tolerated extras. The independently qualified target graph adds exactly
+// multi-user.target ordering only for the verified owned enablement link.
+// This proves effective policy, not continuity of the target's live epoch;
+// qualification separately brackets that epoch with a read-only collector.
+// Each build must qualify its own pinned input against the offline graph.
+const FIRST_INSTALL_SYSTEMD_255_ORIGINAL_SHA256 = 'ae38b182173d6721f174d850145062222a083f20b765be24e410ad7f77467ac5';
+const FIRST_INSTALL_SYSTEMD_255_TEMPLATE_SHA256 = {
+  'systemd-private': '22e210d4437a4980a4a903410dd98f3561866109f710d2e9754ea3fffb8d2763',
+  'guest-loopback': 'caee2583bd3c53d98bed3d7df61880835cb8e65c98f48ee12194cfdd21456d50',
+}[FIRST_INSTALL_NETWORK];
+const FIRST_INSTALL_SYSTEMD_255_IMPLICIT = Object.freeze({
+  Requires: Object.freeze(['sysinit.target', 'system.slice']),
+  After: Object.freeze(['-.mount', 'basic.target', 'sysinit.target', 'system.slice', 'systemd-journald.socket']),
+  Before: Object.freeze(['shutdown.target']),
+  Conflicts: Object.freeze(['shutdown.target']),
+});
+
+export function linuxServiceShowArgv(unitName) {
+  return Object.freeze([SYSTEMCTL, 'show', unitName, `--property=${SHOW_PROPERTIES.join(',')}`]);
+}
+
+export function linuxFirstInstallShowArgv(unitName) {
+  return Object.freeze([SYSTEMCTL, 'show', unitName, `--property=${[...INSTALL_SHOW_PROPERTIES].join(',')}`]);
+}
+
+export function linuxFirstInstallConditionsArgv(unitName) {
+  const escaped = unitName.replace(/[^a-zA-Z0-9]/g, (c) => `_${c.charCodeAt(0).toString(16)}`);
+  return Object.freeze(['/usr/bin/busctl', '--system', '--no-pager', '--json=short', 'get-property',
+    'org.freedesktop.systemd1', `/org/freedesktop/systemd1/unit/${escaped}`, 'org.freedesktop.systemd1.Unit',
+    ...INSTALL_BUS_PROPERTIES.map(([name]) => name)]);
+}
 
 // Manager keys compared across daemon-reload for sibling invariance. Runtime
 // fields (active state, invocation, PIDs, timestamps, condition results) are
@@ -207,8 +262,13 @@ const UNIT_VALUE = /^[A-Za-z0-9_./:@+-]+$/;
 const RESTART_POLICIES = new Set(['no', 'on-failure']);
 const INVOCATION_ID = /^[0-9a-f]{32}$/;
 const BOOT_ID = /^linux:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const EXEC_TIMESTAMP = /^[A-Z][a-z]{2} ([0-9]{4})-([0-9]{2})-([0-9]{2}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) UTC$/;
+const EXEC_TIMESTAMP = /^([A-Z][a-z]{2}) ([0-9]{4})-([0-9]{2})-([0-9]{2}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) (UTC|KST)$/;
 const CURSOR_LINE = /^-- cursor: ([A-Za-z0-9_.:,;+/=-]+)$/;
+const CURSOR_VALUE = /^[A-Za-z0-9_.:,;+/=-]+$/;
+const JOURNAL_FIELDS = '_SYSTEMD_UNIT,UNIT,_SYSTEMD_INVOCATION_ID,INVOCATION_ID,_PID';
+const JOURNAL_REQUIRED_KEYS = Object.freeze(['__CURSOR', '__REALTIME_TIMESTAMP', '__MONOTONIC_TIMESTAMP', '_BOOT_ID']);
+const JOURNAL_ALLOWED_KEYS = new Set([...JOURNAL_REQUIRED_KEYS, ...JOURNAL_FIELDS.split(',')]);
+const LIVE_PROCESS_STATES = new Set(['R', 'S']);
 const FORBIDDEN_UNIT_DIRECTIVE = /^(?:Condition[A-Za-z]*|Assert[A-Za-z]*|RefuseManualStart)\s*=/m;
 const SHOW_PID = /^(0|[1-9][0-9]{0,9})$/;
 const ARGV_ELEMENT = /^[A-Za-z0-9_./:@+,=-]+$/;
@@ -285,7 +345,7 @@ const LATE_STOP_PHASES = new Set([
   'activation-observed',
 ]);
 
-function fail(code, operation, writes, ambiguous = false, reason = undefined) {
+function fail(code, operation, writes, ambiguous = false, reason = undefined, cause = undefined) {
   if (!LINUX_SERVICE_ERROR_CODES.includes(code)) {
     throw new Error(`unknown driver error code: ${code}`);
   }
@@ -302,6 +362,7 @@ function fail(code, operation, writes, ambiguous = false, reason = undefined) {
     ...(reason === undefined
       ? {}
       : { reason: { value: reason, enumerable: true } }),
+    ...(cause === undefined ? {} : { cause: { value: cause } }),
   });
   throw error;
 }
@@ -365,6 +426,13 @@ export function loadLinuxServiceTemplates() {
     new URL('./systemd/gjc-remote-daemon@.service', import.meta.url),
   );
   return Object.freeze({ botUnit, daemonTemplate });
+}
+
+function firstInstallTemplates(templates) {
+  return Object.freeze({
+    botUnit: templates.botUnit,
+    daemonTemplate: renderFirstInstallNetworkTemplate(templates.daemonTemplate),
+  });
 }
 
 export function linuxServiceUnitName(component, serviceKey) {
@@ -548,17 +616,16 @@ export function linuxServiceResourceFingerprint(descriptor) {
   return canonicalJsonHash(descriptor);
 }
 
-function parseShowOutput(text, operation, writes) {
+function parseShowOutput(text, operation, writes, keys = SHOW_PROPERTY_SET) {
   if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > LINUX_DRIVER_LIMITS.showBytes) {
     fail('SERVICE_IO_FAILED', operation, writes);
   }
   const result = Object.create(null);
-  if (text.length === 0) return result;
   const lines = text.endsWith('\n') ? text.slice(0, -1).split('\n') : text.split('\n');
   for (const line of lines) {
     const separator = line.indexOf('=');
     const key = separator > 0 ? line.slice(0, separator) : '';
-    if (!SHOW_PROPERTY_SET.has(key) || Object.hasOwn(result, key)) {
+    if (!keys.has(key) || Object.hasOwn(result, key)) {
       fail('SERVICE_IO_FAILED', operation, writes);
     }
     result[key] = line.slice(separator + 1);
@@ -566,10 +633,54 @@ function parseShowOutput(text, operation, writes) {
   // `systemctl show` is a closed observation boundary.  A partial response
   // must never be interpreted through defaults (especially for activation,
   // condition, or reload state), since doing so can certify an unknown unit.
-  if (SHOW_PROPERTIES.some((key) => !Object.hasOwn(result, key))) {
+  if (lines.length !== keys.size) {
     fail('SERVICE_IO_FAILED', operation, writes);
   }
   return result;
+}
+
+// A display placeholder cannot establish absence. Only the fixed install
+// command can supply these ten positional, independently typed D-Bus values.
+function checkInstallProperties(text, manager, operation, writes) {
+  const invalid = () => fail('SERVICE_STALE', operation, writes, false, 'resource-drift');
+  if (!text.endsWith('\n')) invalid();
+  const lines = text.slice(0, -1).split('\n');
+  if (lines.length !== INSTALL_BUS_PROPERTIES.length) invalid();
+  for (const [index, [name, type]] of INSTALL_BUS_PROPERTIES.entries()) {
+    let record;
+    try { record = parseStrictJson(lines[index], { maxBytes: 2048, maxDepth: 3, maxNodes: 32 }); }
+    catch { invalid(); }
+    if (!exactKeys(record, ['type', 'data']) || record.type !== type) invalid();
+    const { data } = record;
+    const raw = manager[name];
+    switch (type) {
+      case 'a(sbbsi)':
+        if (!Array.isArray(data) || data.length || !['', '[unprintable]'].includes(raw)) invalid();
+        break;
+      case 'ay':
+        if (!Array.isArray(data) || data.length !== (raw === '' ? 0 : 16) ||
+            data.some((n) => !Number.isInteger(n) || n < 0 || n > 255) ||
+            Buffer.from(data).toString('hex') !== raw) invalid();
+        break;
+      case 'b':
+        if (typeof data !== 'boolean' || raw !== (data ? 'yes' : 'no')) invalid();
+        break;
+      case 't':
+        if (!Number.isSafeInteger(data) || data < 0 || raw !== String(data)) invalid();
+        break;
+      default:
+        if (data !== raw) invalid();
+    }
+  }
+}
+
+function stableInstallManager(manager) {
+  const stable = { ...manager };
+  for (const key of ['After', 'Before', 'Wants', 'Requires', 'Requisite', 'BindsTo', 'PartOf',
+    'Conflicts', 'WantedBy', 'RequiredBy', 'TriggeredBy']) {
+    stable[key] = showList(manager[key]).sort();
+  }
+  return stable;
 }
 
 function showList(value) {
@@ -577,7 +688,7 @@ function showList(value) {
   return value.trim().split(/\s+/).filter((entry) => entry.length > 0);
 }
 
-function cgroupMemberFingerprint(cgroup) {
+function cgroupMemberFingerprint(cgroup, invalidState) {
   if (!exactKeys(cgroup, CGROUP_KEYS) || !Array.isArray(cgroup.processes) ||
       cgroup.processCount !== cgroup.processes.length ||
       !Number.isSafeInteger(cgroup.processCount) || cgroup.processCount < 0 ||
@@ -592,18 +703,22 @@ function cgroupMemberFingerprint(cgroup) {
         !Number.isSafeInteger(process.parentPid) || process.parentPid < 0 ||
         typeof process.startTime !== 'string' || process.startTime.length === 0 ||
         typeof process.executable !== 'string' || process.executable.length === 0 ||
-        typeof process.owner !== 'string' || process.owner.length === 0 ||
-        typeof process.state !== 'string' || process.state.length === 0 ||
-        !Number.isSafeInteger(process.depth) || process.depth < 0 || process.depth > 64) {
+        typeof process.owner !== 'string' || process.owner.length === 0) {
       return null;
     }
+    if (!LIVE_PROCESS_STATES.has(process.state)) {
+      invalidState?.();
+      return null;
+    }
+    if (!Number.isSafeInteger(process.depth) || process.depth < 0 || process.depth > 64) return null;
     pids.add(process.pid);
-    members.push({ ...process });
+    const { state, ...identity } = process;
+    members.push(identity);
   }
   members.sort((left, right) => left.pid - right.pid);
-  // The complete fact tuple (including parent/root depth) is the proof.  A
-  // PID-only digest permits PID reuse and misses a changed root lineage.
-  return canonicalJsonHash({ kind: 'linux-cgroup-members/v2', members });
+  // Scheduler R/S is liveness, not identity. Parent/root depth and the full
+  // start/image/owner tuple remain bound against PID reuse and lineage drift.
+  return canonicalJsonHash({ kind: 'linux-cgroup-members/v3', members });
 }
 
 // Linux native receipts carry kernel device/inode values as canonical
@@ -622,48 +737,27 @@ function validUid(value) {
 function validLinuxParentIdentity(value) {
   return plain(value) && exactKeys(value, ['kind', 'device', 'inode', 'mode', 'owner']) &&
     value.kind === 'linux-parent-v1' && canonicalUint64(value.device) &&
-    canonicalUint64(value.inode) && Number.isSafeInteger(value.mode) &&
-    value.mode >= 0 && value.mode <= 0xffffffff && validUid(value.owner);
-}
-
-function validLinuxServiceIdentity(value) {
-  const profiles = new Set([
-    'service-control-directory', 'service-control-file',
-    'service-staging-directory', 'service-staging-file',
-    'service-release-directory', 'service-release-file',
-    'service-release-executable', 'service-bot-log-directory',
-    'service-daemon-log-directory', 'service-internal-container-directory',
-    'service-preserved-container-directory',
-  ]);
-  return plain(value) && exactKeys(value, [
-    'profile', 'kind', 'device', 'inode', 'mode', 'owner', 'securitySha256',
-  ]) && value.kind === 'linux-service-object-v1' &&
-    profiles.has(value.profile) &&
-    canonicalUint64(value.device) && canonicalUint64(value.inode) &&
-    Number.isSafeInteger(value.mode) && value.mode >= 0 && value.mode <= 0xffffffff &&
-    validUid(value.owner) && isHex64(value.securitySha256);
+    canonicalUint64(value.inode) && value.mode === 0o40755 && value.owner === 'uid:0';
 }
 
 function validLinuxContainerIdentity(value) {
-  return value === null || validLinuxParentIdentity(value) || validLinuxServiceIdentity(value);
+  return value === null || validLinuxParentIdentity(value);
 }
 
 function validLinuxFacts(state, value) {
   if (value === null) return state === 'absent' || state === 'parent-absent';
-  if (state === 'directory') return validLinuxParentIdentity(value) || validLinuxServiceIdentity(value);
+  if (state === 'directory') return validLinuxParentIdentity(value);
   if (state === 'symlink') {
     return plain(value) && exactKeys(value, ['kind', 'device', 'inode', 'mode', 'owner']) &&
       value.kind === 'linux-symlink-v1' && canonicalUint64(value.device) &&
-      canonicalUint64(value.inode) && Number.isSafeInteger(value.mode) &&
-      value.mode >= 0 && value.mode <= 0xffffffff && validUid(value.owner);
+      canonicalUint64(value.inode) && value.mode === 0o120777 && value.owner === 'uid:0';
   }
   if (state !== 'file' || !plain(value) || !exactKeys(value, [
     'kind', 'device', 'inode', 'size', 'sha256', 'mode', 'owner', 'securitySha256',
   ])) return false;
   return value.kind === 'linux-file-v1' && canonicalUint64(value.device) &&
     canonicalUint64(value.inode) && Number.isSafeInteger(value.size) && value.size >= 0 &&
-    isHex64(value.sha256) && Number.isSafeInteger(value.mode) && value.mode >= 0 &&
-    value.mode <= 0xffffffff && validUid(value.owner) && isHex64(value.securitySha256);
+    isHex64(value.sha256) && value.mode === 0o100644 && value.owner === 'uid:0' && isHex64(value.securitySha256);
 }
 
 function parseShowPid(value) {
@@ -676,8 +770,14 @@ function parseExecTimestamp(value) {
   if (typeof value !== 'string' || value.length === 0) return null;
   const match = EXEC_TIMESTAMP.exec(value);
   if (!match) return null;
-  const [, year, month, day, hour, minute, second] = match;
-  return Date.UTC(+year, +month - 1, +day, +hour, +minute, +second);
+  const [, weekday, year, month, day, hour, minute, second, zone] = match;
+  const local = Date.UTC(+year, +month - 1, +day, +hour, +minute, +second);
+  const date = new Date(local);
+  if (+year < 1970 || date.getUTCFullYear() !== +year || date.getUTCMonth() !== +month - 1 ||
+      date.getUTCDate() !== +day || date.getUTCHours() !== +hour ||
+      date.getUTCMinutes() !== +minute || date.getUTCSeconds() !== +second ||
+      ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][date.getUTCDay()] !== weekday) return null;
+  return local - (zone === 'KST' ? 9 * 60 * 60 * 1000 : 0);
 }
 
 function parseJournalCursor(stdout, operation, writes) {
@@ -693,6 +793,47 @@ function parseJournalCursor(stdout, operation, writes) {
   const match = CURSOR_LINE.exec(lines[0]);
   if (!match) fail('SERVICE_IO_FAILED', operation, writes);
   return match[1];
+}
+
+function installSequenceMatches(record) {
+  const { __SEQNUM: sequence, __SEQNUM_ID: id, __CURSOR: cursor } = record;
+  if (!canonicalUint64(sequence) || sequence === '0' || typeof id !== 'string' ||
+      !/^[0-9a-f]{32}$/.test(id) || typeof cursor !== 'string') return false;
+  const parts = cursor.split(';');
+  const ids = parts.filter((field) => field.startsWith('s='));
+  const indexes = parts.filter((field) => field.startsWith('i='));
+  return ids.length === 1 && ids[0] === `s=${id}` && indexes.length === 1 &&
+    indexes[0] === `i=${BigInt(sequence).toString(16)}`;
+}
+
+function parseJournalRecords(stdout, operation, writes, firstInstall) {
+  if (typeof stdout !== 'string' || Buffer.byteLength(stdout, 'utf8') > LINUX_DRIVER_LIMITS.showBytes) {
+    fail('SERVICE_IO_FAILED', operation, writes);
+  }
+  const lines = stdout === '' ? [] : (stdout.endsWith('\n') ? stdout.slice(0, -1) : stdout).split('\n');
+  if (lines.length > LINUX_DRIVER_LIMITS.journalRecords) fail('SERVICE_IO_FAILED', operation, writes);
+  const cursors = new Set();
+  return lines.map((line) => {
+    let record;
+    try { record = parseStrictJson(line, { maxBytes: LINUX_DRIVER_LIMITS.showBytes, maxDepth: 2, maxNodes: 32 }); }
+    catch { fail('SERVICE_IO_FAILED', operation, writes); }
+    if (firstInstall) {
+      // systemd 255 includes both fields even with --output-fields. The
+      // retained cursor already binds them, without a lossy Number conversion.
+      if (!plain(record) || !installSequenceMatches(record)) fail('SERVICE_IO_FAILED', operation, writes);
+      delete record.__SEQNUM;
+      delete record.__SEQNUM_ID;
+    }
+    if (!plain(record) || JOURNAL_REQUIRED_KEYS.some((key) => !Object.hasOwn(record, key)) ||
+        Object.entries(record).some(([key, value]) => !JOURNAL_ALLOWED_KEYS.has(key) || typeof value !== 'string') ||
+        !CURSOR_VALUE.test(record.__CURSOR) || record.__CURSOR.length > LINUX_DRIVER_LIMITS.argvElementBytes - 16 ||
+        cursors.has(record.__CURSOR) || !/^[0-9a-f]{32}$/.test(record._BOOT_ID) ||
+        !canonicalUint64(record.__REALTIME_TIMESTAMP) || !canonicalUint64(record.__MONOTONIC_TIMESTAMP)) {
+      fail('SERVICE_IO_FAILED', operation, writes);
+    }
+    cursors.add(record.__CURSOR);
+    return record;
+  });
 }
 
 function bootFingerprint(bootId) {
@@ -812,19 +953,28 @@ function canonicalEnvironmentFiles(value) {
 }
 
 function canonicalDuration(value) {
-  if (typeof value !== 'string' || !/^[0-9]+(?:us|ms|s|min|m|h|d)?$/.test(value)) return null;
-  const match = /^(\d+)(us|ms|s|min|m|h|d)?$/.exec(value);
-  const amount = BigInt(match[1]);
-  const multiplier = {
+  if (typeof value !== 'string' || !/^[0-9]+(?:us|ms|s|min|m|h|d)?(?: [0-9]+(?:us|ms|s|min|m|h|d))*$/.test(value)) return null;
+  const multipliers = {
     us: 1n, ms: 1_000n, s: 1_000_000n, min: 60_000_000n,
     m: 60_000_000n, h: 3_600_000_000n, d: 86_400_000_000n,
-  }[match[2] ?? 'us'];
-  const micros = amount * multiplier;
+  };
+  const parts = value.split(' ');
+  let micros = 0n;
+  let previous = null;
+  for (const part of parts) {
+    const [, amount, unit] = /^(\d+)(us|ms|s|min|m|h|d)?$/.exec(part);
+    if (unit === undefined && parts.length !== 1) return null;
+    const multiplier = multipliers[unit ?? 'us'];
+    if (previous !== null && multiplier >= previous) return null;
+    micros += BigInt(amount) * multiplier;
+    previous = multiplier;
+  }
   return micros <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(micros) : null;
 }
 
-function normalizeManagerPolicy(manager) {
-  const user = normalizeUser(manager.User, manager.UID);
+function normalizeManagerPolicy(manager, expectUnsetUid) {
+  const user = expectUnsetUid && manager.UID === '[not set]'
+    ? { account: manager.User, uid: manager.UID } : normalizeUser(manager.User, manager.UID);
   const execStart = managerExecArgv(manager.ExecStart);
   const dependencies = {};
   for (const key of ['After', 'Wants', 'Before', 'Requires', 'Requisite', 'BindsTo', 'PartOf', 'Conflicts']) {
@@ -834,10 +984,11 @@ function normalizeManagerPolicy(manager) {
   const environment = canonicalEnvironment(manager.Environment);
   const environmentFiles = canonicalEnvironmentFiles(manager.EnvironmentFiles);
   const dropInPaths = canonicalDependencies(manager.DropInPaths);
+  const wantedBy = canonicalDependencies(manager.WantedBy);
   const killSignal = normalizeSignal(manager.KillSignal);
   if (user === null || execStart === null || environment === null || environmentFiles === null ||
-      dropInPaths === null || killSignal === null) return null;
-  if (![manager.Type, manager.Slice, manager.WorkingDirectory, manager.ControlGroup,
+      dropInPaths === null || wantedBy === null || killSignal === null) return null;
+  if (![manager.Type, manager.Slice, manager.WorkingDirectory,
     manager.FragmentPath, manager.DropInPaths, manager.Description, manager.SyslogIdentifier]
     .every((value) => typeof value === 'string')) return null;
   const restartUsec = canonicalDuration(manager.RestartUSec);
@@ -851,9 +1002,9 @@ function normalizeManagerPolicy(manager) {
     User: user.account,
     UID: user.uid,
     Slice: manager.Slice,
-    ControlGroup: manager.ControlGroup,
     FragmentPath: manager.FragmentPath,
     DropInPaths: dropInPaths,
+    WantedBy: wantedBy,
     EnvironmentFiles: environmentFiles,
     WorkingDirectory: manager.WorkingDirectory,
     Environment: environment,
@@ -878,7 +1029,7 @@ function normalizeManagerPolicy(manager) {
   };
 }
 
-function processFactsFingerprint(processes) {
+function processFactsFingerprint(processes, invalidState) {
   if (!Array.isArray(processes)) return null;
   const normalized = [];
   const pids = new Set();
@@ -888,31 +1039,39 @@ function processFactsFingerprint(processes) {
         !Number.isSafeInteger(process.parentPid) || process.parentPid < 0 ||
         typeof process.startTime !== 'string' || process.startTime.length === 0 ||
         typeof process.executable !== 'string' || process.executable.length === 0 ||
-        typeof process.owner !== 'string' || process.owner.length === 0 ||
-        typeof process.state !== 'string' || process.state.length === 0 ||
-        !Number.isSafeInteger(process.depth) || process.depth < 0 || process.depth > 64) return null;
+        typeof process.owner !== 'string' || process.owner.length === 0) return null;
+    if (!LIVE_PROCESS_STATES.has(process.state)) {
+      invalidState?.();
+      return null;
+    }
+    if (!Number.isSafeInteger(process.depth) || process.depth < 0 || process.depth > 64) return null;
     pids.add(process.pid);
-    normalized.push({ ...process });
+    const { state, ...identity } = process;
+    normalized.push(identity);
   }
   normalized.sort((left, right) => left.pid - right.pid);
-  return canonicalJsonHash({ kind: 'linux-process-members/v2', members: normalized });
+  return canonicalJsonHash({ kind: 'linux-process-members/v3', members: normalized });
 }
 
-function cgroupMatchesTree(cgroup, tree, mainPid) {
+function cgroupTreeFailure(cgroup, tree, mainPid) {
   if (cgroupMemberFingerprint(cgroup) === null ||
       !exactKeys(tree, ['processes', 'treeFingerprint', 'processCount']) ||
-      tree.processCount !== tree.processes.length || !isHex64(tree.treeFingerprint) ||
-      tree.treeFingerprint !== cgroup.treeFingerprint ||
-      processFactsFingerprint(cgroup.processes) !== processFactsFingerprint(tree.processes)) return false;
+      tree.processCount !== tree.processes.length || !isHex64(tree.treeFingerprint)) return 'tree-shape';
+  if (tree.treeFingerprint !== cgroup.treeFingerprint) return 'tree-fingerprint';
+  if (processFactsFingerprint(cgroup.processes) !== processFactsFingerprint(tree.processes)) return 'tree-members';
   const roots = cgroup.processes.filter((process) => process.depth === 0);
   const root = cgroup.processes.find((process) => process.pid === mainPid);
   // A cgroup receipt has one and only one root.  Accepting a second depth-0
   // member would allow a replacement tree to be smuggled through a PID-only
   // check even when the member digest happens to match.
-  return roots.length === 1 && root !== undefined && root.depth === 0;
+  return roots.length === 1 && root !== undefined && root.depth === 0 ? null : 'tree-root';
 }
 
-function effectiveUnitPolicy(names, objects, configuration, expectedOwner) {
+function cgroupMatchesTree(cgroup, tree, mainPid) {
+  return cgroupTreeFailure(cgroup, tree, mainPid) === null;
+}
+
+function effectiveUnitPolicy(names, objects, configuration, expectedOwner, systemd255 = false) {
   const instanceFile = names.component === 'bot' ? objects.botUnit : objects.dropin;
   const templateFile = names.component === 'daemon' ? objects.template : null;
   const unitBytes = instanceFile?.state === 'file' ? instanceFile.bytes : null;
@@ -927,12 +1086,12 @@ function effectiveUnitPolicy(names, objects, configuration, expectedOwner) {
   const environmentFile = names.component === 'bot'
     ? ['/etc/gjc-remote/bot.env']
     : [`/etc/gjc-remote/daemon-${names.serviceKey}.env`];
+  const enabled = objects.enablementLink?.state === 'symlink' && objects.enablementLink.target === names.linkTarget;
   return {
     Type: 'simple',
     User: account,
     UID: uid,
     Slice: SLICE_NAME,
-    ControlGroup: names.controlGroup,
     FragmentPath: names.fragmentPath,
     DropInPaths: names.component === 'daemon' ? [names.dropinPath] : [],
     EnvironmentFiles: environmentFile,
@@ -958,23 +1117,41 @@ function effectiveUnitPolicy(names, objects, configuration, expectedOwner) {
     RefuseManualStart: 'no',
     NeedDaemonReload: 'no',
     ...Object.fromEntries(['After', 'Wants', 'Before', 'Requires', 'Requisite', 'BindsTo', 'PartOf', 'Conflicts']
-      .map((key) => [key, canonicalDependencies(directive(key) ?? '')])),
+      .map((key) => [key, canonicalDependencies([
+        directive(key) ?? '', ...(systemd255 ? FIRST_INSTALL_SYSTEMD_255_IMPLICIT[key] ?? [] : []),
+        ...(systemd255 && enabled && key === 'Before' ? ['multi-user.target'] : []),
+      ].join(' '))])),
+    ...(systemd255 ? { WantedBy: enabled ? ['multi-user.target'] : [] } : {}),
   };
 }
 
-function loadedPolicyMismatch(manager, policy, loaded) {
-  if (!loaded) return false;
-  if (policy === null || policy.ExecStart === null || Object.values(policy).some((value) => value === null)) return true;
-  const normalized = normalizeManagerPolicy(manager);
-  if (normalized === null) return true;
-  return Object.entries(policy).some(([key, expected]) => !sameJson(normalized[key], expected));
+function loadedPolicyFailure(manager, policy, installObservation) {
+  if (policy === null || policy.ExecStart === null || Object.values(policy).some((value) => value === null)) return 'policy-invalid';
+  const preStart = installObservation && manager.ActiveState === 'inactive';
+  const normalized = normalizeManagerPolicy(manager, preStart || policy.UID === '[not set]');
+  if (normalized === null) return 'policy-normalization';
+  // Only the bracketed private reader proves the typed arrays empty. Do not
+  // invent a runtime UID or positive condition result for a never-started unit.
+  if (installObservation) {
+    normalized.Conditions = '';
+    normalized.Asserts = '';
+    if (preStart) policy = { ...policy, UID: '[not set]', ConditionResult: 'no', AssertResult: 'no' };
+  }
+  for (const [key, expected] of Object.entries(policy)) {
+    if (!sameJson(normalized[key], expected)) return SHOW_PROPERTY_SET.has(key) ? `policy-${key}` : 'policy-invalid';
+  }
+  return null;
+}
+
+function loadedPolicyMismatch(manager, policy, loaded, installObservation = false) {
+  return loaded && loadedPolicyFailure(manager, policy, installObservation) !== null;
 }
 
 /**
  * Maps one observation onto the closed Linux platform-state templates. Every
  * template field must match exactly; anything else is drift (phase null).
  */
-function evaluatePlatformState(names, objects, manager, policy) {
+function evaluatePlatformState(names, objects, manager, policy, installObservation = false, stoppedProjection = false) {
   const reasons = [];
   // Keep the manager schema closed.  Unknown values fail closed instead of
   // falling through to the absent/suppressed templates.
@@ -1004,7 +1181,15 @@ function evaluatePlatformState(names, objects, manager, policy) {
   const linkPresent = objects.enablementLink?.state === 'symlink';
   const loadState = manager.LoadState;
   const loaded = loadState === 'loaded';
-  if (loadedPolicyMismatch(manager, policy, loaded)) {
+  // ControlGroup is a live manager observation, not a static unit directive.
+  // Keep the supported runtime value exact; an unobserved/empty projection is
+  // not authority to infer a cgroup or weaken the later native membership proof.
+  const preStart = installObservation && manager.ActiveState === 'inactive';
+  // The pinned prior invocation released its runtime UID and cgroup, but
+  // unlike the installer sentinel it still requires successful conditions.
+  if (stoppedProjection && policy !== null) policy = { ...policy, UID: '[not set]' };
+  if (loadedPolicyMismatch(manager, policy, loaded, installObservation) ||
+      (loaded && manager.ControlGroup !== (preStart || stoppedProjection ? '' : names.controlGroup))) {
     return { phase: null, state: null, reasons: ['resource-drift'] };
   }
   const masked = loadState === 'masked' || manager.UnitFileState === 'masked';
@@ -1038,7 +1223,7 @@ function evaluatePlatformState(names, objects, manager, policy) {
     : dropInPaths.length !== 1 || dropInPaths[0] !== names.dropinPath);
   const fragmentDrift = loaded && manager.FragmentPath !== names.fragmentPath;
   if (dropinDrift || fragmentDrift) reasons.push('resource-drift');
-  const conditionFailed = manager.ConditionResult === 'no' || manager.AssertResult === 'no';
+  const conditionFailed = !preStart && (manager.ConditionResult === 'no' || manager.AssertResult === 'no');
   const forbiddenDirective = unitBytesContainForbiddenDirective(unitBytes);
   const hasStartBlockingCondition = conditionFailed || forbiddenDirective ||
     dropinDrift || fragmentDrift;
@@ -1076,6 +1261,40 @@ function evaluatePlatformState(names, objects, manager, policy) {
 }
 
 export function createLinuxServiceDriver(options) {
+  return createDriverWithTemplates(options, loadLinuxServiceTemplates());
+}
+
+// The first-install artifact retains the shipping template verbatim and one
+// separately measured variant. No request field can select a directive or path.
+export function createLinuxFirstInstallDriver(options, checkpoint) {
+  const original = loadLinuxServiceTemplates();
+  if (sha256hex(original.daemonTemplate) !== FIRST_INSTALL_SYSTEMD_255_ORIGINAL_SHA256) {
+    fail('SERVICE_STALE', 'create_linux_first_install_driver', 0);
+  }
+  const templates = firstInstallTemplates(original);
+  if (options?.session?.component !== 'daemon' || options.session.platform !== 'linux' ||
+      options.session.architecture !== 'x64' || options.session.serviceKey !== FIRST_INSTALL_KEY ||
+      !plain(options.configuration) || !sameJson(options.configuration, FIRST_INSTALL_CONFIGURATION) ||
+      options.templates !== undefined || typeof checkpoint !== 'function') {
+    fail('SERVICE_INVALID', 'create_linux_first_install_driver', 0);
+  }
+  if (sha256hex(templates.daemonTemplate) !== FIRST_INSTALL_SYSTEMD_255_TEMPLATE_SHA256) {
+    fail('SERVICE_STALE', 'create_linux_first_install_driver', 0);
+  }
+  // Publish this verified immutable byte copy. Staging still separately binds
+  // its template artifact; runtime needs no second pathname read or selector.
+  return createDriverWithTemplates(options, templates, checkpoint);
+}
+
+// Only W in the separately composed V2 status package uses this view. B must
+// independently prove the typed condition lists before sealing W's result.
+export function createLinuxPackageStatusDriver(options, matchesRunningProjection) {
+  if (typeof matchesRunningProjection !== 'function') fail('SERVICE_UNSUPPORTED', 'create_linux_package_status_driver', 0);
+  return createDriverWithTemplates(options, loadLinuxServiceTemplates(), null, matchesRunningProjection);
+}
+
+function createDriverWithTemplates(options, canonicalTemplates, installCheckpoint = null, matchesRunningProjection = null) {
+  const firstInstall = installCheckpoint !== null;
   const operation = 'create_linux_service_driver';
   if (!exactKeys(options, ['native', 'session', 'locks', 'invoke', 'roles', 'configuration', 'clock', 'sleep', 'templates'])) {
     fail('SERVICE_INVALID', operation, 0);
@@ -1091,8 +1310,7 @@ export function createLinuxServiceDriver(options) {
   }
   const nowMs = clock ?? (() => Date.now());
   const sleepMs = sleep ?? ((ms) => new Promise((resolve) => { setTimeout(resolve, ms); }));
-  const suppliedTemplates = templates ?? loadLinuxServiceTemplates();
-  const canonicalTemplates = loadLinuxServiceTemplates();
+  const suppliedTemplates = templates ?? canonicalTemplates;
   if (!exactKeys(suppliedTemplates, ['botUnit', 'daemonTemplate']) ||
       !Buffer.isBuffer(suppliedTemplates.botUnit) || suppliedTemplates.botUnit.length === 0 ||
       !Buffer.isBuffer(suppliedTemplates.daemonTemplate) || suppliedTemplates.daemonTemplate.length === 0) {
@@ -1110,6 +1328,8 @@ export function createLinuxServiceDriver(options) {
     botUnit: Buffer.from(suppliedTemplates.botUnit),
     daemonTemplate: Buffer.from(suppliedTemplates.daemonTemplate),
   });
+  const systemd255SourceMatches = sha256hex(canonicalTemplates.daemonTemplate) ===
+    (firstInstall ? FIRST_INSTALL_SYSTEMD_255_TEMPLATE_SHA256 : FIRST_INSTALL_SYSTEMD_255_ORIGINAL_SHA256);
   const templateSourceIdentity = sha256hex(Buffer.concat([
     unitTemplates.botUnit,
     unitTemplates.daemonTemplate,
@@ -1163,12 +1383,29 @@ export function createLinuxServiceDriver(options) {
     ? linuxDaemonTemplateFingerprint(unitTemplates.daemonTemplate)
     : null;
   const expectedOwner = roles[component].value;
+  let calls;
+  // Read-only mirror for the driver's existing validation errors. Calls alone
+  // owns accounting, including commands and independent close failures.
   let driverWrites = 0;
   // The raw startup epoch is retained only for the lifetime of this driver.
   // The durable receipt intentionally stores fingerprints, not process
   // identity fields; keeping this context lets the final activation boundary
   // compare those fields without widening the shared receipt schema.
   let startupContext = null;
+  // Only this controller can bind an original pre-start journal boundary to
+  // the returned trial. Appending records advances availability, not that
+  // proof preimage. A recreated controller cannot replace it with today's tail.
+  let trialJournalContext = null;
+  // A one-shot first-install host may inspect only the first failed predicate.
+  // This is not a receipt, and must not re-query transient manager/process facts.
+  let trialDiagnostic = null;
+  function trialFailure(phase, check, op, ambiguous = false, reason = 'invocation-not-observed',
+    code = 'SERVICE_TRIAL_NOT_OBSERVED') {
+    if (firstInstall && trialDiagnostic === null && code === 'SERVICE_TRIAL_NOT_OBSERVED') {
+      trialDiagnostic = `${phase}.${check}`;
+    }
+    fail(code, op, driverWrites, ambiguous, reason);
+  }
   // Same-content replay is valid only for the exact physical object that
   // this transaction already observed. Bytes alone cannot distinguish a
   // deleted/recreated path, so retain the native identity/container/link
@@ -1185,6 +1422,14 @@ export function createLinuxServiceDriver(options) {
   // this live controller session so a recreated controller cannot attribute
   // an action head to the wrong native call.
   const actionDiscriminators = new Map();
+  // Journal intent is not native entry or object ownership. Publication
+  // replay additionally needs this controller's completed native result,
+  // then an independent observation of that exact physical identity.
+  const publicationAttempts = new Map();
+  let activePublicationAttempt = null;
+  // Initial absence is live, exact-target authority, never a durable ownership
+  // receipt or a substitute for the full managed-unit observation.
+  let initialInstallBaseline = null;
 
   function assertTemplateSourceIdentity(op) {
     const current = sha256hex(Buffer.concat([
@@ -1195,23 +1440,8 @@ export function createLinuxServiceDriver(options) {
   }
 
   function nativeCall(name, ...args) {
-    let value;
-    try {
-      value = Reflect.apply(nativeCalls[name], undefined, args);
-    } catch (error) {
-      const writes = validWrites(error?.writes) ? error.writes : 0;
-      driverWrites += writes;
-      const code = typeof error?.code === 'string' && LINUX_SERVICE_ERROR_CODES.includes(error.code)
-        ? error.code
-        : 'SERVICE_IO_FAILED';
-      fail(code, typeof error?.operation === 'string' ? error.operation : name,
-        driverWrites, error?.ambiguous === true || !validWrites(error?.writes));
-    }
-    if (value !== null && typeof value === 'object' && Object.hasOwn(value, 'writes')) {
-      if (!validWrites(value.writes)) fail('SERVICE_INVALID', name, driverWrites, driverWrites > 0);
-      driverWrites += value.writes;
-    }
-    return value;
+    try { return calls.invoke(name, ...args); }
+    finally { driverWrites = calls.writes; }
   }
 
   function identityReceipt(snapshot) {
@@ -1254,8 +1484,8 @@ export function createLinuxServiceDriver(options) {
     }
   }
 
-  // A receipt may be learned from an explicit prepared baseline or from the
-  // exact postcondition of an action owned by this controller.  The native
+  // A receipt may be learned from an explicit prepared/initial-install
+  // baseline or the exact postcondition of an action owned by this controller. The native
   // post-write return value itself is never authority; promotion happens only
   // after the action's independent observation succeeds.
   function captureBaselineReceipt(objectKind, snapshot, discriminator = null) {
@@ -1271,6 +1501,13 @@ export function createLinuxServiceDriver(options) {
   function captureActionReceipt(objectKind, snapshot) {
     if (activeReceiptDiscriminator === null || linkAbsent(snapshot)) return;
     const receipt = identityReceipt(snapshot);
+    if (publishedObjectKind(activeReceiptDiscriminator) === objectKind) {
+      const attempt = publicationAttempts.get(journalState().latest.transactionFingerprint);
+      if (!attempt?.nativeEntered || attempt.objectKind !== objectKind ||
+          attempt.receipt === null || attempt.receipt !== receipt) {
+        fail('SERVICE_MANUAL_CLEANUP', 'observe_linux_service_publication', driverWrites, true, 'recreated-resource');
+      }
+    }
     if (receipt !== null) pendingActionReceipts.set(objectKind, receipt);
   }
 
@@ -1344,7 +1581,10 @@ export function createLinuxServiceDriver(options) {
         ['dropin', 'daemon-dropin']];
     const installAdmission = replayTarget === null && (latest.phase === 'prepared' ||
       (latest.phase === 'transition-marker-intent' && latest.substep === 'observed' &&
-        latest.operation === 'install' && latest.transition.expectedBeforeResourceFingerprint === null));
+        latest.operation === 'install' && latest.transition.expectedBeforeResourceFingerprint === null) ||
+      (initialInstallBaseline !== null && latest.phase === 'transition-marker-intent' &&
+        latest.operation === 'install' && latest.old.disposition === 'absent' &&
+        latest.transition.expectedBeforeResourceFingerprint === null));
     for (const [key, objectKind] of kinds) {
       const snapshot = source[key];
       if (snapshot === undefined || linkAbsent(snapshot)) {
@@ -1402,15 +1642,10 @@ export function createLinuxServiceDriver(options) {
     if (!Array.isArray(argv) || argv.length === 0 ||
         argv.some((element) => typeof element !== 'string' || element.length === 0 ||
           Buffer.byteLength(element, 'utf8') > LINUX_DRIVER_LIMITS.argvElementBytes ||
-          !ARGV_ELEMENT.test(element))) {
+          (!ARGV_ELEMENT.test(element) && !/^--(?:after-)?cursor=[A-Za-z0-9_.:,;+/=-]+$/.test(element)))) {
       fail('SERVICE_INVALID', op, driverWrites);
     }
-    let result;
-    try {
-      result = invoke(Object.freeze([...argv]));
-    } catch {
-      fail('SERVICE_IO_FAILED', op, driverWrites, true);
-    }
+    const result = nativeCall('invoke_linux_service_command', Object.freeze([...argv]));
     if (!exactKeys(result, ['code', 'stdout', 'stderr', 'writes']) ||
         !Number.isSafeInteger(result.code) || result.code < 0 || result.code > 255 ||
         typeof result.stdout !== 'string' || typeof result.stderr !== 'string' ||
@@ -1419,7 +1654,6 @@ export function createLinuxServiceDriver(options) {
         Buffer.byteLength(result.stderr, 'utf8') > LINUX_DRIVER_LIMITS.showBytes) {
       fail('SERVICE_IO_FAILED', op, driverWrites, true);
     }
-    driverWrites += result.writes;
     return result;
   }
 
@@ -1433,33 +1667,37 @@ export function createLinuxServiceDriver(options) {
     return result.handle;
   }
 
-  function closeScope(handle) {
-    try {
-      nativeCall('close_service_handle', handle);
-    } catch { /* scope close failure never masks the primary failure */ }
+  function withScopeSpan(op, fn) {
+    try { return calls.withScopeSpan(op, fn); }
+    finally { driverWrites = calls.writes; }
   }
 
-  function readObject(scope, objectKind, op) {
-    const result = nativeCall('read_linux_service_object', scope, objectKind);
-    if (!exactKeys(result, ['snapshot', 'writes']) || result.writes !== 0 ||
-        !exactKeys(result.snapshot, SNAPSHOT_KEYS) ||
-        result.snapshot.objectKind !== objectKind ||
-        !OBJECT_STATES.has(result.snapshot.state) ||
-        (result.snapshot.state === 'file' && !Buffer.isBuffer(result.snapshot.bytes)) ||
-        (result.snapshot.state !== 'file' && result.snapshot.bytes !== null) ||
-        (result.snapshot.state === 'symlink' && typeof result.snapshot.target !== 'string') ||
-        !validLinuxParentIdentity(result.snapshot.parentIdentity) ||
-        !validLinuxContainerIdentity(result.snapshot.containerIdentity) ||
-        !validLinuxFacts(result.snapshot.state, result.snapshot.facts) ||
-        (result.snapshot.state !== 'symlink' && result.snapshot.target !== null)) {
+  function validateObjectSnapshot(snapshot, objectKind, op) {
+    if (!exactKeys(snapshot, SNAPSHOT_KEYS) || snapshot.objectKind !== objectKind ||
+        !OBJECT_STATES.has(snapshot.state) ||
+        (snapshot.state === 'file' && !Buffer.isBuffer(snapshot.bytes)) ||
+        (snapshot.state !== 'file' && snapshot.bytes !== null) ||
+        (snapshot.state === 'symlink' && typeof snapshot.target !== 'string') ||
+        !validLinuxParentIdentity(snapshot.parentIdentity) ||
+        !validLinuxContainerIdentity(snapshot.containerIdentity) ||
+        !validLinuxFacts(snapshot.state, snapshot.facts) ||
+        (snapshot.state !== 'symlink' && snapshot.target !== null)) {
       fail('SERVICE_INVALID', op, driverWrites, true);
     }
-    if (result.snapshot.state === 'symlink' && objectKind === 'enablement-link' &&
-        result.snapshot.target !== names.linkTarget) {
+    if (snapshot.state === 'symlink' && objectKind === 'enablement-link' &&
+        snapshot.target !== names.linkTarget) {
       // A foreign enablement target is inbound-activation drift and is never
       // silently removed or adopted.
       fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'activation-drift');
     }
+  }
+
+  function readObject(scope, objectKind, op) {
+    const result = nativeCall('read_linux_service_object', scope, objectKind);
+    if (!exactKeys(result, ['snapshot', 'writes']) || result.writes !== 0) {
+      fail('SERVICE_INVALID', op, driverWrites, true);
+    }
+    validateObjectSnapshot(result.snapshot, objectKind, op);
     captureActionReceipt(objectKind, result.snapshot);
     if (activeReceiptDiscriminator !== null &&
         activeReceiptDiscriminator.match(/:remove:[a-z-]+$/) && linkAbsent(result.snapshot)) {
@@ -1474,15 +1712,31 @@ export function createLinuxServiceDriver(options) {
       : locks.serviceKey;
   }
 
-  function publishObject(scope, objectKind, bytes, expected, op) {
-    const result = nativeCall(
-      'publish_linux_service_object', scope, objectKind, bytes, expected, lockFor(objectKind),
-    );
+  function publishObject(scope, objectKind, bytes, expected, op, beforePublish = null) {
+    const latest = journalState().latest;
+    if (latest.substep !== 'action' ||
+        publishedObjectKind(actionDiscriminators.get(latest.transactionFingerprint)) !== objectKind) {
+      fail('SERVICE_PENDING', op, driverWrites);
+    }
+    const attempt = { objectKind, nativeEntered: false, receipt: null };
+    publicationAttempts.set(latest.transactionFingerprint, attempt);
+    if (beforePublish !== null) beforePublish();
+    let result;
+    activePublicationAttempt = attempt;
+    try {
+      result = nativeCall(
+        'publish_linux_service_object', scope, objectKind, bytes, expected, lockFor(objectKind),
+      );
+    } finally { activePublicationAttempt = null; }
     if (!exactKeys(result, ['snapshot', 'writes']) || result.writes < 1) {
       fail('SERVICE_INVALID', op, driverWrites, true);
     }
-    // Do not promote the native post-write snapshot to an identity receipt;
-    // actionMutation promotes only an independently observed postcondition.
+    validateObjectSnapshot(result.snapshot, objectKind, op);
+    const receipt = identityReceipt(result.snapshot);
+    if (!attempt.nativeEntered || receipt === null) fail('SERVICE_INVALID', op, driverWrites, true);
+    // Keep the native result only as a comparison bound. Promotion still
+    // requires a separate postcondition read, including on a live retry.
+    attempt.receipt = receipt;
     return result.snapshot;
   }
 
@@ -1502,14 +1756,60 @@ export function createLinuxServiceDriver(options) {
   }
 
   function showUnit(unitName, op) {
-    const result = runArgv(
-      [SYSTEMCTL, 'show', unitName, `--property=${SHOW_PROPERTIES.join(',')}`],
-      op,
-    );
+    if (firstInstall && unitName === names.unitName) return showInstallUnit(op);
+    const result = runArgv(linuxServiceShowArgv(unitName), op);
     if (result.code !== 0 || result.writes !== 0) {
       fail('SERVICE_IO_FAILED', op, driverWrites, true);
     }
     return parseShowOutput(result.stdout, op, driverWrites);
+  }
+
+  function showInstallUnit(op, checkTime) {
+    const read = (argv) => {
+      const result = runArgv(argv, op);
+      checkTime?.();
+      if (result.code !== 0 || result.writes !== 0 || result.stderr !== '') {
+        fail('SERVICE_IO_FAILED', op, driverWrites, driverWrites > 0);
+      }
+      return result.stdout;
+    };
+    const show = () => parseShowOutput(read(linuxFirstInstallShowArgv(names.unitName)),
+      op, driverWrites, INSTALL_SHOW_PROPERTIES);
+    const before = show();
+    checkInstallProperties(read(linuxFirstInstallConditionsArgv(names.unitName)), before, op, driverWrites);
+    const manager = show();
+    const drift = () => fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+    if (!sameJson(stableInstallManager(before), stableInstallManager(manager)) ||
+        manager.Id !== names.unitName || manager.LoadState !== 'loaded' ||
+        manager.NRestarts !== '0' || manager.User !== 'gjc-daemon') drift();
+    if (manager.ActiveState === 'inactive') {
+      // Never a general interpretation of "no": only our initial template
+      // or the exact suppressed instance, before even recording a start.
+      if (initialInstallBaseline?.templateSha256 !== null || trialJournalContext !== null ||
+          receiptActionBindings.get('daemon-template') !== 'transition-marker-intent:template' ||
+          manager.UnitFileState !== 'disabled' || manager.SubState !== 'dead' ||
+          manager.MainPID !== '0' || manager.InvocationID !== '' || manager.ExecMainStartTimestamp !== '' ||
+          manager.ExecMainStartTimestampMonotonic !== '0' || manager.ControlGroup !== '' ||
+          manager.UID !== '[not set]' || manager.ConditionResult !== 'no' || manager.AssertResult !== 'no' ||
+          manager.ConditionTimestampMonotonic !== '0' || manager.AssertTimestampMonotonic !== '0') drift();
+      if (objectIdentityReceipts.has('daemon-dropin') &&
+          (receiptActionBindings.get('daemon-dropin') !== 'transition-marker-intent:publish:daemon-dropin' ||
+           manager.Restart !== 'no' || manager.DropInPaths !== names.dropinPath)) drift();
+      const cgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
+      if (cgroup !== null && (cgroupMemberFingerprint(cgroup) === null || cgroup.processCount !== 0)) {
+        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'tree-not-quiescent');
+      }
+    } else {
+      if (trialJournalContext === null || manager.ActiveState !== 'active' || manager.SubState !== 'running' ||
+          !INVOCATION_ID.test(manager.InvocationID) || /^0+$/.test(manager.InvocationID) ||
+          !(parseShowPid(manager.MainPID) > 0) || `uid:${manager.UID}` !== expectedOwner ||
+          manager.ControlGroup !== names.controlGroup || parseExecTimestamp(manager.ExecMainStartTimestamp) === null ||
+          manager.ConditionResult !== 'yes' || manager.AssertResult !== 'yes' ||
+          !canonicalUint64(manager.ExecMainStartTimestampMonotonic) ||
+          [manager.ConditionTimestampMonotonic, manager.AssertTimestampMonotonic].some((time) =>
+            time === '0' || BigInt(time) > BigInt(manager.ExecMainStartTimestampMonotonic))) drift();
+    }
+    return manager;
   }
 
   function daemonReload(op) {
@@ -1527,6 +1827,70 @@ export function createLinuxServiceDriver(options) {
       fail('SERVICE_IO_FAILED', op, driverWrites, true);
     }
     return parseJournalCursor(result.stdout, op, driverWrites);
+  }
+
+  function journalRecords(bootId, selectors, op) {
+    const result = runArgv([
+      JOURNALCTL, '--quiet', '--no-pager', '--output=json', `--output-fields=${JOURNAL_FIELDS}`,
+      `--boot=${bootId.slice('linux:'.length).replaceAll('-', '')}`, `--unit=${names.unitName}`,
+      ...selectors,
+    ], op);
+    if (result.code !== 0 || result.writes !== 0 || result.stderr !== '') {
+      fail('SERVICE_IO_FAILED', op, driverWrites, driverWrites > 0);
+    }
+    return parseJournalRecords(result.stdout, op, driverWrites, firstInstall);
+  }
+
+  function originalJournalRecord(bootId, cursor, op, errorCode = 'SERVICE_STALE') {
+    if (cursor === '') return null;
+    const records = journalRecords(bootId, [`--cursor=${cursor}`, '--lines=+1'], op);
+    if (records.length !== 1 || records[0].__CURSOR !== cursor ||
+        records[0]._BOOT_ID !== bootId.slice('linux:'.length).replaceAll('-', '') ||
+        (records[0]._SYSTEMD_UNIT !== names.unitName && records[0].UNIT !== names.unitName)) {
+      trialFailure('journal', 'cursor', op, false, 'epoch-lost', errorCode);
+    }
+    return records[0];
+  }
+
+  function assertTrialJournal(trial, op, errorCode = 'SERVICE_STALE', requireRecords = true) {
+    const reject = (check) => trialFailure('journal', check, op, false, 'epoch-lost', errorCode);
+    const context = trialJournalContext;
+    if (context === null || context.trialFingerprint !== canonicalJsonHash(trial)) {
+      trialFailure('journal', 'context', op, false, 'startup-receipt-invalidated', errorCode);
+    }
+    const boundary = originalJournalRecord(trial.bootId, trial.preStartCursor, op, errorCode);
+    if (!sameJson(boundary, context.boundaryRecord)) {
+      reject('boundary');
+    }
+    const records = journalRecords(trial.bootId, [
+      `_SYSTEMD_UNIT=${names.unitName}`, `_SYSTEMD_INVOCATION_ID=${trial.invocationId}`, `_PID=${trial.mainPid}`,
+      trial.preStartCursor === '' ? `--since=@${Math.floor(trial.boundaryMs / 1000)}`
+        : `--after-cursor=${trial.preStartCursor}`,
+      `--lines=+${LINUX_DRIVER_LIMITS.journalRecords + 1}`,
+    ], op);
+    const boot = trial.bootId.slice('linux:'.length).replaceAll('-', '');
+    let previous = boundary === null ? null : BigInt(boundary.__MONOTONIC_TIMESTAMP);
+    const now = nowMs();
+    if (!Number.isSafeInteger(now) || now < trial.boundaryMs) reject('clock');
+    const earliest = BigInt(trial.boundaryMs) * 1000n;
+    const latest = BigInt(now) * 1000n;
+    if (requireRecords && records.length === 0) reject('empty');
+    if (records.length < context.records.length) reject('truncated');
+    for (const [index, record] of records.entries()) {
+      const monotonic = BigInt(record.__MONOTONIC_TIMESTAMP);
+      const realtime = BigInt(record.__REALTIME_TIMESTAMP);
+      if (record._BOOT_ID !== boot || record._SYSTEMD_UNIT !== names.unitName ||
+          record._SYSTEMD_INVOCATION_ID !== trial.invocationId || record._PID !== String(trial.mainPid) ||
+          (record.UNIT !== undefined && record.UNIT !== names.unitName) ||
+          (record.INVOCATION_ID !== undefined && record.INVOCATION_ID !== trial.invocationId)) reject('identity');
+      if (record.__CURSOR === trial.preStartCursor) reject('replay');
+      if (realtime < earliest || realtime > latest) reject('time');
+      if (previous !== null && monotonic < previous) reject('order');
+      if (index < context.records.length && !sameJson(record, context.records[index])) reject('prefix');
+      previous = monotonic;
+    }
+    context.records = records;
+    return records;
   }
 
   function journalState() {
@@ -1571,9 +1935,12 @@ export function createLinuxServiceDriver(options) {
     if (order[substep] < order[previous.substep]) fail('SERVICE_PENDING', op, driverWrites);
   }
 
-  function journalAppend(phase, substep) {
+  function journalAppend(phase, substep, delayedStart = null) {
     const op = 'append_service_journal';
     const { journal, latest } = journalState();
+    // The delayed observation must advance exactly this call's start action.
+    // A matching pending tail is not a live observation and cannot be replayed.
+    if (delayedStart !== null) delayedStart.checkHead(journal, latest);
     if (journal.pending !== null) {
       // A crash between the journal entry write and the head write completes
       // only by replaying the byte-identical record.
@@ -1610,21 +1977,30 @@ export function createLinuxServiceDriver(options) {
     } catch {
       fail('SERVICE_INVALID', op, driverWrites);
     }
+    delayedStart?.checkTime();
     session.appendJournal(record);
     return record;
   }
 
   // Every mutating OS call has its own durable edge.  The action record is
   // written before the call, then the exact post-state is read before the
-  // observed record is committed.  On restart an action head is reconciled
-  // from that post-state; a call is replayed only when the post-state is not
-  // present.  Keeping this boundary at one-call granularity prevents a
+  // observed record is committed. A live publication retry additionally
+  // requires the native entry/result retained for that action; intent alone
+  // cannot authorize adoption. Keeping this boundary at one-call granularity prevents a
   // grouped native mutation from becoming an unverifiable hybrid.
   function actionMutation(phase, op, mutate, observe, discriminator = `${phase}:${op}`) {
     let latest = journalState().latest;
     const replaying = latest.phase === phase && latest.substep === 'action';
     if (replaying && actionDiscriminators.get(latest.transactionFingerprint) !== discriminator) {
       fail('SERVICE_PENDING', op, driverWrites);
+    }
+    const publicationKind = publishedObjectKind(discriminator);
+    if (replaying && publicationKind !== null) {
+      const attempt = publicationAttempts.get(latest.transactionFingerprint);
+      if (!attempt?.nativeEntered || attempt.objectKind !== publicationKind ||
+          attempt.receipt === null) {
+        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'recreated-resource');
+      }
     }
     if (!(latest.phase === phase && (latest.substep === 'intent' || latest.substep === 'action'))) {
       journalAppend(phase, 'intent');
@@ -1696,6 +2072,18 @@ export function createLinuxServiceDriver(options) {
     if (discriminator.endsWith(':daemon-reload')) return 'reload';
     if (discriminator.endsWith(':template')) return 'template';
     return null;
+  }
+
+  function publishedObjectKind(discriminator) {
+    switch (actionTarget(discriminator)) {
+      case 'template': return 'daemon-template';
+      case 'dropin-directory-publish': return 'daemon-dropin-directory';
+      case 'dropin-publish': return 'daemon-dropin';
+      case 'bot-unit-publish': return 'bot-unit';
+      case 'link-publish': return 'enablement-link';
+      default: return typeof discriminator === 'string' && discriminator.endsWith(':enablement-directory')
+        ? 'enablement-directory' : null;
+    }
   }
 
   function pendingAction(op, allowedTargets) {
@@ -1810,15 +2198,11 @@ export function createLinuxServiceDriver(options) {
 
   function withScopes(access, op, fn) {
     assertNoPendingTail(op);
-    const instanceScope = openScope(serviceKey, access, op);
-    let sharedScope = null;
-    try {
-      sharedScope = openScope(null, access, op);
+    return withScopeSpan(op, () => {
+      const instanceScope = openScope(serviceKey, access, op);
+      const sharedScope = openScope(null, access, op);
       return fn({ instanceScope, sharedScope });
-    } finally {
-      if (sharedScope !== null) closeScope(sharedScope);
-      closeScope(instanceScope);
-    }
+    });
   }
 
   function readAllObjects(scopes, op, capture = false) {
@@ -1920,16 +2304,311 @@ export function createLinuxServiceDriver(options) {
     };
   }
 
+  function systemd255ProfileFor(objects, op) {
+    const template = objects.template;
+    if (component !== 'daemon') return false;
+    const retainedReferences = serviceKey === FIRST_INSTALL_KEY ? session.readReferences() : null;
+    const retainedArtifacts = retainedReferences?.value?.current?.artifacts;
+    const expectsTemplate = retainedReferences?.present === true &&
+      Array.isArray(retainedArtifacts) && retainedArtifacts.some((artifact) =>
+        artifact?.artifactKind === 'shared-template' && artifact.artifactFingerprint !== FIRST_INSTALL_SYSTEMD_255_ORIGINAL_SHA256);
+    if (!firstInstall && !expectsTemplate) {
+      if (template?.state !== 'file' || template.facts.sha256 === FIRST_INSTALL_SYSTEMD_255_ORIGINAL_SHA256) return false;
+      if (serviceKey !== FIRST_INSTALL_KEY && unitDirective(template.bytes, 'PrivateNetwork') === null &&
+          unitDirective(template.bytes, 'JoinsNamespaceOf') === null) return false;
+    }
+    // The manager cannot select this profile. Its subject is the one fixed
+    // template variant, exact native bytes and fixed deployment scope.
+    if (serviceKey !== FIRST_INSTALL_KEY || architecture !== 'x64' ||
+        !systemd255SourceMatches || !sameJson(configuration, FIRST_INSTALL_CONFIGURATION) ||
+        template?.state !== 'file' || template.facts.sha256 !== FIRST_INSTALL_SYSTEMD_255_TEMPLATE_SHA256 ||
+        !template.bytes.equals(firstInstall ? unitTemplates.daemonTemplate : firstInstallTemplates(unitTemplates).daemonTemplate) ||
+        template.facts.size !== template.bytes.length || objects.dropin?.state !== 'file') {
+      fail('SERVICE_PENDING', op, driverWrites, false, 'template-drift');
+    }
+    const marker = parseReleaseFingerprint(objects, component);
+    const launch = managerExecArgv(unitDirective(objects.dropin.bytes, 'ExecStart'));
+    const restart = unitDirective(objects.dropin.bytes, 'Restart');
+    if (marker === null || launch === null || launch.length !== 2 ||
+        launch[0] !== configuration.runtimePath || !absoluteUnitPath(launch[1]) ||
+        !RESTART_POLICIES.has(restart) || !objects.dropin.bytes.equals(renderLinuxDaemonDropin({
+          configuration, entrypointPath: launch[1], releaseFingerprint: marker, restart,
+        }))) {
+      fail('SERVICE_PENDING', op, driverWrites, false, 'resource-drift');
+    }
+    const descriptor = observedDescriptor(objects);
+    const resourceFingerprint = linuxServiceResourceFingerprint(descriptor);
+    const journal = session.readJournal();
+    const latest = journal.entries.at(-1);
+    try { validateServiceTransaction(latest); }
+    catch { fail('SERVICE_PENDING', op, driverWrites); }
+    if (journal.pending !== null || latest.operation !== 'install' || latest.serviceGeneration !== 1 ||
+        latest.platform !== 'linux' || latest.architecture !== 'x64' || latest.component !== component ||
+        latest.serviceKey !== serviceKey || latest.old.disposition !== 'absent' ||
+        latest.candidate.applicationManifestFingerprint !== marker) {
+      fail('SERVICE_PENDING', op, driverWrites, false, 'resource-drift');
+    }
+    if (firstInstall && latest.phase !== 'committed') {
+      // Before commit, only the private fixed-install driver and its exact
+      // transaction CAS may bind the measured generation. Default/status
+      // drivers never infer that authority from bytes or a manager report.
+      const trial = restart === 'no' && descriptor.enablementLink === 'absent' &&
+        resourceFingerprint === latest.transition.platformResourceFingerprint;
+      const final = restart === 'on-failure' &&
+        linuxServiceResourceFingerprint({ ...descriptor, enablementLink: 'owned' }) ===
+          latest.transition.expectedAfterResourceFingerprint;
+      if (!trial && !final) fail('SERVICE_PENDING', op, driverWrites, false, 'resource-drift');
+      if (descriptor.enablementLink === 'owned') requireIdentityReceipt('enablement-link', objects.enablementLink, op);
+      return true;
+    }
+    if (latest.phase !== 'committed' || latest.substep !== 'observed' ||
+        typeof session.readResourceProof !== 'function') fail('SERVICE_PENDING', op, driverWrites);
+    const current = session.readResourceProof('current');
+    const references = retainedReferences;
+    if (current?.present !== true || references?.present !== true) fail('SERVICE_PENDING', op, driverWrites);
+    const resource = current.value;
+    const reference = references.value;
+    try {
+      validateServiceResourceProof(resource);
+      validateServiceReferenceRecord(reference);
+    } catch { fail('SERVICE_PENDING', op, driverWrites); }
+    const slot = reference.current;
+    const shared = slot?.artifacts.find((artifact) => artifact.artifactKind === 'shared-template');
+    const application = slot?.artifacts.find((artifact) => artifact.artifactKind === 'application');
+    if (resource.platform !== 'linux' || resource.architecture !== 'x64' || resource.component !== component ||
+        resource.serviceKey !== serviceKey || resource.operation !== 'install' || resource.serviceGeneration !== 1 ||
+        resource.transactionId !== latest.transactionId || resource.transactionNonce !== latest.transactionNonce ||
+        resource.resourceProof !== latest.final.resourceProof ||
+        resource.applicationManifestFingerprint !== marker ||
+        resource.configurationFingerprint !== serviceConfigurationFingerprint(configuration, { component, platform: 'linux' }) ||
+        resource.rolesFingerprint !== serviceRolesFingerprint(roles, 'linux') ||
+        resource.platformState.phase !== 'final' || resource.platformResourceFingerprint !== resourceFingerprint ||
+        latest.transition.expectedAfterResourceFingerprint !== resourceFingerprint ||
+        reference.platform !== resource.platform || reference.architecture !== resource.architecture ||
+        reference.component !== component || reference.serviceKey !== serviceKey ||
+        reference.serviceGeneration !== resource.serviceGeneration || slot?.serviceGeneration !== resource.serviceGeneration ||
+        slot.transactionId !== resource.transactionId || slot.transactionNonce !== resource.transactionNonce ||
+        application?.manifestFingerprint !== resource.applicationManifestFingerprint ||
+        shared?.artifactFingerprint !== template.facts.sha256 ||
+        descriptor.enablementLink !== 'owned' || restart !== 'on-failure') {
+      fail('SERVICE_PENDING', op, driverWrites, false, 'resource-drift');
+    }
+    return true;
+  }
+
+  function effectivePolicyFor(objects, op) {
+    return effectiveUnitPolicy(names, objects, configuration, expectedOwner, systemd255ProfileFor(objects, op));
+  }
+
   function isAbsentResourceDescriptor(descriptor) {
-    return descriptor.botUnitSha256 === null && descriptor.templateSha256 === null &&
+    const templateAbsent = descriptor.templateSha256 === null ||
+      (initialInstallBaseline !== null && component === 'daemon' &&
+        initialInstallBaseline.templateSha256 === descriptor.templateSha256);
+    return descriptor.botUnitSha256 === null && templateAbsent &&
       descriptor.dropinSha256 === null && descriptor.enablementLink === 'absent';
   }
 
   function allDeclaredObjectsAbsent(objects) {
     const keys = component === 'bot'
-      ? ['botUnit', 'enablementLink', 'enablementDirectory']
-      : ['template', 'dropinDirectory', 'dropin', 'enablementLink', 'enablementDirectory'];
+      ? ['botUnit', 'enablementLink']
+      : ['dropinDirectory', 'dropin', 'enablementLink'];
     return keys.every((key) => objects[key] === null || linkAbsent(objects[key]));
+  }
+
+  function initialObjectsFingerprint(objects) {
+    return canonicalJsonHash(Object.fromEntries(Object.entries(objects).map(([key, value]) => [
+      key, value === null ? null : { ...value, bytes: value.bytes === null ? null : value.bytes.toString('hex') },
+    ])));
+  }
+
+  function trustedInitialSiblings(op) {
+    if (typeof session.readSiblingReferences !== 'function') fail('SERVICE_INVALID', op, driverWrites);
+    const siblings = validateSiblings(session.readSiblingReferences(), op);
+    return siblings.map(({ serviceKey }) => ({ serviceKey }));
+  }
+
+  function readInitialOverrideAbsence(scopes, op) {
+    const targets = component === 'bot'
+      ? [[scopes.instanceScope, 'bot-dropin-directory']]
+      : [[scopes.instanceScope, 'daemon-instance-unit'],
+        [scopes.sharedScope, 'daemon-template-dropin-directory']];
+    const snapshots = [];
+    for (const [scope, objectKind] of targets) {
+      let snapshot;
+      try { snapshot = readObject(scope, objectKind, op); }
+      catch (error) {
+        if (!['ServiceLinuxError', 'ServiceStoreError'].includes(error?.name) || error.code === 'SERVICE_ABORTED') throw error;
+        fail('SERVICE_PENDING', op, driverWrites, driverWrites > 0 || error.ambiguous === true, undefined, error);
+      }
+      if (snapshot.state !== 'absent' || snapshot.containerIdentity !== null) {
+        fail('SERVICE_PENDING', op, driverWrites, driverWrites > 0);
+      }
+      snapshots.push(snapshot);
+    }
+    return snapshots;
+  }
+
+  function assertInitialObjects(objects, siblings, op) {
+    const directory = objects.dropinDirectory;
+    const ownedDirectory = component === 'daemon' && directory.state === 'directory' &&
+      receiptActionBindings.get('daemon-dropin-directory') === 'transition-marker-intent:publish:daemon-dropin-directory';
+    const primary = component === 'bot' ? objects.botUnit : objects.dropin;
+    if (!linkAbsent(primary) || !linkAbsent(objects.enablementLink) ||
+        (component === 'daemon' && !linkAbsent(directory) && !ownedDirectory) ||
+        (!linkAbsent(objects.enablementDirectory) && objects.enablementDirectory.state !== 'directory')) {
+      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'recreated-resource');
+    }
+    if (component !== 'daemon') return;
+    if (ownedDirectory) requireIdentityReceipt('daemon-dropin-directory', directory, op);
+    const template = objects.template;
+    if (linkAbsent(template)) {
+      if (siblings.length !== 0) fail('SERVICE_STALE', op, driverWrites, false, 'template-drift');
+      return;
+    }
+    const ownTemplate = receiptActionBindings.get('daemon-template') === 'transition-marker-intent:template';
+    if ((siblings.length === 0 && !ownTemplate) || template.state !== 'file' ||
+        !template.bytes.equals(unitTemplates.daemonTemplate)) {
+      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'template-drift');
+    }
+    if (ownTemplate) requireIdentityReceipt('daemon-template', template, op);
+  }
+
+  function showInitialManager(objects, op) {
+    const templatePresent = component === 'daemon' && objects.template.state === 'file';
+    const ownNewTemplate = templatePresent && initialInstallBaseline?.templateSha256 === null &&
+      receiptActionBindings.get('daemon-template') === 'transition-marker-intent:template';
+    if (!templatePresent || ownNewTemplate) {
+      // A just-published template may still have systemd's not-found view.
+      // Never ask that view for service properties such as ExecStart. Only
+      // our own exact template action may instead resolve to the complete
+      // loaded sentinel proof below; malformed/partial results never do.
+      let manager;
+      let loadedTemplate = false;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const result = runArgv(linuxServiceAbsenceArgv(names.unitName), op);
+        try { manager = parseLinuxServiceAbsenceResult(result); }
+        catch (error) {
+          if (ownNewTemplate && error.code === 'SERVICE_PENDING') {
+            loadedTemplate = true;
+            break;
+          }
+          fail(error.code, op, driverWrites, driverWrites > 0, undefined, error);
+        }
+      }
+      if (!loadedTemplate) return manager;
+    }
+    if (component === 'daemon' && objects.template.state === 'file') {
+      // A trusted sibling's template makes an otherwise absent instance
+      // loadable. Require a complete manager result, the exact sentinel and
+      // no per-instance policy/activation; this is not a managed-unit proof.
+      let previous = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const manager = showUnit(names.unitName, op);
+        if (manager.LoadState !== 'loaded' || manager.UnitFileState !== 'disabled' ||
+            manager.ActiveState !== 'inactive' || manager.SubState !== 'dead' || manager.MainPID !== '0' ||
+            manager.InvocationID !== '' || manager.ExecMainStartTimestamp !== '' ||
+            manager.FragmentPath !== names.fragmentPath || manager.DropInPaths !== '' ||
+            !sameJson(managerExecArgv(manager.ExecStart), ['/usr/bin/false']) ||
+            manager.Restart !== 'on-failure' || manager.NeedDaemonReload !== 'no' ||
+            (!firstInstall && (manager.Conditions !== '' || manager.Asserts !== '' ||
+              manager.ConditionResult !== 'yes' || manager.AssertResult !== 'yes')) ||
+            manager.RefuseManualStart !== 'no' || manager.TriggeredBy !== '' ||
+            manager.WantedBy !== '' || manager.RequiredBy !== '' ||
+            (previous !== null && !sameJson(firstInstall ? stableInstallManager(previous) : { ...previous },
+              firstInstall ? stableInstallManager(manager) : { ...manager }))) {
+          fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+        }
+        if (firstInstall) {
+          // No per-instance WorkingDirectory yet, hence no implicit -.mount.
+          const policy = effectiveUnitPolicy(names, objects, configuration, expectedOwner, true);
+          const sentinel = { ...policy, Environment: [], WorkingDirectory: '', DropInPaths: [],
+            After: policy.After.filter((unit) => unit !== '-.mount') };
+          if (!ownNewTemplate || loadedPolicyMismatch(manager, sentinel, true, true)) {
+            fail('SERVICE_STALE', op, driverWrites, false, 'template-drift');
+          }
+        }
+        previous = manager;
+      }
+      return previous;
+    }
+  }
+
+  function observeInitialInstall(scopes, op) {
+    // A cached not-found view cannot rule out a dedicated bot drop-in,
+    // daemon instance unit or shared template drop-in directory. Require
+    // native read-only, exact-name ENOENT evidence before ordinary/shared reads.
+    const overrideBefore = readInitialOverrideAbsence(scopes, op);
+    const siblings = component === 'daemon' ? trustedInitialSiblings(op) : [];
+    const siblingBefore = snapshotSiblings(siblings, op);
+    for (const [key, sibling] of siblingBefore) {
+      const siblingNames = objectNames('daemon', key);
+      if (sibling.dropinSha256 === null || sibling.manager.LoadState !== 'loaded' ||
+          sibling.manager.FragmentPath !== siblingNames.fragmentPath ||
+          sibling.manager.DropInPaths !== siblingNames.dropinPath) {
+        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'sibling-drift');
+      }
+    }
+    const before = readAllObjects(scopes, op);
+    assertInitialObjects(before, siblings, op);
+    const fingerprint = initialObjectsFingerprint(before);
+    const manager = showInitialManager(before, op);
+    const objects = readAllObjects(scopes, op);
+    const overrideAfter = readInitialOverrideAbsence(scopes, op);
+    if (!sameJson(overrideBefore, overrideAfter) ||
+        (initialInstallBaseline !== null &&
+          initialInstallBaseline.overrideFingerprint !== canonicalJsonHash(overrideAfter))) {
+      fail('SERVICE_PENDING', op, driverWrites, driverWrites > 0);
+    }
+    assertInitialObjects(objects, siblings, op);
+    if (fingerprint !== initialObjectsFingerprint(objects) ||
+        (initialInstallBaseline !== null && !sameJson(initialInstallBaseline.siblings, siblings))) {
+      fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+    }
+    if (initialInstallBaseline !== null) {
+      for (const [key, snapshot] of Object.entries(objects)) {
+        if (initialObjectsFingerprint({ [key]: snapshot }) === initialInstallBaseline.objects[key]) continue;
+        if (key === 'dropin' && snapshot.state === 'absent' &&
+            receiptActionBindings.get('daemon-dropin-directory') === 'transition-marker-intent:publish:daemon-dropin-directory' &&
+            sameJson(snapshot.parentIdentity, objects.dropinDirectory.parentIdentity) &&
+            sameJson(snapshot.containerIdentity, objects.dropinDirectory.facts)) {
+          requireIdentityReceipt('daemon-dropin-directory', objects.dropinDirectory, op);
+          continue;
+        }
+        const bound = snapshot === null ? null : receiptActionBindings.get(snapshot.objectKind);
+        if ((key !== 'template' || bound !== 'transition-marker-intent:template') &&
+            (key !== 'dropinDirectory' || bound !== 'transition-marker-intent:publish:daemon-dropin-directory')) {
+          fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+        }
+        requireIdentityReceipt(snapshot.objectKind, snapshot, op);
+      }
+    }
+    const siblingAfter = snapshotSiblings(siblings, op);
+    assertSiblingsUnchanged(siblingBefore, siblingAfter, op);
+    if (initialInstallBaseline !== null) {
+      assertSiblingsUnchanged(initialInstallBaseline.siblingSnapshot, siblingAfter, op);
+    }
+    const bootId = nativeCall('read_boot_id');
+    if (typeof bootId !== 'string' || !BOOT_ID.test(bootId)) {
+      fail('SERVICE_IO_FAILED', 'read_boot_id', driverWrites, true);
+    }
+    if (initialInstallBaseline === null) {
+      initialInstallBaseline = {
+        objects: Object.fromEntries(Object.entries(objects).map(([key, value]) =>
+          [key, initialObjectsFingerprint({ [key]: value })])),
+        overrideFingerprint: canonicalJsonHash(overrideAfter),
+        siblings, siblingSnapshot: siblingAfter,
+        templateSha256: objects.template?.state === 'file' ? sha256hex(objects.template.bytes) : null,
+      };
+      for (const snapshot of Object.values(objects)) {
+        if (snapshot !== null) captureBaselineReceipt(snapshot.objectKind, snapshot);
+      }
+    }
+    const descriptor = observedDescriptor(objects);
+    return freezeDeep({
+      bootId, objects, manager, platformState: buildServicePlatformState('linux', 'absent'),
+      platformPhase: 'absent', driftReasons: [],
+      resourceFingerprint: linuxServiceResourceFingerprint(descriptor), resourceDescriptor: descriptor,
+    });
   }
 
   function assertTransactionPreState(transaction, phase, release, expectedCurrentSha256,
@@ -2029,23 +2708,41 @@ export function createLinuxServiceDriver(options) {
     // This is deliberately before withScopes/snapshotSiblings and before the
     // first native read.  A fresh controller must never turn an action head
     // into an exploratory probe.
-    assertActionReplayGate(op);
+    const latest = assertActionReplayGate(op);
     return withScopes('read-existing', op, (scopes) => {
+      if (initialInstallBaseline !== null && latest.operation === 'install' &&
+          latest.old.disposition === 'absent' &&
+          ['prepared', 'sequence-reserved', 'release-published', 'transition-marker-intent'].includes(latest.phase) &&
+          !objectIdentityReceipts.has(component === 'bot' ? 'bot-unit' : 'daemon-dropin')) {
+        return observeInitialInstall(scopes, op);
+      }
       // Mutating/recovery paths must never mint authority from a fresh
       // controller's first read.  Only an explicitly trusted baseline probe
       // (the initial controller observation) may seed receipts.
       const objects = readAllObjects(scopes, op, capture);
       const manager = showUnit(names.unitName, op);
+      if (firstInstall && manager.ActiveState === 'inactive') {
+        requireIdentityReceipt('daemon-template', objects.template, op);
+        requireIdentityReceipt('daemon-dropin-directory', objects.dropinDirectory, op);
+        requireIdentityReceipt('daemon-dropin', objects.dropin, op);
+      }
       const bootId = nativeCall('read_boot_id');
       if (typeof bootId !== 'string' || !BOOT_ID.test(bootId)) {
         fail('SERVICE_IO_FAILED', 'read_boot_id', driverWrites, true);
       }
-      const evaluation = evaluatePlatformState(
-        names,
-        objects,
-        manager,
-        effectiveUnitPolicy(names, objects, configuration, expectedOwner),
-      );
+      let policyManager = manager;
+      let stoppedProjection = false;
+      if (matchesRunningProjection !== null) {
+        if (!systemd255ProfileFor(objects, op) ||
+            matchesRunningProjection(latest, bootId, manager) !== true) fail('SERVICE_STALE', op, driverWrites);
+        // Keep raw values in both probe fingerprints. This projection is
+        // conditional on B's independent bracket, never the pre-start exception.
+        stoppedProjection = manager.ActiveState === 'inactive';
+        policyManager = { ...manager, Conditions: '', Asserts: '' };
+      }
+      const evaluation = evaluatePlatformState(names, objects, policyManager,
+        matchesRunningProjection === null ? effectivePolicyFor(objects, op)
+          : effectiveUnitPolicy(names, objects, configuration, expectedOwner, true), firstInstall, stoppedProjection);
       const descriptor = observedDescriptor(objects);
       return freezeDeep({
         bootId,
@@ -2061,7 +2758,6 @@ export function createLinuxServiceDriver(options) {
   }
 
   function renderFor(restart, release, transaction, op) {
-    assertTemplateSourceIdentity(op);
     const declared = new Set(
       [transaction.candidate.applicationManifestFingerprint, transaction.old.applicationManifestFingerprint]
         .filter((value) => value !== null),
@@ -2069,6 +2765,11 @@ export function createLinuxServiceDriver(options) {
     if (!declared.has(release.applicationManifestFingerprint)) {
       fail('SERVICE_INVALID', op, driverWrites);
     }
+    return renderRelease(restart, release, op);
+  }
+
+  function renderRelease(restart, release, op) {
+    assertTemplateSourceIdentity(op);
     const input = {
       configuration,
       entrypointPath: release.entrypointPath,
@@ -2125,19 +2826,22 @@ export function createLinuxServiceDriver(options) {
     const snapshot = new Map();
     for (const sibling of siblings) {
       const siblingNames = objectNames('daemon', sibling.serviceKey);
-      const scope = openScope(sibling.serviceKey, 'read-existing', op);
-      try {
+      withScopeSpan(op, () => {
+        const scope = openScope(sibling.serviceKey, 'read-existing', op);
         const dropin = readObject(scope, 'daemon-dropin', op);
         const manager = showUnit(siblingNames.unitName, op);
         const stable = Object.create(null);
         for (const key of SIBLING_STABLE_KEYS) stable[key] = manager[key] ?? '';
+        const execStart = managerExecArgv(manager.ExecStart);
+        if (execStart === null) fail('SERVICE_IO_FAILED', op, driverWrites);
+        // ExecStart's display also carries invocation timestamps/PID/results.
+        // Only the exact executable argv belongs to configuration invariance.
+        stable.ExecStart = canonicalJson(execStart);
         snapshot.set(sibling.serviceKey, freezeDeep({
           dropinSha256: dropin.state === 'file' ? sha256hex(dropin.bytes) : null,
           manager: stable,
         }));
-      } finally {
-        closeScope(scope);
-      }
+      });
     }
     return snapshot;
   }
@@ -2169,7 +2873,7 @@ export function createLinuxServiceDriver(options) {
     }
   }
 
-  function ensureTemplateExact(scopes, phase, op) {
+  function ensureTemplateExact(scopes, phase, op, beforePublish = null) {
     if (component !== 'daemon') return;
     const before = readObject(scopes.sharedScope, 'daemon-template', op);
     if (before.state === 'file' && before.bytes.equals(unitTemplates.daemonTemplate)) {
@@ -2184,7 +2888,7 @@ export function createLinuxServiceDriver(options) {
         'daemon-template', phase, `${phase}:template`, op,
       );
       actionMutation(phase, op,
-        () => publishObject(scopes.sharedScope, 'daemon-template', unitTemplates.daemonTemplate, null, op),
+        () => publishObject(scopes.sharedScope, 'daemon-template', unitTemplates.daemonTemplate, null, op, beforePublish),
         () => {
           const after = readObject(scopes.sharedScope, 'daemon-template', op);
           return after.state === 'file' && after.bytes.equals(unitTemplates.daemonTemplate);
@@ -2217,7 +2921,7 @@ export function createLinuxServiceDriver(options) {
       `${phase}:enablement-directory`);
   }
 
-  function applyUnitBytes(scope, phase, objectKind, bytes, before, expectedCurrentSha256, op) {
+  function applyUnitBytes(scope, phase, objectKind, bytes, before, expectedCurrentSha256, op, beforePublish = null) {
     if (before.state === 'file' && before.bytes.equals(bytes)) {
       if (!reconcilePendingAction(phase, op, () => {
         const after = readObject(scope, objectKind, op);
@@ -2233,7 +2937,7 @@ export function createLinuxServiceDriver(options) {
       }
       requireIdentityReceipt(objectKind, before, op);
       actionMutation(phase, op,
-        () => publishObject(scope, objectKind, bytes, before, op),
+        () => publishObject(scope, objectKind, bytes, before, op, beforePublish),
         () => {
           const after = readObject(scope, objectKind, op);
           return after.state === 'file' && after.bytes.equals(bytes);
@@ -2246,7 +2950,7 @@ export function createLinuxServiceDriver(options) {
         fail('SERVICE_STALE', op, driverWrites, false, 'absent-expected');
       }
       actionMutation(phase, op,
-        () => publishObject(scope, objectKind, bytes, null, op),
+        () => publishObject(scope, objectKind, bytes, null, op, beforePublish),
         () => {
           const after = readObject(scope, objectKind, op);
           return after.state === 'file' && after.bytes.equals(bytes);
@@ -2304,12 +3008,12 @@ export function createLinuxServiceDriver(options) {
     const manager = showUnit(names.unitName, op);
     const mainPid = parseShowPid(manager.MainPID);
     if (!manager.InvocationID || !INVOCATION_ID.test(manager.InvocationID) ||
-        mainPid === null || mainPid === 0 || manager.ActiveState !== 'active') {
+        mainPid === null || mainPid === 0 || manager.ActiveState !== 'active' || manager.SubState !== 'running') {
       return null;
     }
     const facts = nativeCall('read_process_facts', mainPid);
     if (facts === null) return null;
-    if (!exactKeys(facts, PROCESS_FACTS_KEYS) || facts.pid !== mainPid) {
+    if (!exactKeys(facts, PROCESS_FACTS_KEYS) || facts.pid !== mainPid || processFactsFingerprint([facts]) === null) {
       fail('SERVICE_INVALID', op, driverWrites, true);
     }
     const tree = nativeCall('enumerate_process_tree', mainPid, facts.startTime, facts.executable, facts.owner);
@@ -2320,6 +3024,7 @@ export function createLinuxServiceDriver(options) {
       fail('SERVICE_INVALID', op, driverWrites, true);
     }
     return {
+      manager,
       invocationId: manager.InvocationID,
       mainPid,
       mainStartTime: facts.startTime,
@@ -2393,11 +3098,12 @@ export function createLinuxServiceDriver(options) {
       treeFingerprint: live.treeFingerprint,
       processCount: live.treeProcesses?.length ?? 0,
     };
-    const currentCursor = journalCursor(names.unitName, op);
-    if (!trialEntry || currentCgroup === null ||
+    if (startupContext === null || !trialEntry ||
+        trialEntry.transactionFingerprint !== startupContext.transactionFingerprint || currentCgroup === null ||
         !cgroupMatchesTree(currentCgroup, currentTree, live.mainPid)) {
       fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
     }
+    assertTrialJournal(startupContext, op);
     if (proof.platformEvidenceFingerprint !== platformEvidenceFingerprint({
           unitName: names.unitName,
           transactionFingerprint: trialEntry.transactionFingerprint,
@@ -2407,7 +3113,7 @@ export function createLinuxServiceDriver(options) {
           cgroupIdentity: currentCgroup.identity,
           cgroupTreeFingerprint: currentCgroup.treeFingerprint,
           cgroupMemberFingerprint: cgroupMemberFingerprint(currentCgroup),
-          preStartCursor: currentCursor,
+          preStartCursor: startupContext.preStartCursor,
         })) {
       fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
     }
@@ -2428,47 +3134,158 @@ export function createLinuxServiceDriver(options) {
   // observation is published.  This closes the async observer and systemd
   // mutation windows where a reboot/restart could otherwise leave a stale
   // receipt bound to a new epoch.
-  function assertFinalEpoch(op, trial, errorCode = 'SERVICE_TRIAL_NOT_OBSERVED', expectedCursor = undefined) {
+  function checkTrialProcess(live, trial, reject) {
+    if (live === null) reject('process-absent');
+    if (live.invocationId !== trial.invocationId) reject('invocation');
+    if (live.mainPid !== trial.mainPid) reject('pid');
+    if (live.mainStartTime !== trial.mainStartTime) reject('process-start');
+    if (live.executable !== trial.executable) reject('executable');
+    if (live.owner !== trial.owner) reject('owner');
+  }
+
+  function checkTrialGroup(cgroup, trial, reject, finalEpoch) {
+    if (cgroup === null) reject('cgroup-absent');
+    if (!exactKeys(cgroup, CGROUP_KEYS)) reject('cgroup-shape');
+    if (!exactKeys(cgroup.identity, ['device', 'inode']) ||
+        cgroup.identity.device !== trial.cgroupIdentity.device ||
+        cgroup.identity.inode !== trial.cgroupIdentity.inode) reject('cgroup-identity');
+    if ((finalEpoch && !Array.isArray(cgroup.processes)) || !cgroup.processes.some((process) => process.pid === trial.mainPid)) {
+      reject('cgroup-main');
+    }
+    if (cgroup.treeFingerprint !== trial.cgroupTreeFingerprint) reject('cgroup-tree');
+    if (cgroupMemberFingerprint(cgroup, () => reject('cgroup-state')) !== trial.cgroupMemberFingerprint) {
+      reject('cgroup-members');
+    }
+  }
+
+  function assertFinalEpoch(op, trial, errorCode = 'SERVICE_TRIAL_NOT_OBSERVED', requireJournalRecords = true) {
+    const reject = (check) => trialFailure('final', check, op, false, 'epoch-lost', errorCode);
     validateTrialContext(trial, op);
     if (nativeCall('read_boot_id') !== trial.bootId) {
-      fail(errorCode, op, driverWrites, false, 'boot-mismatch');
+      trialFailure('final', 'boot', op, false, 'boot-mismatch', errorCode);
     }
     const live = liveEpoch(op);
-    if (live === null || live.invocationId !== trial.invocationId ||
-        live.mainPid !== trial.mainPid || live.mainStartTime !== trial.mainStartTime ||
-        live.executable !== trial.executable || live.owner !== trial.owner) {
-      fail(errorCode, op, driverWrites, false, 'epoch-lost');
-    }
+    checkTrialProcess(live, trial, reject);
     const cgroup = nativeCall('read_linux_service_cgroup', trial.cgroupPath);
-    if (cgroup === null || !exactKeys(cgroup, CGROUP_KEYS) ||
-        !exactKeys(cgroup.identity, ['device', 'inode']) ||
-        cgroup.identity.device !== trial.cgroupIdentity.device ||
-        cgroup.identity.inode !== trial.cgroupIdentity.inode ||
-        !Array.isArray(cgroup.processes) ||
-        !cgroup.processes.some((process) => process.pid === trial.mainPid) ||
-        cgroup.treeFingerprint !== trial.cgroupTreeFingerprint ||
-        cgroupMemberFingerprint(cgroup) !== trial.cgroupMemberFingerprint) {
-      fail(errorCode, op, driverWrites, false, 'epoch-lost');
-    }
+    checkTrialGroup(cgroup, trial, reject, true);
     const tree = nativeCall('enumerate_process_tree', trial.mainPid,
       trial.mainStartTime, trial.executable, trial.owner);
     if (!exactKeys(tree, ['processes', 'treeFingerprint', 'processCount']) ||
         !Array.isArray(tree.processes) || tree.processCount !== tree.processes.length ||
         tree.processes[0]?.pid !== trial.mainPid || !isHex64(tree.treeFingerprint) ||
         processFactsFingerprint(tree.processes) === null) {
-      fail(errorCode, op, driverWrites, false, 'epoch-lost');
+      reject('tree-shape');
     }
-    if (!cgroupMatchesTree(cgroup, tree, trial.mainPid)) {
-      fail(errorCode, op, driverWrites, false, 'epoch-lost');
+    const failure = cgroupTreeFailure(cgroup, tree, trial.mainPid);
+    if (failure !== null) reject(failure);
+    const records = assertTrialJournal(trial, op, errorCode, requireJournalRecords);
+    return { live, cgroup, tree, records };
+  }
+
+  function captureFirstInstallTrialEvidence(trial, phase) {
+    const op = 'capture_first_install_trial_evidence';
+    if (!['trial', 'final-restart-armed'].includes(phase)) fail('SERVICE_INVALID', op, driverWrites);
+    validateTrialContext(trial, op);
+    const context = trialJournalContext;
+    if (context === null || context.trial === null || context.trialFingerprint !== canonicalJsonHash(trial)) {
+      fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
     }
-    // Cursor parsing is part of the same final observation boundary.  The
-    // cursor is intentionally opaque; its successful bounded re-query proves
-    // the log stream is still available without imposing ordering semantics.
-    const cursor = journalCursor(names.unitName, op);
-    if (expectedCursor !== undefined && cursor !== expectedCursor) {
-      fail(errorCode, op, driverWrites, false, 'epoch-lost');
+    const retained = context.trial;
+    const transaction = assertHead(op, phase === 'trial' ? [
+      { phase: 'trial-start-observed', substep: 'observed' },
+      { phase: 'starting', substep: 'intent' },
+      { phase: 'startup-observed', substep: 'observed' },
+    ] : [{ phase: 'activation-observed', substep: 'observed' }]);
+    const trialEntry = session.readJournal().entries.find((entry) =>
+      entry.transactionFingerprint === retained.transactionFingerprint);
+    if (transaction.operation !== 'install' || transaction.old.disposition !== 'absent' ||
+        transaction.transition.expectedBeforeResourceFingerprint !== null ||
+        trialEntry?.phase !== 'trial-start-observed' || trialEntry.substep !== 'observed' ||
+        trialEntry.transactionId !== context.transactionId || transaction.transactionId !== context.transactionId ||
+        transaction.transactionNonce !== trialEntry.transactionNonce ||
+        !sameJson(transaction.transition, trialEntry.transition) || !sameJson(transaction.final, trialEntry.final) ||
+        !sameJson(transaction.candidate, trialEntry.candidate) || !sameJson(transaction.old, trialEntry.old)) {
+      fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
     }
-    return cursor;
+    const configurationFingerprint = serviceConfigurationFingerprint(configuration, { component, platform: 'linux' });
+    if (configurationFingerprint !== context.configurationFingerprint) {
+      fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+    }
+    const rendered = renderFor(phase === 'trial' ? 'no' : 'on-failure', {
+      entrypointPath: context.entrypointPath, applicationManifestFingerprint: retained.releaseFingerprint,
+    }, transaction, op);
+    const descriptor = expectedDescriptor(component === 'bot' ? rendered
+      : { template: unitTemplates.daemonTemplate, dropin: rendered.dropin }, 'absent');
+    const resourceFingerprint = linuxServiceResourceFingerprint(descriptor);
+    if (phase === 'trial' ? resourceFingerprint !== retained.resourceFingerprint ||
+        !sameJson(descriptor, context.resourceDescriptor)
+      : linuxServiceResourceFingerprint({ ...descriptor, enablementLink: 'owned' }) !==
+        transaction.transition.expectedAfterResourceFingerprint) {
+      fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+    }
+    requireLiveIdentityReceipts(op);
+    const observeResource = () => {
+      const observation = probeWith(op, false);
+      assertCompleteResourceReceipts(component, op, { objects: observation.objects });
+      verifyExactState(observation, phase, resourceFingerprint, op);
+      if (!sameJson(observation.resourceDescriptor, descriptor) ||
+          parseReleaseFingerprint(observation.objects, component) !== retained.releaseFingerprint) {
+        fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+      }
+      return observation;
+    };
+    const requireRecords = phase === 'final-restart-armed' || startupContext !== null;
+    observeResource();
+    assertFinalEpoch(op, retained, 'SERVICE_STALE', requireRecords);
+    const observation = observeResource();
+    const epoch = assertFinalEpoch(op, retained, 'SERVICE_STALE', requireRecords);
+    // Journal reads can race a restart too. Observe the runtime again after
+    // the final journal query rather than returning the earlier manager tuple.
+    const live = liveEpoch(op);
+    const cgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
+    const bootId = nativeCall('read_boot_id');
+    if (live === null || live.invocationId !== retained.invocationId || live.mainPid !== retained.mainPid ||
+        live.mainStartTime !== retained.mainStartTime || live.executable !== retained.executable ||
+        live.owner !== retained.owner || bootId !== context.bootId || cgroup === null ||
+        !exactKeys(cgroup, CGROUP_KEYS) || live.treeFingerprint !== retained.treeFingerprint ||
+        cgroup.treeFingerprint !== retained.cgroupTreeFingerprint || cgroupMemberFingerprint(cgroup) === null ||
+        !sameJson(cgroup.identity, retained.cgroupIdentity) ||
+        cgroupMemberFingerprint(cgroup) !== retained.cgroupMemberFingerprint ||
+        !cgroupMatchesTree(cgroup, { processes: live.treeProcesses, treeFingerprint: live.treeFingerprint,
+          processCount: live.treeProcesses.length }, live.mainPid)) {
+      fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
+    }
+    const manager = live.manager;
+    const evaluation = evaluatePlatformState(names, observation.objects, manager,
+      effectivePolicyFor(observation.objects, op), firstInstall);
+    verifyExactState({ ...observation, platformPhase: evaluation.phase, driftReasons: evaluation.reasons },
+      phase, resourceFingerprint, op);
+    if (observation.bootId !== context.bootId || manager.InvocationID !== retained.invocationId ||
+        parseShowPid(manager.MainPID) !== retained.mainPid || manager.ActiveState !== 'active' ||
+        manager.SubState !== 'running' || `${CGROUP_ROOT}${manager.ControlGroup}` !== retained.cgroupPath) {
+      fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
+    }
+    assertNoPendingTail(op);
+    if (journalState().latest.transactionFingerprint !== transaction.transactionFingerprint) {
+      fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
+    }
+    return freezeDeep({
+      manager: {
+        unitName: names.unitName, bootId,
+        invocationId: manager.InvocationID, mainPid: parseShowPid(manager.MainPID),
+        activeState: manager.ActiveState, subState: manager.SubState,
+        cgroupPath: `${CGROUP_ROOT}${manager.ControlGroup}`, cgroupIdentity: { ...cgroup.identity },
+        releaseFingerprint: parseReleaseFingerprint(observation.objects, component), configurationFingerprint,
+        resourceFingerprint: observation.resourceFingerprint, transactionFingerprint: trialEntry.transactionFingerprint,
+      },
+      originalBoundary: { preStartCursor: context.preStartCursor, boundaryMs: context.boundaryMs, bootId: context.bootId },
+      journalRecords: epoch.records.map((record) => ({
+        cursor: record.__CURSOR, unitName: record._SYSTEMD_UNIT,
+        bootId: `linux:${record._BOOT_ID.slice(0, 8)}-${record._BOOT_ID.slice(8, 12)}-${record._BOOT_ID.slice(12, 16)}-${record._BOOT_ID.slice(16, 20)}-${record._BOOT_ID.slice(20)}`,
+        invocationId: record._SYSTEMD_INVOCATION_ID, pid: parseShowPid(record._PID),
+        realtimeMs: Number(BigInt(record.__REALTIME_TIMESTAMP) / 1000n), monotonicUsec: record.__MONOTONIC_TIMESTAMP,
+      })),
+    });
   }
 
   function assertFinalActivation(op, expectedPhase, expectedResourceFingerprint) {
@@ -2479,6 +3296,7 @@ export function createLinuxServiceDriver(options) {
     const observation = probeWith(op, false);
     const receipt = session.readStartupProof();
     if (!receipt.present) fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
+    if (startupContext === null) fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
     const manager = observation.manager;
     const mainPid = parseShowPid(manager.MainPID);
     if (!INVOCATION_ID.test(manager.InvocationID) || mainPid === null || mainPid === 0 ||
@@ -2491,7 +3309,8 @@ export function createLinuxServiceDriver(options) {
       fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
     }
     const facts = nativeCall('read_process_facts', mainPid);
-    if (facts === null || !exactKeys(facts, PROCESS_FACTS_KEYS) || facts.pid !== mainPid) {
+    if (facts === null || !exactKeys(facts, PROCESS_FACTS_KEYS) || facts.pid !== mainPid ||
+        processFactsFingerprint([facts]) === null) {
       fail('SERVICE_STALE', op, driverWrites, true, 'epoch-lost');
     }
     if (live.mainStartTime !== facts.startTime || live.executable !== facts.executable ||
@@ -2517,10 +3336,9 @@ export function createLinuxServiceDriver(options) {
         !cgroupMatchesTree(cgroup, tree, mainPid)) {
       fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
     }
-    const cursor = journalCursor(names.unitName, op);
+    assertTrialJournal(startupContext, op);
     const bootId = nativeCall('read_boot_id');
-    if (typeof cursor !== 'string' ||
-        typeof bootId !== 'string' || !BOOT_ID.test(bootId) ||
+    if (typeof bootId !== 'string' || !BOOT_ID.test(bootId) ||
         observation.bootId !== bootId) {
       fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
     }
@@ -2576,26 +3394,7 @@ export function createLinuxServiceDriver(options) {
     // observation.  Re-read the startup epoch, exact lineage, cgroup/tree
     // membership, and journal cursor after it so a restart during the probe
     // cannot be published as activation-observed.
-    const epochContext = startupContext ?? {
-      unitName: names.unitName,
-      bootId,
-      boundaryMs: 0,
-      preStartCursor: '',
-      invocationId: manager.InvocationID,
-      mainPid,
-      mainStartTime: facts.startTime,
-      executable: facts.executable,
-      owner: facts.owner,
-      cgroupPath: names.cgroupPath,
-      cgroupIdentity: { ...cgroup.identity },
-      treeFingerprint: tree.treeFingerprint,
-      cgroupTreeFingerprint: cgroup.treeFingerprint,
-      cgroupMemberFingerprint: cgroupMemberFingerprint(cgroup),
-      transactionFingerprint: journalState().latest.transactionFingerprint,
-      resourceFingerprint: finalObservation.resourceFingerprint,
-      releaseFingerprint: receipt.value.applicationManifestFingerprint,
-    };
-    assertFinalEpoch(op, epochContext, 'SERVICE_STALE', cursor);
+    assertFinalEpoch(op, startupContext, 'SERVICE_STALE');
     return finalObservation;
   }
 
@@ -2637,6 +3436,23 @@ export function createLinuxServiceDriver(options) {
     const resolvedRemoval = { value: null };
     withScopes('mutate', op, (scopes) => {
       replayTarget = dispatchPendingAction(scopes, phase, op, pending, resolvedRemoval);
+      const initialPublication = phase === 'transition-marker-intent' &&
+        transaction.operation === 'install' && transaction.old.disposition === 'absent' &&
+        transaction.transition.expectedBeforeResourceFingerprint === null &&
+        !objectIdentityReceipts.has(component === 'bot' ? 'bot-unit' : 'daemon-dropin');
+      if (initialPublication) {
+        observeInitialInstall(scopes, op);
+        if (component === 'daemon' && !sameJson(siblings, initialInstallBaseline.siblings)) {
+          fail('SERVICE_INVALID', op, driverWrites);
+        }
+      }
+      // Recheck after each action edge, immediately before every initial
+      // native CAS. Only this controller's exact template/directory action
+      // receipts may explain a partially published initial resource.
+      const beforePublish = () => {
+        if (!initialPublication) return;
+        observeInitialInstall(scopes, op);
+      };
       // Preflight every existing object that this transition may remove,
       // replace, or reuse.  This keeps a post-restart session fail-closed
       // before any native mutation (including link deletion or template
@@ -2648,7 +3464,7 @@ export function createLinuxServiceDriver(options) {
       assertTransactionPreState(
         transaction, phase, release, expectedCurrentSha256, current, op, replayTarget,
       );
-      ensureTemplateExact(scopes, phase, op);
+      ensureTemplateExact(scopes, phase, op, beforePublish);
       const link = readObject(scopes.instanceScope, 'enablement-link', op);
       if (link.state === 'symlink') {
         // Remove only the proof-owned multi-user.target.wants link.
@@ -2664,21 +3480,23 @@ export function createLinuxServiceDriver(options) {
       }
       if (component === 'bot') {
         const before = readObject(scopes.instanceScope, 'bot-unit', op);
-        applyUnitBytes(scopes.instanceScope, phase, 'bot-unit', rendered.unit, before, expectedCurrentSha256, op);
+        applyUnitBytes(scopes.instanceScope, phase, 'bot-unit', rendered.unit, before, expectedCurrentSha256, op, beforePublish);
       } else {
         const directory = readObject(scopes.instanceScope, 'daemon-dropin-directory', op);
         if (directory.state === 'absent') {
           assertIntentionalAbsence('daemon-dropin-directory', phase,
             `${phase}:publish:daemon-dropin-directory`, op);
           actionMutation(phase, op,
-            () => publishObject(scopes.instanceScope, 'daemon-dropin-directory', null, null, op),
+            () => publishObject(scopes.instanceScope, 'daemon-dropin-directory', null, null, op, beforePublish),
             () => readObject(scopes.instanceScope, 'daemon-dropin-directory', op).state === 'directory',
             `${phase}:publish:daemon-dropin-directory`);
         } else if (directory.state !== 'directory') {
           fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+        } else {
+          requireIdentityReceipt('daemon-dropin-directory', directory, op);
         }
         const before = readObject(scopes.instanceScope, 'daemon-dropin', op);
-        applyUnitBytes(scopes.instanceScope, phase, 'daemon-dropin', rendered.dropin, before, expectedCurrentSha256, op);
+        applyUnitBytes(scopes.instanceScope, phase, 'daemon-dropin', rendered.dropin, before, expectedCurrentSha256, op, beforePublish);
       }
       if (replayTarget !== 'reload') {
         actionMutation(phase, op,
@@ -2730,10 +3548,119 @@ export function createLinuxServiceDriver(options) {
     return observation;
   }
 
+  function snapshotStartFacts(value, op) {
+    if (value === null) trialFailure('start', 'process-absent', op, true);
+    if (types.isProxy(value) || !exactKeys(value, PROCESS_FACTS_KEYS)) {
+      trialFailure('start', 'process-shape', op, true);
+    }
+    const facts = {};
+    for (const key of PROCESS_FACTS_KEYS) {
+      const field = Object.getOwnPropertyDescriptor(value, key);
+      if (!field.enumerable || !Object.hasOwn(field, 'value')) trialFailure('start', 'process-shape', op, true);
+      facts[key] = field.value;
+    }
+    return facts;
+  }
+
+  // Only a newly dispatched private start can enter this wait. D is not
+  // liveness evidence: retain identity, never the sample, for the receipt.
+  async function waitForStartProcess(op, observed, initial, actionFingerprint, bootId, boundaryMs, lastTime) {
+    const { pid, managerAfter, polls } = observed;
+    const manager = stableInstallManager(managerAfter);
+    const deadline = boundaryMs + LINUX_DRIVER_LIMITS.startupWindowMs;
+    const exhausted = () => trialFailure('start', 'process-state', op, true);
+    const timeRefusal = () => trialFailure('start', 'process-time', op, true);
+    const drift = () => fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'epoch-lost');
+    if (initial.pid !== pid || initial.parentPid !== 1 || initial.depth !== 0 ||
+        !canonicalUint64(initial.startTime) || initial.startTime === '0' ||
+        initial.executable !== configuration.runtimePath || initial.owner !== expectedOwner) drift();
+    if (!Number.isSafeInteger(deadline) || !Number.isSafeInteger(lastTime) || lastTime < boundaryMs) timeRefusal();
+
+    function checkTime() {
+      installCheckpoint();
+      const now = nowMs();
+      if (!Number.isSafeInteger(now) || now < lastTime || now >= deadline) timeRefusal();
+      lastTime = now;
+      return deadline - now;
+    }
+    function checkHead(journal, latest) {
+      if (journal.pending !== null || latest.phase !== 'trial-start-intent' || latest.substep !== 'action' ||
+          latest.transactionFingerprint !== actionFingerprint ||
+          actionDiscriminators.get(actionFingerprint) !== 'trial-start-intent:start_trial') {
+        fail('SERVICE_PENDING', op, driverWrites, true);
+      }
+      checkTime();
+    }
+    function checkManager() {
+      if (nativeCall('read_boot_id') !== bootId) drift();
+      checkTime();
+      if (!sameJson(stableInstallManager(showInstallUnit(op, checkTime)), manager)) drift();
+      checkTime();
+    }
+    function checkIdentity(facts) {
+      if (facts.pid !== pid || facts.startTime !== initial.startTime ||
+          facts.executable !== initial.executable || facts.owner !== initial.owner ||
+          facts.parentPid !== initial.parentPid || facts.depth !== initial.depth) drift();
+    }
+
+    for (let attempt = polls; attempt < LINUX_DRIVER_LIMITS.startPollAttempts; attempt++) {
+      if (checkTime() <= LINUX_DRIVER_LIMITS.startPollMs) timeRefusal();
+      await sleepMs(LINUX_DRIVER_LIMITS.startPollMs);
+      checkTime();
+      const { journal, latest } = journalState();
+      checkHead(journal, latest);
+      checkManager();
+      const facts = snapshotStartFacts(nativeCall('read_process_facts', pid), op);
+      checkTime();
+      checkIdentity(facts);
+      if (facts.state === 'D') continue;
+      if (!LIVE_PROCESS_STATES.has(facts.state)) exhausted();
+      return { facts, checkTime, checkHead, checkManager, checkIdentity };
+    }
+    exhausted();
+  }
+
   const api = {
-    get writes() { return driverWrites; },
+    get writes() { return calls.writes; },
+    ...(firstInstall ? { firstInstallTrialDiagnostic: () => trialDiagnostic } : {}),
     unitName: names.unitName,
     cgroupPath: names.cgroupPath,
+    captureFirstInstallTrialEvidence,
+
+    // Write-free prediction for the *already authenticated* archive and
+    // entrypoint location intent. This is not authority to install or start.
+    planFirstInstallResource(release) {
+      const op = 'plan_first_linux_install_resource';
+      const manifest = release?.manifest;
+      const relative = manifest?.entrypoints?.[component];
+      if (!isHex64(manifest?.archive?.sha256) || !isHex64(release?.entrypointSha256) ||
+          !isHex64(manifest?.manifestFingerprint) ||
+          release.applicationManifestFingerprint !== manifest.manifestFingerprint ||
+          typeof relative !== 'string' || relative.split('/').some((s) => !s || s === '.' || s === '..' || /[\\:\0]/.test(s)) ||
+          release.entrypointPath !== `/opt/gjc-remote/releases/${manifest.archive.sha256}/${relative}`) {
+        fail('SERVICE_INVALID', op, driverWrites);
+      }
+      const part = (restart, link) => {
+        const rendered = renderRelease(restart, release, op);
+        const resourceDescriptor = expectedDescriptor(component === 'bot' ? rendered :
+          { template: unitTemplates.daemonTemplate, dropin: rendered.dropin }, link);
+        return Object.freeze({ resourceDescriptor: Object.freeze(resourceDescriptor),
+          resourceFingerprint: linuxServiceResourceFingerprint(resourceDescriptor) });
+      };
+      return Object.freeze({ trial: part('no', 'absent'), final: part('on-failure', 'owned') });
+    },
+
+    // The initial Linux install has no prepared journal authority yet. This
+    // deliberately narrower, write-free probe cannot admit an active head.
+    probeInitialInstall() {
+      const op = 'probe_linux_install_absence';
+      assertNoPendingTail(op);
+      const journal = session.readJournal();
+      if (journal.entries.length !== 0 && journal.entries.at(-1).phase !== 'committed') {
+        fail('SERVICE_PENDING', op, driverWrites);
+      }
+      return withScopes('read-existing', op, (scopes) => observeInitialInstall(scopes, op));
+    },
 
     /**
      * Read-only OS observation: native object snapshots, manager state, boot
@@ -2846,12 +3773,28 @@ export function createLinuxServiceDriver(options) {
         fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'tree-not-quiescent');
       }
       const bootId = before.bootId;
-      const cursor = journalCursor(names.unitName, op);
-      const preInvocation = pendingStartAction ? '' : (manager.InvocationID ?? '');
-      const boundaryMs = nowMs();
-      if (!Number.isSafeInteger(boundaryMs) || boundaryMs < 0) {
-        fail('SERVICE_INVALID', op, driverWrites);
+      if (pendingStartAction) {
+        if (trialJournalContext === null || trialJournalContext.transactionId !== transaction.transactionId ||
+            trialJournalContext.bootId !== bootId || trialJournalContext.resourceFingerprint !== expectedResource) {
+          fail('SERVICE_PENDING', op, driverWrites, false, 'startup-receipt-invalidated');
+        }
+      } else {
+        const cursor = journalCursor(names.unitName, op);
+        const boundaryMs = nowMs();
+        if (!Number.isSafeInteger(boundaryMs) || boundaryMs < 0 ||
+            (cursor !== '' && (!CURSOR_VALUE.test(cursor) || cursor.length > LINUX_DRIVER_LIMITS.argvElementBytes - 16))) {
+          fail('SERVICE_INVALID', op, driverWrites);
+        }
+        trialJournalContext = {
+          transactionId: transaction.transactionId, resourceFingerprint: expectedResource, bootId,
+          preStartCursor: cursor, boundaryMs, boundaryRecord: originalJournalRecord(bootId, cursor, op),
+          trial: null, trialFingerprint: null, records: [],
+        };
+        startupContext = null;
       }
+      const { preStartCursor: cursor, boundaryMs } = trialJournalContext;
+      const preInvocation = pendingStartAction ? '' : (manager.InvocationID ?? '');
+      let freshAction = null;
       if (!(pendingStartAction && manager.ActiveState === 'active' &&
             INVOCATION_ID.test(manager.InvocationID ?? '') && preMainPid > 0)) {
         if (!(journalState().latest.phase === 'trial-start-intent' &&
@@ -2859,7 +3802,11 @@ export function createLinuxServiceDriver(options) {
           journalAppend('trial-start-intent', 'intent');
         }
         if (journalState().latest.substep === 'intent') {
-          journalAppend('trial-start-intent', 'action');
+          const action = journalAppend('trial-start-intent', 'action');
+          if (firstInstall && transaction.operation === 'install' && transaction.old.disposition === 'absent' &&
+              transaction.phase === 'transition-marker-intent' && transaction.substep === 'observed') {
+            freshAction = action.transactionFingerprint;
+          }
           actionDiscriminators.set(
             journalState().latest.transactionFingerprint,
             'trial-start-intent:start_trial',
@@ -2878,7 +3825,7 @@ export function createLinuxServiceDriver(options) {
             INVOCATION_ID.test(managerAfter.InvocationID) &&
             managerAfter.InvocationID !== preInvocation &&
             pid !== null && pid > 0 && managerAfter.ActiveState === 'active') {
-          observed = { managerAfter, pid };
+          observed = { managerAfter, pid, polls: attempt + 1 };
           break;
         }
         await sleepMs(LINUX_DRIVER_LIMITS.startPollMs);
@@ -2886,36 +3833,42 @@ export function createLinuxServiceDriver(options) {
       if (observed === null) {
         // Zero exit without a new invocation is a failed trial (for example a
         // skipped condition), never a start receipt.
-        fail('SERVICE_TRIAL_NOT_OBSERVED', op, driverWrites, false, 'invocation-not-observed');
+        trialFailure('start', 'invocation-missing', op);
       }
       const { managerAfter, pid } = observed;
-      if (loadedPolicyMismatch(
-        managerAfter,
-        effectiveUnitPolicy(names, before.objects, configuration, expectedOwner),
-        true,
-      )) {
-        fail('SERVICE_TRIAL_NOT_OBSERVED', op, driverWrites, false, 'resource-drift');
-      }
-      if (managerAfter.SubState !== 'running' ||
-          managerAfter.Slice !== SLICE_NAME ||
-          managerAfter.ControlGroup !== names.controlGroup ||
-          managerAfter.NeedDaemonReload !== 'no') {
-        fail('SERVICE_TRIAL_NOT_OBSERVED', op, driverWrites, false, 'invocation-not-observed');
-      }
+      const policyFailure = loadedPolicyFailure(managerAfter, effectivePolicyFor(before.objects, op), firstInstall);
+      if (policyFailure !== null) trialFailure('start', policyFailure, op, false, 'resource-drift');
+      if (managerAfter.SubState !== 'running') trialFailure('start', 'substate', op);
+      if (managerAfter.Slice !== SLICE_NAME) trialFailure('start', 'slice', op);
+      if (managerAfter.ControlGroup !== names.controlGroup) trialFailure('start', 'control-group', op);
+      if (managerAfter.NeedDaemonReload !== 'no') trialFailure('start', 'reload', op);
       const execTimestamp = parseExecTimestamp(managerAfter.ExecMainStartTimestamp);
-      if (execTimestamp === null || execTimestamp + 1000 < boundaryMs) {
-        // Second-resolution manager timestamps get one second of quantization
-        // allowance against the captured boundary.
-        fail('SERVICE_TRIAL_NOT_OBSERVED', op, driverWrites, false, 'invocation-not-observed');
+      // Second-resolution manager timestamps get one second of quantization
+      // allowance against the captured boundary.
+      if (execTimestamp === null) trialFailure('start', 'timestamp-invalid', op);
+      if (execTimestamp + 1000 < boundaryMs) trialFailure('start', 'timestamp-before', op);
+      const checkedAt = nowMs();
+      if (execTimestamp > checkedAt + 1000) trialFailure('start', 'timestamp-after', op);
+      let facts = nativeCall('read_process_facts', pid);
+      let delayedStart = null;
+      if (freshAction !== null) {
+        facts = snapshotStartFacts(facts, op);
+        if (facts.state === 'D') {
+          delayedStart = await waitForStartProcess(op, observed, facts, freshAction, bootId, boundaryMs, checkedAt);
+          facts = delayedStart.facts;
+          delayedStart.checkTime();
+        }
       }
-      const facts = nativeCall('read_process_facts', pid);
-      if (facts === null || !exactKeys(facts, PROCESS_FACTS_KEYS)) {
-        fail('SERVICE_TRIAL_NOT_OBSERVED', op, driverWrites, true, 'invocation-not-observed');
+      if (facts === null) trialFailure('start', 'process-absent', op, true);
+      if (!exactKeys(facts, PROCESS_FACTS_KEYS)) trialFailure('start', 'process-shape', op, true);
+      if (processFactsFingerprint([facts], () => trialFailure('start', 'process-state', op, true)) === null) {
+        trialFailure('start', 'process-facts', op, true);
       }
       if (facts.executable !== configuration.runtimePath || facts.owner !== expectedOwner) {
         fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
       }
       const tree = nativeCall('enumerate_process_tree', pid, facts.startTime, facts.executable, facts.owner);
+      delayedStart?.checkTime();
       if (!exactKeys(tree, ['processes', 'treeFingerprint', 'processCount']) ||
           !Array.isArray(tree.processes) || tree.processCount !== tree.processes.length ||
           tree.processes[0]?.pid !== pid || !isHex64(tree.treeFingerprint) ||
@@ -2923,16 +3876,24 @@ export function createLinuxServiceDriver(options) {
         fail('SERVICE_INVALID', op, driverWrites, true);
       }
       const cgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
-      if (cgroup === null || !exactKeys(cgroup, CGROUP_KEYS) ||
-          !exactKeys(cgroup.identity, ['device', 'inode']) ||
-          !cgroup.processes.some((process) => process.pid === pid) ||
-          cgroupMemberFingerprint(cgroup) === null ||
-          !cgroupMatchesTree(cgroup, tree, pid)) {
-        fail('SERVICE_TRIAL_NOT_OBSERVED', op, driverWrites, true, 'invocation-not-observed');
+      delayedStart?.checkTime();
+      if (cgroup === null) trialFailure('start', 'cgroup-absent', op, true);
+      if (!exactKeys(cgroup, CGROUP_KEYS)) trialFailure('start', 'cgroup-shape', op, true);
+      if (!exactKeys(cgroup.identity, ['device', 'inode'])) trialFailure('start', 'cgroup-identity', op, true);
+      if (!cgroup.processes.some((process) => process.pid === pid)) trialFailure('start', 'cgroup-main', op, true);
+      if (cgroupMemberFingerprint(cgroup, () => trialFailure('start', 'cgroup-state', op, true)) === null) {
+        trialFailure('start', 'cgroup-members', op, true);
       }
-      journalAppend('trial-start-observed', 'observed');
+      const treeFailure = cgroupTreeFailure(cgroup, tree, pid);
+      if (treeFailure !== null) trialFailure('start', treeFailure, op, true);
+      if (delayedStart !== null) {
+        delayedStart.checkIdentity(snapshotStartFacts(tree.processes[0], op));
+        delayedStart.checkIdentity(snapshotStartFacts(cgroup.processes.find((p) => p.pid === pid), op));
+        delayedStart.checkManager();
+      }
+      journalAppend('trial-start-observed', 'observed', delayedStart);
       const trialTransactionFingerprint = journalState().latest.transactionFingerprint;
-      return freezeDeep({
+      const trial = freezeDeep({
         unitName: names.unitName,
         bootId,
         boundaryMs,
@@ -2951,6 +3912,15 @@ export function createLinuxServiceDriver(options) {
         resourceFingerprint: expectedResource,
         releaseFingerprint,
       });
+      const launch = managerExecArgv(managerAfter.ExecStart);
+      if (launch === null || launch.length !== 2 || launch[0] !== configuration.runtimePath ||
+          !absoluteUnitPath(launch[1])) fail('SERVICE_INVALID', op, driverWrites);
+      trialJournalContext.trial = trial;
+      trialJournalContext.entrypointPath = launch[1];
+      trialJournalContext.configurationFingerprint = serviceConfigurationFingerprint(configuration, { component, platform: 'linux' });
+      trialJournalContext.resourceDescriptor = freezeDeep({ ...before.resourceDescriptor });
+      trialJournalContext.trialFingerprint = canonicalJsonHash(trial);
+      return trial;
     },
 
     /**
@@ -2973,6 +3943,9 @@ export function createLinuxServiceDriver(options) {
         { phase: 'starting', substep: 'intent' },
       ]);
       validateTrialContext(trial, op);
+      if (trialJournalContext === null || trialJournalContext.trialFingerprint !== canonicalJsonHash(trial)) {
+        fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
+      }
       if (trial.transactionFingerprint !== transaction.transactionFingerprint ||
           trial.resourceFingerprint !== transaction.transition.platformResourceFingerprint) {
         fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
@@ -2980,31 +3953,19 @@ export function createLinuxServiceDriver(options) {
       journalAppend('starting', 'intent');
       const deadline = trial.boundaryMs + LINUX_DRIVER_LIMITS.startupWindowMs;
       let evidence = null;
+      const reject = (check) => trialFailure('startup', check, op, false, 'epoch-lost');
       for (;;) {
         const live = liveEpoch(op);
-        if (live === null || live.invocationId !== trial.invocationId ||
-            live.mainPid !== trial.mainPid || live.mainStartTime !== trial.mainStartTime ||
-            live.executable !== trial.executable || live.owner !== trial.owner) {
-          fail('SERVICE_TRIAL_NOT_OBSERVED', op, driverWrites, false, 'epoch-lost');
-        }
+        checkTrialProcess(live, trial, reject);
         if (nativeCall('read_boot_id') !== trial.bootId) {
-          fail('SERVICE_TRIAL_NOT_OBSERVED', op, driverWrites, false, 'boot-mismatch');
+          trialFailure('startup', 'boot', op, false, 'boot-mismatch');
         }
         const cgroup = nativeCall('read_linux_service_cgroup', trial.cgroupPath);
-        if (cgroup === null || !exactKeys(cgroup, CGROUP_KEYS) ||
-            !exactKeys(cgroup.identity, ['device', 'inode']) ||
-            cgroup.identity.device !== trial.cgroupIdentity.device ||
-            cgroup.identity.inode !== trial.cgroupIdentity.inode ||
-            !cgroup.processes.some((process) => process.pid === trial.mainPid) ||
-            cgroup.treeFingerprint !== trial.cgroupTreeFingerprint ||
-            cgroupMemberFingerprint(cgroup) !== trial.cgroupMemberFingerprint) {
-          fail('SERVICE_TRIAL_NOT_OBSERVED', op, driverWrites, false, 'epoch-lost');
-        }
+        checkTrialGroup(cgroup, trial, reject, false);
         const tree = nativeCall('enumerate_process_tree', trial.mainPid,
           trial.mainStartTime, trial.executable, trial.owner);
-        if (!cgroupMatchesTree(cgroup, tree, trial.mainPid)) {
-          fail('SERVICE_TRIAL_NOT_OBSERVED', op, driverWrites, false, 'epoch-lost');
-        }
+        const failure = cgroupTreeFailure(cgroup, tree, trial.mainPid);
+        if (failure !== null) reject(failure);
         const observed = await observeApplication(freezeDeep({ ...trial }));
         if (observed !== null) {
           if (!exactKeys(observed, ['applicationEvidenceFingerprint', 'connectivityObservation']) ||
@@ -3029,7 +3990,7 @@ export function createLinuxServiceDriver(options) {
       // Final linearization check: the observer may have awaited while the
       // service restarted or the host rebooted.  Never publish its evidence
       // until the complete platform epoch and log boundary is re-queried.
-      const finalEpochCursor = assertFinalEpoch(op, trial);
+      assertFinalEpoch(op, trial);
       // The epoch checks above intentionally do not carry a manager policy
       // snapshot. Re-read the complete normalized manager view after them so
       // startup-observed cannot certify a restarted or drifted trial unit.
@@ -3037,10 +3998,10 @@ export function createLinuxServiceDriver(options) {
       verifyExactState(finalObservation, 'trial', transaction.transition.platformResourceFingerprint, op);
       // The normalized manager/resource probe is not itself an epoch proof:
       // systemd may restart the unit while it is being read.  Re-read every
-      // runtime identity and the same journal cursor after that probe, and
+      // runtime identity and retained original journal evidence after that probe, and
       // publish no startup receipt unless both boundaries describe one
       // uninterrupted trial epoch.
-      assertFinalEpoch(op, trial, 'SERVICE_TRIAL_NOT_OBSERVED', finalEpochCursor);
+      assertFinalEpoch(op, trial);
       let proof;
       try {
         // The startup proof binds the exact release under trial: the
@@ -3740,7 +4701,8 @@ export function createLinuxServiceDriver(options) {
           const trialEntry = [...session.readJournal().entries]
             .reverse().find((entry) => entry.phase === 'trial-start-observed' &&
               entry.substep === 'observed');
-          if (!trialEntry) {
+          if (!trialEntry || startupContext === null ||
+              trialEntry.transactionFingerprint !== startupContext.transactionFingerprint) {
             evidenceOk = false;
           } else {
             const currentCgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
@@ -3749,8 +4711,9 @@ export function createLinuxServiceDriver(options) {
               treeFingerprint: live.treeFingerprint,
               processCount: live.treeProcesses?.length ?? 0,
             };
-            const currentCursor = journalCursor(names.unitName, op);
-            evidenceOk = cgroupMatchesTree(currentCgroup, currentTree, live.mainPid) &&
+            try { assertTrialJournal(startupContext, op); }
+            catch { evidenceOk = false; }
+            evidenceOk = evidenceOk && cgroupMatchesTree(currentCgroup, currentTree, live.mainPid) &&
               proof.platformEvidenceFingerprint === platformEvidenceFingerprint({
                 unitName: names.unitName,
                 transactionFingerprint: trialEntry.transactionFingerprint,
@@ -3760,10 +4723,7 @@ export function createLinuxServiceDriver(options) {
                 cgroupIdentity: currentCgroup.identity,
                 cgroupTreeFingerprint: currentCgroup.treeFingerprint,
                 cgroupMemberFingerprint: cgroupMemberFingerprint(currentCgroup),
-                // The cursor is the only durable log boundary available to a
-                // fresh controller; a changed cursor therefore invalidates
-                // the persisted platform-evidence fingerprint.
-                preStartCursor: currentCursor,
+                preStartCursor: startupContext.preStartCursor,
               });
           }
         }
@@ -3814,5 +4774,27 @@ export function createLinuxServiceDriver(options) {
     },
   };
 
-  return Object.freeze(api);
+  // The lifecycle looks up cleanup evidence by the returned object's identity.
+  // Register the restricted view itself, not the full driver behind that view.
+  const subject = matchesRunningProjection === null ? api : {
+    probe: api.probe, get writes() { return calls.writes; },
+  };
+  calls = createServiceDriverCallsInternal(Object.freeze({
+    ...nativeCalls,
+    publish_linux_service_object(...args) {
+      if (activePublicationAttempt === null || activePublicationAttempt.objectKind !== args[1]) {
+        fail('SERVICE_INVALID', 'publish_linux_service_object', 0);
+      }
+      // Calls' BEFORE CHECK has now passed. Record actual facade entry, not
+      // merely entry to the fallible prepublication guard or journal intent.
+      activePublicationAttempt.nativeEntered = true;
+      return Reflect.apply(nativeCalls.publish_linux_service_object, undefined, args);
+    },
+    invoke_linux_service_command: invoke,
+  }), subject, [
+    'open_linux_service_scope', 'read_linux_service_object',
+    'publish_linux_service_object', 'remove_linux_service_object',
+    'terminate_linux_service_cgroup', 'invoke_linux_service_command',
+  ]);
+  return Object.freeze(subject);
 }

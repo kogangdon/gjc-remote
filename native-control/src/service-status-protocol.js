@@ -595,6 +595,12 @@ export function createStatusProtocolEndpoint(options) {
             receiveChunk(frame, payload, events);
           }
         });
+        // ACK is terminal for this direction. A coalesced partial next header
+        // has not reached the decoder's frame consumer yet, but is still
+        // forbidden input. Refuse before returning any ACK/application events;
+        // neither a later pull nor EOF may turn buffered trailing bytes into
+        // apparent successful protocol/delivery settlement.
+        if (state === 'SETTLED' && decoder.pendingBytes !== 0) invalid('SETTLED');
         return Object.freeze(events);
       } catch (error) {
         return poison(error);

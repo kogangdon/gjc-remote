@@ -48,6 +48,153 @@ not become route or mapping authority. It never creates or rewrites a runtime,
 account, application configuration, credential, provider profile, workspace,
 session, or global journald policy.
 
+For Linux `status`, retain the installed package command. A separately
+enforced deployment policy must bind the first executable, runtime closure,
+roles and lifetime of a particular installation before Node runs. No request,
+environment variable, checkout, or self-reported digest grants that authority.
+Without the issuer's actual handoff the public status route stays disabled.
+In the admitted design the bootstrap thread owns the sealed images and child
+handles; passing descriptor numbers between isolates does not transfer them.
+The main CLI owns the single monotonic deadline and final measurement. A
+worker result, process exit, successful write, or parent pipe close alone
+cannot prove that the observation and all private cleanup have settled.
+See [Linux status qualification](../deployment/platforms/linux.md#completion-check-installed-linux-status)
+for the independent installed-command evidence, distinct from worker tests.
+
+The first-install development profile is a **different** fixed authority.
+For `gjc-issue240-first-install` only, the administrator directly authorizes
+one independently reviewed copy. There is no separate installation issuer.
+The administrator verifies the protected installed launcher before Bash;
+the launcher verifies the complete copy before starting the product and
+records a persistent exclusive attempt bound to the original boot and PID.
+Keep setup writes separate from lifecycle writes. Neither that record nor a
+caller-supplied hash activates a stock package. Only
+the admitted installer for the one pinned daemon may publish root-owned systemd
+policy; the runtime, peer and status observer stay unprivileged. Service policy
+permissions do not make a management-owned application release immutable.
+On a normally administered Linux host, use a root-owned `/opt` without
+requiring an isolated volume or remount. Before bootstrapping CONTROL,
+verify the installer and manager see the same safe directories and that
+the product container, witness and pending name are absent. The native
+store creates Linux staging and release objects as root from the outset;
+nonroot roles cannot write or replace them. CONTROL, history and locks
+retain their separate management policy. V1 validates the full signed release
+and its path identities around startup and after enable, before committing
+metadata. A late chmod cannot substitute for protection from creation.
+This excludes nonroot replacement, not interference by a trusted administrator.
+Unsafe paths at admission prevent store bootstrap; a lost guarantee
+after publication is an incomplete install with real effects. A stopped
+enabled service still owns its installed generation and referenced dependencies.
+
+**Decision: Linux x64 fresh daemon installation — `linux-package-v3`, option C.**
+Only the pinned offline daemon, `install`, absent predecessor and generation 1
+qualify. The private controller requires `controllerSessionVersion: 3` and
+`controllerDurability: 'syncfs-v2'`, with no batch ABI. Package transactions
+and application bindings use schema 3 throughout the chain and references.
+Historical V2 experiments used sibling batches and hashed delivered files;
+their proofs, approvals and installations cannot be relabeled or resumed.
+No public selector, migration or fallback. This does not change V1, the
+signed application, stock slots, Windows, bot installs, updates or recovery.
+
+The priorities are to bind authentication to the only writer, avoid repeated
+deep checks and directory waits inside a private tree, and distinguish the
+resulting evidence from full verification. Trust the administrator, measured
+writer, OS and local filesystem, not incoming bytes or existing trees.
+Require the same protected mount and root view throughout; this does not
+defend against malicious root. Under exclusive service and artifact locks
+the store binds the reservation, transaction, roles, roots, source and
+deadline. It claims the authenticated candidate once before yielding.
+No caller may supply a writer, substitute a stream or publish separately.
+
+Authenticate the signed manifest, compressed length and digest, rewind the
+held file and inflate once, pausing after the authenticated inventory for
+planning. Stream those exact retained inventory bytes first, then resume the
+same parser. Require strict ordered paths, types, modes, sizes, expansion
+bounds, framing, CRC, EOF, a second complete compressed digest and checked
+source retirement. Verify compatibility and hash the actual staged inventory
+and entire graph-derived critical set, including native aliases. Walk the
+physical layout once against expected names, sizes, ownership, profiles and
+creation identities. Ordinary file digests and the signed tree are expectations,
+not measured content. Same-length corruption or a signed package inconsistent
+with its inventory may escape detection. Keep full build, offline consistency
+and independent retention checks; activation checks are selective too.
+
+Native initialization rejects unknown releases, release candidates and kernels
+older than stable Linux 5.17. [Linux v5.16](https://github.com/torvalds/linux/blob/v5.16/fs/sync.c)
+discarded `->sync_fs` errors in `sync_filesystem()`; [v5.17](https://github.com/torvalds/linux/blob/v5.17/fs/sync.c)
+propagates them. Writeback error reporting alone is insufficient.
+
+**Alternatives.** Isolated nonprivileged experiments on the same scoped
+writer measured median verify/write/critical/seal time over three rotated
+runs per arm, including a real final `syncfs` in each:
+
+| Directory barriers | Directory `fsync` calls | Median |
+| --- | ---: | ---: |
+| A: immediate creation, dirty retirement and final ACL | 8,033 | 53.49 s |
+| B: defer interior creation and retirement, retain final ACL | 2,099 | 35.26 s |
+| C: also defer final ACL, including the candidate root | 4 | 26.06 s |
+
+A and B can expose individual failures earlier but cannot authorize earlier
+publication. Choose C because staging stays private and the original root
+open file description tracks writeback errors from before the first write;
+reopening loses that guarantee. Keep scratch and candidate creation (self
+and parent), marker, CONTROL, witness, history and lock barriers. Only proven
+session descendants qualify for interior deferral. Keep bottom-up final
+ACL application and readback, checked closes and full authorization before
+seal. With a stable root and no children open, call `syncfs` exactly once on
+that original descriptor. Shared filesystem writes can delay it or cause
+unrelated errors. These timings are neither a product comparison nor evidence
+of equivalent guarantees, installation speed, live service or power-loss safety.
+Matched product replay, fault tests and independent implementation review
+are separate from fresh-host deployment and crash qualification.
+
+**Failure and settlement boundaries.** The store alone writes and reads back
+the publication pair and heads under the same exclusive borrow. Bind the
+reserved floor, transaction chain, expected absence, archive, layout, scratch,
+sealed source and destination root. After the barrier and again immediately
+before `RENAME_NOREPLACE`, recheck locks, roles, paths, mount, reservation,
+floor, current head, target absence and the original acquisition deadline.
+The intent and its head also require the held root's unchanged layout token.
+This guard is not another recursive scan; the trusted writer must exclude
+other edits to sealed descendants. Check retirement of location descriptors
+before accepting their receipts. Immediately before sequence commit, reread
+the four-entry journal, head, floor, witness and history. Bootstrap starts at
+zero; revision 1 reserves against `prepared`, revision 2 commits against
+`sequence-reserved`, not any other phase of the same transaction. Status and
+offline reports require that exact history and a complete install-only journal
+(35 entries, or 38 when the enablement directory must be created).
+
+| Boundary | Required result |
+| --- | --- |
+| Delivery, proof, close, seal or post-barrier check fails | No intent. Even `EINTR`, `ENOSPC` or foreign `EIO` at `syncfs` is terminal and durability uncertain. |
+| `publication-intent` or head uncertain, authority lost or cutoff missed before rename | No further rename attempt. Retain partial evidence; intent alone does not prove the target absent. |
+| Rename succeeded | Attempt **both** parent `fsync`s independently even after cancellation or expiry. Check source absence and named destination identity and mount, reauthenticate, then settle `publication-observed` and head. |
+| Rename effect, barriers or settlement uncertain | Preserve unresolved intent or pending head. Never infer observation, commit sequence or activate on uncertainty. |
+| Settled and publication locations checked and closed | Sequence commit precedes release-published, transition, trial/startup, activation and service commit. Failure may leave a live, restart-armed or enabled service. |
+
+Preserve cumulative effects, partial trees and records for manual review;
+no automatic retry, adoption, rollback, restart, stop or deletion. Reconcile
+manager and process epochs independently. Only qualified V3 read-only status
+can project matching committed ownership; reject mixed or pending evidence
+without writes. Stock status, cleanup and V1 consumers cannot adopt this proof.
+
+Only the private first-install driver interprets systemd 255's unevaluated
+state. The exact newly published sentinel or disabled, `Restart=no` trial
+must have no prior start or restart, no live process, and empty typed
+condition and assertion arrays. Two matching manager reads bracket the
+fixed unit's D-Bus query. Negative results are unevaluated only when both
+monotonic evaluation timestamps are zero. Never use this exception for
+active or status evidence. Check the journal sequence domain and number
+against the retained cursor without weakening record or epoch checks.
+
+The first-install fixture, not the production unit, chooses network isolation
+at build time. `systemd-private` joins the already running registry's private
+network using systemd, while `guest-loopback` uses the ordinary guest network
+and makes no isolation claim. Neither requires an administrator-mounted
+namespace path. Both verify the actual peer and daemon namespace identities,
+the loopback socket pair and fresh application heartbeat. A failed isolation
+check never selects a less restrictive profile.
+
 This ADR approves the contract. The repository now contains source-level
 lifecycle CLI/entrypoint, orchestration, protected-store, acquisition, and
 Linux/Windows fake-driver implementations with contract tests. Those artifacts
