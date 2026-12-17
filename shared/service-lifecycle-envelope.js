@@ -532,14 +532,98 @@ export function buildServiceTransitionProof(fields, platform) {
 
 export function serviceTransactionFingerprint(transaction) { return fingerprint(transaction, "transactionFingerprint"); }
 
+export const LINUX_PACKAGE_PROFILE = "linux-package-v3";
+
+const packageAction = (phase) => [[phase, "intent"], [phase, "action"], [phase, "observed"]];
+const packageActivation = packageAction("activation-observed");
+const packageInstallSteps = [
+  ["prepared", "none"],
+  ["sequence-reserved", "observed"],
+  ["publication-intent", "intent"],
+  ["publication-observed", "observed"],
+  ["release-published", "observed"],
+  // Fresh daemon: template, drop-in directory, drop-in, daemon-reload.
+  // The lifecycle's transition intent starts the driver's first action.
+  ...packageAction("transition-marker-intent"),
+  ...packageAction("transition-marker-intent"),
+  ...packageAction("transition-marker-intent"),
+  ...packageAction("transition-marker-intent"),
+  ["trial-start-intent", "intent"],
+  ["trial-start-intent", "action"],
+  ["trial-start-observed", "observed"],
+  ["starting", "intent"],
+  ["startup-observed", "observed"],
+  // Arm the final drop-in and reload, then publish the link and reload.
+  // Creating a missing enablement directory adds one indistinguishable triple.
+  ...packageActivation, ...packageActivation, ...packageActivation, ...packageActivation,
+];
+const packageCommit = ["committed", "observed"];
+const packageInstallOrders = [
+  [...packageInstallSteps, packageCommit],
+  [...packageInstallSteps, ...packageActivation, packageCommit],
+];
+
+// Callers validate each transaction and its logical identity separately. A
+// pending tail must itself be a legal next step, even before head publication.
+export function validateLinuxPackageJournalPrefix(entries) {
+  if (!Array.isArray(entries) || !packageInstallOrders.some((order) => {
+    if (entries.length > order.length) return false;
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index];
+      const [phase, substep] = order[index];
+      if (entry?.schemaVersion !== 3 || entry.phase !== phase || entry.substep !== substep ||
+          entry.previousJournalFingerprint !== (index === 0 ? null : entries[index - 1].transactionFingerprint)) return false;
+    }
+    return true;
+  })) fail("package journal prefix");
+  if (entries.length >= 4 &&
+      canonicalJsonHash(entries[2].publicationEvidence) !== canonicalJsonHash(entries[3].publicationEvidence)) {
+    fail("package journal publication pair");
+  }
+  return entries;
+}
+
+function validatePublicationEvidence(transaction) {
+  if (transaction.evidenceProfile !== LINUX_PACKAGE_PROFILE ||
+      transaction.operation !== "install" || transaction.component !== "daemon" ||
+      transaction.platform !== "linux" || transaction.architecture !== "x64" ||
+      transaction.serviceGeneration !== 1) fail("package installation scope");
+  const intent = transaction.phase === "publication-intent";
+  const evidence = transaction.publicationEvidence;
+  if (!intent && transaction.phase !== "publication-observed") {
+    if (evidence !== null) fail("unexpected publication evidence");
+    return;
+  }
+  if (transaction.substep !== (intent ? "intent" : "observed") ||
+      !exact(evidence, ["scratchIdentity", "sourceIdentity", "destinationRootIdentity", "layoutSha256",
+        "archiveSha256", "floorFingerprint", "expectedAbsent"]) ||
+      evidence.expectedAbsent !== true || !isHex64(evidence.layoutSha256) ||
+      !isHex64(evidence.archiveSha256) || !isHex64(evidence.floorFingerprint)) fail("package publication evidence");
+  const { scratchIdentity, sourceIdentity, destinationRootIdentity } = evidence;
+  validateServiceNativeIdentity(scratchIdentity, "linux", "service-staging-directory");
+  validateServiceNativeIdentity(sourceIdentity, "linux", "service-release-directory");
+  validateServiceNativeIdentity(destinationRootIdentity, "linux", "service-release-directory");
+  if (scratchIdentity.mode !== 0o040700 || sourceIdentity.device !== scratchIdentity.device ||
+      sourceIdentity.device !== destinationRootIdentity.device ||
+      new Set([scratchIdentity.inode, sourceIdentity.inode, destinationRootIdentity.inode]).size !== 3) {
+    fail("package publication lineage");
+  }
+}
+
 export function validateServiceTransaction(transaction) {
   const keys = ["schemaVersion", "kind", "transactionId", "transactionNonce", "operation", "component", "serviceKey", "platform", "architecture", "serviceGeneration", "old", "candidate", "transition", "final", "phase", "substep", "previousJournalFingerprint", "transactionFingerprint"];
-  if (!exact(transaction, keys) || transaction.schemaVersion !== 1 || transaction.kind !== "service-lifecycle-transaction" ||
+  const packageInstall = transaction?.schemaVersion === 3;
+  if (packageInstall) keys.push("evidenceProfile", "publicationEvidence");
+  if (!(packageInstall ? strictExact(transaction, keys) : exact(transaction, keys) && transaction.schemaVersion === 1) ||
+      transaction.kind !== "service-lifecycle-transaction" ||
       typeof transaction.transactionId !== "string" || !SAFE_ID.test(transaction.transactionId) ||
       typeof transaction.transactionNonce !== "string" || !NONCE.test(transaction.transactionNonce) ||
       !MUTATION_OPERATION_SET.has(transaction.operation) || !positive(transaction.serviceGeneration) ||
-      !TRANSACTION_PHASE_SET.has(transaction.phase) || !["none", "intent", "action", "observed"].includes(transaction.substep) ||
+      !(TRANSACTION_PHASE_SET.has(transaction.phase) ||
+        (packageInstall && ["publication-intent", "publication-observed"].includes(transaction.phase))) ||
+      !["none", "intent", "action", "observed"].includes(transaction.substep) ||
       !nullableHash(transaction.previousJournalFingerprint) || !isHex64(transaction.transactionFingerprint)) fail("service transaction schema");
+  if (packageInstall) validatePublicationEvidence(transaction);
   validateTuple(transaction.platform, transaction.architecture);
   validateComponentAndKey(transaction.component, transaction.serviceKey);
   validateServiceOldProof(transaction.old, transaction.platform);
@@ -1001,14 +1085,17 @@ export function buildServiceStatusReceipt(fields) {
   return validateServiceStatusReceipt(status);
 }
 
-const SERVICE_IDENTITY_PROFILES = new Set([
-  "service-control-directory",
-  "service-control-file",
+const ARTIFACT_IDENTITY_PROFILES = new Set([
   "service-staging-directory",
   "service-staging-file",
   "service-release-directory",
   "service-release-file",
   "service-release-executable",
+]);
+const SERVICE_IDENTITY_PROFILES = new Set([
+  "service-control-directory",
+  "service-control-file",
+  ...ARTIFACT_IDENTITY_PROFILES,
   "service-bot-log-directory",
   "service-daemon-log-directory",
   "service-external-anchor-directory",
@@ -1025,18 +1112,10 @@ const SERVICE_IDENTITY_PROFILES = new Set([
   "service-preserved-container-directory",
 ]);
 const WINDOWS_ONLY_SERVICE_IDENTITY_PROFILES = new Set([
-  "service-external-anchor-directory",
   "service-bot-config-directory",
   "service-bot-config-file",
-  "service-daemon-config-directory",
-  "service-daemon-config-file",
-  "service-sdk-install-directory",
-  "service-sdk-install-file",
   "service-bot-retained-directory",
   "service-bot-retained-file",
-  "service-daemon-retained-directory",
-  "service-daemon-retained-file",
-  "service-preserved-container-directory",
 ]);
 const FLOOR_SCOPE = /^(?:application:(?:linux:(?:x64|arm64)|win32:x64)|shawl:win32:x64)$/;
 const REFERENCE_SLOTS = Object.freeze(["current", "previous", "provisional"]);
@@ -1044,6 +1123,20 @@ const REFERENCE_SLOTS = Object.freeze(["current", "previous", "provisional"]);
 function uint64Text(value) {
   if (typeof value !== "string" || !/^(?:0|[1-9][0-9]{0,19})$/.test(value)) return false;
   try { return BigInt(value) <= 18446744073709551615n; } catch { return false; }
+}
+
+// The native ACL verifier checks the exact role grants and mask. Observations
+// need the correct object type, read/traverse access and no non-root writer.
+function validateLinuxArtifactAccess({ owner, mode }, profile) {
+  if (profile === "service-staging-directory" && owner === "uid:0" && mode === 0o040700) return;
+  const directory = profile.endsWith("-directory");
+  const executable = directory || profile === "service-release-executable";
+  const required = executable ? 0o550 : 0o440;
+  if (owner !== "uid:0" || (mode & ~0o777) !== (directory ? 0o040000 : 0o100000) ||
+      (mode & 0o022) !== 0 || (mode & required) !== required ||
+      (!executable && (mode & 0o111) !== 0)) {
+    fail("Linux service artifact access");
+  }
 }
 
 export function validateServiceNativeIdentity(identity, platform, expectedProfile = undefined) {
@@ -1061,6 +1154,15 @@ export function validateServiceNativeIdentity(identity, platform, expectedProfil
         !uint64Text(identity.inode) || !Number.isSafeInteger(identity.mode) ||
         identity.mode < 0 || identity.mode > 0xffffffff ||
         !isPrincipal({ kind: "uid", value: identity.owner })) fail("Linux native service identity");
+    if (ARTIFACT_IDENTITY_PROFILES.has(identity.profile)) {
+      validateLinuxArtifactAccess(identity, identity.profile);
+    }
+    // Native absence observations retain the nearest existing directory.
+    // It is evidence about a path, never a managed store object.
+    if (identity.profile === "service-preserved-container-directory" &&
+        (expectedProfile !== identity.profile || (identity.mode & ~0o777) !== 0o040000)) {
+      fail("Linux absence parent identity");
+    }
   } else if (platform === "win32") {
     if (!exact(identity, ["profile", "kind", "volumeSerial", "fileId", "attributes", "owner", "securitySha256"]) ||
         identity.kind !== "win32-service-object-v1" || !/^[0-9a-f]{16}$/.test(identity.volumeSerial) ||
@@ -1576,12 +1678,18 @@ export function serviceArtifactBindingFingerprint(record) {
 }
 
 export function validateServiceArtifactBinding(record, platform) {
-  if (!exact(record, ["schemaVersion", "kind", "artifactKind", "rootKind", "artifactFingerprint", "manifestFingerprint", "treeFingerprint", "directoryIdentity", "directoryIdentityFingerprint", "bindingFingerprint"]) ||
-      record.schemaVersion !== 1 || record.kind !== "service-artifact-binding" ||
+  const keys = ["schemaVersion", "kind", "artifactKind", "rootKind", "artifactFingerprint", "manifestFingerprint", "treeFingerprint", "directoryIdentity", "directoryIdentityFingerprint", "bindingFingerprint"];
+  const packageInstall = record?.schemaVersion === 3;
+  if (packageInstall) keys.push("evidenceProfile", "layoutSha256", "settlementFingerprint");
+  if (!(packageInstall ? strictExact(record, keys) : exact(record, keys) && record.schemaVersion === 1) ||
+      record.kind !== "service-artifact-binding" ||
       !["application", "shawl", "shared-template"].includes(record.artifactKind) ||
       !isHex64(record.artifactFingerprint) || !nullableHash(record.manifestFingerprint) ||
       !nullableHash(record.treeFingerprint) || !nullableHash(record.directoryIdentityFingerprint) ||
       !isHex64(record.bindingFingerprint)) fail("service artifact binding");
+  if (packageInstall && (platform !== "linux" || record.artifactKind !== "application" ||
+      record.evidenceProfile !== LINUX_PACKAGE_PROFILE || !isHex64(record.layoutSha256) ||
+      !isHex64(record.settlementFingerprint))) fail("package artifact binding");
   if (record.artifactKind === "shared-template") {
     if (record.rootKind !== null || record.manifestFingerprint !== null || record.treeFingerprint !== null ||
         record.directoryIdentity !== null || record.directoryIdentityFingerprint !== null) fail("shared-template artifact binding");
@@ -1734,7 +1842,7 @@ function validatePublishedArtifactCleanup(record) {
     fail("service artifact cleanup schema");
   }
   validateServiceArtifactBinding(record.artifactBinding, record.platform);
-  if (record.artifactBinding.artifactKind !== record.purpose ||
+  if (record.artifactBinding.schemaVersion !== 1 || record.artifactBinding.artifactKind !== record.purpose ||
       record.artifactBinding.manifestFingerprint !== record.manifestFingerprint ||
       serviceArtifactPhysicalTargetFingerprint(
         record.artifactBinding,
@@ -1747,7 +1855,8 @@ function validatePublishedArtifactCleanup(record) {
     record.platform,
     "service-release-directory",
   );
-  if (record.artifactRootIdentity.owner !== record.roles.management.value) {
+  const owner = record.platform === "linux" ? record.roles.system.value : record.roles.management.value;
+  if (record.artifactRootIdentity.owner !== owner) {
     fail("service artifact cleanup ownership");
   }
 }
@@ -1794,11 +1903,13 @@ function validateScratchArtifactCleanup(record) {
     record.markerFacts,
     ...record.assetFacts === null ? [] : [record.assetFacts],
   ];
-  if (identities.some((identity) =>
-      identity.owner !== record.roles.management.value) ||
-      factOwners.some((facts) =>
-        facts.owner !== record.roles.management.value)) {
+  const owner = record.platform === "linux" ? record.roles.system.value : record.roles.management.value;
+  if (identities.some((identity) => identity.owner !== owner) ||
+      factOwners.some((facts) => facts.owner !== owner)) {
     fail("service artifact cleanup ownership");
+  }
+  if (record.platform === "linux") {
+    for (const facts of factOwners) validateLinuxArtifactAccess(facts, "service-staging-file");
   }
 }
 
@@ -1863,6 +1974,8 @@ function validateReferenceSlot(slot, platform, component, expectedGeneration = u
   if (slot.artifacts.length !== expectedKinds.length) fail("service reference artifact set");
   for (let index = 0; index < expectedKinds.length; index += 1) {
     validateServiceArtifactBinding(slot.artifacts[index], platform);
+    if (slot.artifacts[index].schemaVersion === 3 &&
+        (component !== "daemon" || slot.serviceGeneration !== 1)) fail("package reference scope");
     if (slot.artifacts[index].artifactKind !== expectedKinds[index]) fail("service reference artifact order");
   }
   if (fingerprint(slot, "slotFingerprint") !== slot.slotFingerprint) fail("service reference slot fingerprint");
@@ -1895,6 +2008,9 @@ export function validateServiceReferenceRecord(record) {
     );
   }
   if (record.previous !== null && record.previous.serviceGeneration >= record.serviceGeneration) fail("previous service reference generation");
+  if (REFERENCE_SLOTS.some((slot) => record[slot]?.artifacts[0].schemaVersion === 3) &&
+      (record.architecture !== "x64" || record.previous !== null ||
+       (record.current !== null && record.provisional !== null))) fail("mixed package references");
   const fingerprints = REFERENCE_SLOTS.map((slot) => record[slot]?.slotFingerprint).filter(Boolean);
   if (new Set(fingerprints).size !== fingerprints.length) fail("service reference slot collision");
   const applications = REFERENCE_SLOTS.map((slot) =>

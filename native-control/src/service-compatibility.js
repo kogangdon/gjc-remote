@@ -1,9 +1,13 @@
 import { createHash } from 'node:crypto';
-import { win32 as path } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { posix, win32 } from 'node:path';
 import {
   APPLICATION_BUNDLE_INVENTORY_PATH,
   DEPLOYMENT_ENVELOPE_LIMITS,
+  LINUX_FIRST_INSTALL_SCOPE_ROOT_IDS,
+  buildBundleInventory,
   assertFirstServiceInstallCompatible,
+  assertFirstServiceInstallSdkContentCompatible,
   assertReleaseTransitionCompatible,
   validateApplicationDeploymentManifest,
   validateBundleInventory,
@@ -14,7 +18,10 @@ import * as admissionEnvelope from '@gjc-remote/shared/admission-envelope';
 import * as genesisEnvelope from '@gjc-remote/shared/genesis-envelope';
 import * as mappingEnvelope from '@gjc-remote/shared/mapping-envelope';
 import {
+  LINUX_PACKAGE_PROFILE,
   serviceNativeIdentityFingerprint,
+  serviceConfigurationFingerprint,
+  validateServiceArtifactBinding,
   validateServiceArtifactFileFacts,
   serviceRolesFingerprint,
   validateServiceKey,
@@ -45,8 +52,12 @@ import {
   validateWorkspaceLifecycleHead,
   validateWorkspaceLifecycleTransaction,
 } from '@gjc-remote/shared/workspace-lifecycle-envelope';
-import { createServiceNative } from './index.js';
-import { assertPinnedDeploymentManifest, verifyPinnedDeploymentProvenance } from './deployment-provenance.js';
+import { createServiceNative } from './service-platform-dependencies.js';
+import { assertPinnedDeploymentManifest, readDeploymentInputFile, verifyPinnedDeploymentProvenance } from './deployment-provenance.js';
+import { verifyPinnedNativeBuildManifest } from './native-provenance.js';
+import { verifyFirstInstallEnvironment } from './service-linux-first-install-config.js';
+import { FIRST_INSTALL_ARCHIVE, FIRST_INSTALL_MANIFEST } from './service-linux-install-candidate.js';
+import { createFirstInstallPublicationGuardInternal } from './service-linux-publication-protection.js';
 import {
   assertSdkExternalStateContract,
   SDK_EXTERNAL_STATE_REQUIREMENTS,
@@ -115,12 +126,30 @@ const REGISTRY_FORMAT_IDS = new Map(REGISTRY_DOMAINS.map(({ domain, formats }) =
 ]));
 const CONTROL_CHARS = /[\p{Cc}\p{Cs}\u2028\u2029]/u;
 const RECEIPT_BRANDS = new WeakSet();
+const path = Object.freeze(Object.fromEntries(['join', 'dirname', 'basename'].map((method) => [
+  method, (value, ...rest) => (value.startsWith('/') ? posix : win32)[method](value, ...rest),
+])));
+
+function rolePlatform(roles) {
+  return roles.system.kind === 'uid' ? 'linux' : 'win32';
+}
+
+function nativeFingerprint(identity, expectedProfile = undefined) {
+  return serviceNativeIdentityFingerprint(identity,
+    identity?.kind === 'linux-service-object-v1' ? 'linux' : 'win32', expectedProfile);
+}
+
+function physicalObjectKey(identity) {
+  return identity.kind === 'linux-service-object-v1'
+    ? `${identity.device}:${identity.inode}` : `${identity.volumeSerial}:${identity.fileId}`;
+}
 
 function refuse(reason) {
   const error = new TypeError(`SERVICE_COMPATIBILITY_${reason.toUpperCase().replaceAll('-', '_')}`);
   error.code = `SERVICE_COMPATIBILITY_${reason.toUpperCase().replaceAll('-', '_')}`;
   error.operation = 'observe_service_compatibility';
   error.writes = 0;
+  if (reason === 'native-close') error.ambiguous = true;
   throw error;
 }
 
@@ -183,7 +212,7 @@ function text(value, maximum, reason) {
 
 function windowsPath(value, reason) {
   text(value, 4096, reason);
-  if (!/^[A-Z]:\\/.test(value) || value.includes('/') || value !== path.normalize(value) ||
+  if (!/^[A-Z]:\\/.test(value) || value.includes('/') || value !== win32.normalize(value) ||
       value.startsWith('\\\\?\\') || value.startsWith('\\\\.\\') ||
       (value.length > 3 && value.endsWith('\\'))) refuse(reason);
   if (value.slice(3).split('\\').some((part) => part === '' || part === '.' || part === '..' ||
@@ -192,14 +221,27 @@ function windowsPath(value, reason) {
   return value;
 }
 
-function relativePath(value, reason, allowEmpty = false) {
+function linuxPath(value, reason) {
+  text(value, 4095, reason);
+  if (value === '/' || !value.startsWith('/') || value.includes('\\') ||
+      value !== posix.normalize(value) || value.endsWith('/') ||
+      value.slice(1).split('/').length > SERVICE_COMPATIBILITY_LIMITS.depth ||
+      value.slice(1).split('/').some((part) => part === '' || part === '.' || part === '..')) refuse(reason);
+  return value;
+}
+
+function servicePath(value, platform, reason) {
+  return platform === 'linux' ? linuxPath(value, reason) : windowsPath(value, reason);
+}
+
+function relativePath(value, reason, allowEmpty = false, platform = 'win32') {
   if (allowEmpty && value === '') return value;
   text(value, 4096, reason);
   if (value.startsWith('/') || value.includes('\\')) refuse(reason);
   const parts = value.split('/');
   if (parts.length > SERVICE_COMPATIBILITY_LIMITS.depth || parts.some((part) => part === '' || part === '.' ||
-      part === '..' || /[<>:"|?*]/.test(part) || /[. ]$/.test(part) ||
-      /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/i.test(part))) refuse(reason);
+      part === '..' || (platform === 'win32' && (/[<>:"|?*]/.test(part) || /[. ]$/.test(part) ||
+      /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/i.test(part))))) refuse(reason);
   return value;
 }
 
@@ -211,21 +253,27 @@ function componentRootProfile(component, profile, directory) {
 
 function identityFingerprint(identity, component, profile, directory, roles) {
   const expectedProfile = componentRootProfile(component, profile, directory);
+  const platform = rolePlatform(roles);
   try {
-    validateServiceNativeIdentity(identity, 'win32', expectedProfile);
+    validateServiceNativeIdentity(identity, platform, expectedProfile);
   } catch {
     refuse('native-identity');
   }
   const expectedOwner = profile === 'retained-state' ? roles[component].value : roles.management.value;
-  if (identity.owner !== expectedOwner) refuse('native-owner');
-  return serviceNativeIdentityFingerprint(identity, 'win32', expectedProfile);
+  if (identity.owner !== expectedOwner &&
+      !(platform === 'linux' && profile !== 'retained-state' && identity.owner === roles.system.value)) refuse('native-owner');
+  return serviceNativeIdentityFingerprint(identity, platform, expectedProfile);
 }
 
 function absenceFingerprint(value) {
   const absence = exactData(value, ['parentIdentity', 'missingSegments']);
   const segments = absence && exactArray(absence.missingSegments, SERVICE_COMPATIBILITY_LIMITS.depth);
   if (!absence || !segments || segments.length === 0) refuse('anchored-absence');
-  try { validateServiceNativeIdentity(absence.parentIdentity, 'win32'); } catch { refuse('anchored-absence'); }
+  try {
+    const parent = absence.parentIdentity;
+    nativeFingerprint(parent, parent.kind === 'linux-service-object-v1' &&
+      parent.profile === 'service-preserved-container-directory' ? parent.profile : undefined);
+  } catch { refuse('anchored-absence'); }
   if (segments.some((segment) => typeof segment !== 'string' || segment.length === 0 ||
       segment === '.' || segment === '..' || segment.includes('/') || segment.includes('\\') || CONTROL_CHARS.test(segment))) {
     refuse('anchored-absence');
@@ -301,7 +349,7 @@ function parseJson(bytes, maximum, reason) {
 }
 
 function readFile(native, handle, relative, maximum, component, profile, roles, mode = 'bytes') {
-  relativePath(relative, 'relative-path');
+  relativePath(relative, 'relative-path', false, rolePlatform(roles));
   const observation = externalObject(native, handle, relative, mode, maximum);
   if (observation.kind === 'absent') return observation;
   if (observation.kind !== 'file') refuse('expected-file');
@@ -338,16 +386,17 @@ function validateEntries(entries, component, profile, roles, budget, depth) {
   if (!values || depth > SERVICE_COMPATIBILITY_LIMITS.depth) refuse('inventory-incomplete');
   let previous = null;
   const aliases = new Set();
+  const platform = rolePlatform(roles);
   return values.map((value) => {
     const entry = exactData(value, DIRECTORY_ENTRY_KEYS);
     if (!entry || !['file', 'directory'].includes(entry.kind)) refuse('directory-entry');
     text(entry.name, 255, 'directory-entry-name');
     if (entry.name === '.' || entry.name === '..' || entry.name.includes('/') || entry.name.includes('\\') ||
-        /[<>:"|?*]/.test(entry.name) || /[. ]$/.test(entry.name) ||
-        /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/i.test(entry.name) ||
+        (platform === 'win32' && (/[<>:"|?*]/.test(entry.name) || /[. ]$/.test(entry.name) ||
+        /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/i.test(entry.name))) ||
         (previous !== null && utf8Compare(previous, entry.name) >= 0)) refuse('directory-entry');
     previous = entry.name;
-    const alias = entry.name.toLowerCase().toUpperCase();
+    const alias = platform === 'linux' ? entry.name : entry.name.toLowerCase().toUpperCase();
     if (aliases.has(alias)) refuse('directory-alias');
     aliases.add(alias);
     const fingerprint = identityFingerprint(entry.identity, component, profile, entry.kind === 'directory', roles);
@@ -357,26 +406,35 @@ function validateEntries(entries, component, profile, roles, budget, depth) {
 }
 
 function scanTree(native, handle, rootIdentity, component, profile, roles, budget, prefix = '') {
-  const first = externalObject(native, handle, prefix, 'directory', 0);
-  const expectedRoot = serviceNativeIdentityFingerprint(rootIdentity, 'win32', rootIdentity.profile);
-  if (first.kind !== 'directory' || serviceNativeIdentityFingerprint(first.identity, 'win32', rootIdentity.profile) !== expectedRoot) {
+  return scanObservedTree((relative, mode) => externalObject(native, handle, relative, mode, 0),
+    rootIdentity, component, profile, roles, budget, prefix);
+}
+
+function scanObservedTree(read, rootIdentity, component, profile, roles, budget, prefix) {
+  const first = read(prefix, 'directory');
+  const expectedRoot = nativeFingerprint(rootIdentity, rootIdentity.profile);
+  if (first.kind !== 'directory' || nativeFingerprint(first.identity, rootIdentity.profile) !== expectedRoot) {
     refuse('root-drift');
   }
   const beforeEntries = budget.entries;
   const beforeBytes = budget.markerBytes;
   const queue = [{ relative: prefix, entries: first.entries, depth: 0 }];
   const inventory = [];
+  const physicalPaths = new Map([[physicalObjectKey(rootIdentity), prefix]]);
   while (queue.length > 0) {
     const current = queue.pop();
     const entries = validateEntries(current.entries, component, profile, roles, budget, current.depth + 1);
     for (const entry of entries) {
       const relative = current.relative === '' ? entry.name : `${current.relative}/${entry.name}`;
-      relativePath(relative, 'inventory-path');
+      relativePath(relative, 'inventory-path', false, rolePlatform(roles));
+      const physicalKey = physicalObjectKey(entry.identity);
+      if (physicalPaths.has(physicalKey)) refuse('directory-alias');
+      physicalPaths.set(physicalKey, relative);
       inventory.push({ path: relative, kind: entry.kind, identity: entry.identity,
         identityFingerprint: entry.identityFingerprint });
-      const recheck = externalObject(native, handle, relative, entry.kind === 'directory' ? 'directory' : 'facts', 0);
-      if (recheck.kind !== entry.kind || serviceNativeIdentityFingerprint(
-        recheck.identity, 'win32', entry.identity.profile) !== entry.identityFingerprint) refuse('root-drift');
+      const recheck = read(relative, entry.kind === 'directory' ? 'directory' : 'facts');
+      if (recheck.kind !== entry.kind || nativeFingerprint(
+        recheck.identity, entry.identity.profile) !== entry.identityFingerprint) refuse('root-drift');
       if (entry.kind === 'directory') queue.push({ relative, entries: recheck.entries, depth: current.depth + 1 });
     }
   }
@@ -397,7 +455,7 @@ function observeDirectory(native, {
   expectedIdentityFingerprint = undefined, budget,
   prefix = '', inspect = undefined,
 }) {
-  windowsPath(absolutePath, 'root-path');
+  servicePath(absolutePath, rolePlatform(roles), 'root-path');
   const opened = openRoot(native, absolutePath, profile, component, roles, required);
   if (opened.identity === null) {
     try { native.close_service_handle(opened.handle); } catch { refuse('native-close'); }
@@ -430,7 +488,7 @@ function observeDirectory(native, {
 function observeFile(native, {
   rootId, absolutePath, profile, component, roles, required = true, maximum, mode = 'bytes', budget,
 }) {
-  windowsPath(absolutePath, 'file-path');
+  servicePath(absolutePath, rolePlatform(roles), 'file-path');
   const parent = path.dirname(absolutePath);
   const opened = openRoot(native, parent, profile, component, roles, true);
   try {
@@ -752,7 +810,7 @@ function parseSessionHeader(native, handle, relative, expectedIdentityFingerprin
   const observation = readFile(native, handle, relative, SERVICE_COMPATIBILITY_LIMITS.sessionHeaderBytes,
     component, profile, roles, 'first-line');
   if (observation.kind !== 'file') refuse('session-header');
-  if (serviceNativeIdentityFingerprint(observation.identity, 'win32',
+  if (nativeFingerprint(observation.identity,
       componentRootProfile(component, profile, false)) !== expectedIdentityFingerprint) refuse('root-drift');
   const bytes = Buffer.from(observation.bytes);
   const newline = bytes.indexOf(0x0a);
@@ -1165,6 +1223,101 @@ export function createSdkPackageRootReaderForTest(input) {
   return createSdkPackageRootReader(fields);
 }
 
+async function resolveSdkNodes({ manifest, inventoryByPath, packageRoots, readPackageRoot, readBytes }) {
+  const lockEntry = inventoryByPath.get('bun.lock');
+  if (!lockEntry || lockEntry.size === 0 || lockEntry.size > SDK_METADATA_MAX_BYTES ||
+      lockEntry.sha256 !== manifest.source.bunLockSha256) refuse('sdk-lock-inventory-binding');
+  let lock;
+  try { lock = parseBunProductionLock(readBytes(lockEntry)); } catch { refuse('sdk-lock-invalid'); }
+  if (lock.sha256 !== manifest.source.bunLockSha256) refuse('sdk-lock-signed-hash');
+  const workspaces = Object.keys(lock.lock.workspaces).filter((key) => key !== '').sort();
+  if (workspaces.length !== SERVICE_PRODUCTION_WORKSPACES.length ||
+      workspaces.some((value, index) => value !== [...SERVICE_PRODUCTION_WORKSPACES].sort()[index])) {
+    refuse('sdk-workspace-set-mismatch');
+  }
+  const sourceWorkspaces = SERVICE_PRODUCTION_WORKSPACES.map((workspace) => {
+    const raw = lock.lock.workspaces[workspace];
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw) ||
+        Object.getPrototypeOf(raw) !== Object.prototype) refuse('sdk-workspace-lock-identity');
+    const name = Object.getOwnPropertyDescriptor(raw, 'name');
+    const version = Object.getOwnPropertyDescriptor(raw, 'version');
+    if (!name || !version || !Object.hasOwn(name, 'value') || !Object.hasOwn(version, 'value') ||
+        typeof name.value !== 'string' || typeof version.value !== 'string') refuse('sdk-workspace-lock-identity');
+    return Object.freeze({ path: workspace, packageName: name.value, packageVersion: version.value });
+  });
+  let closure;
+  try {
+    closure = await resolveBunProductionClosure({
+      lock, contract: { sourceWorkspaces }, platform: manifest.target.platform,
+      architecture: manifest.target.architecture, packageRoots, readPackageRoot,
+    });
+  } catch { refuse('sdk-production-closure'); }
+  const { nodes, admittedRoots } = closure;
+  if (admittedRoots.size !== packageRoots.size ||
+      [...packageRoots].some((root) => !admittedRoots.has(root))) refuse('sdk-package-root-unadmitted');
+  return nodes;
+}
+
+function sdkResolutionFingerprint(nodes, inventoryByPath) {
+  const resolution = [...nodes.values()].map((node) => ({
+    key: node.key, root: node.root, identity: node.identity, integrity: node.integrity,
+    packageSha256: inventoryByPath.get(`${node.root}/package.json`)?.sha256,
+    edges: node.edges,
+  })).sort((left, right) => utf8Compare(left.key, right.key));
+  return canonicalJsonHash(resolution, SDK_INVENTORY_LIMITS);
+}
+
+async function deriveSdkSubject({ manifest, inventory, readPackageRoot, readBytes, verifyFile }) {
+  const inventoryByPath = sdkInventoryEntryMap(inventory);
+  const { roots: packageRoots } = inventoryPackageRoots(inventory);
+  const nodes = await resolveSdkNodes({ manifest, inventoryByPath, packageRoots, readPackageRoot, readBytes });
+  const recordsByOwner = new Map([...nodes.values()].map((node) => {
+    const prefix = `${node.root}/`;
+    const records = inventory.payloadEntries.filter((entry) => entry.path.startsWith(prefix)).map((entry) => {
+      const packageRelativePath = entry.path.slice(prefix.length);
+      if (packageRelativePath === '' || packageRelativePath === 'node_modules' ||
+          packageRelativePath.startsWith('node_modules/') || packageRelativePath.includes('/node_modules/')) return null;
+      return Object.freeze({ ...entry, packageRelativePath });
+    }).filter((entry) => entry !== null);
+    return [node.key, Object.freeze(records)];
+  }));
+  const ownedPaths = new Set(['package.json', 'bun.lock', APPLICATION_BUNDLE_INVENTORY_PATH]);
+  for (const records of recordsByOwner.values()) {
+    for (const record of records) {
+      if (ownedPaths.has(record.path)) refuse('sdk-package-record-duplicate');
+      ownedPaths.add(record.path);
+    }
+  }
+  for (const entry of inventory.payloadEntries) {
+    if (!ownedPaths.has(entry.path)) refuse('sdk-package-inventory-unowned');
+    verifyFile(entry);
+  }
+  const sdkEdge = nodes.get('workspace:daemon')?.edges.find((edge) =>
+    edge.name === SDK_EXTERNAL_STATE_REQUIREMENTS.packageName && edge.kind === 'dependency');
+  const sdkNode = sdkEdge && nodes.get(sdkEdge.targetKey);
+  if (!sdkNode || sdkNode.identity !==
+      `${SDK_EXTERNAL_STATE_REQUIREMENTS.packageName}@${SDK_EXTERNAL_STATE_REQUIREMENTS.packageVersion}` ||
+      sdkNode.integrity !== SDK_EXTERNAL_STATE_REQUIREMENTS.lockIntegrity) refuse('sdk-package-lock-identity');
+  let sdkClosure;
+  try {
+    sdkClosure = collectBunPackageClosure({ nodes, rootKey: sdkNode.key, recordsByOwner, requireExternal: true });
+  } catch { refuse('sdk-package-closure'); }
+  const records = sdkClosure.recordsByOwner.get(sdkNode.key) ?? [];
+  const config = records.find((record) => record.packageRelativePath === 'src/config/config-schema-version.ts');
+  const session = records.find((record) => record.packageRelativePath === 'src/session/session-manager.ts');
+  if (!config || !session || config.size > SDK_METADATA_MAX_BYTES || session.size > SDK_METADATA_MAX_BYTES) {
+    refuse('sdk-marker-source-missing');
+  }
+  let derived;
+  try {
+    derived = assertSdkExternalStateContract({ packages: sdkClosure.packages,
+      configSchemaVersionSource: readBytes(config), sessionManagerSource: readBytes(session),
+      sdkExternalStateContractFingerprint: manifest.compatibility.roles.daemon.sdkExternalStateContractFingerprint });
+  } catch { refuse('sdk-external-state-contract'); }
+  return Object.freeze({ sdkContract: derived.sdkContract, closureFingerprint: derived.closureFingerprint,
+    resolutionFingerprint: sdkResolutionFingerprint(nodes, inventoryByPath), nodes, inventoryByPath, sdkNode });
+}
+
 async function inspectSdkInstallation(native, binding, sdk, budget, observations) {
   // A management-only scope still proves the SDK package, never a personal profile.
   if (sdk.profileRoot !== null) observeSdkProfileRoot(native, binding, sdk, budget, observations);
@@ -1231,7 +1384,6 @@ async function inspectSdkInstallation(native, binding, sdk, budget, observations
       budget.entries - budgetBeforeRoot.entries,
       budget.markerBytes - budgetBeforeRoot.markerBytes,
     ));
-    const inventoryByPath = sdkInventoryEntryMap(inventoryValue);
     const { roots: packageRoots, rootEntries } = inventoryPackageRoots(inventoryValue);
     const packageObservedFacts = new Map(observedFacts);
     const readPackageRoot = createSdkPackageRootReader({
@@ -1241,132 +1393,19 @@ async function inspectSdkInstallation(native, binding, sdk, budget, observations
       readPackageFile: (root, entry) => readSdkFile(native, installation, sdk,
         `${root}/package.json`, SDK_METADATA_MAX_BYTES, entry, treeByPath, packageObservedFacts),
     });
-    const lockEntry = inventoryByPath.get('bun.lock');
-    if (!lockEntry || lockEntry.size === 0 || lockEntry.size > SDK_METADATA_MAX_BYTES ||
-        lockEntry.sha256 !== verified.source.bunLockSha256) refuse('sdk-lock-inventory-binding');
-    const lockFile = readSdkFile(native, installation, sdk, 'bun.lock', SDK_METADATA_MAX_BYTES,
-      lockEntry, treeByPath, packageObservedFacts);
-    let lock;
-    try {
-      lock = parseBunProductionLock(lockFile.bytes);
-    } catch {
-      refuse('sdk-lock-invalid');
-    }
-    if (lock.sha256 !== verified.source.bunLockSha256) refuse('sdk-lock-signed-hash');
-    const lockWorkspacePaths = Object.keys(lock.lock.workspaces).filter((key) => key !== '').sort();
-    if (lockWorkspacePaths.length !== SERVICE_PRODUCTION_WORKSPACES.length ||
-        lockWorkspacePaths.some((path, index) => path !== [...SERVICE_PRODUCTION_WORKSPACES].sort()[index])) {
-      refuse('sdk-workspace-set-mismatch');
-    }
-    const sourceWorkspaces = [];
-    for (const workspace of SERVICE_PRODUCTION_WORKSPACES) {
-      const raw = lock.lock.workspaces[workspace];
-      if (raw === null || typeof raw !== 'object' || Array.isArray(raw) ||
-          Object.getPrototypeOf(raw) !== Object.prototype) refuse('sdk-workspace-lock-identity');
-      const nameDescriptor = Object.getOwnPropertyDescriptor(raw, 'name');
-      const versionDescriptor = Object.getOwnPropertyDescriptor(raw, 'version');
-      if (!nameDescriptor || !versionDescriptor || nameDescriptor.get !== undefined ||
-          versionDescriptor.get !== undefined || !Object.hasOwn(nameDescriptor, 'value') ||
-          !Object.hasOwn(versionDescriptor, 'value') || typeof nameDescriptor.value !== 'string' ||
-          typeof versionDescriptor.value !== 'string') refuse('sdk-workspace-lock-identity');
-      sourceWorkspaces.push(Object.freeze({
-        path: workspace,
-        packageName: nameDescriptor.value,
-        packageVersion: versionDescriptor.value,
-      }));
-    }
-    let closure;
-    try {
-      closure = await resolveBunProductionClosure({
-        lock,
-        contract: Object.freeze({ sourceWorkspaces: Object.freeze(sourceWorkspaces) }),
-        platform: 'win32',
-        architecture: 'x64',
-        packageRoots,
-        readPackageRoot,
-      });
-    } catch {
-      refuse('sdk-production-closure');
-    }
-    const { nodes, admittedRoots } = closure;
-    if (admittedRoots.size !== packageRoots.size ||
-        [...packageRoots].some((root) => !admittedRoots.has(root))) refuse('sdk-package-root-unadmitted');
-    const recordsByOwner = new Map([...nodes.values()].map((node) => {
-      const prefix = `${node.root}/`;
-      const records = inventoryValue.payloadEntries
-        .filter((entry) => entry.path.startsWith(prefix))
-        .map((entry) => {
-          const packageRelativePath = entry.path.slice(prefix.length);
-          if (packageRelativePath.length === 0 || packageRelativePath === 'node_modules' ||
-              packageRelativePath.startsWith('node_modules/') ||
-              packageRelativePath.includes('/node_modules/')) return null;
-          return Object.freeze({ ...entry, packageRelativePath });
-        })
-        .filter((record) => record !== null);
-      return [node.key, Object.freeze(records)];
-    }));
-    const ownedPaths = new Set(['package.json', 'bun.lock', APPLICATION_BUNDLE_INVENTORY_PATH]);
-    for (const records of recordsByOwner.values()) {
-      for (const record of records) {
-        if (ownedPaths.has(record.path)) refuse('sdk-package-record-duplicate');
-        ownedPaths.add(record.path);
-      }
-    }
-    for (const entry of inventoryValue.payloadEntries) {
-      if (!ownedPaths.has(entry.path)) refuse('sdk-package-inventory-unowned');
-    }
-    for (const records of recordsByOwner.values()) {
-      for (const record of records) {
-        observeSdkFileFacts(native, installation, sdk, record.path, record,
-          treeByPath, packageObservedFacts);
-      }
-    }
-    const daemonNode = nodes.get('workspace:daemon');
-    const sdkEdge = daemonNode?.edges.find((edge) => edge.name === SDK_EXTERNAL_STATE_REQUIREMENTS.packageName &&
-      edge.kind === 'dependency');
-    const sdkNode = sdkEdge ? nodes.get(sdkEdge.targetKey) : null;
-    if (!sdkNode || sdkNode.identity !== `${SDK_EXTERNAL_STATE_REQUIREMENTS.packageName}@${sdk.packageVersion}` ||
-        sdkNode.integrity !== sdk.lockIntegrity) refuse('sdk-package-lock-identity');
-    let sdkClosure;
-    try {
-      sdkClosure = collectBunPackageClosure({
-        nodes,
-        rootKey: sdkNode.key,
-        recordsByOwner,
-        requireExternal: true,
-      });
-    } catch {
-      refuse('sdk-package-closure');
-    }
-    const rootRecords = sdkClosure.recordsByOwner.get(sdkNode.key) ?? [];
-    const configRecord = rootRecords.find((record) =>
-      record.packageRelativePath === 'src/config/config-schema-version.ts');
-    const sessionRecord = rootRecords.find((record) =>
-      record.packageRelativePath === 'src/session/session-manager.ts');
-    if (!configRecord || !sessionRecord || configRecord.size > SDK_METADATA_MAX_BYTES ||
-        sessionRecord.size > SDK_METADATA_MAX_BYTES) refuse('sdk-marker-source-missing');
-    const configSource = readSdkFile(native, installation, sdk, configRecord.path,
-      SDK_METADATA_MAX_BYTES, configRecord, treeByPath, packageObservedFacts).bytes;
-    const sessionSource = readSdkFile(native, installation, sdk, sessionRecord.path,
-      SDK_METADATA_MAX_BYTES, sessionRecord, treeByPath, packageObservedFacts).bytes;
-    let observedSdkContract;
-    try {
-      observedSdkContract = assertSdkExternalStateContract({
-        packages: sdkClosure.packages,
-        configSchemaVersionSource: configSource,
-        sessionManagerSource: sessionSource,
-        sdkExternalStateContractFingerprint: verified.compatibility.roles.daemon.sdkExternalStateContractFingerprint,
-      }).sdkContract;
-    } catch {
-      refuse('sdk-external-state-contract');
-    }
+    const subject = await deriveSdkSubject({ manifest: verified, inventory: inventoryValue, readPackageRoot,
+      readBytes: (entry) => readSdkFile(native, installation, sdk, entry.path,
+        SDK_METADATA_MAX_BYTES, entry, treeByPath, packageObservedFacts).bytes,
+      verifyFile: (entry) => observeSdkFileFacts(native, installation, sdk, entry.path, entry,
+        treeByPath, packageObservedFacts),
+    });
     const finalTree = scanTree(native, installation.handle, installation.identity,
       'daemon', 'sdk-install', binding.roles, {
         entries: 0,
         markerBytes: 0,
       });
     if (finalTree.listingFingerprint !== tree.listingFingerprint) refuse('sdk-install-tree-drift');
-    return observedSdkContract;
+    return subject.sdkContract;
   } finally {
     closeServiceHandle(native, installation.handle);
   }
@@ -1500,7 +1539,8 @@ function makeFormats(component, sets) {
   ])));
 }
 
-function makeReceipt(serviceKey, scopeFingerprint, observations, formats, sdkContractFingerprint, nativeAuthority) {
+function makeReceipt(serviceKey, scopeFingerprint, observations, formats, sdkContractFingerprint, nativeAuthority,
+  coverage = 'declared-roots-only') {
   const roots = [...observations].sort((left, right) => utf8Compare(left.rootId, right.rootId));
   for (let index = 1; index < roots.length; index += 1) {
     if (roots[index - 1].rootId === roots[index].rootId) refuse('duplicate-root');
@@ -1512,7 +1552,7 @@ function makeReceipt(serviceKey, scopeFingerprint, observations, formats, sdkCon
     rootObservations: roots,
     observedRetainedFormats: formats,
     sdkExternalStateContractFingerprint: sdkContractFingerprint,
-    coverage: 'declared-roots-only',
+    coverage,
     receiptFingerprint: null,
   };
   receipt.receiptFingerprint = canonicalJsonHash(Object.fromEntries(Object.entries(receipt).filter(([key]) =>
@@ -1704,4 +1744,784 @@ export function createServiceCompatibilityObserverForTest(input) {
   }
   const native = { ...fields.native };
   return createObserver(Object.freeze(native), binding, false);
+}
+
+const LINUX_AUTHORITY_CATALOG = '/etc/gjc-first-install/g003-first-install-v1/service-authority.json';
+const LINUX_HOST_STATE = '/var/lib/gjc-remote/host-state';
+const LINUX_PATH_SOURCE = Object.freeze({
+  packageVersion: '0.20.0',
+  packageSha256: '725536de8d7643c9a2dba98d05fccac3cb747071d03a308ece18ff78f3e957d9',
+  dirsSha256: '199442b56a47bd10540a3582df856c8beae1ba289f8a19ae1ff557a0790b10fa',
+  envFileSha256: 'f2dc28f746b90f6c7e75a89dc3de0a7b228d04b93af49fcb830c5835b042f4bd',
+});
+const LINUX_PATH_ENV_KEYS = new Set([
+  'HOME', 'GJC_CONFIG_DIR', 'PI_CONFIG_DIR', 'GJC_CODING_AGENT_DIR', 'PI_CODING_AGENT_DIR',
+  'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
+]);
+// Native history charges up to 65 prefixes/request and 4096 bytes/prefix.
+// 80 requests plus a final 10,000-child listing fit 64 MiB and 100k charges.
+// File content batches need at most two requests/file and no listing.
+const LINUX_PUBLICATION_BATCH_FILES = 80;
+const LINUX_BOUND_INSTALL_KEYS = Object.freeze(['generation', 'roles', 'managementGid', 'peerUid', 'peerUrl',
+  'scopeFingerprint', 'environmentSha256', 'runtimeSha256', 'target', 'serviceKey', 'source', 'configuration']);
+
+function linuxPending(reason) {
+  throw Object.assign(new Error(`Linux compatibility evidence unavailable: ${reason}`), {
+    code: 'SERVICE_PENDING', operation: 'observe_service_compatibility', writes: 0, ambiguous: false,
+  });
+}
+
+function stringMap(value, reason, maximum = 64) {
+  if (value === null || typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype ||
+      Reflect.ownKeys(value).length > maximum) refuse(reason);
+  const result = Object.create(null);
+  for (const key of Reflect.ownKeys(value)) {
+    const descriptor = typeof key === 'string' && Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value') ||
+        typeof descriptor.value !== 'string' || CONTROL_CHARS.test(descriptor.value) ||
+        Buffer.byteLength(descriptor.value, 'utf8') > 4095) refuse(reason);
+    result[key] = descriptor.value;
+  }
+  return result;
+}
+
+/** Pure model of the pinned utils 0.20.0 path branches; this grants no OS authority. */
+export function resolveLinuxSdkStatePaths(input) {
+  const fields = exactData(input, ['workingDirectory', 'homeDirectory', 'accountHome',
+    'environment', 'projectEnvironment', 'xdgDirectories']);
+  if (!fields) refuse('linux-path-input');
+  const workingDirectory = linuxPath(fields.workingDirectory, 'linux-workdir');
+  const environment = stringMap(fields.environment, 'linux-path-environment');
+  if (Object.keys(environment).some((key) => !LINUX_PATH_ENV_KEYS.has(key))) refuse('linux-path-environment');
+  if (environment.HOME !== undefined && environment.HOME !== fields.homeDirectory) refuse('linux-path-environment');
+  const project = exactData(fields.projectEnvironment, ['values', 'dynamic']);
+  const dynamic = project && exactArray(project.dynamic, 64);
+  if (!project || !dynamic || dynamic.some((key) => typeof key !== 'string')) refuse('linux-project-environment');
+  const values = stringMap(project.values, 'linux-project-environment');
+  const trusted = (key) => {
+    const value = environment[key];
+    return value && !(Object.hasOwn(values, key) && (dynamic.includes(key) || values[key] === value))
+      ? value : undefined;
+  };
+  const usableHome = (value) => typeof value === 'string' && posix.isAbsolute(value) &&
+    posix.normalize(value) !== '/' ? value : null;
+  const runtimeHome = usableHome(fields.homeDirectory);
+  const accountHome = usableHome(fields.accountHome);
+  const ambiguous = Object.hasOwn(values, 'HOME') && (dynamic.includes('HOME') || values.HOME === runtimeHome);
+  const home = (!ambiguous && runtimeHome) || accountHome;
+  if (!home) linuxPending('trusted-home');
+  const configName = (key) => {
+    const value = trusted(key)?.trim();
+    return value && !posix.normalize(value).split(/[\\/]/).includes('..') ? value : undefined;
+  };
+  const configRoot = linuxPath(posix.join(home, configName('GJC_CONFIG_DIR') ??
+    configName('PI_CONFIG_DIR') ?? '.gjc'), 'linux-sdk-config-root');
+  const override = trusted('GJC_CODING_AGENT_DIR') ?? trusted('PI_CODING_AGENT_DIR');
+  const agentDir = override ? linuxPath(posix.resolve(workingDirectory, override), 'linux-sdk-agent-root') :
+    posix.join(configRoot, 'agent');
+  const xdgEligible = agentDir === posix.join(configRoot, 'agent');
+  const directories = fields.xdgDirectories;
+  if (directories === null || typeof directories !== 'object' || Object.getPrototypeOf(directories) !== Object.prototype) {
+    refuse('linux-xdg-observations');
+  }
+  const consumed = new Set();
+  const category = (key) => {
+    const value = trusted(key);
+    // In the signed source, existsSync is inside this nonempty-env branch.
+    if (!value) return { root: configRoot, agent: agentDir };
+    const directory = linuxPath(posix.resolve(workingDirectory, value, 'gjc'), 'linux-xdg-path');
+    const observed = Object.getOwnPropertyDescriptor(directories, directory);
+    if (!observed || !observed.enumerable || !Object.hasOwn(observed, 'value') ||
+        typeof observed.value !== 'boolean') linuxPending('target-uid-xdg-observation');
+    consumed.add(directory);
+    return xdgEligible && observed.value ? { root: directory, agent: directory } : { root: configRoot, agent: agentDir };
+  };
+  const data = category('XDG_DATA_HOME');
+  const state = category('XDG_STATE_HOME');
+  const cache = category('XDG_CACHE_HOME');
+  if (Reflect.ownKeys(directories).some((key) => !consumed.has(key))) refuse('linux-xdg-observations');
+  const projectRoots = [];
+  for (let current = workingDirectory; ; current = posix.dirname(current)) {
+    projectRoots.push(posix.join(current, '.gjc'));
+    if (current === '/') break;
+  }
+  return freezeCopy({ homeDirectory: home, workDirs: [workingDirectory], nativeWorkspaceRoots: [],
+    configRoot, profileRoot: agentDir, dataRoot: data.root, stateRoot: state.root, cacheRoot: cache.root,
+    agentDataRoot: data.agent, agentStateRoot: state.agent, agentCacheRoot: cache.agent,
+    projectRoots, hostStateRoot: LINUX_HOST_STATE });
+}
+
+const LINUX_NATIVE_ALIAS = 'node_modules/@gjc-remote/native-control';
+const LINUX_NATIVE_ADDON = 'native-control/build/Release/native_control.node';
+
+export function linuxCaptureLimit(relative) {
+  const alias = relative.lastIndexOf(`${LINUX_NATIVE_ALIAS}/`);
+  if (alias === 0 || (alias > 0 && relative[alias - 1] === '/')) {
+    relative = `native-control${relative.slice(alias + LINUX_NATIVE_ALIAS.length)}`;
+  }
+  if (relative === 'bun.lock' || relative.endsWith('/package.json') || relative === 'package.json' ||
+      relative.endsWith('/src/config/config-schema-version.ts') || relative.endsWith('/src/session/session-manager.ts') ||
+      relative.endsWith('/src/dirs.ts') || relative.endsWith('/src/env-file.ts') ||
+      relative === 'native-control/build/Release/native-control.manifest.json') return SDK_METADATA_MAX_BYTES;
+  if (relative === 'native-control/build/Release/native-control.manifest.json.sig') return 16 * 1024;
+  if (relative === 'native-control/release-keys/trusted.json') return 64 * 1024;
+  return null;
+}
+
+function bytesForEntry(captured, entry) {
+  if (!entry) refuse('sdk-file-not-in-installation');
+  const bytes = captured.get(entry.path);
+  if (!bytes || bytes.byteLength !== entry.size ||
+      createHash('sha256').update(bytes).digest('hex') !== entry.sha256) refuse('sdk-file-content-mismatch');
+  return bytes;
+}
+
+/** @internal Validate every captured record, including metadata not used by the SDK graph. */
+export function validateLinuxCapturedMetadata(inventory, captured) {
+  if (!(captured instanceof Map) || Object.getPrototypeOf(captured) !== Map.prototype ||
+      Reflect.ownKeys(captured).length !== 0) refuse('sdk-metadata-binding');
+  const records = [];
+  let markerBytes = 0;
+  for (const entry of inventory.payloadEntries) {
+    const maximum = linuxCaptureLimit(entry.path);
+    if (maximum === null) continue;
+    if (entry.size === 0 || entry.size > maximum ||
+        (markerBytes += entry.size) > SERVICE_COMPATIBILITY_LIMITS.markerBytes) refuse('sdk-metadata-limit');
+    if (!Buffer.isBuffer(captured.get(entry.path))) refuse('sdk-metadata-binding');
+    bytesForEntry(captured, entry);
+    records.push([entry.path, entry.sha256]);
+  }
+  if (records.length !== captured.size) refuse('sdk-metadata-binding');
+  return { markerBytes, entryCount: records.length, digest: canonicalJsonHash(records, SDK_INVENTORY_LIMITS) };
+}
+
+function assertLinuxNativeMetadata(manifest, inventoryByPath, captured) {
+  const nativeMetadata = verifyPinnedNativeBuildManifest({
+    packageBytes: bytesForEntry(captured, inventoryByPath.get('native-control/package.json')),
+    manifestBytes: bytesForEntry(captured, inventoryByPath.get(manifest.nativeControl.manifestPath)),
+    signatureBytes: bytesForEntry(captured, inventoryByPath.get(`${manifest.nativeControl.manifestPath}.sig`)),
+    bundledTrustBytes: bytesForEntry(captured, inventoryByPath.get('native-control/release-keys/trusted.json')),
+    platform: 'linux', architecture: 'x64',
+  });
+  const addon = inventoryByPath.get(LINUX_NATIVE_ADDON);
+  if (nativeMetadata.manifestFingerprint !== manifest.nativeControl.manifestFingerprint ||
+      nativeMetadata.contractVersion !== manifest.nativeControl.contractVersion ||
+      nativeMetadata.contractRevision !== manifest.nativeControl.contractRevision ||
+      nativeMetadata.napi !== 8 || nativeMetadata.addonBytesVerification !== 'required' ||
+      nativeMetadata.addonLoadVerification !== 'required' || nativeMetadata.addonExportVerification !== 'required' ||
+      !addon || addon.sha256 !== nativeMetadata.addonSha256 || addon.executablePolicy !== 'required') {
+    refuse('sdk-native-provenance');
+  }
+  return nativeMetadata;
+}
+
+export async function inspectLinuxCandidate(candidate, captured) {
+  const { manifest, inspection } = candidate;
+  const files = exactArray(inspection.files, DEPLOYMENT_ENVELOPE_LIMITS.payloadEntries + 1);
+  if (!files || files.length !== manifest.archive.entryCount) refuse('sdk-install-layout');
+  const inspectedFiles = new Map(files.map((entry) => [entry.path, entry]));
+  const inventoryEntry = inspectedFiles.get(APPLICATION_BUNDLE_INVENTORY_PATH);
+  if (inspectedFiles.size !== files.length || inventoryEntry?.size !== manifest.inventory.byteLength ||
+      inventoryEntry.sha256 !== manifest.inventory.sha256 || inventoryEntry.executablePolicy !== 'forbidden') {
+    refuse('sdk-file-inventory-mismatch');
+  }
+  const inventory = buildBundleInventory({ payloadEntries: files.filter((entry) => entry !== inventoryEntry) },
+    { platform: 'linux' });
+  validateApplicationDeploymentManifest(manifest, inventory);
+  if (inspection.manifestFingerprint !== manifest.manifestFingerprint ||
+      inspection.archiveByteLength !== manifest.archive.byteLength || inspection.archiveSha256 !== manifest.archive.sha256 ||
+      inspection.entryCount !== files.length || inspection.inventoryFingerprint !== inventory.inventoryFingerprint ||
+      inspection.treeFingerprint !== inventory.treeFingerprint) refuse('sdk-file-inventory-mismatch');
+  const metadata = validateLinuxCapturedMetadata(inventory, captured);
+  const nativeMetadata = assertLinuxNativeMetadata(manifest, sdkInventoryEntryMap(inventory), captured);
+  const { roots, rootEntries } = inventoryPackageRoots(inventory);
+  const subject = await deriveSdkSubject({ manifest, inventory,
+    readPackageRoot: async (root) => roots.has(root) ? {
+      realRoot: `${manifest.archive.sha256}/${root}`, packageBytes: bytesForEntry(captured, rootEntries.get(root)),
+    } : null,
+    readBytes: (entry) => bytesForEntry(captured, entry),
+    verifyFile(entry) {
+      const inspected = inspectedFiles.get(entry.path);
+      if (!inspected || inspected.size !== entry.size || inspected.sha256 !== entry.sha256 ||
+          inspected.executablePolicy !== entry.executablePolicy) refuse('sdk-file-inventory-mismatch');
+    },
+  });
+  const pathSource = linuxPathSource(subject, (entry) => bytesForEntry(captured, entry));
+  const critical = new Set([manifest.entrypoints.daemon, LINUX_NATIVE_ADDON, 'bun.lock', 'package.json',
+    manifest.nativeControl.manifestPath, `${manifest.nativeControl.manifestPath}.sig`,
+    'native-control/release-keys/trusted.json', `${subject.sdkNode.root}/src/config/config-schema-version.ts`,
+    `${subject.sdkNode.root}/src/session/session-manager.ts`, `${pathSource.packageRoot}/src/dirs.ts`,
+    `${pathSource.packageRoot}/src/env-file.ts`]);
+  // The daemon imports the packaged alias. Check every admitted copy, not
+  // just the workspace file used to verify the native build signature.
+  if (!roots.has(LINUX_NATIVE_ALIAS)) refuse('sdk-native-provenance');
+  for (const [root, entry] of rootEntries) {
+    critical.add(entry.path);
+    if (root !== LINUX_NATIVE_ALIAS && !root.endsWith(`/${LINUX_NATIVE_ALIAS}`)) continue;
+    for (const original of [LINUX_NATIVE_ADDON, 'native-control/package.json', manifest.nativeControl.manifestPath,
+      `${manifest.nativeControl.manifestPath}.sig`, 'native-control/release-keys/trusted.json']) {
+      const path = `${root}${original.slice('native-control'.length)}`;
+      const copy = subject.inventoryByPath.get(path);
+      const source = subject.inventoryByPath.get(original);
+      if (!copy || copy.sha256 !== source.sha256 || copy.size !== source.size ||
+          copy.executablePolicy !== source.executablePolicy) refuse('sdk-native-provenance');
+      critical.add(path);
+    }
+  }
+  const entries = [...critical].sort(utf8Compare).map((path) => {
+    const entry = subject.inventoryByPath.get(path);
+    if (!entry) refuse('sdk-file-not-in-installation');
+    return entry;
+  });
+  return Object.freeze({ subject, metadata, nativeMetadata, pathSource, roots, rootEntries, entries });
+}
+
+function linuxPathSource(subject, readBytes) {
+  const edge = subject.sdkNode.edges.find((item) => item.name === '@gajae-code/utils' && item.kind === 'dependency');
+  const utility = edge && subject.nodes.get(edge.targetKey);
+  if (!utility || utility.version !== LINUX_PATH_SOURCE.packageVersion) linuxPending('sdk-path-source-version');
+  const definitions = [['package.json', LINUX_PATH_SOURCE.packageSha256],
+    ['src/dirs.ts', LINUX_PATH_SOURCE.dirsSha256], ['src/env-file.ts', LINUX_PATH_SOURCE.envFileSha256]];
+  for (const [relative, expected] of definitions) {
+    const entry = subject.inventoryByPath.get(`${utility.root}/${relative}`);
+    if (!entry || entry.sha256 !== expected || entry.size > SDK_METADATA_MAX_BYTES ||
+        createHash('sha256').update(readBytes(entry)).digest('hex') !== expected) linuxPending('sdk-path-source');
+  }
+  return freezeCopy({ packageRoot: utility.root, ...LINUX_PATH_SOURCE });
+}
+
+function linuxAccountHome(roles) {
+  let response;
+  try {
+    response = execFileSync('/usr/bin/getent', ['passwd', roles.daemon.value.slice(4)], {
+      env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C' },
+      encoding: 'utf8', timeout: 2000, maxBuffer: 4096, windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch { linuxPending('daemon-nss-home'); }
+  if (!response.endsWith('\n') || response.slice(0, -1).includes('\n')) linuxPending('daemon-nss-home');
+  const fields = response.slice(0, -1).split(':');
+  if (fields.length !== 7 || fields[0] !== 'gjc-daemon' ||
+      `uid:${fields[2]}` !== roles.daemon.value) linuxPending('daemon-nss-home');
+  return linuxPath(fields[5], 'linux-account-home');
+}
+
+function linuxEffectivePaths(binding) {
+  const environmentPath = `/etc/gjc-remote/daemon-${binding.serviceKey}.env`;
+  const bytes = readDeploymentInputFile(environmentPath, 4096);
+  try { verifyFirstInstallEnvironment(bytes, binding); } finally { bytes.fill(0); }
+  // The fixed EnvironmentFile admits only connection keys and the shutdown
+  // deadline. HOME comes from the bound unit; no XDG/profile/config selector is
+  // inherited. Competing project env files are proved absent below, not parsed.
+  return resolveLinuxSdkStatePaths({ workingDirectory: binding.configuration.workingDirectory,
+    homeDirectory: binding.configuration.homeDirectory, accountHome: linuxAccountHome(binding.roles),
+    environment: { HOME: binding.configuration.homeDirectory }, projectEnvironment: { values: {}, dynamic: [] },
+    xdgDirectories: {} });
+}
+
+function linuxCatalog(native, binding, rootPaths, sdkContract) {
+  const file = observeFile(native, { rootId: 'service-authority-catalog', absolutePath: LINUX_AUTHORITY_CATALOG,
+    profile: 'config', component: 'daemon', roles: binding.roles,
+    required: true, maximum: SERVICE_COMPATIBILITY_LIMITS.catalogBytes });
+  const record = exactData(file.value, ['schemaVersion', 'kind', 'serviceKey', 'rolesFingerprint',
+    'configurationFingerprint', 'sdk', 'rootPaths', 'scopeFingerprint']);
+  const expected = { schemaVersion: 1, kind: 'linux-service-state-scope', serviceKey: binding.serviceKey,
+    rolesFingerprint: serviceRolesFingerprint(binding.roles, 'linux'),
+    configurationFingerprint: serviceConfigurationFingerprint(binding.configuration, { component: 'daemon', platform: 'linux' }),
+    sdk: { installationRoot: binding.installationRoot, packageVersion: SDK_EXTERNAL_STATE_REQUIREMENTS.packageVersion,
+      lockIntegrity: SDK_EXTERNAL_STATE_REQUIREMENTS.lockIntegrity,
+      sdkExternalStateContractFingerprint: sdkContract.sdkExternalStateContractFingerprint }, rootPaths };
+  if (!record || record.scopeFingerprint !== binding.scopeFingerprint ||
+      canonicalJsonHash(expected) !== record.scopeFingerprint ||
+      canonicalJsonHash(Object.fromEntries(Object.entries(record).filter(([key]) => key !== 'scopeFingerprint'))) !==
+        record.scopeFingerprint) refuse('scope-catalog');
+  return file.observation;
+}
+
+function sameLinuxObject(left, right) {
+  return ['device', 'inode', 'mode', 'owner'].every((key) => left[key] === right[key]);
+}
+
+function linuxRootDefinitions(rootPaths) {
+  return [
+    ['daemon-workdir-root', rootPaths.workDirs[0], true], ['daemon-home-root', rootPaths.homeDirectory, true],
+    ['daemon-host-state-root', rootPaths.hostStateRoot, true],
+    ['daemon-workdir-session', posix.join(rootPaths.workDirs[0], '.gjc-remote-session'), false],
+    ['daemon-workdir-project', rootPaths.projectRoots[0], false],
+    ['daemon-sdk-config-root', rootPaths.configRoot, false], ['daemon-sdk-profile-root', rootPaths.profileRoot, false],
+    ['daemon-sdk-data-root', rootPaths.dataRoot, false], ['daemon-sdk-state-root', rootPaths.stateRoot, false],
+    ['daemon-sdk-cache-root', rootPaths.cacheRoot, false],
+    ...rootPaths.projectRoots.slice(1).map((value, index) =>
+      [`daemon-project-ancestor-${String(index).padStart(4, '0')}`, value, false]),
+  ];
+}
+
+const LINUX_RUNTIME_CONFIG_NAMES = new Set([
+  '.env', '.env.local', '.env.development', '.env.development.local', 'bunfig.toml', '.bunfig.toml',
+]);
+
+function linuxRuntimeConfigRoot(rootId) {
+  return rootId === 'daemon-workdir-root' || rootId === 'daemon-home-root';
+}
+
+function observeLinuxRoots(native, binding, rootPaths, sdkContract, hostState) {
+  const observations = [linuxCatalog(native, binding, rootPaths, sdkContract)];
+  const budget = { entries: 0, markerBytes: 0 };
+  const sets = Object.fromEntries(REGISTRY_DOMAINS.map(({ domain }) => [domain, new Set()]));
+  const roots = linuxRootDefinitions(rootPaths);
+  const identities = new Map();
+  const remember = (identity, absolutePath) => {
+    const physical = `${identity.device}:${identity.inode}`;
+    const prior = identities.get(physical);
+    if (prior !== undefined && prior !== absolutePath) refuse('scope-root-alias');
+    identities.set(physical, absolutePath);
+  };
+  for (const [rootId, absolutePath, required] of roots) {
+    const result = observeDirectory(native, { rootId, absolutePath, profile: 'retained-state',
+      component: 'daemon', roles: binding.roles, required, budget,
+      inspect({ handle, tree, rootIdentity }) {
+        if (rootId === 'daemon-host-state-root' && (!sameLinuxObject(rootIdentity, hostState) ||
+            rootIdentity.owner !== binding.roles.daemon.value || rootIdentity.mode !== 0o40700 || tree.items.length !== 0)) {
+          refuse('host-state-drift');
+        }
+        for (const item of tree.items) {
+          if (item.kind === 'file' && item.path.endsWith('.jsonl')) {
+            parseSessionHeader(native, handle, item.path, item.identityFingerprint,
+              'daemon', 'retained-state', binding.roles, sets);
+          }
+        }
+        if (rootId.startsWith('daemon-sdk-')) {
+          const structural = new Set();
+          for (const directory of [rootPaths.configRoot, rootPaths.profileRoot, rootPaths.dataRoot,
+            rootPaths.stateRoot, rootPaths.cacheRoot, rootPaths.agentDataRoot, rootPaths.agentStateRoot, rootPaths.agentCacheRoot]) {
+            const relative = posix.relative(absolutePath, directory);
+            if (relative === '' || relative === '..' || relative.startsWith('../') || posix.isAbsolute(relative)) continue;
+            const segments = relative.split('/');
+            for (let index = 1; index <= segments.length; index += 1) structural.add(segments.slice(0, index).join('/'));
+          }
+          if (tree.items.some((item) => item.kind !== 'directory' || !structural.has(item.path))) {
+            linuxPending('retained-sdk-configuration-schema');
+          }
+        } else if ((rootId.startsWith('daemon-project-ancestor-') || rootId === 'daemon-workdir-project') &&
+            tree.items.length !== 0) {
+          linuxPending('retained-sdk-configuration-schema');
+        }
+        if (linuxRuntimeConfigRoot(rootId) && tree.items.some((item) => LINUX_RUNTIME_CONFIG_NAMES.has(item.path))) {
+          refuse('competing-runtime-config');
+        }
+        remember(rootIdentity, absolutePath);
+        for (const item of tree.items) remember(item.identity, posix.join(absolutePath, item.path));
+      },
+    });
+    observations.push(result.observation);
+  }
+  if (LINUX_FIRST_INSTALL_SCOPE_ROOT_IDS.some((id) => !observations.some((root) => root.rootId === id))) {
+    refuse('inventory-incomplete');
+  }
+  return Object.freeze({ observations, formats: makeFormats('daemon', sets) });
+}
+
+/** @internal Read-only post-publication checks; does not issue a compatibility receipt. */
+export function revalidateLinuxRootIdentities(native, binding, rootPaths, subject, baseline, hostState) {
+  const catalog = linuxCatalog(native, binding, rootPaths, subject.sdkContract);
+  if (canonicalJsonHash(catalog) !== canonicalJsonHash(baseline.observations.find((root) =>
+    root.rootId === 'service-authority-catalog'))) refuse('scope-drift');
+  for (const [rootId, absolutePath, required] of linuxRootDefinitions(rootPaths)) {
+    const opened = openRoot(native, absolutePath, 'retained-state', 'daemon', binding.roles, required);
+    try {
+      const expected = baseline.observations.find((root) => root.rootId === rootId);
+      if (!expected || opened.identityFingerprint !== expected.rootIdentityFingerprint ||
+          opened.absenceFingerprint !== expected.absenceFingerprint ||
+          (rootId === 'daemon-host-state-root' && !sameLinuxObject(opened.identity, hostState))) refuse('scope-drift');
+      // No traversal/opening of live host-state files: lock/SQLite bookkeeping
+      // is not an empty-prestart violation or permission to inspect a lock.
+      if (linuxRuntimeConfigRoot(rootId)) {
+        for (const name of LINUX_RUNTIME_CONFIG_NAMES) {
+          const result = externalObject(native, opened.handle, name, 'facts', 0);
+          if (result.kind !== 'absent') refuse('competing-runtime-config');
+          const { parentIdentity, missingSegments } = result.absence;
+          if (missingSegments.length !== 1 || missingSegments[0] !== name ||
+              nativeFingerprint(parentIdentity) !== opened.identityFingerprint) refuse('anchored-absence');
+        }
+      }
+    } finally { closeServiceHandle(native, opened.handle); }
+  }
+}
+
+/** @internal Read-only projection, deliberately unbranded and insufficient to authorize installation. */
+export function readLinuxServiceCompatibilityRoots(native, input) {
+  const fields = exactData(input, ['binding', 'rootPaths', 'sdkContract', 'hostState']);
+  if (!fields || native === null || typeof native !== 'object') refuse('binding');
+  validateServiceRoles(fields.binding.roles, 'linux');
+  return observeLinuxRoots(native, fields.binding, fields.rootPaths, fields.sdkContract, fields.hostState);
+}
+
+function linuxSourceSubject(subject, manifest, pathSource) {
+  return freezeCopy({ manifestFingerprint: manifest.manifestFingerprint,
+    inventorySha256: manifest.inventory.sha256, treeFingerprint: manifest.inventory.treeFingerprint,
+    closureFingerprint: subject.closureFingerprint,
+    resolutionFingerprint: subject.resolutionFingerprint,
+    sdkExternalStateContractFingerprint: subject.sdkContract.sdkExternalStateContractFingerprint, pathSource });
+}
+
+function readLinuxInstalledFile(native, opened, binding, entry, captured) {
+  const limit = linuxCaptureLimit(entry.path);
+  const observed = readFile(native, opened.handle, entry.path, limit ?? 0,
+    'daemon', 'sdk-install', binding.roles, limit === null ? 'facts' : 'bytes');
+  if (observed.kind !== 'file') refuse('sdk-file-not-in-installation');
+  if (((observed.identity.mode & 0o111) !== 0) !== (entry.executablePolicy === 'required')) {
+    refuse('sdk-file-profile-drift');
+  }
+  if (limit !== null) {
+    captured.set(entry.path, Buffer.from(observed.bytes));
+    bytesForEntry(captured, entry);
+    return observed.identity;
+  }
+  // The addon and daemon entrypoint need actual body hashes, not metadata
+  // capture. Correlate the no-follow reader with the roles-bound observation.
+  const absolute = posix.join(binding.installationRoot, entry.path);
+  const raw = native.read_file_facts_no_follow(absolute, Math.max(entry.size, 1));
+  try { validateServiceArtifactFileFacts(raw, 'linux'); } catch { refuse('sdk-file-facts-invalid'); }
+  // Linux external ACL evidence includes its own verified role-policy/default
+  // ACL domain. It is not the raw artifact-reader security-hash domain.
+  if (!sameLinuxObject(raw, observed.identity) || raw.size !== entry.size || raw.sha256 !== entry.sha256) {
+    refuse('sdk-file-inventory-mismatch');
+  }
+  return observed.identity;
+}
+
+function assertLinuxPublicationBinding(binding) {
+  try {
+    if (binding?.evidenceProfile !== LINUX_PACKAGE_PROFILE) refuse('sdk-publication');
+    validateServiceArtifactBinding(binding, 'linux');
+  } catch { refuse('sdk-publication'); }
+}
+
+/** @internal Pure physical correlation only; supplied facts cannot mint an installation receipt. */
+export function assertLinuxPublicationLocations(publication, binding, manifest, inventory, tree, rootIdentity) {
+  assertLinuxPublicationBinding(publication.binding);
+  // The layout was checked before publication. Independently enforce the same
+  // ownership boundary on all selected files and their directories.
+  const protectedEntry = (identity) => identity?.owner === 'uid:0' && Number.isSafeInteger(identity.mode) &&
+    (identity.mode & 0o7022) === 0;
+  if (!protectedEntry(rootIdentity) || tree.items.some((item) => !protectedEntry(item.identity))) {
+    refuse('sdk-publication-permissions');
+  }
+  const locations = exactArray(publication.locations, DEPLOYMENT_ENVELOPE_LIMITS.payloadEntries);
+  if (!locations || locations.length === 0) refuse('sdk-publication-location');
+  const entries = sdkInventoryEntryMap(inventory);
+  const treeByPath = new Map(tree.items.map((item) => [item.path, item]));
+  const seen = new Set();
+  for (const value of locations) {
+    const location = exactData(value, ['binding', 'schemaVersion', 'publishedPath', 'absolutePath',
+      'directoryIdentity', 'fileIdentity', 'fileSha256', 'writes']);
+    if (!location || location.schemaVersion !== 1 || location.writes !== 0 ||
+        canonicalJsonHash(location.binding) !== canonicalJsonHash(publication.binding)) refuse('sdk-publication-location');
+    const relative = relativePath(location.publishedPath, 'sdk-publication-location', false, 'linux');
+    const entry = entries.get(relative);
+    const file = treeByPath.get(relative);
+    const parentPath = posix.dirname(relative);
+    const parent = parentPath === '.' ? rootIdentity : treeByPath.get(parentPath)?.identity;
+    if (!entry || !file || file.kind !== 'file' || !parent || seen.has(relative) ||
+        location.absolutePath !== `${binding.installationRoot}/${relative}` ||
+        location.fileSha256 !== entry.sha256) refuse('sdk-publication-location');
+    try {
+      validateServiceNativeIdentity(location.directoryIdentity, 'linux', 'service-release-directory');
+      validateServiceNativeIdentity(location.fileIdentity, 'linux', entry.executablePolicy === 'required'
+        ? 'service-release-executable' : 'service-release-file');
+    } catch { refuse('sdk-publication-location'); }
+    if (!sameLinuxObject(location.directoryIdentity, parent) || !sameLinuxObject(location.fileIdentity, file.identity)) {
+      refuse('sdk-publication-location-identity');
+    }
+    seen.add(relative);
+  }
+  if (!seen.has(manifest.entrypoints.daemon) || !seen.has(manifest.nativeControl.manifestPath)) {
+    refuse('sdk-publication-location');
+  }
+}
+
+// Each native observation charges all path prefixes and listed children,
+// not just the leaf. Bound handle history without resetting the walk's
+// inventory budget, physical alias map or expected directory identities.
+/** @internal Read-only tree projection; does not establish publication. */
+export function scanLinuxPublicationTree(native, binding, initial) {
+  let opened = initial;
+  let remaining = LINUX_PUBLICATION_BATCH_FILES;
+  const read = (relative, mode) => {
+    if (remaining <= 0) {
+      const previous = opened;
+      opened = null;
+      if (previous !== initial) closeServiceHandle(native, previous.handle);
+      opened = openRoot(native, binding.installationRoot, 'sdk-install', 'daemon', binding.roles, true);
+      if (opened.identityFingerprint !== initial.identityFingerprint) refuse('sdk-publication-identity');
+      remaining = LINUX_PUBLICATION_BATCH_FILES;
+    }
+    const result = externalObject(native, opened.handle, relative, mode, 0);
+    remaining -= 1 + (result.entries?.length ?? 0);
+    return result;
+  };
+  try {
+    return scanObservedTree(read, initial.identity, 'daemon', 'sdk-install', binding.roles,
+      { entries: 0, markerBytes: 0 }, '');
+  } finally {
+    if (opened && opened !== initial) closeServiceHandle(native, opened.handle);
+  }
+}
+
+/** @internal Unbranded projection of selected physical objects; never a complete tree listing. */
+export function readLinuxPublicationSelection(native, binding, entries, directoryIdentity) {
+  const items = new Map();
+  const captured = new Map();
+  const physical = new Set();
+  const budget = { entries: 0, markerBytes: 0 };
+  const remember = (path, kind, identity, identityFingerprint, sha256 = null) => {
+    const key = physicalObjectKey(identity);
+    if (physical.has(key) || items.has(path)) refuse('directory-alias');
+    physical.add(key);
+    items.set(path, { path, kind, identity, identityFingerprint, sha256 });
+  };
+  let expectedRoot = null;
+  let rootIdentity = null;
+  const withRoot = (inspect) => {
+    const opened = openRoot(native, binding.installationRoot, 'sdk-install', 'daemon', binding.roles, true);
+    try {
+      if (!sameLinuxObject(opened.identity, directoryIdentity) ||
+          (expectedRoot !== null && opened.identityFingerprint !== expectedRoot)) refuse('sdk-publication-identity');
+      expectedRoot ??= opened.identityFingerprint;
+      rootIdentity ??= opened.identity;
+      physical.add(physicalObjectKey(opened.identity));
+      return inspect(opened);
+    } finally { closeServiceHandle(native, opened.handle); }
+  };
+  if (!entries.length || entries.length > SERVICE_COMPATIBILITY_LIMITS.inventoryEntries) refuse('inventory-limit');
+  for (let index = 0; index < entries.length; index += LINUX_PUBLICATION_BATCH_FILES) {
+    withRoot((opened) => {
+      for (const entry of entries.slice(index, index + LINUX_PUBLICATION_BATCH_FILES)) {
+        const relative = relativePath(entry.path, 'relative-path', false, 'linux');
+        const segments = relative.split('/');
+        if (segments.length > SERVICE_COMPATIBILITY_LIMITS.depth) refuse('inventory-limit');
+        for (let depth = 1; depth < segments.length; depth += 1) {
+          const parent = segments.slice(0, depth).join('/');
+          if (items.has(parent)) {
+            if (items.get(parent).kind !== 'directory') refuse('sdk-layout-kind');
+            continue;
+          }
+          chargeBudget(budget, 1, 0);
+          const directory = openRoot(native, posix.join(binding.installationRoot, parent),
+            'sdk-install', 'daemon', binding.roles, true);
+          try { remember(parent, 'directory', directory.identity, directory.identityFingerprint); }
+          finally { closeServiceHandle(native, directory.handle); }
+        }
+        chargeBudget(budget, 1, linuxCaptureLimit(relative) === null ? 0 : entry.size);
+        const identity = readLinuxInstalledFile(native, opened, binding, entry, captured);
+        remember(relative, 'file', identity, nativeFingerprint(identity, 'service-sdk-install-file'), entry.sha256);
+      }
+    });
+  }
+  const facts = [...items.values()].map((item) => [item.path, item.identityFingerprint, item.sha256]);
+  const digest = canonicalJsonHash({ kind: 'linux-package-v3/critical-objects', root: expectedRoot,
+    installationRoot: binding.installationRoot, facts: canonicalJsonHash(facts, DIRECTORY_LISTING_HASH_LIMITS) });
+  return { items, rootIdentity, captured, observation: rootObservation('daemon-sdk-published', 'sdk-install',
+    binding.installationRoot, expectedRoot, null, digest, budget.entries, budget.markerBytes) };
+}
+
+async function inspectLinuxPublished(native, binding, expected, publication) {
+  const manifest = binding.manifest;
+  const receipt = exactData(publication, ['binding', 'locations']);
+  if (!receipt) refuse('sdk-publication');
+  assertLinuxPublicationBinding(receipt.binding);
+  if (receipt.binding.artifactKind !== 'application' || receipt.binding.manifestFingerprint !== manifest.manifestFingerprint ||
+      receipt.binding.artifactFingerprint !== manifest.archive.sha256 ||
+      receipt.binding.treeFingerprint !== manifest.inventory.treeFingerprint) refuse('sdk-publication');
+  const { roots, rootEntries, entries } = expected;
+  const { items, rootIdentity, captured, observation } = readLinuxPublicationSelection(native, binding, entries,
+    receipt.binding.directoryIdentity);
+  assertLinuxPublicationLocations(receipt, binding, manifest, { payloadEntries: entries },
+    { items: [...items.values()] }, rootIdentity);
+  const { inventoryByPath } = expected.subject;
+  assertLinuxNativeMetadata(manifest, inventoryByPath, captured);
+  const nodes = await resolveSdkNodes({ manifest, inventoryByPath, packageRoots: roots,
+    readPackageRoot: async (root) => roots.has(root) ? {
+      realRoot: items.get(root)?.identityFingerprint,
+      packageBytes: bytesForEntry(captured, rootEntries.get(root)),
+    } : null,
+    readBytes: (entry) => bytesForEntry(captured, entry),
+  });
+  // The closure is a contract over signed inventory, not live file bodies.
+  // Reuse it only after matching its marker sources and resolving the live graph.
+  const resolutionFingerprint = sdkResolutionFingerprint(nodes, inventoryByPath);
+  if (resolutionFingerprint !== expected.subject.resolutionFingerprint) refuse('sdk-publication-drift');
+  const subject = { ...expected.subject, nodes, sdkNode: nodes.get(expected.subject.sdkNode.key), resolutionFingerprint };
+  const pathSource = linuxPathSource(subject, (entry) => bytesForEntry(captured, entry));
+  return Object.freeze({ subject, pathSource, observation });
+}
+
+function assertLinuxReleaseAbsent(native, binding) {
+  const absent = openRoot(native, binding.installationRoot, 'sdk-install', 'daemon', binding.roles, false);
+  try {
+    if (absent.identity !== null) refuse('sdk-release-already-published');
+    return absent.absenceFingerprint;
+  } finally { closeServiceHandle(native, absent.handle); }
+}
+
+function linuxObservationReceipt(binding, roots, subject, sdkObservation) {
+  return makeReceipt(binding.serviceKey, binding.scopeFingerprint, [...roots.observations, sdkObservation],
+    roots.formats, subject.sdkContract.sdkExternalStateContractFingerprint, true, 'linux-effective-roots');
+}
+
+function assertLinuxObservedCompatible(binding, receipt, roots, subject) {
+  if (!RECEIPT_BRANDS.has(receipt)) refuse('receipt-provenance');
+  return assertFirstServiceInstallCompatible({ candidate: binding.manifest, component: 'daemon',
+    scopeReceipt: receipt, observedRetainedFormats: roots.formats, observedSdkContract: subject.sdkContract });
+}
+
+/** Private composition: the installer supplies its same-FD-verified, roles-bound controller facade. */
+export function createLinuxFirstInstallCompatibility(input) {
+  const fields = exactData(input, ['native']);
+  if (arguments.length !== 1 || !fields || fields.native === null || typeof fields.native !== 'object' ||
+      !Object.isFrozen(fields.native)) refuse('binding');
+  const native = {};
+  for (const name of ['open_service_external_root', 'read_service_external_object', 'read_file_facts_no_follow',
+    'close_service_handle']) {
+    const descriptor = Object.getOwnPropertyDescriptor(fields.native, name);
+    if (!descriptor || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value') ||
+        typeof descriptor.value !== 'function') refuse('binding');
+    native[name] = descriptor.value.bind(fields.native);
+  }
+  Object.freeze(native);
+  if (process.platform !== 'linux' || process.arch !== 'x64') refuse('candidate-target');
+  const protection = createFirstInstallPublicationGuardInternal();
+  let operation = null;
+  let failed = false;
+  let prerequisite = null;
+  const verifyPublicationProtectionPrerequisite = async (input) => {
+    if (failed || prerequisite !== null || operation !== null) refuse('observer-failed');
+    try {
+      const fields = exactData(input, ['candidate', 'binding']);
+      const candidate = fields && exactData(fields.candidate, ['manifest', 'inspection']);
+      const binding = fields && exactData(fields.binding, LINUX_BOUND_INSTALL_KEYS);
+      if (!candidate || !binding || !isHex64(binding.generation) || !isHex64(binding.scopeFingerprint)) refuse('binding');
+      assertPinnedDeploymentManifest(candidate.manifest, 'application');
+      if (candidate.manifest.target.platform !== 'linux' || candidate.manifest.target.architecture !== 'x64' ||
+          candidate.manifest.manifestFingerprint !== FIRST_INSTALL_MANIFEST ||
+          candidate.manifest.archive.sha256 !== FIRST_INSTALL_ARCHIVE) refuse('candidate-target');
+      const observed = protection.verifyPrerequisite();
+      prerequisite = { candidate: fields.candidate, bindingFingerprint: canonicalJsonHash(binding) };
+      return observed;
+    } catch (error) { failed = true; throw error; }
+  };
+  const verifyCandidate = async (input) => {
+    if (failed || operation !== null) refuse('observer-failed');
+    try {
+      const fields = exactData(input, ['candidate', 'source', 'request', 'binding', 'session', 'hostState', 'captured']);
+      if (!fields || prerequisite === null || fields.candidate !== prerequisite.candidate ||
+          canonicalJsonHash(fields.binding) !== prerequisite.bindingFingerprint) refuse('binding');
+      const candidate = exactData(fields.candidate, ['manifest', 'inspection']);
+      if (!candidate) refuse('candidate-provenance');
+      assertPinnedDeploymentManifest(candidate.manifest, 'application');
+      validateApplicationDeploymentManifest(candidate.manifest);
+      if (candidate.manifest.target.platform !== 'linux' || candidate.manifest.target.architecture !== 'x64' ||
+          fields.request?.target?.component !== 'daemon') refuse('candidate-target');
+      const bound = exactData(fields.binding, LINUX_BOUND_INSTALL_KEYS);
+      const hostState = exactData(fields.hostState, ['path', 'device', 'inode', 'owner', 'mode', 'writes', 'ambiguous', 'cleanup']);
+      if (!bound || !hostState || hostState.path !== LINUX_HOST_STATE || hostState.ambiguous !== false ||
+          !Number.isSafeInteger(hostState.writes) || hostState.writes < 1) refuse('binding');
+      validateServiceRoles(bound.roles, 'linux');
+      validateServiceKey(bound.serviceKey, 'daemon');
+      if (fields.session?.serviceKey !== bound.serviceKey || fields.session.platform !== 'linux' ||
+          !isHex64(bound.scopeFingerprint) || !isHex64(bound.environmentSha256) ||
+          canonicalJsonHash(fields.source) !== canonicalJsonHash(bound.source) ||
+          canonicalJsonHash(fields.request.source) !== canonicalJsonHash(bound.source) ||
+          canonicalJsonHash(fields.request.target) !== canonicalJsonHash(bound.target) ||
+          canonicalJsonHash(fields.request.configuration) !== canonicalJsonHash(bound.configuration) ||
+          canonicalJsonHash(fields.request.roles) !== canonicalJsonHash(bound.roles)) refuse('binding');
+      const binding = freezeCopy({ serviceKey: bound.serviceKey, roles: bound.roles, configuration: bound.configuration,
+        target: bound.target, peerUrl: bound.peerUrl, scopeFingerprint: bound.scopeFingerprint,
+        environmentSha256: bound.environmentSha256, manifest: candidate.manifest,
+        installationRoot: `/opt/gjc-remote/releases/${candidate.manifest.archive.sha256}` });
+      for (const value of Object.values(binding.configuration)) linuxPath(value, 'configuration-path');
+      protection.revalidate();
+      const inspected = await inspectLinuxCandidate(candidate, fields.captured);
+      const rootPaths = linuxEffectivePaths(binding);
+      const roots = observeLinuxRoots(native, binding, rootPaths, inspected.subject.sdkContract, hostState);
+      const releaseAbsence = assertLinuxReleaseAbsent(native, binding);
+      protection.revalidate();
+      const archive = canonicalJsonHash({ kind: 'linux-package-v3/signed-archive',
+        path: fields.source.applicationArchivePath, manifest: binding.manifest.manifestFingerprint,
+        archive: binding.manifest.archive.sha256 });
+      const sdkObservation = rootObservation('daemon-sdk-candidate', 'sdk-install', fields.source.applicationArchivePath,
+        archive, null, canonicalJsonHash({ kind: 'linux-package-v3/captured-metadata', archive,
+          digest: inspected.metadata.digest }), inspected.metadata.entryCount, inspected.metadata.markerBytes);
+      const receipt = linuxObservationReceipt(binding, roots, inspected.subject, sdkObservation);
+      assertLinuxObservedCompatible(binding, receipt, roots, inspected.subject);
+      operation = { native, binding, candidate: fields.candidate, session: fields.session,
+        hostState: freezeCopy(hostState), rootPaths, roots, inspected,
+        requestFingerprint: canonicalJsonHash(fields.request),
+        content: linuxSourceSubject(inspected.subject, candidate.manifest, inspected.pathSource), releaseAbsence, published: null };
+      const selected = new Set(inspected.entries.map(({ path }) => path));
+      selected.add(APPLICATION_BUNDLE_INVENTORY_PATH);
+      for (const path of fields.captured.keys()) selected.add(path);
+      const entries = candidate.inspection.files.filter(({ path }) => selected.has(path));
+      if (entries.length !== selected.size) refuse('sdk-file-not-in-installation');
+      return Object.freeze({ scopeReceipt: receipt, sdkContent: operation.content,
+        entries: Object.freeze(entries), nativeMetadata: inspected.nativeMetadata });
+    } catch (error) { failed = true; throw error; }
+  };
+  const verifyPublished = async (input) => {
+    if (failed || operation === null) refuse('observer-not-observed');
+    try {
+      const fields = exactData(input, ['candidate', 'request', 'binding', 'session', 'release', 'publication']);
+      const op = operation;
+      if (!fields || op.published !== null || fields.candidate !== op.candidate || fields.session !== op.session ||
+          fields.release?.applicationManifestFingerprint !== op.binding.manifest.manifestFingerprint ||
+          canonicalJsonHash(fields.binding) !== prerequisite.bindingFingerprint ||
+          canonicalJsonHash(fields.request) !== op.requestFingerprint) refuse('binding');
+      protection.verifyPublished();
+      const published = await inspectLinuxPublished(op.native, op.binding, op.inspected, fields.publication);
+      protection.revalidate();
+      const content = linuxSourceSubject(published.subject, op.binding.manifest, published.pathSource);
+      try {
+        assertFirstServiceInstallSdkContentCompatible({ manifest: op.binding.manifest, candidate: op.content, published: content });
+      } catch { refuse('sdk-candidate-publication-mismatch'); }
+      const rootPaths = linuxEffectivePaths(op.binding);
+      if (canonicalJsonHash(rootPaths) !== canonicalJsonHash(op.rootPaths)) refuse('scope-drift');
+      const roots = observeLinuxRoots(op.native, op.binding, rootPaths, published.subject.sdkContract, op.hostState);
+      if (canonicalJsonHash(roots) !== canonicalJsonHash(op.roots)) refuse('scope-drift');
+      const receipt = linuxObservationReceipt(op.binding, roots, published.subject, published.observation);
+      assertLinuxObservedCompatible(op.binding, receipt, roots, published.subject);
+      protection.revalidate();
+      op.published = { publication: freezeCopy(fields.publication), receipt, content };
+      return Object.freeze({ scopeReceipt: receipt, sdkContent: content });
+    } catch (error) { failed = true; throw error; }
+  };
+  const revalidate = async () => {
+    if (failed || operation === null) refuse('observer-not-observed');
+    const op = operation;
+    try {
+      if (op.published !== null) {
+        protection.revalidate();
+        const published = await inspectLinuxPublished(op.native, op.binding, op.inspected, op.published.publication);
+        if (published.observation.rootIdentityFingerprint !==
+              op.published.receipt.rootObservations.find((root) => root.rootId === 'daemon-sdk-published').rootIdentityFingerprint ||
+            published.observation.listingFingerprint !==
+              op.published.receipt.rootObservations.find((root) => root.rootId === 'daemon-sdk-published').listingFingerprint ||
+            canonicalJsonHash(linuxSourceSubject(published.subject, op.binding.manifest, published.pathSource)) !==
+              canonicalJsonHash(op.content)) refuse('sdk-publication-drift');
+        const rootPaths = linuxEffectivePaths(op.binding);
+        if (canonicalJsonHash(rootPaths) !== canonicalJsonHash(op.rootPaths)) refuse('scope-drift');
+        revalidateLinuxRootIdentities(op.native, op.binding, rootPaths, published.subject, op.roots, op.hostState);
+        protection.revalidate();
+        return true;
+      }
+      protection.revalidate();
+      const rootPaths = linuxEffectivePaths(op.binding);
+      const roots = observeLinuxRoots(op.native, op.binding, rootPaths, op.inspected.subject.sdkContract, op.hostState);
+      if (canonicalJsonHash(rootPaths) !== canonicalJsonHash(op.rootPaths) ||
+          canonicalJsonHash(roots) !== canonicalJsonHash(op.roots)) refuse('scope-drift');
+      if (assertLinuxReleaseAbsent(op.native, op.binding) !== op.releaseAbsence) refuse('sdk-release-absence-drift');
+      protection.revalidate();
+      return true;
+    } catch (error) { failed = true; throw error; }
+  };
+  return Object.freeze({ verifyPublicationProtectionPrerequisite, verifyCandidate, verifyPublished, revalidate });
 }

@@ -596,6 +596,26 @@ test('fixed installed consumer distinguishes missing, malformed and target misma
   }
 });
 
+test('committed reader hashes the exact installed wrapper before parsing that same snapshot', async (t) => {
+  const value = inventory();
+  value.target.architecture = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const wrapper = renderControllerInventoryModule(value);
+  const fixture = await installed(t, wrapper);
+  const load = fixture.module.loadCommittedControllerInventoryInternal;
+  for (const digest of [undefined, {}, '', hash(wrapper) + '\n', hash(wrapper).toUpperCase()]) {
+    await assert.rejects(load(digest), errorIs('INVALID'));
+  }
+  await assert.rejects(load(hash(bytes(value))), errorIs('COMMITMENT_MISMATCH'));
+  if (process.platform === 'linux' && ['x64', 'arm64'].includes(process.arch)) {
+    assert.deepEqual(await load(hash(wrapper)), value);
+  } else {
+    await assert.rejects(load(hash(wrapper)), errorIs('TARGET_MISMATCH'));
+  }
+  const malformed = await installed(t, 'not a canonical wrapper');
+  await assert.rejects(malformed.module.loadCommittedControllerInventoryInternal(hash(wrapper)),
+    errorIs('COMMITMENT_MISMATCH'));
+});
+
 test('installed consumer rejects benign noncanonical JS envelopes without evaluating them', async (t) => {
   const canonical = renderControllerInventoryModule(inventory());
   const inventoryText = extractGeneratedInventoryText(canonical);

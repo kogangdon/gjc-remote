@@ -3,6 +3,7 @@ import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'n
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { types } from 'node:util';
 import { verifyManifestSignature } from '../src/index.js';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -143,6 +144,18 @@ const nativeContractVersion = 5;
 const nativeContractRevision = 3;
 
 const nativeNapiVersion = 8;
+
+// N-API methods are non-enumerable. Check the binary, not just its self-reported contract.
+export function hasExactNativeExports(loaded) {
+  if (!loaded || typeof loaded !== 'object' || types.isProxy(loaded)) return false;
+  const names = [...capabilities, 'native_control_contract'];
+  if (Reflect.ownKeys(loaded).length !== names.length) return false;
+  return names.every((name) => {
+    const field = Object.getOwnPropertyDescriptor(loaded, name);
+    return field && Object.hasOwn(field, 'value') && typeof field.value === 'function' &&
+      !types.isProxy(field.value) && !types.isAsyncFunction(field.value) && !types.isGeneratorFunction(field.value);
+  });
+}
 
 function fail(message) {
   process.stderr.write(`native-control verification failed: ${message}\n`);
@@ -380,8 +393,10 @@ if (!['linux-x64', 'linux-arm64', 'win32-x64'].includes(`${process.platform}-${p
   if (!process.exitCode) {
     try { loaded = require(addon); } catch { fail('native_control.node could not be loaded'); }
   }
-  if (loaded) {
-    for (const name of capabilities) if (typeof loaded[name] !== 'function') fail(`native capability ${name} is missing`);
+  if (!process.exitCode && !hasExactNativeExports(loaded)) {
+    fail('native addon exports do not match the exact local contract');
+  }
+  if (!process.exitCode) {
     let contract;
     try { contract = loaded.native_control_contract(); } catch { fail('native capability contract is missing or unreadable'); }
     if (!contract || JSON.stringify(contract) !== JSON.stringify({
@@ -424,7 +439,7 @@ if (!['linux-x64', 'linux-arm64', 'win32-x64'].includes(`${process.platform}-${p
     for (const [key, value] of Object.entries(expected)) {
       if (JSON.stringify(actual[key]) !== JSON.stringify(value)) fail(`manifest ${key} does not match the local addon`);
     }
-    const signInfo = writeSignatureSidecar(manifestBytes);
+    const signInfo = process.exitCode ? undefined : writeSignatureSidecar(manifestBytes);
     const verifyInfo = preverifiedSignature ??
       (process.exitCode ? undefined : enforceRequiredSignature(manifestBytes));
     printSuccessReceipt({ manifestRewritten: false, addonSha256: expected.sha256, signInfo, verifyInfo });

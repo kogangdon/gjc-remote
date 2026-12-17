@@ -3,6 +3,7 @@ import {
   STATUS_PROTOCOL,
   createStatusProtocolEndpoint,
 } from './service-status-protocol.js';
+import { createStatusListenerJournalInternal } from './service-status-ownership.js';
 
 const { RESULT, STOP, DONE, ACK } = STATUS_MESSAGE_TYPE;
 const EMPTY = Buffer.alloc(0);
@@ -45,7 +46,7 @@ function transportError(reason) {
  * required drain at close is terminal-unavailable, not acknowledged output.
  * Missing callback or actual close can keep ownershipSettled pending forever.
  */
-export function createStatusTransport({ stream, nonce, role, ownership, onEvent } = {}) {
+export function createStatusTransport({ stream, nonce, role, ownership, onEvent, deferred = false } = {}) {
   if (ownership !== 'owned' && ownership !== 'borrowed') {
     throw new TypeError('explicit status stream ownership is required');
   }
@@ -73,6 +74,11 @@ export function createStatusTransport({ stream, nonce, role, ownership, onEvent 
   let resolveOwnership;
   let retirementScheduled = false;
   let terminalDrain = 'satisfied';
+  let prepared = false;
+  let preparationAttempted = false;
+  let activated = false;
+  let rolledBack = false;
+  const listeners = createStatusListenerJournalInternal();
   const delivery = new Promise((resolve) => { resolveDelivery = resolve; });
   const closed = new Promise((resolve) => { resolveClosed = resolve; });
   const ownershipSettled = new Promise((resolve) => { resolveOwnership = resolve; });
@@ -108,7 +114,7 @@ export function createStatusTransport({ stream, nonce, role, ownership, onEvent 
   }
 
   function schedule() {
-    if (scheduled || failure !== null || disposed || closeObserved) return;
+    if (!activated || scheduled || failure !== null || disposed || closeObserved) return;
     scheduled = true;
     setImmediate(() => {
       scheduled = false;
@@ -131,9 +137,9 @@ export function createStatusTransport({ stream, nonce, role, ownership, onEvent 
     retirementScheduled = true;
     // All real obligations are complete. Keep guards through nextTick errors
     // queued by the last callback/close/invocation, then retire only our own.
-    setImmediate(() => {
+    setImmediate(async () => {
       inFlight = null;
-      detach();
+      await listeners.retire();
       resolveOwnership(Object.freeze({
         state: 'settled',
         closeObserved: true,
@@ -213,7 +219,7 @@ export function createStatusTransport({ stream, nonce, role, ownership, onEvent 
   }
 
   function onReadable() {
-    if (reading || failure !== null || disposed || readableEnded || closeObserved) return;
+    if (!activated || reading || failure !== null || disposed || readableEnded || closeObserved) return;
     reading = true;
     try {
       while (failure === null && !disposed && !readableEnded && !closeObserved) {
@@ -258,14 +264,6 @@ export function createStatusTransport({ stream, nonce, role, ownership, onEvent 
     } catch (error) {
       fail(error);
     }
-  }
-
-  function detach() {
-    stream.removeListener('readable', onReadable);
-    stream.removeListener('end', onEnd);
-    stream.removeListener('drain', onDrain);
-    stream.removeListener('error', fail);
-    stream.removeListener('close', onClose);
   }
 
   function onClose(hadError) {
@@ -319,27 +317,37 @@ export function createStatusTransport({ stream, nonce, role, ownership, onEvent 
     if (disposed) return;
     disposed = true;
     if (!outboundDelivered) fail(transportError('DISPOSED'));
-    stream.removeListener('readable', onReadable);
     if (ownership === 'owned' && !stream.destroyed) {
       destroyRequested = true;
       try { stream.destroy(); } catch (error) { fail(error); }
     }
   }
 
-  stream.on('readable', onReadable);
-  stream.on('end', onEnd);
-  stream.on('drain', onDrain);
-  stream.on('error', fail);
-  stream.on('close', onClose);
-  // Start on the next turn so the caller can retain this transport before an
-  // already-buffered event invokes its callback.
-  setImmediate(() => {
-    if (stream.destroyed || stream.closed || stream.writableEnded) fail(transportError('CLOSED'));
-    else if (stream.readableEnded) onEnd();
-    else onReadable();
-  });
-
-  return Object.freeze({
+  const transport = Object.freeze({
+    prepare() {
+      if (preparationAttempted || activated || rolledBack) throw new TypeError('invalid status transport preparation');
+      preparationAttempted = true;
+      for (const [event, listener] of [['readable', onReadable], ['end', onEnd], ['drain', onDrain],
+        ['error', fail], ['close', onClose]]) listeners.listen(stream, event, listener);
+      prepared = true;
+    },
+    activate() {
+      if (!prepared || activated || rolledBack) throw new TypeError('invalid status transport activation');
+      activated = true;
+      // No buffered event dispatch or write runs in the ownership handoff.
+      setImmediate(() => {
+        if (stream.destroyed || stream.closed || stream.writableEnded) fail(transportError('CLOSED'));
+        else if (stream.readableEnded) onEnd();
+        else onReadable();
+      });
+    },
+    rollback() {
+      if (activated) throw new TypeError('committed status transport cannot roll back');
+      rolledBack = true;
+      disposed = true;
+      // Acquisition still owns the stream. Roll back subscriptions only.
+      return listeners.retire();
+    },
     enqueue,
     respond(requestId, payload) { enqueue({ type: RESULT, requestId, payload }); },
     stop(payload) { enqueue({ type: STOP, requestId: 0n, payload }); },
@@ -353,4 +361,9 @@ export function createStatusTransport({ stream, nonce, role, ownership, onEvent 
     get stopEvidence() { return endpoint.stop; },
     get outstandingRequestId() { return endpoint.outstandingRequestId; },
   });
+  if (!deferred) {
+    try { transport.prepare(); transport.activate(); }
+    catch (error) { void transport.rollback(); throw error; }
+  }
+  return transport;
 }

@@ -3,11 +3,14 @@ import { closeSync, fstatSync } from 'node:fs';
 import { constants } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import {
-  beginServiceOutputInternal, createServiceInputGuardInternal, productionLifecycle, readBoundedStdin,
+  beginServiceOutputInternal, createServiceInputGuardInternal, productionLifecycle,
+  linuxPackageStatusLifecycleInternal, readBoundedStdin,
 } from './service-entrypoint-runtime.js';
 import { ERROR_MESSAGES, REQUEST_LIMITS, parseServiceRequest } from './service-cli.js';
 import { capabilities } from './capabilities.js';
 import { validateNativeAddonContract } from './native-provenance.js';
+import { assertControllerNativeExports } from './service-controller-native-provenance.js';
+import { serviceStatusNativePolicyBinding } from './service-status-native-policy-binding.js';
 import { createServiceNativeFactory } from './service-native.js';
 import { runServiceStatusWorkerInternal } from './service-status-worker.js';
 
@@ -73,10 +76,15 @@ export async function runStatusWorkerEntrypointInternal({
         closeCanonicalModule();
       }
       if (!canonicalModuleClose.explicitlyClosed) throw canonicalFailure();
-      for (const name of capabilities) {
-        if (typeof canonicalModule.exports[name] !== 'function') throw canonicalFailure();
+      if (serviceStatusNativePolicyBinding === 'g004-controller') {
+        if (architecture !== 'x64') throw canonicalFailure();
+        assertControllerNativeExports(canonicalModule.exports);
+      } else {
+        for (const name of capabilities) {
+          if (typeof canonicalModule.exports[name] !== 'function') throw canonicalFailure();
+        }
+        if (!validateNativeAddonContract(canonicalModule.exports.native_control_contract())) throw canonicalFailure();
       }
-      if (!validateNativeAddonContract(canonicalModule.exports.native_control_contract())) throw canonicalFailure();
     } catch {
       // Never copy/mutate loader, capability, contract or close exceptions.
       throw canonicalFailure();
@@ -91,7 +99,10 @@ export async function runStatusWorkerEntrypointInternal({
       throw canonicalFailure();
     }
     const boundContext = { ...context, options: { ...context.options, native } };
-    if (lifecycleFactory === undefined) return productionLifecycle(boundContext);
+    if (lifecycleFactory === undefined) {
+      return serviceStatusNativePolicyBinding === 'g004-controller'
+        ? linuxPackageStatusLifecycleInternal(boundContext) : productionLifecycle(boundContext);
+    }
     if (typeof lifecycleFactory !== 'function') {
       throw Object.assign(new Error(ERROR_MESSAGES.SERVICE_INVALID), { code: 'SERVICE_INVALID', writes: 0, ambiguous: false });
     }

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, lstat, readFile, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -255,7 +256,7 @@ function refusalDetails(result) {
   } catch { return {}; }
 }
 
-export function checkCliResult(result, beforeMs, afterMs) {
+function checkCliOutcome(result) {
   const details = refusalDetails(result);
   const refuse = (code, verdict = 'FAIL') => { throw failure(code, verdict, details); };
   if (result.error) {
@@ -275,11 +276,192 @@ export function checkCliResult(result, beforeMs, afterMs) {
   if (envelope?.status !== 'ok' || envelope.operation !== 'status' || envelope.writes !== 0 || !envelope.receipt) {
     refuse('LINUX_STATUS_CLI_RECEIPT');
   }
+  return envelope;
+}
+
+// Legacy verifier only: both clock samples and the CLI run in the same guest.
+export function checkCliResult(result, beforeMs, afterMs) {
+  const envelope = checkCliOutcome(result);
   if (!Number.isSafeInteger(beforeMs) || beforeMs < 0 || !Number.isSafeInteger(afterMs) || afterMs < beforeMs) {
-    refuse('LINUX_STATUS_CLOCK_INVALID', 'BLOCKED');
+    throw failure('LINUX_STATUS_CLOCK_INVALID', 'BLOCKED');
   }
   const observed = envelope.receipt.observedAtMs;
-  if (!Number.isSafeInteger(observed) || observed < beforeMs || observed > afterMs) refuse('LINUX_STATUS_RECEIPT_STALE');
+  if (!Number.isSafeInteger(observed) || observed < beforeMs || observed > afterMs) throw failure('LINUX_STATUS_RECEIPT_STALE', 'FAIL');
+}
+
+export function checkVerifierBoundary(platform, uid) {
+  if (platform !== 'win32' && (platform !== 'linux' || !Number.isSafeInteger(uid) || uid <= 0)) {
+    throw failure('LINUX_STATUS_UNPRIVILEGED_VERIFIER_REQUIRED');
+  }
+}
+
+const collectedCases = new WeakMap();
+const fixedSubject = Object.freeze({ executable: CLI, args: Object.freeze(['status']), cwd: '/', shell: false });
+const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const safeCode = (value) => typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,95}$/.test(value);
+const collectionCodes = new Set([...ORACLE_CODES, ...[
+  'UNPRIVILEGED_VERIFIER_REQUIRED', 'ORACLE_UNAVAILABLE', 'INDEPENDENT_INVALID', 'INDEPENDENT_REQUIRED',
+  'PROVENANCE_MISMATCH', 'FIXTURE_MISMATCH', 'SUBJECT_INTERFACE_FAILED', 'PROOF_MISMATCH', 'COMMAND_EVIDENCE',
+  'WRITES_OBSERVED', 'OBSERVATION_CHANGED', 'CLOCK_INVALID', 'RECEIPT_STALE',
+  'CLI_TIMEOUT', 'CLI_OUTPUT_LIMIT', 'CLI_UNAVAILABLE', 'CLI_SIGNAL', 'CLI_STDERR', 'CLI_REFUSED', 'CLI_EXIT', 'CLI_RECEIPT',
+].map((code) => `LINUX_STATUS_${code}`)]);
+const ownValue = (value, key) => {
+  const descriptor = value !== null && typeof value === 'object' ? Object.getOwnPropertyDescriptor(value, key) : null;
+  return descriptor && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+};
+
+function capturedResult(value) {
+  const result = Object.fromEntries(['status', 'signal', 'error', 'stdout', 'stderr'].map((key) => [key, ownValue(value, key)]));
+  if ((result.status !== null && (!Number.isInteger(result.status) || result.status < 0 || result.status > 255)) ||
+      (result.signal !== null && (typeof result.signal !== 'string' || !/^SIG[A-Z0-9]{1,16}$/.test(result.signal))) ||
+      ![result.stdout, result.stderr].every((bytes) => typeof bytes === 'string' || bytes instanceof Uint8Array) ||
+      (result.error !== null && (result.error === undefined || typeof result.error !== 'object'))) {
+    throw failure('LINUX_STATUS_SUBJECT_INTERFACE_FAILED');
+  }
+  const errorCode = ownValue(result.error, 'code');
+  const bytes = (value) => Buffer.from(typeof value === 'string' ? value.slice(0, CLI_BYTES + 1) : value.subarray(0, CLI_BYTES + 1)).subarray(0, CLI_BYTES + 1);
+  return {
+    status: result.status, signal: result.signal,
+    error: result.error === null ? null : { code: safeCode(errorCode) ? errorCode : 'EIO' },
+    stdout: bytes(result.stdout), stderr: bytes(result.stderr),
+    outputLimited: [result.stdout, result.stderr].some((value) => Buffer.byteLength(value) > CLI_BYTES),
+  };
+}
+
+// Correlation only, not an authentication format. The trusted observation
+// adapter must independently bind these exact input/result bytes to the exec.
+export function installedStatusResultSha256(result) {
+  return digest(JSON.stringify([result.status, result.signal, result.error?.code ?? null,
+    digest(result.stdout), digest(result.stderr)]));
+}
+
+export function installedStatusCollectionDetails(row) {
+  return collectedCases.get(row) ?? null;
+}
+
+/**
+ * Explicit host/unprivileged collection. There is deliberately no default
+ * launcher, observer, issuer, privileged helper or root checkout execution.
+ *
+ * auditCandidate(expected, context) returns the independently audited installed
+ * qualification (including candidate source); observe returns protected OS
+ * fixture observations; observeInvocation returns independently authenticated
+ * caller/first-exec/G/H-credential and actual command/settlement evidence. These
+ * adapters must use already protected read-only interfaces, not the candidate's
+ * own claims. Normalizing their data here does not authenticate arbitrary JSON
+ * or implement the missing issuer handoff. Missing interfaces are BLOCKED.
+ *
+ * invokeSubject receives only the fixed by-name subject descriptor, canonical
+ * stdin bytes and correlation context. The supplied authorized route alone
+ * establishes credentials/admission. No checkout, shell or interpreter is run.
+ */
+export async function collectInstalledStatusCase(caseData, independent = {}) {
+  const collectionId = randomUUID();
+  let expected = null;
+  const failures = [];
+  const missing = [];
+  const evidence = { before: null, after: null, invocation: null, result: null, auditBefore: null, auditAfter: null };
+  let attempted = false;
+  const add = (list, error, fallback) => {
+    const entry = { code: collectionCodes.has(error?.code) ? error.code : fallback,
+      ...(Number.isInteger(error?.cliExit) && error.cliExit >= 0 && error.cliExit <= 255 ? { cliExit: error.cliExit } : {}),
+      ...(safeServiceCode(error?.cliCode) ? { cliCode: error.cliCode } : {}) };
+    if (!list.some((item) => isDeepStrictEqual(item, entry))) list.push(Object.freeze(entry));
+  };
+  const finish = () => {
+    const verdict = missing.length ? 'BLOCKED' : failures.length ? 'FAIL' : 'PASS';
+    const row = Object.freeze({ cell: expected?.cell ?? null, collectionId, attempted, verdict,
+      code: missing[0]?.code ?? failures[0]?.code ?? 'OK', failures: Object.freeze(failures), missing: Object.freeze(missing),
+      evidence: Object.freeze(evidence) });
+    collectedCases.set(row, Object.freeze({ expected, collectionId,
+      check: Object.freeze({ cell: row.cell, attempted, verdict, code: row.code, failures: row.failures, missing: row.missing }) }));
+    return row;
+  };
+  let oracle;
+  try {
+    // This must precede importing checkout oracle/schema code or calling any
+    // supplied interface. A root subject never makes a root verifier safe.
+    checkVerifierBoundary(process.platform, typeof process.geteuid === 'function' ? process.geteuid() : null);
+    oracle = await import('./linux-status-oracle.mjs');
+    expected = oracle.validateInstalledStatusCase(caseData);
+  } catch (error) {
+    add(missing, error, 'LINUX_STATUS_ORACLE_UNAVAILABLE');
+    return finish();
+  }
+  const interfaces = {};
+  for (const name of ['auditCandidate', 'observe', 'invokeSubject', 'observeInvocation']) {
+    interfaces[name] = ownValue(independent, name);
+    if (typeof interfaces[name] !== 'function') add(missing, null, 'LINUX_STATUS_INDEPENDENT_REQUIRED');
+  }
+  const context = (phase) => Object.freeze({ collectionId, phase });
+  const audit = async (phase) => {
+    if (typeof interfaces.auditCandidate !== 'function') return;
+    try {
+      const value = oracle.snapshotStatusData(await interfaces.auditCandidate(expected, context(phase)));
+      evidence[phase === 'before' ? 'auditBefore' : 'auditAfter'] = value;
+      if (!isDeepStrictEqual(value, expected.qualification)) throw failure('LINUX_STATUS_PROVENANCE_MISMATCH');
+    } catch (error) { add(missing, error, 'LINUX_STATUS_CANDIDATE_AUDIT_UNAVAILABLE'); }
+  };
+  const observe = async (phase, hadBefore = false) => {
+    if (typeof interfaces.observe !== 'function') return null;
+    try {
+      const value = oracle.snapshotStatusData(await interfaces.observe(expected, context(phase)));
+      evidence[phase] = value;
+      return oracle.checkInstalledObservation(value, expected, collectionId, phase);
+    } catch (error) {
+      if (phase === 'after' && hadBefore && error?.code === 'LINUX_STATUS_FIXTURE_MISMATCH') {
+        add(failures, null, 'LINUX_STATUS_OBSERVATION_CHANGED');
+      } else add(missing, error, 'LINUX_STATUS_OBSERVER_UNAVAILABLE');
+      return null;
+    }
+  };
+  await audit('before');
+  const before = await observe('before');
+  let result;
+  let requestSha256 = null;
+  let resultSha256 = null;
+  if (missing.length === 0) {
+    attempted = true;
+    const input = oracle.installedStatusRequest(expected);
+    requestSha256 = digest(input);
+    try {
+      result = capturedResult(await interfaces.invokeSubject(fixedSubject, Buffer.from(input), Object.freeze({ expected, collectionId })));
+      evidence.result = result;
+      resultSha256 = installedStatusResultSha256(result);
+      // Guest observedAtMs is not comparable with this host's wall clock.
+      // Freshness requires the independent collection/request/result binding below.
+      let cliValid = false;
+      try { checkCliOutcome(result); cliValid = true; }
+      catch (error) { add(error?.verdict === 'BLOCKED' ? missing : failures, error, 'LINUX_STATUS_CLI_RECEIPT'); }
+      if (cliValid) {
+        try { oracle.verifyInstalledStatus(result.stdout, expected); }
+        catch (error) { add(failures, error, 'LINUX_STATUS_RECEIPT_INVALID'); }
+      }
+    } catch (error) { add(missing, error, 'LINUX_STATUS_SUBJECT_INTERFACE_FAILED'); }
+  }
+  // Neither a product failure nor a spawn/interface exception skips post
+  // observation/audit. Keep independently observed failures even if these fail.
+  const after = await observe('after', attempted && before !== null);
+  await audit('after');
+  if (before && after && !isDeepStrictEqual({ ...before, phase: null }, { ...after, phase: null })) {
+    add(failures, null, 'LINUX_STATUS_OBSERVATION_CHANGED');
+  }
+  if (attempted && typeof interfaces.observeInvocation === 'function') {
+    try {
+      const value = oracle.snapshotStatusData(await interfaces.observeInvocation(expected,
+        Object.freeze({ collectionId, command: fixedSubject, requestSha256, resultSha256 })));
+      evidence.invocation = value;
+      if (result && before) {
+        oracle.checkInstalledInvocation(value, expected, collectionId, fixedSubject, requestSha256, resultSha256, before);
+      } else add(missing, null, 'LINUX_STATUS_SUBJECT_INTERFACE_FAILED');
+    } catch (error) {
+      if (Array.isArray(error?.failures) && Array.isArray(error?.missing)) {
+        for (const code of error.failures) add(failures, { code }, 'LINUX_STATUS_COMMAND_EVIDENCE');
+        for (const code of error.missing) add(missing, { code }, 'LINUX_STATUS_INDEPENDENT_INVALID');
+      } else add(missing, error, 'LINUX_STATUS_INVOCATION_OBSERVER_UNAVAILABLE');
+    }
+  }
+  return finish();
 }
 
 function oracleFailure(error, verdict) {

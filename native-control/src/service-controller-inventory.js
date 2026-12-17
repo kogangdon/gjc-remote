@@ -1,4 +1,5 @@
 import { constants } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { lstat, open } from 'node:fs/promises';
 import { canonicalJson, parseCanonicalJsonBytes, assertStrictText, utf8Compare } from '@gjc-remote/shared/strict-json';
 
@@ -67,6 +68,17 @@ function boundedArray(value, minimum, maximum) {
 // Syntactic/reference closure only: neither graph completeness, native-purpose
 // provenance, profile evidence nor pre-load authentication follows from this API.
 export function validateControllerInventory(inventory, target) {
+  return validateGraph(inventory, target, null);
+}
+
+// Offline construction only. The installed status parser never accepts these
+// additional roots. They are independent processes, not imports of status.
+export function validateFirstInstallGraph(inventory, entrypoints) {
+  if (!plain(entrypoints)) refuse('INVALID');
+  return validateGraph(inventory, { platform: 'linux', architecture: 'x64' }, entrypoints);
+}
+
+function validateGraph(inventory, target, firstInstall) {
   try {
     const limits = CONTROLLER_INVENTORY_LIMITS;
     const text = canonicalJson(inventory, limits);
@@ -141,6 +153,18 @@ export function validateControllerInventory(inventory, target) {
     if (!sorted(inventory.loadEdges, compareControllerLoadEdges)) refuse('INVALID');
     const visited = new Set();
     const pending = Object.values(inventory.actors);
+    if (firstInstall) {
+      for (const [key, path, kind] of [
+        ['installer', 'native-control/src/service-entrypoint.js', 'javascript'],
+        ['peer', 'native-control/test-fixtures/service-linux-install-peer.mjs', 'javascript'],
+        ['node', 'runtime/bin/node', 'elf'],
+        ['bun', 'runtime/bin/bun', 'elf'],
+      ]) {
+        const object = objects.get(firstInstall[key]);
+        if (object?.root !== 'controller' || object.path !== path || object.kind !== kind) refuse('INVALID');
+        pending.push(object.id);
+      }
+    }
     // Cycles are legitimate. Each vertex is expanded once; no recursive walk.
     while (pending.length > 0) {
       const id = pending.pop();
@@ -252,7 +276,21 @@ async function readInstalledInventory() {
 // native signature verification or actual launch qualification is produced here.
 export async function loadInstalledControllerInventory() {
   if (arguments.length !== 0) refuse('INVALID');
+  return parseInstalledWrapper(await readInstalledInventory());
+}
+
+// For a deployment already admitted by the independent first-exec policy.
+// The expected digest is of the generated file, including its JS envelope;
+// it must come from that installation generation, never the status request.
+export async function loadCommittedControllerInventoryInternal(wrapperSha256) {
+  if (arguments.length !== 1 || typeof wrapperSha256 !== 'string' ||
+      wrapperSha256.length !== 64 || /[^a-f0-9]/.test(wrapperSha256)) refuse('INVALID');
   const bytes = await readInstalledInventory();
+  if (createHash('sha256').update(bytes).digest('hex') !== wrapperSha256) refuse('COMMITMENT_MISMATCH');
+  return parseInstalledWrapper(bytes);
+}
+
+function parseInstalledWrapper(bytes) {
   let text;
   try {
     const source = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);

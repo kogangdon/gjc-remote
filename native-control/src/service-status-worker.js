@@ -13,6 +13,7 @@ const MAX_REQUEST_ID = (1n << 64n) - 1n;
 const MAX_PAYLOAD = 256 * 1024;
 const MAX_OUTPUT = 64 * 1024;
 const SAFE_CODE = /^(?:SERVICE|DEPLOYMENT|NATIVE|RELEASE|INVENTORY)_[A-Z0-9_]{1,63}$/;
+const ORDERLY_STOPS = new Set(['SIGINT', 'SIGTERM', 'CALLER_ABORT', 'DEADLINE', 'H_SIGNAL']);
 
 function ownValue(value, key) {
   try { return Object.getOwnPropertyDescriptor(value, key)?.value; } catch { return undefined; }
@@ -120,7 +121,10 @@ export async function runServiceStatusWorkerInternal(options = {}) {
         throw failure('SERVICE_IO_FAILED', true);
       }
       if (reply.canceled || reply.stop !== null) {
-        stopped = failure('SERVICE_ABORTED');
+        const reason = reply.stop?.toString('utf8');
+        const code = reason === 'OUTPUT_LIMIT' ? 'SERVICE_OUTPUT_LIMIT' :
+          reason === undefined || ORDERLY_STOPS.has(reason) ? 'SERVICE_ABORTED' : 'SERVICE_IO_FAILED';
+        stopped = failure(code, code === 'SERVICE_IO_FAILED');
         throw stopped;
       }
       return reply.payload;

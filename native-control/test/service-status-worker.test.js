@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
-import { buildServiceStatusReceipt } from '@gjc-remote/shared/service-lifecycle-envelope';
+import { buildServiceStatusReceipt, serviceKeyForTarget } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { canonicalServiceReceipt } from '../src/service-cli.js';
 import { createServiceLifecycle } from '../src/service-lifecycle.js';
+import { observeLinuxServiceAbsence } from '../src/service-linux-status.js';
 import { createServiceStore, createServiceDriverCallsInternal } from '../src/service-store.js';
 import { runServiceStatusWorkerInternal } from '../src/service-status-worker.js';
 
@@ -21,6 +22,8 @@ const input = canonicalJsonBytes(request);
 const EMPTY = Buffer.alloc(0);
 const MAX_ID = (1n << 64n) - 1n;
 const COMMAND = ['/usr/bin/systemctl', 'show', 'gjc-remote-bot.service', '--property=LoadState'];
+const ABSENCE_PROPERTIES = '--property=LoadState,ActiveState,SubState,MainPID';
+const ABSENT_MANAGER = Buffer.from('LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\n');
 
 function absentStatus() {
   return {
@@ -108,7 +111,7 @@ function storeNative(open, close = () => {}) {
     'publish_service_directory_no_replace', 'begin_service_artifact_write',
     'write_service_artifact_chunk', 'finish_service_artifact_write', 'open_service_artifact_reader',
     'read_service_artifact_chunk', 'remove_service_artifact_file_exact', 'seal_service_directory',
-    'open_service_artifact_source',
+    'open_service_artifact_source', 'plan_service_artifact_location', 'resolve_service_artifact_location',
   ].map((name) => [name, () => assert.fail(`unexpected native model call ${name}`)]));
   return { ...native, open_service_root: open, close_service_handle: close };
 }
@@ -121,6 +124,7 @@ function actualAbsentLifecycle(context, open, close) {
   });
   return createServiceLifecycle({
     native, store, platform: context.platform, architecture: context.architecture, clock: () => 1,
+    observeLinuxAbsence: (binding) => observeLinuxServiceAbsence({ ...binding, invoke: context.options.invoke }),
     createDriver: () => assert.fail('absent status cannot construct any Linux driver'),
   });
 }
@@ -155,25 +159,100 @@ test('model: validated status enters factory only after INITIAL and CONSTRUCT an
   assert.deepEqual(bridge.events.map((event) => event.type), [1, 1, 'finish', 'close']);
 });
 
-test('model with real CLI/lifecycle/store: absent control root never creates a Linux driver', async () => {
-  const bridge = modelBridge();
-  let opened = 0;
-  const outcome = await run(bridge, (context) => actualAbsentLifecycle(context, (kind, access) => {
-    opened += 1;
-    assert.deepEqual([kind, access], ['control', 'read-existing']);
-    return null;
-  }));
-  assert.equal(opened, 1);
-  assert.equal(outcome.ok, true);
-  assert.equal(outcome.receipt.receipt.ownership, 'absent');
-  assert.equal(outcome.receipt.receipt.service, 'missing');
-  assert.deepEqual(bridge.events.filter((event) => event.type === 1).map((event) => JSON.parse(event.payload)), [
-    { operation: 'status', phase: 'INITIAL' },
-    { operation: 'status', phase: 'CONSTRUCT' },
-    { operation: 'open_service_root', phase: 'BEFORE' },
-    { operation: 'open_service_root', phase: 'AFTER' },
-  ]);
-  assert.equal(bridge.events.some((event) => event.type === 2), false);
+for (const component of ['bot', 'daemon']) {
+  for (const architecture of ['x64', 'arm64']) {
+    test(`model with real CLI/lifecycle/store: absent ${component} ${architecture} queries only its exact target twice`, async () => {
+      const target = component === 'bot' ? { component } : { component, hostId: 'Private Host/Identity' };
+      const serviceKey = serviceKeyForTarget(target);
+      const unit = component === 'bot' ? 'gjc-remote-bot.service' : `gjc-remote-daemon@${serviceKey}.service`;
+      const expected = ['/usr/bin/systemctl', 'show', unit, ABSENCE_PROPERTIES];
+      const bridge = modelBridge({ onRequest({ type, payload, reply }) {
+        if (type === 1) return reply;
+        assert.deepEqual(decodeArgv(payload), expected);
+        return { ...reply, payload: commandResult({ stdout: ABSENT_MANAGER }) };
+      } });
+      let opened = 0;
+      const outcome = await run(bridge, (context) => actualAbsentLifecycle(context, (kind, access) => {
+        opened += 1;
+        assert.deepEqual([kind, access], ['control', 'read-existing']);
+        return null;
+      }), { input: canonicalJsonBytes({ ...request, target }), architecture });
+      assert.equal(opened, 1);
+      assert.equal(outcome.ok, true);
+      assert.equal(outcome.receipt.receipt.ownership, 'absent');
+      assert.equal(outcome.receipt.receipt.service, 'missing');
+      assert.equal(outcome.receipt.receipt.serviceKey, serviceKey);
+      assert.equal(outcome.receipt.receipt.architecture, architecture);
+      assert.equal(outcome.receipt.writes, 0);
+      assert.deepEqual(bridge.events.filter((event) => event.type === 1).map((event) => JSON.parse(event.payload)), [
+        { operation: 'status', phase: 'INITIAL' },
+        { operation: 'status', phase: 'CONSTRUCT' },
+        { operation: 'open_service_root', phase: 'BEFORE' },
+        { operation: 'open_service_root', phase: 'AFTER' },
+      ]);
+      assert.deepEqual(bridge.events.filter((event) => event.type === 2).map((event) => decodeArgv(event.payload)), [expected, expected]);
+      assert.deepEqual(bridge.events.at(-2).payload, canonicalServiceReceipt(outcome.receipt));
+      assert.equal(bridge.finishes, 1);
+      assert.equal(bridge.closes, 1);
+    });
+  }
+}
+
+for (const [name, payload, code] of [
+  ['foreign stopped unit', commandResult({ stdout: Buffer.from('LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n') }), 'SERVICE_PENDING'],
+  ['active unit', commandResult({ stdout: Buffer.from('LoadState=not-found\nActiveState=active\nSubState=running\nMainPID=71\n') }), 'SERVICE_PENDING'],
+  ['unknown manager state', commandResult({ stdout: Buffer.from('LoadState=future-state\nActiveState=inactive\nSubState=dead\nMainPID=0\n') }), 'SERVICE_PENDING'],
+  ['contradictory pid', commandResult({ stdout: Buffer.from('LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=71\n') }), 'SERVICE_PENDING'],
+  ['partial properties', commandResult({ stdout: Buffer.from('LoadState=not-found\nActiveState=inactive\nSubState=dead\n') }), 'SERVICE_IO_FAILED'],
+  ['extra property', commandResult({ stdout: Buffer.concat([ABSENT_MANAGER, Buffer.from('UnknownState=missing\n')]) }), 'SERVICE_IO_FAILED'],
+  ['empty properties', commandResult(), 'SERVICE_IO_FAILED'],
+  ['not-found exit without properties', commandResult({ fields: { code: 4 } }), 'SERVICE_IO_FAILED'],
+  ['nonzero exit with properties', commandResult({ fields: { code: 4 }, stdout: ABSENT_MANAGER }), 'SERVICE_IO_FAILED'],
+]) {
+  for (const failedObservation of [1, 2]) {
+    test(`model with real absence observer: ${name} on observation ${failedObservation} never becomes missing`, async () => {
+      let commands = 0;
+      const expected = ['/usr/bin/systemctl', 'show', 'gjc-remote-bot.service', ABSENCE_PROPERTIES];
+      const bridge = modelBridge({ onRequest({ type, payload: argv, reply }) {
+        if (type === 1) return reply;
+        commands += 1;
+        assert.deepEqual(decodeArgv(argv), expected);
+        return { ...reply, payload: commands === failedObservation ? payload : commandResult({ stdout: ABSENT_MANAGER }) };
+      } });
+      const outcome = await run(bridge, (context) => actualAbsentLifecycle(context, () => null));
+      assert.equal(outcome.ok, false);
+      assert.equal(outcome.receipt.status, 'refused');
+      assert.equal(outcome.receipt.code, code);
+      assert.equal(outcome.receipt.writes, 0);
+      assert.equal(outcome.receipt.ambiguous, false);
+      assert.equal(commands, failedObservation);
+      assert.equal(outcome.computationSettled, true);
+      assert.equal(outcome.protocolSettled, true);
+      assert.equal(outcome.bridgeClose.explicitlyClosed, true);
+      assert.deepEqual(bridge.events.at(-2).payload, canonicalServiceReceipt(outcome.receipt));
+      assert.equal(bridge.finishes, 1);
+      assert.equal(bridge.closes, 1);
+    });
+  }
+}
+
+test('model with real absence observer: STOP on the second manager observation cannot reuse the first absence', async () => {
+  let commands = 0;
+  const bridge = modelBridge({ onRequest({ type, reply }) {
+    if (type === 1) return reply;
+    commands += 1;
+    return { ...reply, stop: commands === 2 ? Buffer.from('DEADLINE') : null, payload: commandResult({ stdout: ABSENT_MANAGER }) };
+  } });
+  const outcome = await run(bridge, (context) => actualAbsentLifecycle(context, () => null));
+  assert.equal(commands, 2);
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.receipt.status, 'refused');
+  assert.equal(outcome.receipt.code, 'SERVICE_ABORTED');
+  assert.deepEqual(outcome.failure, { phase: 'invoke', code: 'SERVICE_ABORTED' });
+  assert.equal(outcome.protocolSettled, true);
+  assert.equal(outcome.bridgeClose.explicitlyClosed, true);
+  assert.equal(bridge.finishes, 1);
+  assert.equal(bridge.closes, 1);
 });
 
 for (const argv of [['install'], ['update'], ['rollback'], ['uninstall'], ['recover'], ['shell'], [], ['status', '--json']]) {
@@ -209,7 +288,7 @@ test('model: invalid architecture is rejected before CHECK', async () => {
 
 for (const canceled of [false, true]) {
   test(`model: initial ${canceled ? 'canceled' : 'STOP'} prevents even the factory getter`, async () => {
-    const bridge = modelBridge({ onRequest: ({ reply }) => ({ ...reply, canceled, stop: Buffer.from('private STOP bytes') }) });
+    const bridge = modelBridge({ onRequest: ({ reply }) => ({ ...reply, canceled, stop: Buffer.from('SIGINT') }) });
     const options = { bridge, argv: ['status'], input, architecture: 'x64' };
     Object.defineProperty(options, 'lifecycleFactory', { get() { assert.fail('factory getter after STOP'); } });
     const outcome = await runServiceStatusWorkerInternal(options);
@@ -260,7 +339,7 @@ for (const canceled of [false, true]) {
   test(`model: CONSTRUCT ${canceled ? 'canceled' : 'STOP'} prevents the actual factory invocation`, async () => {
     const bridge = modelBridge({ onRequest({ payload, reply }) {
       return JSON.parse(payload).phase === 'CONSTRUCT'
-        ? { ...reply, canceled, stop: canceled ? null : Buffer.from('private construction STOP') } : reply;
+        ? { ...reply, canceled, stop: canceled ? null : Buffer.from('CALLER_ABORT') } : reply;
     } });
     const outcome = await run(bridge, () => assert.fail('denied construction cannot call factory'));
     assert.equal(outcome.receipt.code, 'SERVICE_ABORTED');
@@ -297,7 +376,7 @@ test('model: supplied no-argument construction rechecks share the CHECK/INVOKE c
 test('model: STOP on post-load construction recheck remains primary and latches without another request', async () => {
   const history = [];
   const bridge = modelBridge({ onRequest({ requestId, reply }) {
-    return requestId === 3n ? { ...reply, stop: Buffer.from('private recheck STOP') } : reply;
+    return requestId === 3n ? { ...reply, stop: Buffer.from('SIGTERM') } : reply;
   } });
   let primary;
   const outcome = await run(bridge, (context, checkConstruction) => {
@@ -332,7 +411,7 @@ for (const boundary of ['BEFORE', 'AFTER']) {
       onRequest({ payload, reply }) {
         const metadata = JSON.parse(payload);
         if (metadata.operation === 'open_service_root' && metadata.phase === boundary) {
-          return { ...reply, stop: Buffer.from('stop') };
+          return { ...reply, stop: Buffer.from('H_SIGNAL') };
         }
         return reply;
       },
@@ -377,7 +456,7 @@ test('model with real store ledger: STOP retains an uncertain native-handle clos
   const bridge = modelBridge({ onRequest({ payload, reply }) {
     const metadata = JSON.parse(payload);
     return metadata.operation === 'open_service_root' && metadata.phase === 'AFTER'
-      ? { ...reply, stop: Buffer.from('stop') } : reply;
+      ? { ...reply, stop: Buffer.from('DEADLINE') } : reply;
   } });
   const outcome = await run(bridge, (context) => actualAbsentLifecycle(context,
     () => ({ handle: {}, writes: 0 }),
@@ -540,7 +619,7 @@ for (const [name, text] of [
 
 test('model: STOP with a fully settled-looking INVOKE payload still aborts and cannot fake bridge close', async () => {
   const bridge = modelBridge({
-    onRequest: ({ type, reply }) => type === 1 ? reply : { ...reply, stop: Buffer.from('STOP'), payload: commandResult() },
+    onRequest: ({ type, reply }) => type === 1 ? reply : { ...reply, stop: Buffer.from('H_SIGNAL'), payload: commandResult() },
     onClose() { throw Object.assign(new Error('secret native path'), { code: 'SERVICE_STATUS_PROTOCOL_IO_CLOSE', errno: 9 }); },
   });
   const outcome = await run(bridge, ({ options }) => {
@@ -554,6 +633,21 @@ test('model: STOP with a fully settled-looking INVOKE payload still aborts and c
   assert.equal(outcome.ok, false);
   assert.doesNotMatch(JSON.stringify(outcome), /secret native path/);
 });
+
+for (const [reason, code] of [
+  ['OUTPUT_LIMIT', 'SERVICE_OUTPUT_LIMIT'], ['CLOCK_FAILED', 'SERVICE_IO_FAILED'],
+  ['PEER_LOSS', 'SERVICE_IO_FAILED'], ['PROTOCOL', 'SERVICE_IO_FAILED'], ['private unknown', 'SERVICE_IO_FAILED'],
+]) {
+  test(`an operational STOP ${reason} is not an orderly caller cancellation`, async () => {
+    const bridge = modelBridge({ onRequest: ({ type, reply }) => type === 1 ? reply :
+      { ...reply, stop: Buffer.from(reason), payload: commandResult() } });
+    const result = await run(bridge, ({ options }) => { options.invoke(COMMAND); });
+    assert.equal(result.receipt.code, code);
+    assert.equal(result.receipt.status, 'refused');
+    assert.equal(result.receipt.writes, 0);
+    assert.equal(bridge.closes, 1);
+  });
+}
 
 test('model: canceled INVOKE without STOP aborts, latches, and cannot issue another command', async () => {
   const bridge = modelBridge({ onRequest: ({ type, reply }) => type === 1 ? reply : { ...reply, canceled: true } });

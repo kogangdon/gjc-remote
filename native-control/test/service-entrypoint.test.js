@@ -3,13 +3,15 @@ import assert from 'node:assert/strict';
 import { PassThrough, Readable, Writable } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { copyFile, cp, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { canonicalJson, canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
 import { buildServiceStatusReceipt } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { REQUEST_LIMITS, parseServiceRequest, serviceReceiptBytes } from '../src/service-cli.js';
+import { CONTROLLER_ROOT, FIRST_INSTALL_TARGET, GENERATION_ROOT } from '../src/service-linux-first-install-config.js';
+import { FIRST_INSTALL_MANIFEST } from '../src/service-linux-install-candidate.js';
 import {
   EXIT_CODES, beginServiceOutputInternal, createServiceInputGuardInternal, readBoundedStdin, runServiceEntrypoint,
 } from '../src/service-entrypoint-runtime.js';
@@ -1105,6 +1107,17 @@ const deniedRequests = [
 for (const architecture of ['x64', 'arm64']) {
   for (const [operation, fields] of deniedRequests) {
     const label = operation === 'recover' ? `recover (disruption=${fields.acceptServiceDisruption})` : operation;
+    test(`Linux ${architecture} default ${label} preserves the unsupported-host receipt`, async () => {
+      const captured = capture();
+      const result = await runServiceEntrypoint({
+        argv: [operation], input: canonicalJsonBytes({ ...request, ...fields }),
+        stdout: captured.stream, platform: 'linux', architecture,
+      });
+      const expected = { status: 'refused', operation, code: 'SERVICE_UNSUPPORTED',
+        message: 'service operation is not supported by this host', writes: 0, ambiguous: false };
+      assert.equal(result.exitCode, EXIT_CODES.refused);
+      assert.equal(captured.output(), `${canonicalJson(expected)}\n`);
+    });
     test(`Linux ${architecture} production ${label} refuses before any dependency inspection`, async () => {
       const captured = capture();
       const input = canonicalJsonBytes({ ...request, ...fields });
@@ -1143,3 +1156,432 @@ for (const architecture of ['x64', 'arm64']) {
     assert.equal(captured.output(), `${canonicalJson(result.receipt)}\n`);
   });
 }
+
+for (const [name, bytes, code, exitCode] of [
+  ['valid', canonicalJsonBytes(request), 'SERVICE_UNSUPPORTED', EXIT_CODES.refused],
+  ['malformed', Buffer.from('{}'), 'SERVICE_INVALID', EXIT_CODES.usage],
+]) {
+  test(`shipped Linux installation denial preserves ${name} streamed-input validation`, async () => {
+    const captured = capture();
+    const stdin = Readable.from([bytes], { objectMode: false });
+    const result = await runServiceEntrypoint({ argv: ['status'], stdin, stdout: captured.stream,
+      platform: 'linux', architecture: process.arch === 'arm64' ? 'arm64' : 'x64' });
+    assert.equal(result.receipt.operation, 'status');
+    assert.equal(result.receipt.code, code);
+    assert.equal(result.receipt.writes, 0);
+    assert.equal(result.receipt.ambiguous, false);
+    assert.equal(result.exitCode, exitCode);
+    assert.equal(result.delivery, 'accepted');
+    assert.equal(captured.output(), `${canonicalJson(result.receipt)}\n`);
+  });
+}
+
+// Source-only static composition tests: copy the shipped package source and
+// replace its one fixed adapter with inert denial data. No test grants P0,
+// supplies a fake working seed, or claims native/service acceptance.
+async function deniedInstallationPackage(t) {
+  const root = await mkdtemp(join(tmpdir(), 'gjc-status-installation-denial-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await cp(new URL('../src/', import.meta.url), join(root, 'src'), { recursive: true });
+  await copyFile(new URL('../package.json', import.meta.url), join(root, 'package.json'));
+  const dependencies = fileURLToPath(new URL('../../node_modules', import.meta.url));
+  // Resolve dependencies through the same installed workspace without changing
+  // any product import, package export or request/CLI launch option.
+  await symlink(dependencies, join(root, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+  return root;
+}
+
+function installationChild(root, script) {
+  const child = spawnSync(process.execPath, ['--input-type=module', '--eval', script], {
+    cwd: root, encoding: 'utf8', timeout: 10000, maxBuffer: 65536,
+  });
+  assert.ifError(child.error);
+  assert.equal(child.stderr, '', child.stderr);
+  assert.equal(child.status, 0, child.stdout);
+  return child;
+}
+
+test('fixed installation module is inert on import and default source selects no native authority', async () => {
+  const child = spawnSync(process.execPath, ['--input-type=module', '--eval', `
+    import assert from 'node:assert/strict';
+    let nativeLoads = 0;
+    process.dlopen = () => { nativeLoads += 1; throw new Error('native load forbidden'); };
+    const module = await import(${JSON.stringify(new URL('../src/service-linux-status-installation.js', import.meta.url).href)});
+    assert.deepEqual(Object.keys(module), ['linuxStatusInstallation']);
+    assert.equal(module.linuxStatusInstallation, null);
+    assert.equal(nativeLoads, 0);
+  `], { encoding: 'utf8', timeout: 5000, maxBuffer: 65536 });
+  assert.ifError(child.error);
+  assert.equal(child.stderr, '');
+  assert.equal(child.status, 0, child.stdout);
+});
+
+test('status adapter close uncertainty is not a clean unconfigured refusal', { skip: process.platform !== 'linux' }, async (t) => {
+  const root = await deniedInstallationPackage(t);
+  await writeFile(join(root, 'src/service-linux-status-installation.js'), `
+    export const linuxStatusInstallation = Object.freeze({ acquire() {
+      throw Object.assign(new Error('private close failure'), { cleanupUncertain: true });
+    } });
+  `);
+  installationChild(root, `
+    import assert from 'node:assert/strict';
+    import { PassThrough } from 'node:stream';
+    const { runServiceEntrypoint } = await import(${JSON.stringify(pathToFileURL(join(root, 'src/service-entrypoint-runtime.js')).href)});
+    const stdin = new PassThrough(), stdout = new PassThrough();
+    stdin.end('{}');
+    const outcome = await runServiceEntrypoint({ argv: ['status'], stdin, stdout });
+    assert.equal(outcome.exitCode, 1);
+    const result = JSON.parse(stdout.read().toString());
+    assert.equal(result.operation, 'status');
+    assert.equal(result.code, 'SERVICE_IO_FAILED');
+    assert.equal(result.writes, 0);
+    assert.equal(result.ambiguous, true);
+    assert(!JSON.stringify(result).includes('private close'));
+  `);
+});
+
+test('static denial adapter is acquired only for the actual ordinary Linux streamed status route', async (t) => {
+  const root = await deniedInstallationPackage(t);
+  await writeFile(join(root, 'src/service-linux-status-installation.js'), `
+    export const linuxStatusInstallation = Object.freeze({ acquire() {
+      globalThis.statusInstallationCalls += 1;
+      globalThis.statusInstallationAtRead.push(globalThis.statusInputReads);
+      return null;
+    } });
+  `);
+  installationChild(root, `
+    import assert from 'node:assert/strict';
+    import { PassThrough, Writable } from 'node:stream';
+    import { canonicalJson, canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
+    globalThis.statusInstallationCalls = 0;
+    globalThis.statusInstallationAtRead = [];
+    let nativeLoads = 0, optionReads = 0;
+    process.dlopen = () => { nativeLoads += 1; throw new Error('native fallback forbidden'); };
+    const { runServiceEntrypoint } = await import(${JSON.stringify(pathToFileURL(join(root, 'src/service-entrypoint-runtime.js')).href)});
+    assert.equal(globalThis.statusInstallationCalls, 0, 'import is inert');
+    const request = ${JSON.stringify(request)};
+    const inputBytes = canonicalJsonBytes(request);
+    const ordinary = process.platform === 'linux' && ['x64', 'arm64'].includes(process.arch);
+    const base = { argv: ['status'], platform: 'linux', architecture: ['x64', 'arm64'].includes(process.arch) ? process.arch : 'x64' };
+    const callerAbort = new AbortController();
+    callerAbort.abort('caller cancellation');
+    const osAbort = new AbortController();
+    osAbort.abort('SIGTERM');
+    const cases = [
+      { name: 'ordinary status', acquired: Number(ordinary), code: 'SERVICE_UNSUPPORTED' },
+      { name: 'malformed input', bytes: Buffer.from('{}'), acquired: Number(ordinary), code: 'SERVICE_INVALID' },
+      { name: 'explicit bytes', options: { input: inputBytes }, acquired: 0, code: 'SERVICE_UNSUPPORTED' },
+      { name: 'Windows tuple', options: { platform: 'win32', architecture: 'x64' }, bytes: Buffer.from('{}'), acquired: 0, code: 'SERVICE_INVALID' },
+      { name: 'unsupported architecture', options: { architecture: 'ia32' }, acquired: 0, code: 'SERVICE_INVALID' },
+      { name: 'different actual tuple', options: { architecture: process.arch === 'x64' ? 'arm64' : 'x64' }, acquired: 0, code: 'SERVICE_UNSUPPORTED' },
+      { name: 'unknown argv', options: { argv: ['unknown'] }, acquired: 0, code: 'SERVICE_INVALID' },
+      { name: 'multiple argv', options: { argv: ['status', '--unsupported'] }, acquired: 0, code: 'SERVICE_INVALID' },
+      { name: 'empty argv', options: { argv: [] }, acquired: 0, code: 'SERVICE_INVALID' },
+      { name: 'explicit lifecycle null', options: { lifecycle: null }, acquired: 0, code: 'SERVICE_INVALID' },
+      { name: 'explicit options null', options: { lifecycleOptions: null }, acquired: 0, code: 'SERVICE_INVALID' },
+      { name: 'explicit options object', options: { lifecycleOptions: {} }, bytes: Buffer.from('{}'), acquired: 0, code: 'SERVICE_INVALID' },
+      { name: 'injected lifecycle', options: { lifecycle: { status() {
+        throw Object.assign(new Error('bounded injected refusal'), { code: 'SERVICE_ACCESS_DENIED', writes: 0, ambiguous: false });
+      } } }, acquired: 0, code: 'SERVICE_ACCESS_DENIED' },
+      { name: 'TTY', tty: true, acquired: 0, code: 'SERVICE_INVALID' },
+      { name: 'already caller-aborted', options: { signal: callerAbort.signal }, acquired: 0, code: 'SERVICE_ABORTED', exitCode: 1 },
+      { name: 'already OS-terminated', options: { processSignal: osAbort.signal }, acquired: 0, code: 'SERVICE_ABORTED', exitCode: 143 },
+      ...${JSON.stringify(deniedRequests)}.map(([operation, fields]) => ({ name: operation,
+        options: { argv: [operation] }, bytes: canonicalJsonBytes({ ...request, ...fields }), acquired: 0, code: 'SERVICE_UNSUPPORTED' })),
+    ];
+    for (const item of cases) {
+      globalThis.statusInstallationCalls = 0;
+      globalThis.statusInstallationAtRead = [];
+      globalThis.statusInputReads = 0;
+      const input = new PassThrough({ autoDestroy: false });
+      input.isTTY = item.tty === true;
+      const read = input.read;
+      input.read = function(...args) { globalThis.statusInputReads += 1; return read.apply(this, args); };
+      input.end(item.bytes ?? inputBytes);
+      globalThis.statusInputReads = 0;
+      const chunks = [];
+      const stdout = new Writable({ write(bytes, _encoding, callback) { chunks.push(Buffer.from(bytes)); callback(); } });
+      const options = { ...base, ...item.options, stdin: input, stdout };
+      if (Object.hasOwn(item.options ?? {}, 'input')) {
+        options.stdin = new Proxy({}, { get() { assert.fail('explicit bytes must not inspect stdin'); } });
+      }
+      Object.defineProperty(options, 'qualifier', { get() { optionReads += 1; throw new Error('no public qualifier'); } });
+      const result = await runServiceEntrypoint(options);
+      assert.equal(globalThis.statusInstallationCalls, item.acquired, item.name);
+      assert.deepEqual(globalThis.statusInstallationAtRead, item.acquired ? [0] : [], item.name);
+      assert.equal(result.receipt.code, item.code, item.name);
+      assert.equal(result.receipt.writes, 0, item.name);
+      if (item.exitCode !== undefined) assert.equal(result.exitCode, item.exitCode, item.name);
+      assert.equal(Buffer.concat(chunks).toString(), canonicalJson(result.receipt) + '\\n', item.name);
+      input.destroy();
+    }
+    assert.equal(nativeLoads, 0);
+    assert.equal(optionReads, 0);
+  `);
+});
+
+test('adapter null, exceptions and malformed authority preserve input validation without native fallback', async (t) => {
+  const root = await deniedInstallationPackage(t);
+  const binding = { generation: 'a'.repeat(64), inventoryWrapperSha256: 'b'.repeat(64), roles, managementGid: 1000,
+    privatePolicy: { byteLength: 1, sha256: 'c'.repeat(64) }, canonicalPolicy: { byteLength: 1, sha256: 'd'.repeat(64) } };
+  const modes = [
+    ['mutable installation', null, '({acquire(){globalThis.acquisitions += 1; return null;}})', 0],
+    ['async acquisition', null, 'Object.freeze({async acquire(){globalThis.acquisitions += 1; return null;}})', 0],
+    ['acquire accessor', null, "Object.freeze({get acquire(){globalThis.accessors += 1; throw new Error('acquire getter');}})", 0],
+    ['extra installation field', null, 'Object.freeze({acquire(){globalThis.acquisitions += 1; return null;}, path:"/not-authority"})', 0],
+    ['null', 'null'],
+    ['throw', "throw new Error('private installation path /never/publish')"],
+    ['promise', 'Promise.resolve(null)'],
+    ['missing record', '{}'],
+    ['binding accessor', "Object.defineProperty({seed:{}}, 'binding', {get(){ globalThis.accessors += 1; throw new Error('binding getter'); }})"],
+    ['seed accessor', "Object.defineProperty({binding}, 'seed', {get(){ globalThis.accessors += 1; throw new Error('seed getter'); }})"],
+    ['invalid binding', "({binding:{generation:'invalid'}, seed:{monotonicNs(){ globalThis.nativeCalls += 1; throw new Error('not a seed'); }}})"],
+    ['binding proxy', "({binding:new Proxy(binding,{getPrototypeOf(){globalThis.accessors += 1; throw new Error('proxy');}}), seed:{}})"],
+    ['missing seed clock', '({binding, seed:{}})'],
+    ['seed clock accessor', "({binding, seed:Object.defineProperty({},'monotonicNs',{get(){globalThis.accessors += 1; throw new Error('clock getter');}})})"],
+    ['async seed clock', '({binding, seed:{async monotonicNs(){globalThis.nativeCalls += 1;}}})'],
+  ];
+  for (const [name, expression, installation, calls = 2] of modes) {
+    const source = installation ?? `Object.freeze({ acquire() {
+      globalThis.acquisitions += 1;
+      ${name === 'throw' ? `${expression};` : `return ${expression};`}
+    } })`;
+    await writeFile(join(root, 'src/service-linux-status-installation.js'), `
+      const binding = ${JSON.stringify(binding)};
+      export const linuxStatusInstallation = ${source};
+    `);
+    installationChild(root, `
+      import assert from 'node:assert/strict';
+      import { Readable, Writable } from 'node:stream';
+      import { canonicalJson, canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
+      globalThis.acquisitions = 0; globalThis.accessors = 0; globalThis.nativeCalls = 0;
+      process.dlopen = () => { globalThis.nativeCalls += 1; throw new Error('no native fallback'); };
+      const { runServiceEntrypoint } = await import(${JSON.stringify(pathToFileURL(join(root, 'src/service-entrypoint-runtime.js')).href)});
+      for (const [input, code, exitCode] of [[{}, 'SERVICE_INVALID', 64], [${JSON.stringify(request)}, 'SERVICE_UNSUPPORTED', 1]]) {
+        const chunks = [];
+        const output = new Writable({ write(bytes, _encoding, callback) { chunks.push(Buffer.from(bytes)); callback(); } });
+        const result = await runServiceEntrypoint({ argv:['status'], stdin:Readable.from([canonicalJsonBytes(input)], {objectMode:false}),
+          stdout:output, platform:'linux', architecture:['x64','arm64'].includes(process.arch) ? process.arch : 'x64' });
+        assert.equal(result.receipt.code, code, ${JSON.stringify(name)});
+        assert.equal(result.exitCode, exitCode);
+        assert.equal(result.receipt.ambiguous, false);
+        assert.equal(Buffer.concat(chunks).toString(), canonicalJson(result.receipt) + '\\n');
+        assert.equal(Buffer.concat(chunks).includes(Buffer.from('/never/publish')), false);
+      }
+      const eligible = process.platform === 'linux' && ['x64','arm64'].includes(process.arch);
+      assert.equal(globalThis.acquisitions, eligible ? ${calls} : 0);
+      assert.equal(globalThis.accessors, 0);
+      assert.equal(globalThis.nativeCalls, 0);
+    `);
+  }
+});
+
+const firstInstallRequest = {
+  schemaVersion: 1, target: FIRST_INSTALL_TARGET, roles,
+  source: { kind: 'offline', applicationManifestPath: `${GENERATION_ROOT}/release/gjc-remote-service-linux-x64.manifest.json`,
+    applicationSignaturePath: `${GENERATION_ROOT}/gjc-remote-service-linux-x64.manifest.json.sig`,
+    applicationArchivePath: `${GENERATION_ROOT}/release/gjc-remote-service-0.4.0-rc.15-linux-x64.tar.gz` },
+  configuration: { runtimePath: `${CONTROLLER_ROOT}/runtime/bin/bun`, workingDirectory: '/var/lib/gjc-first-install/work',
+    homeDirectory: '/var/lib/gjc-first-install/home', logDirectory: '/var/log/gjc-first-install' },
+  expected: { serviceGeneration: 0, resourceProof: null, applicationSequenceFloor: 0 },
+};
+const firstInstallBinding = { schemaVersion: 1, guest: 'gjc-issue240-first-install', generation: 'a'.repeat(64),
+  manifestFingerprint: FIRST_INSTALL_MANIFEST, environmentSha256: 'b'.repeat(64), runtimeSha256: 'c'.repeat(64),
+  scopeFingerprint: 'd'.repeat(64), roles, managementGid: 1000, peerUid: 1999, peerUrl: 'ws://127.0.0.1:13791' };
+const firstInstallBindingSource = `
+  import { snapshotLinuxFirstInstallAdapterBindingInternal } from './service-linux-first-install-adapter.js';
+  const binding = snapshotLinuxFirstInstallAdapterBindingInternal(${JSON.stringify(firstInstallBinding)});
+`;
+
+test('first-install static composition is independently inert and unavailable in the shipped package', async () => {
+  const child = spawnSync(process.execPath, ['--input-type=module', '--eval', `
+    import assert from 'node:assert/strict';
+    let nativeLoads = 0;
+    process.dlopen = () => { nativeLoads += 1; throw new Error('no native authority on import'); };
+    const first = await import(${JSON.stringify(new URL('../src/service-linux-first-installation.js', import.meta.url).href)});
+    const status = await import(${JSON.stringify(new URL('../src/service-linux-status-installation.js', import.meta.url).href)});
+    assert.deepEqual(Object.keys(first), ['linuxFirstInstallation']);
+    assert.equal(first.linuxFirstInstallation, null);
+    assert.equal(status.linuxStatusInstallation, null);
+    assert.equal(nativeLoads, 0);
+  `], { encoding: 'utf8', timeout: 5000, maxBuffer: 65536 });
+  assert.ifError(child.error);
+  assert.equal(child.stderr, '');
+  assert.equal(child.status, 0, child.stdout);
+});
+
+for (const [name, bytes, code, exitCode] of [
+  ['canonical', canonicalJsonBytes(firstInstallRequest), 'SERVICE_UNSUPPORTED', EXIT_CODES.refused],
+  ['malformed', Buffer.from('{}'), 'SERVICE_INVALID', EXIT_CODES.usage],
+  ['noncanonical', Buffer.concat([canonicalJsonBytes(firstInstallRequest), Buffer.from('\n')]), 'SERVICE_INVALID', EXIT_CODES.usage],
+]) {
+  test(`default first-install ${name} streamed request retains bounded zero-write refusal`, async () => {
+    const captured = capture();
+    const result = await runServiceEntrypoint({ argv: ['install'],
+      stdin: Readable.from([bytes], { objectMode: false }), stdout: captured.stream,
+      platform: 'linux', architecture: 'x64' });
+    assert.equal(result.receipt.operation, 'install');
+    assert.equal(result.receipt.code, code);
+    assert.equal(result.receipt.writes, 0);
+    assert.equal(result.receipt.ambiguous, false);
+    assert.equal(result.exitCode, exitCode);
+    assert.equal(result.delivery, 'accepted');
+    assert.equal(captured.output(), `${canonicalJson(result.receipt)}\n`);
+  });
+}
+
+test('first-install acquisition follows canonical validation, root identity, offline daemon and zero CAS fences only', async (t) => {
+  const root = await deniedInstallationPackage(t);
+  await writeFile(join(root, 'src/service-linux-first-installation.js'), `
+    ${firstInstallBindingSource}
+    export const linuxFirstInstallation = () => Object.freeze({ binding, acquire() {
+      globalThis.firstInstallAcquisitions += 1;
+      globalThis.firstInstallArgumentCounts.push(arguments.length);
+      globalThis.firstInstallEof.push(globalThis.firstInstallInput.readableEnded);
+      return null;
+    } });
+  `);
+  installationChild(root, `
+    import assert from 'node:assert/strict';
+    import { PassThrough, Writable } from 'node:stream';
+    import { canonicalJson, canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
+    // Modeled UID values test branch ordering only. The adapter always denies;
+    // neither native authority nor actual root/guest admission is established.
+    let uid = 0, euid = 0, nativeCalls = 0, optionReads = 0, injectedCalls = 0;
+    process.getuid = () => uid;
+    process.geteuid = () => euid;
+    process.dlopen = () => { nativeCalls += 1; throw new Error('native fallback forbidden'); };
+    globalThis.firstInstallAcquisitions = 0;
+    globalThis.firstInstallArgumentCounts = [];
+    globalThis.firstInstallEof = [];
+    const { runServiceEntrypoint } = await import(${JSON.stringify(pathToFileURL(join(root, 'src/service-entrypoint-runtime.js')).href)});
+    assert.equal(globalThis.firstInstallAcquisitions, 0, 'import is inert');
+    const first = ${JSON.stringify(firstInstallRequest)};
+    const status = ${JSON.stringify(request)};
+    const base = { argv: ['install'], platform: 'linux', architecture: 'x64' };
+    const rootRoute = process.platform === 'linux' && process.arch === 'x64';
+    const aborted = new AbortController();
+    aborted.abort();
+    const cases = [
+      { name: 'first install', acquisitions: Number(rootRoute), code: 'SERVICE_UNSUPPORTED' },
+      { name: 'real nonroot', uid: 1000, euid: 1000, code: 'SERVICE_UNSUPPORTED' },
+      { name: 'real UID mismatch', uid: 1000, code: 'SERVICE_UNSUPPORTED' },
+      { name: 'effective UID mismatch', euid: 1000, code: 'SERVICE_UNSUPPORTED' },
+      { name: 'malformed schema', value: {}, code: 'SERVICE_INVALID' },
+      { name: 'noncanonical bytes', bytes: Buffer.concat([canonicalJsonBytes(first), Buffer.from('\\n')]), code: 'SERVICE_INVALID' },
+      { name: 'nonzero generation', value: { ...first, expected: { ...first.expected, serviceGeneration: 1 } }, code: 'SERVICE_INVALID' },
+      { name: 'existing resource', value: { ...first, expected: { ...first.expected, resourceProof: 'a'.repeat(64) } }, code: 'SERVICE_INVALID' },
+      { name: 'nonzero floor', value: { ...first, expected: { ...first.expected, applicationSequenceFloor: 1 } }, code: 'SERVICE_UNSUPPORTED' },
+      { name: 'online source', value: { ...first, source: { kind: 'github-release', tag: 'v1.0.0' } }, code: 'SERVICE_UNSUPPORTED' },
+      { name: 'different daemon target', value: { ...first, target: { ...first.target, hostId: 'other-valid-daemon' } }, code: 'SERVICE_UNSUPPORTED' },
+      ...['applicationManifestPath', 'applicationSignaturePath', 'applicationArchivePath'].map((field) => ({
+        name: 'different exact offline ' + field, value: { ...first, source: { ...first.source, [field]: first.source[field] + '.other' } }, code: 'SERVICE_UNSUPPORTED' })),
+      ...['runtimePath', 'workingDirectory', 'homeDirectory', 'logDirectory'].map((field) => ({
+        name: 'different exact configuration ' + field,
+        value: { ...first, configuration: { ...first.configuration, [field]: first.configuration[field] + '-other' } }, code: 'SERVICE_UNSUPPORTED' })),
+      ...['management', 'bot', 'recovery', 'daemon'].map((role) => ({ name: 'different exact role ' + role,
+        value: { ...first, roles: { ...first.roles, [role]: { kind: 'uid', value: 'uid:54321' } } }, code: 'SERVICE_UNSUPPORTED' })),
+      { name: 'bot target', value: { ...first, target: { component: 'bot' }, configuration: { ...first.configuration,
+        channelsConfig: '/fixture/channels.json', expectedHostSetFingerprint: 'a'.repeat(64), expectedHostCount: 1 } }, code: 'SERVICE_UNSUPPORTED' },
+      { name: 'explicit bytes', options: { input: canonicalJsonBytes(first) }, code: 'SERVICE_UNSUPPORTED' },
+      { name: 'explicit options', options: { lifecycleOptions: {} }, code: 'SERVICE_INVALID' },
+      { name: 'explicit null options', options: { lifecycleOptions: null }, code: 'SERVICE_INVALID' },
+      { name: 'explicit null lifecycle', options: { lifecycle: null }, code: 'SERVICE_INVALID' },
+      { name: 'injected install', options: { lifecycle: { install() {
+        injectedCalls += 1;
+        throw Object.assign(new Error('injected refusal only'), { code: 'SERVICE_ACCESS_DENIED', writes: 0, ambiguous: false });
+      } } }, code: 'SERVICE_ACCESS_DENIED' },
+      { name: 'Windows tuple', options: { platform: 'win32' }, value: {}, code: 'SERVICE_INVALID' },
+      { name: 'arm64 tuple', options: { architecture: 'arm64' }, code: 'SERVICE_UNSUPPORTED' },
+      { name: 'invalid tuple', options: { architecture: 'ia32' }, code: 'SERVICE_INVALID' },
+      { name: 'multiple argv', options: { argv: ['install', '--unsupported'] }, code: 'SERVICE_INVALID' },
+      { name: 'unknown argv', options: { argv: ['unknown'] }, code: 'SERVICE_INVALID' },
+      { name: 'status stays independent', options: { argv: ['status'] }, value: status, code: 'SERVICE_UNSUPPORTED' },
+      { name: 'TTY', tty: true, code: 'SERVICE_INVALID' },
+      { name: 'canceled', options: { signal: aborted.signal }, code: 'SERVICE_ABORTED' },
+      ...${JSON.stringify(deniedRequests.filter(([operation]) => operation !== 'install'))}.map(([operation, fields]) => ({
+        name: operation, options: { argv: [operation] }, value: { ...status, ...fields }, code: 'SERVICE_UNSUPPORTED' })),
+    ];
+    for (const item of cases) {
+      uid = item.uid ?? 0;
+      euid = item.euid ?? 0;
+      globalThis.firstInstallAcquisitions = 0;
+      globalThis.firstInstallArgumentCounts = [];
+      globalThis.firstInstallEof = [];
+      const stdin = new PassThrough({ autoDestroy: false });
+      stdin.isTTY = item.tty === true;
+      stdin.end(item.bytes ?? canonicalJsonBytes(item.value ?? first));
+      globalThis.firstInstallInput = stdin;
+      const chunks = [];
+      const stdout = new Writable({ write(bytes, _encoding, callback) { chunks.push(Buffer.from(bytes)); callback(); } });
+      const options = { ...base, ...item.options, stdin, stdout };
+      if (item.options?.input !== undefined) options.stdin = new Proxy({}, { get() { assert.fail('supplied bytes must not inspect stdin'); } });
+      Object.defineProperty(options, 'firstInstallation', { get() { optionReads += 1; throw new Error('no public install authority'); } });
+      const result = await runServiceEntrypoint(options);
+      const expectedAcquisitions = item.acquisitions ?? 0;
+      assert.equal(globalThis.firstInstallAcquisitions, expectedAcquisitions, item.name);
+      assert.deepEqual(globalThis.firstInstallArgumentCounts, expectedAcquisitions ? [0] : [], item.name);
+      assert.deepEqual(globalThis.firstInstallEof, expectedAcquisitions ? [true] : [], item.name);
+      assert.equal(result.receipt.code, item.code, item.name);
+      assert.equal(result.receipt.writes, 0, item.name);
+      assert.equal(result.receipt.ambiguous, false, item.name);
+      assert.equal(result.exitCode, item.code === 'SERVICE_INVALID' ? 64 : 1, item.name);
+      assert.equal(Buffer.concat(chunks).toString(), canonicalJson(result.receipt) + '\\n', item.name);
+      stdin.destroy();
+    }
+    assert.equal(injectedCalls, 1, 'the existing injected install is invoked only once');
+    assert.equal(nativeCalls, 0);
+    assert.equal(optionReads, 0);
+  `);
+});
+
+test('first-install static adapter denial and shape failures cannot acquire native authority', async (t) => {
+  const root = await deniedInstallationPackage(t);
+  const modes = [
+    ['null adapter', 'null', 0],
+    ['unconfirmed record close', "(() => {throw new Error('private record /never/publish')})()", 0],
+    ['obsolete private shape', 'Object.freeze({acquire(){globalThis.firstAcquisitions += 1; return null;}})', 0],
+    ['mutable adapter', '({binding,acquire(){globalThis.firstAcquisitions += 1; return null;}})', 0],
+    ['mutable binding', 'Object.freeze({binding:{...binding},acquire(){globalThis.firstAcquisitions += 1; return null;}})', 0],
+    ['binding accessor', "Object.freeze({get binding(){globalThis.firstAccessors += 1; throw new Error('private binding getter');},acquire(){globalThis.firstAcquisitions += 1; return null;}})", 0],
+    ['async acquire', 'Object.freeze({binding,async acquire(){globalThis.firstAcquisitions += 1; return null;}})', 0],
+    ['acquire accessor', "Object.freeze({binding,get acquire(){globalThis.firstAccessors += 1; throw new Error('private getter');}})", 0],
+    ['extra selector', 'Object.freeze({binding,acquire(){globalThis.firstAcquisitions += 1; return null;},path:"/not-authority"})', 0],
+    ['null authority', 'Object.freeze({binding,acquire(){globalThis.firstAcquisitions += 1; return null;}})', 1],
+    ['throwing acquire', "Object.freeze({binding,acquire(){globalThis.firstAcquisitions += 1; throw new Error('private install /never/publish');}})", 1],
+    ['unconfirmed image close', "Object.freeze({binding,acquire(){globalThis.firstAcquisitions += 1; throw Object.assign(new Error('private /never/publish'),{code:'SERVICE_IO_FAILED',writes:0,ambiguous:true});}})", 1],
+    ['async authority', 'Object.freeze({binding,acquire(){globalThis.firstAcquisitions += 1; return Promise.resolve(null);}})', 1],
+    ['scalar authority', 'Object.freeze({binding,acquire(){globalThis.firstAcquisitions += 1; return 1;}})', 1],
+  ];
+  for (const [name, adapter, calls] of modes) {
+    await writeFile(join(root, 'src/service-linux-first-installation.js'), `${firstInstallBindingSource}\nexport const linuxFirstInstallation = () => (${adapter});\n`);
+    installationChild(root, `
+      import assert from 'node:assert/strict';
+      import { Readable, Writable } from 'node:stream';
+      import { canonicalJson, canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
+      // Model only the UID branch. Every adapter denies; no host is constructed.
+      process.getuid = () => 0;
+      process.geteuid = () => 0;
+      globalThis.firstAcquisitions = 0; globalThis.firstAccessors = 0; globalThis.nativeLoads = 0;
+      process.dlopen = () => { globalThis.nativeLoads += 1; throw new Error('native fallback forbidden'); };
+      const { runServiceEntrypoint } = await import(${JSON.stringify(pathToFileURL(join(root, 'src/service-entrypoint-runtime.js')).href)});
+      const invokedFailure = process.platform === 'linux' && process.arch === 'x64' && ${['unconfirmed record close', 'throwing acquire', 'unconfirmed image close'].includes(name)};
+      for (const [request, code, exitCode] of [[{}, 'SERVICE_INVALID', 64], [${JSON.stringify(firstInstallRequest)}, invokedFailure ? 'SERVICE_IO_FAILED' : 'SERVICE_UNSUPPORTED', 1]]) {
+        const chunks = [];
+        const stdout = new Writable({ write(bytes, _encoding, callback) { chunks.push(Buffer.from(bytes)); callback(); } });
+        const result = await runServiceEntrypoint({ argv: ['install'], stdin: Readable.from([canonicalJsonBytes(request)], { objectMode: false }),
+          stdout, platform: 'linux', architecture: 'x64' });
+        assert.equal(result.receipt.code, code, ${JSON.stringify(name)});
+        assert.equal(result.exitCode, exitCode);
+        assert.equal(result.receipt.writes, 0);
+        assert.equal(result.receipt.ambiguous, code === 'SERVICE_IO_FAILED');
+        assert.equal(Buffer.concat(chunks).toString(), canonicalJson(result.receipt) + '\\n');
+        assert.equal(Buffer.concat(chunks).includes(Buffer.from('/never/publish')), false);
+      }
+      const rootRoute = process.platform === 'linux' && process.arch === 'x64';
+      assert.equal(globalThis.firstAcquisitions, rootRoute ? ${calls} : 0);
+      assert.equal(globalThis.firstAccessors, 0);
+      assert.equal(globalThis.nativeLoads, 0);
+    `);
+  }
+});

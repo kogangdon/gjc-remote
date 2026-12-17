@@ -9,6 +9,15 @@ import test from 'node:test';
 import { createStatusOperationBudget } from '../src/service-status-budget.js';
 import { runStatusActorSessionInternal } from '../src/service-status-session.js';
 
+const TARGET = Object.freeze({ serviceKey: 'bot', component: 'bot', platform: 'linux', architecture: 'x64' });
+
+function claimedBudget(t) {
+  const owner = createStatusOperationBudget({ clock: process.hrtime.bigint });
+  const budget = owner.claim();
+  t.after(() => owner.dispose());
+  return budget;
+}
+
 // Real ChildProcess spawn/exit/close evidence. No native modules, systemd or services.
 for (const missing of ['both', 'worker', 'host']) {
   test(`status startup settles without inventing an exit when ${missing} cannot spawn`, { timeout: 10000 }, async (t) => {
@@ -23,8 +32,8 @@ for (const missing of ['both', 'worker', 'host']) {
       actors[side] = child;
       t.after(() => { if (child.pid && child.exitCode === null && child.signalCode === null) child.kill(); });
     }
-    const budget = createStatusOperationBudget({ clock: process.hrtime.bigint, deadlineNs: process.hrtime.bigint() + 5000000000n });
-    const outcome = await runStatusActorSessionInternal({ ...actors, nonce: randomBytes(16), budget });
+    const budget = claimedBudget(t);
+    const outcome = await runStatusActorSessionInternal({ ...actors, nonce: randomBytes(16), budget, target: TARGET });
     assert.equal(outcome.ok, false);
     assert.equal(outcome.receipt, null);
     assert.equal(outcome.computationSettled, false);
@@ -41,7 +50,7 @@ for (const missing of ['both', 'worker', 'host']) {
       }
     }
     assert.equal(outcome.failure.code, 'SERVICE_STATUS_SPAWN_FAILED');
-    assert.equal(outcome.finalClock.state, 'not-observed');
+    assert.equal(outcome.cleanupConfirmed, false);
   });
 }
 
@@ -78,11 +87,10 @@ for (const failingSide of ['worker', 'host']) {
       assert.equal(actors[side].exitCode, null);
       assert.equal(actors[side].signalCode, null);
     }
-    const budget = createStatusOperationBudget({ clock: process.hrtime.bigint, deadlineNs: process.hrtime.bigint() + 5000000000n });
-    t.after(() => budget.seal());
+    const budget = claimedBudget(t);
     const child = actors[failingSide];
     const errorListeners = child.listenerCount('error');
-    const pending = runStatusActorSessionInternal({ ...actors, nonce: randomBytes(16), budget });
+    const pending = runStatusActorSessionInternal({ ...actors, nonce: randomBytes(16), budget, target: TARGET });
     assert.equal(child.listenerCount('error'), errorListeners + 1, 'session observes the error before injection');
     const injectedError = new Error('injected ordinary error on a successfully spawned child');
     child.emit('error', injectedError);
@@ -113,6 +121,7 @@ for (const failingSide of ['worker', 'host']) {
       assert.equal(outcome[side].stderrEof, true);
       assert.equal(outcome[side].transport.closeObserved, true);
     }
-    assert.equal(outcome.finalClock.state, 'not-observed');
+    assert.equal(outcome.host.explicitlyClosed, false);
+    assert.equal(outcome.cleanupConfirmed, false);
   });
 }

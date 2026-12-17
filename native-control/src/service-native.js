@@ -1,7 +1,6 @@
 import { validateServiceRoles } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { isCanonicalWindowsSid } from '@gjc-remote/shared/identity';
 import { capabilitySignatures, serviceCapabilities } from './capabilities.js';
-import { createServiceBootstrapNative } from './service-bootstrap-native.js';
 
 const FACTORY_KEYS = Object.freeze(['roles']);
 const ROLE_KEYS = Object.freeze(['management', 'bot', 'recovery', 'daemon', 'system']);
@@ -45,8 +44,6 @@ export function createSelfProcessObserverFactory(loadBootstrapNative) {
     });
   };
 }
-
-export const createSelfProcessObserver = createSelfProcessObserverFactory(createServiceBootstrapNative);
 
 function refused(reason) {
   const error = new Error(`create_service_native refused: ${reason}`);

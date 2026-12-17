@@ -133,10 +133,14 @@ struct Options {
   Bytes digest;
   bool barrier = false;
 #ifndef GJC_STATUS_HOST_FIXTURE
+  std::string unit;
   uid_t host_uid = 0;
   gid_t host_gid = 0;
 #endif
 };
+#ifndef GJC_STATUS_HOST_FIXTURE
+bool Unit(const std::string& s);
+#endif
 Options Arguments(int argc, char** argv) {
   Options o; bool nonce = false, deadline = false, executable = false, digest = false;
   for (int i = 1; i < argc; i += 2) {
@@ -155,6 +159,9 @@ Options Arguments(int argc, char** argv) {
     } else if (key == "--fixture-barrier-fd" && value == "5" && !o.barrier) {
       o.barrier = true;
 #else
+    } else if (key == "--unit" && o.unit.empty()) {
+      Require(Unit(value), "UNIT");
+      o.unit = value;
     } else if (key == "--host-uid" && o.host_uid == 0) {
       o.host_uid = uid_t(HostId(value, "HOST_UID"));
     } else if (key == "--host-gid" && o.host_gid == 0) {
@@ -166,7 +173,7 @@ Options Arguments(int argc, char** argv) {
 #ifdef GJC_STATUS_HOST_FIXTURE
   Require(o.executable != "/usr/bin/systemctl", "FIXTURE_ONLY");
 #else
-  Require(o.host_uid != 0 && o.host_gid != 0, "ARGUMENTS");
+  Require(o.host_uid != 0 && o.host_gid != 0 && !o.unit.empty(), "ARGUMENTS");
   Require(o.executable == "/usr/bin/systemctl", "COMMAND_PROFILE");
 #endif
   return o;
@@ -235,10 +242,11 @@ std::vector<std::string> Argv(const Bytes& bytes, const Options& options) {
   }
   Require(offset == bytes.size() && args[0] == options.executable, "ARGV_PROFILE");
 #ifndef GJC_STATUS_HOST_FIXTURE
-  // Exactly service-linux.js showUnit/SHOW_PROPERTIES. No recover, journal,
+  // Exactly the projections of service-linux.js and service-linux-status.js. No recover, journal,
   // mutation, global manager query, arbitrary property list or option injection.
   static const std::string properties = "--property=LoadState,UnitFileState,Type,User,UID,Description,SyslogIdentifier,ActiveState,SubState,InvocationID,MainPID,ExecMainStartTimestamp,Restart,ConditionResult,AssertResult,Conditions,Asserts,RefuseManualStart,TriggeredBy,WantedBy,RequiredBy,Before,Requires,Requisite,BindsTo,PartOf,Conflicts,Slice,EnvironmentFiles,WorkingDirectory,ControlGroup,FragmentPath,DropInPaths,Environment,ExecStart,RestartUSec,KillSignal,KillMode,TimeoutStopUSec,UMask,After,Wants,StartLimitIntervalUSec,StartLimitBurst,NeedDaemonReload";
-  Require(args.size() == 4 && args[1] == "show" && Unit(args[2]) && args[3] == properties, "COMMAND_PROFILE");
+  Require(args.size() == 4 && args[1] == "show" && args[2] == options.unit &&
+    (args[3] == properties || args[3] == "--property=LoadState,ActiveState,SubState,MainPID"), "COMMAND_PROFILE");
 #endif
   return args;
 }
@@ -825,6 +833,14 @@ class Host {
     HostCredentials(options);
     for (int fd = 0; fd < 3; ++fd) System(fcntl(fd, F_GETFD) >= 0, "STANDARD_DESCRIPTOR");
     UnixStream(control.n);
+#ifndef GJC_STATUS_HOST_FIXTURE
+    // fd4 is the inherited image used for exec. close_range does not report
+    // per-descriptor close errors; consume this known obligation separately.
+    Fd image(4);
+    image.Close();
+    if (!closes_confirmed) return;
+    System(syscall(SYS_close_range, 5u, ~0u, 0u) == 0, "CLOSE_RANGE");
+#else
     if (options.barrier) { barrier = Fd(5); UnixStream(5); }
     // No inherited descriptors beyond the explicitly granted fixture barrier.
     if (!options.barrier) { System(syscall(SYS_close_range, 4u, ~0u, 0u) == 0, "CLOSE_RANGE"); }
@@ -832,6 +848,7 @@ class Host {
       System(syscall(SYS_close_range, 4u, 4u, 0u) == 0, "CLOSE_RANGE");
       System(syscall(SYS_close_range, 6u, ~0u, 0u) == 0, "CLOSE_RANGE");
     }
+#endif
     struct sigaction action{}; action.sa_handler = SIG_DFL; sigemptyset(&action.sa_mask);
     System(sigaction(SIGCHLD, &action, nullptr) == 0, "SIGCHLD_DEFAULT");
     sigset_t mask; sigemptyset(&mask);
@@ -863,6 +880,7 @@ class Host {
   }
   int Run() {
     Initialize();
+    if (!closes_confirmed) return 3;
     for (;;) {
       try { Input(); Events(); } catch (const wire::Error&) { Poison(); }
       if (!poisoned && control_drained && !protocol.stopped && protocol.ready && !protocol.admitted && !protocol.result_queued) {

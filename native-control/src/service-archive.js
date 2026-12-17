@@ -28,6 +28,7 @@ const GZIP_HEADER_BYTES = 10;
 const GZIP_TRAILER_BYTES = 8;
 const TAR_BLOCK_BYTES = 512;
 const TAR_END_BYTES = TAR_BLOCK_BYTES * 2;
+const INVENTORY_CHUNK_BYTES = 1024 * 1024;
 const INSPECTION_KIND = 'application-archive-inspection';
 const INSPECTIONS = new WeakMap();
 const ABORTED = Symbol('aborted');
@@ -594,6 +595,7 @@ class RawTarScanner {
     const descriptor = Object.freeze({
       path: effectivePath,
       size: header.size,
+      mode: header.mode,
       tarType: header.typeByte === 0 ? 'OldFile' : 'File',
       pax: hadPax,
     });
@@ -694,7 +696,11 @@ class TarPass {
     this.failure = null;
     this.openEntries = new Set();
     this.handlerTail = Promise.resolve();
-    this.scanner = new RawTarScanner(manifest, (entry) => this.rawEntries.push(entry));
+    this.scanner = new RawTarScanner(manifest, (entry) => {
+      if (mode === 'first-install' && this.scanner.regularEntries === 1 &&
+          (entry.path !== APPLICATION_BUNDLE_INVENTORY_PATH || entry.pax || entry.mode !== 0o644)) fail(CODES.inventory);
+      this.rawEntries.push(entry);
+    });
     this.parser = new Parser({
       strict: true,
       gzip: false,
@@ -752,15 +758,18 @@ class TarPass {
         Boolean(entry.extended) !== descriptor.pax || entry.linkpath) fail(CODES.entry);
 
     let callbackRecord;
-    if (this.mode === 'consume') {
+    if (this.mode === 'consume' || (this.mode === 'first-install' && index > 0)) {
       callbackRecord = this.inspectionState.files[index];
       if (callbackRecord === undefined || callbackRecord.path !== descriptor.path || callbackRecord.size !== descriptor.size) fail(CODES.inspection);
+      if (this.mode === 'first-install' &&
+          descriptor.mode !== (callbackRecord.executablePolicy === 'required' ? 0o755 : 0o644)) fail(CODES.entry);
     }
 
-    const hash = createHash('sha256');
+    const isInventory = descriptor.path === APPLICATION_BUNDLE_INVENTORY_PATH;
+    const structural = this.mode === 'first-install' && !isInventory;
+    const hash = structural ? null : createHash('sha256');
     let seen = 0;
     let completed = false;
-    const isInventory = descriptor.path === APPLICATION_BUNDLE_INVENTORY_PATH;
     const byteChunks = (async function* (pass) {
       try {
         for await (const value of entry) {
@@ -768,7 +777,7 @@ class TarPass {
           const bytes = asBuffer(value);
           seen += bytes.length;
           if (!Number.isSafeInteger(seen) || seen > descriptor.size) fail(CODES.entry);
-          hash.update(bytes);
+          hash?.update(bytes);
           if (isInventory) {
             pass.inventoryBytes += bytes.length;
             if (pass.inventoryBytes > DEPLOYMENT_ENVELOPE_LIMITS.inventoryBytes) fail(CODES.inventory);
@@ -782,9 +791,12 @@ class TarPass {
       }
     })(this);
 
-    if (this.mode === 'consume') {
+    if (callbackRecord !== undefined) {
       try {
-        await this.onFile(callbackRecord, byteChunks);
+        const record = structural
+          ? Object.freeze({ path: descriptor.path, size: descriptor.size })
+          : callbackRecord;
+        await this.onFile(record, byteChunks);
       } catch (error) {
         if (error instanceof ServiceArchiveError) throw error;
         fail(CODES.consumer);
@@ -795,8 +807,12 @@ class TarPass {
     }
 
     if (!completed || seen !== descriptor.size) fail(CODES.entry);
+    if (structural) {
+      this.actualFiles.push(Object.freeze({ path: descriptor.path, size: seen }));
+      return;
+    }
     const digest = hash.digest('hex');
-    if (this.mode === 'consume' && digest !== callbackRecord.sha256) fail(CODES.payload);
+    if (callbackRecord !== undefined && digest !== callbackRecord.sha256) fail(CODES.payload);
     this.actualFiles.push(Object.freeze({ path: descriptor.path, size: seen, sha256: digest }));
   }
 
@@ -887,13 +903,35 @@ function bindVerifiedFiles(actualFiles, inventory, manifest) {
   return Object.freeze(files);
 }
 
-async function executePass({ chunks, captured, mode, inspectionState, onFile }) {
+async function deliverInventory(onFile, bytes) {
+  let completed = false;
+  async function* parts() {
+    for (let offset = 0; offset < bytes.length; offset += INVENTORY_CHUNK_BYTES) {
+      yield Buffer.from(bytes.subarray(offset, offset + INVENTORY_CHUNK_BYTES));
+    }
+    completed = true;
+  }
+  const stream = parts();
+  try {
+    await onFile(Object.freeze({ path: APPLICATION_BUNDLE_INVENTORY_PATH, size: bytes.length }), stream);
+    if (!completed) fail(CODES.incomplete);
+  } finally {
+    await stream.return();
+  }
+}
+
+async function executePass({ chunks, captured, mode, inspectionState, onFile, pause }) {
   const manifest = captured.snapshot;
   const inflater = createInflateRaw();
   const feeder = new GzipFeeder(chunks, manifest.archive);
   const pass = new TarPass({ manifest, mode, inspectionState, onFile });
   const inflated = inflater[Symbol.asyncIterator]();
   const output = { crc: 0xffffffff, byteLength: 0 };
+  // The rc.15 writer emits the short inventory name first, without PAX.
+  // Split even a single inflated chunk before either parser sees payload.
+  let prefixRemaining = pause
+    ? TAR_BLOCK_BYTES * (1 + Math.ceil(manifest.inventory.byteLength / TAR_BLOCK_BYTES))
+    : 0;
   let producerFailure = null;
   const producer = feeder.run(inflater).catch((error) => {
     producerFailure = error;
@@ -913,8 +951,34 @@ async function executePass({ chunks, captured, mode, inspectionState, onFile }) 
       output.byteLength += bytes.length;
       if (!Number.isSafeInteger(output.byteLength) || output.byteLength > maximumTarBytes(manifest)) fail(CODES.expansion);
       output.crc = updateCrc32(output.crc, bytes);
-      await pass.write(bytes);
+      const prefix = Math.min(prefixRemaining, bytes.length);
+      if (prefix > 0) {
+        await pass.write(bytes.subarray(0, prefix));
+        prefixRemaining -= prefix;
+        if (prefixRemaining === 0) {
+          if (pass.scanner.inventoryEntries !== 1 || pass.scanner.phase !== 'header') fail(CODES.inventory);
+          await pass.handlerTail;
+          if (pass.failure) throw pass.failure;
+          const inventoryBytes = pass.inventory();
+          pass.inventoryParts.length = 0;
+          const inventory = parseAndValidateInventory(inventoryBytes, manifest);
+          const files = Object.freeze([
+            Object.freeze({ ...pass.actualFiles[0], executablePolicy: 'forbidden' }),
+            ...inventory.payloadEntries.map((record) => Object.freeze({ ...record })),
+          ]);
+          assertManifestUnchanged(captured);
+          pass.inspectionState = inspectionRecord(manifest, inventory, files);
+          pass.onFile = await pause(pass.inspectionState);
+          if (!pass.onFile) fail(CODES.incomplete);
+          if (pass.failure) throw pass.failure;
+          // Keep the authenticated bytes private until the one-shot claim.
+          // No payload header reaches either parser before this write finishes.
+          await deliverInventory(pass.onFile, inventoryBytes);
+        }
+      }
+      if (prefix < bytes.length) await pass.write(prefix ? bytes.subarray(prefix) : bytes);
     }
+    if (prefixRemaining !== 0) fail(CODES.inventory);
     const framing = await Promise.race([producer, pass.failed]);
     const expectedCrc = framing.trailer.readUInt32LE(0);
     const expectedSize = framing.trailer.readUInt32LE(4);
@@ -935,13 +999,15 @@ async function executePass({ chunks, captured, mode, inspectionState, onFile }) 
     } catch {
       // The original bounded parser failure remains authoritative.
     }
+    // A first-install callback can own a live writer. Never race its
+    // unwinding or cleanup with retirement of the candidate.
+    if (pause) await pass.handlerTail;
     throw reason;
   }
 }
 
-function makeInspection(captured, inventory, files) {
-  const manifest = captured.snapshot;
-  const inspection = Object.freeze({
+function inspectionRecord(manifest, inventory, files) {
+  return Object.freeze({
     schemaVersion: 1,
     kind: INSPECTION_KIND,
     manifestFingerprint: manifest.manifestFingerprint,
@@ -952,6 +1018,10 @@ function makeInspection(captured, inventory, files) {
     treeFingerprint: inventory.treeFingerprint,
     files,
   });
+}
+
+function makeInspection(captured, inventory, files) {
+  const inspection = inspectionRecord(captured.snapshot, inventory, files);
   INSPECTIONS.set(inspection, Object.freeze({
     manifest: captured.identity,
     manifestBytes: captured.bytes,
@@ -960,6 +1030,56 @@ function makeInspection(captured, inventory, files) {
     treeFingerprint: inventory.treeFingerprint,
   }));
   return inspection;
+}
+
+// Unlike a legacy inspection, this is a signed expectation, not evidence
+// that the payload was already consumed. Never brand it in INSPECTIONS.
+export async function openLinuxFirstInstallArchive({ manifest, chunks }) {
+  const captured = captureManifest(manifest);
+  if (captured.snapshot.target.platform !== 'linux' || captured.snapshot.target.architecture !== 'x64') fail(CODES.manifest);
+  let ready;
+  let resume;
+  let claimed = false;
+  const inventoryReady = new Promise((resolve) => { ready = resolve; });
+  const continuation = new Promise((resolve) => { resume = resolve; });
+  const parsing = executePass({
+    chunks, captured, mode: 'first-install',
+    pause(inspection) {
+      ready(inspection);
+      return continuation;
+    },
+  });
+  const inspection = await Promise.race([inventoryReady, parsing]);
+  return Object.freeze({
+    inspection,
+    async consume(onFile) {
+      if (claimed || typeof onFile !== 'function') fail(CODES.input);
+      claimed = true;
+      let callbackFailure;
+      resume(async (record, parts) => {
+        try {
+          await onFile(record, parts);
+        } catch (error) {
+          callbackFailure = { error };
+          throw error;
+        }
+      });
+      try {
+        await parsing;
+      } catch (error) {
+        if (callbackFailure) throw callbackFailure.error;
+        throw error;
+      }
+    },
+    async close() {
+      if (!claimed) {
+        claimed = true;
+        resume(null);
+      }
+      // Cancellation is deliberate; consume owns any parsing/writer error.
+      await parsing.catch(() => {});
+    },
+  });
 }
 
 function inspectionFor(inspection, captured) {

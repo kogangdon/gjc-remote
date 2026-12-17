@@ -21,6 +21,7 @@ import {
   createScratchArtifactCollectorInternal,
   createServiceArtifactAccessInternal,
   createServicePublishedArtifactCollectorInternal,
+  installLinuxPackageInternal,
 } from '../src/service-artifacts.js';
 
 // This is a fake-native contract model only. It does not establish filesystem,
@@ -71,9 +72,10 @@ function compatibility() {
   });
 }
 
-function applicationFixture() {
+function applicationFixture(extraFiles = {}, platform = 'linux') {
   const asset = Buffer.from('strict-streamed-application-archive');
   const files = Object.freeze({
+    ...extraFiles,
     'bin/run': Buffer.from('run'),
     'bot/src/bot.js': Buffer.from('bot'),
     'daemon/src/daemon.js': Buffer.from('daemon'),
@@ -83,6 +85,9 @@ function applicationFixture() {
   });
   const inventory = buildBundleInventory({
     payloadEntries: [
+      ...Object.entries(extraFiles).map(([path, bytes]) => ({
+        path, size: bytes.length, sha256: sha256(bytes), executablePolicy: 'forbidden',
+      })),
       {
         path: 'bin/run',
         size: files['bin/run'].length,
@@ -120,7 +125,7 @@ function applicationFixture() {
         executablePolicy: 'forbidden',
       },
     ],
-  }, { platform: 'linux' });
+  }, { platform });
   const inventoryBytes = canonicalJsonBytes(inventory, {
     maxBytes: 32 * 1024 * 1024,
     maxDepth: 16,
@@ -138,9 +143,9 @@ function applicationFixture() {
       tree: '2'.repeat(40),
       bunLockSha256: hash('3'),
     },
-    target: { platform: 'linux', architecture: 'x64' },
+    target: { platform, architecture: 'x64' },
     archive: {
-      name: 'gjc-remote-service-1.0.0-linux-x64.tar.gz',
+      name: `gjc-remote-service-1.0.0-${platform}-x64.tar.gz`,
       mediaType: 'application/gzip',
       byteLength: asset.length,
       sha256: sha256(asset),
@@ -221,6 +226,7 @@ function transactionFor(purpose, manifest, platform = manifest.target.platform) 
     candidateFingerprint: hash('d'),
   };
   return {
+    schemaVersion: 1,
     transactionId: `tx-${purpose}`,
     transactionNonce: purpose === 'application' ? '1'.repeat(32) : '2'.repeat(32),
     operation: 'install',
@@ -236,8 +242,24 @@ function transactionFor(purpose, manifest, platform = manifest.target.platform) 
   };
 }
 
+function packageTransaction(manifest) {
+  return {
+    ...transactionFor('application', manifest),
+    component: 'daemon',
+    serviceKey: 'daemon',
+    schemaVersion: 3,
+    evidenceProfile: 'linux-package-v3',
+    publicationEvidence: null,
+  };
+}
+
 function transactionIdentity(transaction) {
-  return canonicalJsonHash(transaction);
+  if (transaction.schemaVersion === 3) {
+    const { publicationEvidence, ...logical } = transaction;
+    return canonicalJsonHash(logical);
+  }
+  const { schemaVersion, ...logical } = transaction;
+  return canonicalJsonHash(logical);
 }
 
 function error(code, operation, writes, ambiguous = false) {
@@ -267,11 +289,11 @@ class ArtifactNativeModel {
 
   profileMode(profile) {
     return {
-      'service-staging-directory': 16832,
-      'service-release-directory': 16749,
-      'service-staging-file': 33152,
-      'service-release-file': 33060,
-      'service-release-executable': 33069,
+      'service-staging-directory': this.controller ? 0o40700 : 0o40750,
+      'service-release-directory': 0o40750,
+      'service-staging-file': 0o100640,
+      'service-release-file': 0o100440,
+      'service-release-executable': 0o100550,
     }[profile];
   }
 
@@ -296,7 +318,7 @@ class ArtifactNativeModel {
       device: '1',
       inode: id,
       mode: this.profileMode(profile),
-      owner: roles.management.value,
+      owner: roles.system.value,
       securitySha256: sha256(Buffer.from(`${profile}:${id}`)),
     };
   }
@@ -486,9 +508,15 @@ class ArtifactNativeModel {
       },
       listDirectory(directory) {
         model.assertHandle(directory);
+        const staging = model.controller && directory.node.rootKind === 'staging';
+        if (model.controller) model.log.push(`list:${directory.node.name}`);
         const entries = [...directory.node.entries.values()]
           .sort((left, right) => Buffer.compare(Buffer.from(left.name), Buffer.from(right.name)))
-          .map((node) => Object.freeze({ name: node.name, identity: clone(node.identity) }));
+          .map((node) => Object.freeze({
+            name: node.name,
+            identity: clone(node.identity),
+            ...(staging && node.kind === 'file' ? { size: node.bytes.length } : {}),
+          }));
         return Object.freeze({
           directoryIdentity: clone(directory.node.identity),
           entries: Object.freeze(entries),
@@ -525,6 +553,7 @@ class ArtifactNativeModel {
         const digest = sha256(writer.node.bytes);
         if (writer.node.bytes.length !== writer.expectedSize || digest !== writer.expectedSha256) {
           writer.closed = true;
+          writer.consumedByFinish = true;
           writer.parentHandle.children -= 1;
           throw error('SERVICE_STALE', operation, model.writes);
         }
@@ -664,9 +693,13 @@ class ArtifactNativeModel {
         model.writes += 1;
         model.publications += 1;
         model.log.push(`publish-directory:${name}`);
+        model.afterRename?.(source.node);
         return Object.freeze({ handle: source, identity: clone(source.node.identity) });
       },
       closeHandle(handle, operation) {
+        // The store ledger confirms consumption on zero-write SERVICE_STALE
+        // from finish and answers cleanup without another native close.
+        if (handle.consumedByFinish) return;
         model.assertHandle(handle);
         if (handle.children !== 0) throw error('SERVICE_PENDING', operation, model.writes);
         if (model.closeFailure?.name === handle.node.name &&
@@ -755,8 +788,8 @@ class ArtifactNativeModel {
   }
 }
 
-function accessFor(model, purpose, manifest, transaction = transactionFor(purpose, manifest)) {
-  return createServiceArtifactAccessInternal({
+function accessInput(model, purpose, manifest, transaction = transactionFor(purpose, manifest)) {
+  return {
     bridge: model.bridge(),
     purpose,
     manifest,
@@ -769,7 +802,11 @@ function accessFor(model, purpose, manifest, transaction = transactionFor(purpos
     component: transaction.component,
     serviceKey: transaction.serviceKey,
     onClose() { model.log.push('access-closed'); },
-  });
+  };
+}
+
+function accessFor(model, purpose, manifest, transaction, ...extra) {
+  return createServiceArtifactAccessInternal(accessInput(model, purpose, manifest, transaction), ...extra);
 }
 
 async function collect(chunks) {
@@ -779,7 +816,9 @@ async function collect(chunks) {
 }
 
 async function prepareApplication(access, fixture) {
-  access.prepareCandidate(fixture.inventoryBytes);
+  assert.deepEqual(access.prepareCandidate(fixture.inventoryBytes), {
+    purpose: 'application', expectedFileCount: fixture.inventory.payloadEntryCount + 1,
+  });
   await access.writeCandidateFile(
     APPLICATION_BUNDLE_INVENTORY_PATH,
     [fixture.inventoryBytes],
@@ -902,6 +941,7 @@ test('artifact access streams, rereads twice, writes empty files, seals bottom-u
   const writesAfterPublication = model.writes;
   access.publishCandidate();
   assert.equal(model.writes, writesAfterPublication);
+  assert.equal(model.lastPublicationObservation.disposition, 'published');
   const target = model.target('releases', fixture.manifest.archive.sha256);
   assert.ok(target);
   assert.equal(model.target('releases', fixture.manifest.manifestFingerprint), null);
@@ -918,6 +958,525 @@ test('artifact access streams, rereads twice, writes empty files, seals bottom-u
   assert.equal(model.log.at(-1), 'access-closed');
 });
 
+async function pathFixture(paths, wrap = (bridge) => bridge) {
+  const fixture = applicationFixture(Object.fromEntries(paths.map((path) => [path, Buffer.from(path)])));
+  const model = new ArtifactNativeModel();
+  const transaction = transactionFor('application', fixture.manifest);
+  const bridge = wrap(model.bridge(), model);
+  model.bridge = () => bridge;
+  const access = accessFor(model, 'application', fixture.manifest, transaction);
+  await access.stageAsset([fixture.asset]);
+  access.prepareCandidate(fixture.inventoryBytes);
+  const write = (path, chunks = [fixture.files[path]]) => access.writeCandidateFile(path, chunks);
+  model.log.length = 0;
+  return { fixture, model, access, write, transaction };
+}
+
+function packageFixture(extraFiles = {}) {
+  const fixture = applicationFixture(extraFiles);
+  const model = new ArtifactNativeModel();
+  model.controller = true;
+  const transaction = packageTransaction(fixture.manifest);
+  const input = accessInput(model, 'application', fixture.manifest, transaction);
+  const inventory = {
+    path: APPLICATION_BUNDLE_INVENTORY_PATH, size: fixture.inventoryBytes.length,
+    sha256: fixture.manifest.inventory.sha256,
+  };
+  const files = [inventory, ...fixture.inventory.payloadEntries];
+  const bodies = { ...fixture.files, [inventory.path]: fixture.inventoryBytes };
+  const frames = [];
+  const nativeMetadata = Object.freeze({ manifestFingerprint: hash('4') });
+  let root;
+  let body;
+  let written = 0;
+  const install = {
+    check() {
+      model.log.push('check');
+      model.onCheck?.();
+      return 1234;
+    },
+    begin(handle, info) {
+      assert.equal(root, undefined);
+      root = handle;
+      const scratch = model.scratch(transaction, 'application');
+      assert.equal(root.node, scratch.entries.get('candidate'));
+      assert.equal(root.node.entries.size, 0);
+      assert.deepEqual(info, {
+        scratchIdentity: scratch.identity,
+        sourceIdentity: root.node.identity,
+        destinationRootIdentity: model.root('releases', false).identity,
+        files: fixture.manifest.archive.entryCount,
+        bytes: fixture.inventory.unpackedPayloadBytes + inventory.size,
+      });
+      model.log.push('session-begin');
+    },
+    consume({ parentHandle: parent, name, size, executable, offset, data, final }) {
+      model.assertHandle(root);
+      model.assertHandle(parent);
+      assert.ok(Buffer.isBuffer(data) && data.length <= 1024 * 1024);
+      assert.equal(offset, written);
+      assert.equal(final, offset + data.length === size);
+      frames.push([name, offset, data.length, final]);
+      if (!offset) body = Buffer.alloc(size);
+      body.set(data, offset);
+      written += data.length;
+      if (!final) return null;
+      written = 0;
+      assert.ok(!parent.node.entries.has(name));
+      const file = model.file(name, parent.node,
+        executable ? 'service-release-executable' : 'service-release-file', body);
+      parent.node.entries.set(name, file);
+      return file.identity;
+    },
+    close() {
+      if (root) model.assertHandle(root);
+      model.log.push('session-close');
+    },
+    async deliver(receive) {
+      for (const { path, size } of files) {
+        await receive({ path, size }, (async function* () {
+          const bytes = bodies[path];
+          if (path === inventory.path) {
+            yield bytes.subarray(0, 3);
+            yield bytes.subarray(3);
+          } else if (bytes.length) yield bytes;
+        })());
+      }
+      model.log.push('retired');
+    },
+    async verify(captured) {
+      assert.ok(model.log.includes('retired'));
+      model.log.push('verify');
+      model.onVerify?.(root.node, captured);
+      return {
+        entries: files.filter(({ path }) => path === inventory.path || path === 'bin/run' || captured.has(path)),
+        nativeMetadata,
+      };
+    },
+    intent(info) {
+      model.log.push('intent');
+      model.intent = info;
+      model.onIntent?.();
+    },
+    observed(info) {
+      model.log.push('observed');
+      model.observed = info;
+      model.onObserved?.();
+    },
+  };
+  const run = () => installLinuxPackageInternal(input, install);
+  return { model, transaction, fixture, input, install, run, frames, nativeMetadata, files, bodies };
+}
+
+test('V3 requires exact private hooks and a fresh reservation; generic access accepts V1 only', async () => {
+  const { model, input, install, transaction: tx, fixture: { manifest } } = packageFixture();
+  const invalid = { code: 'SERVICE_INVALID' };
+  for (const hooks of [null, {}, { ...install, extra: 1 }, { ...install, async observed() {} },
+    { ...install, async consume() {} }, { ...install, get intent() { throw new Error('unexpected getter'); } }]) {
+    await assert.rejects(installLinuxPackageInternal(input, hooks), invalid);
+  }
+  await assert.rejects(installLinuxPackageInternal(input, install, null), invalid);
+  for (const override of [
+    { publicationEvidence: {} }, { schemaVersion: 1 }, { evidenceProfile: 'legacy' },
+    { operation: 'upgrade' }, { old: { disposition: 'stable' } }, { component: 'bot' },
+    { schemaVersion: 2 }, { platform: 'win32' }, { architecture: 'arm64' },
+  ]) {
+    await assert.rejects(installLinuxPackageInternal({ ...input, transaction: { ...tx, ...override } }, install), invalid);
+  }
+  assert.throws(() => accessFor(model, 'application', manifest, tx), invalid);
+  assert.throws(() => accessFor(model, 'application', manifest, undefined, null), invalid);
+  assert.throws(() => accessFor(model, 'application', manifest, { ...tx, schemaVersion: 2 }), invalid);
+  assert.equal(model.writes, 0);
+});
+
+test('V3 binds the logical schema and profile and refuses to reopen even marker-only scratch', async () => {
+  const { run, model, transaction: tx, bodies } = packageFixture();
+  bodies[APPLICATION_BUNDLE_INVENTORY_PATH][0] ^= 1;
+  await assert.rejects(run(), { code: 'SERVICE_INVALID' });
+  assert.equal(model.log.filter((event) => event === 'session-close').length, 1);
+  const scratch = model.scratch(tx, 'application');
+  assert.equal(scratch.identity.mode, 0o40700);
+  const marker = JSON.parse(scratch.entries.get('transaction.json').bytes);
+  assert.equal(marker.schemaVersion, 3);
+  assert.equal(marker.transaction.schemaVersion, 3);
+  assert.equal(marker.evidenceProfile, 'linux-package-v3');
+  assert.equal(marker.transaction.evidenceProfile, marker.evidenceProfile);
+  assert.equal(canonicalJsonHash(marker.transaction), transactionIdentity(tx));
+  assert.deepEqual([...scratch.entries.keys()], ['transaction.json']);
+  const manual = { code: 'SERVICE_MANUAL_CLEANUP', ambiguous: true };
+  const writes = model.writes;
+  await assert.rejects(run(), manual);
+  assert.equal(model.log.filter((event) => event === 'session-close').length, 2);
+  assert.equal(model.writes, writes);
+});
+
+function modelLayoutSha256(root) {
+  const rows = [];
+  function visit(directory, prefix) {
+    const children = [...directory.entries.values()].sort((a, b) =>
+      Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)));
+    for (const node of children) {
+      if (node.kind === 'directory') visit(node, `${prefix}${node.name}/`);
+    }
+    for (const node of children) {
+      rows.push([prefix + node.name, node.bytes?.length ?? null, node.identity]);
+    }
+  }
+  visit(root, '');
+  rows.push(['', null, root.identity]);
+  return sha256(rows.map((row) => `${canonicalJsonBytes(row)}\n`).join(''));
+}
+
+test('V3 streams inventory first, measures only critical files, seals bottom-up and closes once', async () => {
+  const alias = 'node_modules/@gjc-remote/native-control/build/Release/native-control.manifest.json';
+  const limit = 1024 * 1024;
+  const { model, fixture, run, frames, nativeMetadata, transaction } = packageFixture({
+    'a/b/one': Buffer.from('1'), 'a/b/두': Buffer.alloc(0), 'a/b/three': Buffer.from('3'),
+    'a/c/large': Buffer.alloc(limit + 3), [alias]: Buffer.from('native'),
+  });
+  model.onVerify = (candidate, captured) => {
+    assert.deepEqual([...captured.keys()], [fixture.manifest.nativeControl.manifestPath, alias]);
+    for (const [path, bytes] of captured) assert.deepEqual(bytes, fixture.files[path]);
+    assert.deepEqual(candidate.entries.get(APPLICATION_BUNDLE_INVENTORY_PATH).bytes, fixture.inventoryBytes);
+    assert.equal(candidate.entries.get('bin').entries.get('run').profile, 'service-release-executable');
+  };
+  const result = await run();
+  assert.ok(Object.isFrozen(result));
+  assert.equal(result.nativeMetadata, nativeMetadata);
+  assert.deepEqual(Object.keys(result), ['publication', 'nativeMetadata']);
+  const { publication } = result;
+  assert.deepEqual(frames[0], [APPLICATION_BUNDLE_INVENTORY_PATH, 0, fixture.inventoryBytes.length, true]);
+  assert.deepEqual(frames.filter(([name]) => name === 'large'),
+    [['large', 0, limit, false], ['large', limit, 3, true]]);
+  assert.deepEqual(frames.find(([name]) => name === 'empty.txt'), ['empty.txt', 0, 0, true]);
+  assert.equal(publication.manifestFingerprint, fixture.manifest.manifestFingerprint);
+  const events = model.log;
+  assert.ok(!events.some((event) => event.startsWith('begin:')));
+  assert.equal(events.filter((event) => event === 'open-directory:b:create-new').length, 1);
+  assert.deepEqual(events.filter((event) => event.startsWith('open-reader:')), [
+    'open-reader:run', 'open-reader:native-control.manifest.json',
+    'open-reader:native-control.manifest.json', `open-reader:${APPLICATION_BUNDLE_INVENTORY_PATH}`,
+  ]);
+  assert.ok(events.indexOf('verify') < events.indexOf('open-reader:run'));
+  const sealed = events.filter((event) => event.startsWith('seal:'));
+  assert.equal(sealed.at(-1), 'seal:candidate');
+  for (const event of sealed) {
+    assert.equal(events[events.indexOf(event) - 1], 'check');
+    assert.equal(events[events.indexOf(event) + 1], 'check');
+  }
+  assert.deepEqual(events.slice(events.indexOf('intent'), events.indexOf('session-close') + 2), [
+    'intent', 'check', `publish-directory:${fixture.manifest.archive.sha256}`,
+    'list:releases', `list:${model.scratchName(transaction, 'application')}`,
+    'observed', 'session-close', `close:${fixture.manifest.archive.sha256}`,
+  ]);
+  assert.equal(model.intent, model.observed);
+  assert.ok(Object.isFrozen(model.intent));
+  assert.match(model.intent.layoutSha256, /^[a-f0-9]{64}$/);
+  assert.deepEqual(model.intent, {
+    scratchIdentity: model.scratch(transaction, 'application').identity,
+    sourceIdentity: publication.directoryIdentity,
+    destinationRootIdentity: model.root('releases', false).identity,
+    layoutSha256: modelLayoutSha256(model.target('releases', fixture.manifest.archive.sha256)),
+  });
+  assert.equal(events.at(-1), 'access-closed');
+  assert.equal(events.filter((event) => event === 'session-close').length, 1);
+});
+
+test('V3 refuses a pre-existing release before beginning the native stream', async () => {
+  const { run, model, fixture } = packageFixture();
+  const root = model.root('releases', true);
+  const name = fixture.manifest.archive.sha256;
+  root.entries.set(name, model.directory(name, 'releases', 'service-release-directory', root));
+  await assert.rejects(run(), { code: 'SERVICE_MANUAL_CLEANUP', ambiguous: true });
+  assert.ok(!model.log.includes('session-begin'));
+  assert.equal(model.log.filter((event) => event === 'session-close').length, 1);
+  assert.equal(model.log.at(-1), 'access-closed');
+});
+
+test('V3 enforces per-path metadata bounds before dispatch and does not capture ordinary files', async () => {
+  for (const size of [0, 64 * 1024, 64 * 1024 + 1]) {
+    const path = 'native-control/release-keys/trusted.json';
+    const { run, model, frames } = packageFixture({ [path]: Buffer.alloc(size) });
+    if (size === 64 * 1024) {
+      model.onVerify = (_, captured) => {
+        assert.equal(captured.get(path).length, size);
+        assert.equal(captured.has('lib/data'), false);
+      };
+      await run();
+    } else {
+      await assert.rejects(run(), { code: 'SERVICE_INVALID' });
+      assert.ok(!frames.some(([name]) => name === 'trusted.json'));
+      assert.ok(!model.log.includes('verify'));
+    }
+  }
+});
+
+test('V3 refuses layout drift and same-size critical content drift before intent', async () => {
+  for (const fault of ['size', 'owner', 'security', 'inode', 'inventory', 'profile', 'directory',
+    'missing', 'extra', 'target', 'digest', 'metadata', 'inventory-digest']) {
+    const { run: publish, model, transaction, fixture } = packageFixture({ 'package.json': Buffer.from('{}') });
+    model.onVerify = (candidate) => mutate(candidate, model, transaction, fixture, fault);
+    await assert.rejects(publish(), {
+      code: fault === 'directory' ? 'SERVICE_STALE' : 'SERVICE_MANUAL_CLEANUP',
+    }, fault);
+    assert.equal(model.intent, undefined);
+    assert.equal(model.publications, 0);
+    assert.equal(model.log.includes('seal:candidate'), false);
+    assert.equal(model.log.at(-1), 'access-closed');
+  }
+
+  function mutate(candidate, model, transaction, fixture, fault) {
+    const run = candidate.entries.get('bin').entries.get('run');
+    const data = candidate.entries.get('lib').entries.get('data');
+    switch (fault) {
+      case 'digest': run.bytes[0] ^= 1; break;
+      case 'metadata': candidate.entries.get('package.json').bytes[0] ^= 1; break;
+      case 'inventory-digest': candidate.entries.get(APPLICATION_BUNDLE_INVENTORY_PATH).bytes[0] ^= 1; break;
+      case 'size': run.bytes = Buffer.alloc(1); break;
+      case 'owner': run.identity.owner = 'uid:4321'; break;
+      case 'security': data.identity.securitySha256 = hash('0'); break;
+      case 'inode': data.identity.inode = '999'; break;
+      case 'inventory': candidate.entries.get(APPLICATION_BUNDLE_INVENTORY_PATH).identity.inode = '998'; break;
+      case 'profile': run.identity.profile = 'service-release-file'; break;
+      case 'directory': candidate.entries.get('lib').identity.inode = '997'; break;
+      case 'missing': candidate.entries.delete('empty.txt'); break;
+      case 'extra': model.injectCandidateDirectory(transaction, 'application', 'extra'); break;
+      case 'target': {
+        const root = model.root('releases', true);
+        const name = fixture.manifest.archive.sha256;
+        root.entries.set(name, model.directory(name, 'releases', 'service-release-directory', root));
+        break;
+      }
+    }
+  }
+});
+
+test('V3 fences interruption before rename and cannot settle drift or retry ambiguous publication', async () => {
+  for (const fault of ['between', 'intent', 'deadline', 'rename', 'recreated', 'replacement', 'observed']) {
+    const { run, model, transaction } = packageFixture();
+    const stop = () => { throw error('SERVICE_IO_FAILED', 'fixture', model.writes); };
+    if (fault === 'intent') model.onIntent = stop;
+    if (fault === 'observed') model.onObserved = stop;
+    if (fault === 'rename') model.failNextPublish = true;
+    model.afterRename = (node) => {
+      if (fault === 'replacement') node.identity.inode = '888';
+      if (fault === 'recreated') {
+        const scratch = model.scratch(transaction, 'application');
+        scratch.entries.set('candidate', model.directory('candidate', 'staging', 'service-staging-directory', scratch));
+      }
+    };
+    const drift = fault === 'replacement' || fault === 'recreated';
+    model.onCheck = () => {
+      assert.equal(model.publications, 0);
+      if (fault === 'between' && model.log.includes('seal:bin')) stop();
+      if (fault === 'deadline' && model.intent) stop();
+    };
+    await assert.rejects(run(), { code: drift ? 'SERVICE_MANUAL_CLEANUP' : 'SERVICE_IO_FAILED' }, fault);
+    assert.equal(Boolean(model.intent), fault !== 'between');
+    assert.equal(model.publications, drift || fault === 'observed' ? 1 : 0);
+    assert.equal(Boolean(model.observed), fault === 'observed');
+    assert.equal(model.lastPublicationObservation, null);
+    assert.equal(model.log.filter((event) => event === 'session-close').length, 1);
+    assert.equal(model.log.at(-1), 'access-closed');
+  }
+});
+
+test('V3 enforces signed order, sizes and exact completion before verification', async () => {
+  for (const fault of ['first', 'duplicate', 'short', 'long', 'short-inventory', 'shared', 'missing', 'extra']) {
+    const { run, model, bodies, files } = packageFixture();
+    switch (fault) {
+      case 'first': files.shift(); break;
+      case 'duplicate': files.splice(2, 0, files[1]); break;
+      case 'short': bodies['bin/run'] = Buffer.alloc(2); break;
+      case 'long': bodies['bin/run'] = Buffer.alloc(4); break;
+      case 'short-inventory': bodies[files[0].path] = Buffer.alloc(10); break;
+      case 'shared': bodies['bin/run'] = Buffer.from(new SharedArrayBuffer(3)); break;
+      case 'missing': files.pop(); break;
+      case 'extra': files.push(files[1]); break;
+    }
+    await assert.rejects(run(), {
+      code: ['duplicate', 'extra'].includes(fault) ? 'SERVICE_SCOPE_MISMATCH' : 'SERVICE_INVALID',
+    }, fault);
+    assert.equal(model.log.includes('verify'), false);
+    assert.equal(model.log.at(-1), 'access-closed');
+    assert.equal(model.publications, 0);
+  }
+});
+
+test('V3 retires the session before root close on stream, descriptor and verification failures', async () => {
+  for (const fault of ['begin', 'consume', 'receipt', 'retire', 'verify', 'selection', 'close']) {
+    const { run, install, model } = packageFixture();
+    const { consume, deliver, verify, close } = install;
+    const stop = () => { throw error('SERVICE_IO_FAILED', 'fixture', model.writes, true); };
+    switch (fault) {
+      case 'begin': install.begin = stop; break;
+      case 'consume': install.consume = (frame) => frame.name === 'run' ? stop() : consume(frame); break;
+      case 'receipt': install.consume = () => null; break;
+      case 'retire': install.deliver = async (receive) => { await deliver(receive); stop(); }; break;
+      case 'verify': install.verify = stop; break;
+      case 'selection': install.verify = async (captured) => {
+        const result = await verify(captured);
+        result.entries.pop();
+        return result;
+      }; break;
+      case 'close':
+        install.verify = () => { throw new Error('verification'); };
+        install.close = () => { close(); stop(); };
+        break;
+    }
+    await assert.rejects(run(), {
+      code: ['receipt', 'selection', 'close'].includes(fault) ? 'SERVICE_MANUAL_CLEANUP' : 'SERVICE_IO_FAILED',
+      ambiguous: true,
+    }, fault);
+    if (fault === 'retire') assert.equal(model.log.includes('verify'), false);
+    assert.equal(model.log.filter((event) => event === 'session-close').length, 1);
+    assert.ok(model.log.indexOf('session-close') < model.log.indexOf('close:candidate'));
+    assert.equal(model.log.at(-1), 'access-closed');
+    assert.equal(model.publications, 0);
+  }
+});
+
+test('Linux candidate keeps only common path handles, drains before replay and reopens with original identity', async () => {
+  const paths = ['a/b/one', 'a/b/two', 'a/three', 'a/c/four', 'a1/c/five', 'a/b/six', 'a/b/seven'];
+  const { model, access, write } = await pathFixture(paths);
+  for (const path of paths.slice(0, 6)) await write(path);
+  assert.deepEqual(model.log.filter((event) => /^(open-directory|close):/.test(event)), [
+    'open-directory:a:create-new', 'open-directory:b:create-new',
+    'close:b', 'open-directory:c:create-new', 'close:c', 'close:a',
+    'open-directory:a1:create-new', 'open-directory:c:create-new', 'close:c', 'close:a1',
+    'open-directory:a:write-existing', 'open-directory:b:write-existing',
+  ]);
+  const before = model.writes;
+  const start = model.log.length;
+  await write(paths[0]);
+  assert.equal(model.writes, before);
+  assert.deepEqual(model.log.slice(start, start + 2), ['close:b', 'close:a']);
+  assert.ok(model.log.includes('open-reader:one'));
+  await write(paths[6]);
+  await write('empty.txt');
+  assert.ok(model.log.indexOf('begin:empty.txt') > model.log.lastIndexOf('close:a'));
+  access.close();
+  assert.equal(model.log.at(-1), 'access-closed');
+});
+
+test('Linux indexed tree verifies exact children in UTF-8 order at wide, deep and interleaved prefixes', async () => {
+  const deep = `${'x/'.repeat(63)}end`;
+  const paths = ['a.txt', 'a/z', 'a/é', 'a/child/x', 'a/child.txt', 'a/child/y', 'a0/b',
+    '한글/가', '한글/나', ...Array.from({ length: 128 }, (_, i) => `wide/${i}`), deep];
+  const { model, access, write, fixture } = await pathFixture(paths);
+  for (const name of [...paths, ...Object.keys(fixture.files).filter((p) => !paths.includes(p))]) {
+    await write(name);
+  }
+  const start = model.log.length;
+  access.publishCandidate();
+  const checks = model.log.slice(start).filter((event) => event.startsWith('open-reader:'));
+  assert.equal(checks.length, (fixture.inventory.payloadEntryCount + 1) * 5);
+  assert.equal(checks.filter((event) => event === 'open-reader:end').length, 5);
+  assert.equal(model.publications, 1);
+  access.close();
+});
+
+test('retained ancestors cannot bypass a fresh native authorization or stale reentry', async () => {
+  for (const drift of ['held', 'reopened']) {
+    const { model, transaction, access, write } = await pathFixture(
+      ['a/b/one', 'a/b/two'], (bridge, state) => ({
+        ...bridge,
+        beginWrite(parent, name, ...rest) {
+          // Model BeginServiceArtifactWrite's named ancestor check on the retained path.
+          for (let dir = parent; dir.parentHandle; dir = dir.parentHandle) {
+            if (dir.parentHandle.node.entries.get(dir.node.name) !== dir.node) {
+              throw error('SERVICE_STALE', 'begin_service_artifact_write', state.writes);
+            }
+          }
+          return bridge.beginWrite(parent, name, ...rest);
+        },
+      }),
+    );
+    await write('a/b/one');
+    if (drift === 'reopened') await write('empty.txt');
+    const candidate = model.scratch(transaction, 'application').entries.get('candidate');
+    const a = candidate.entries.get('a');
+    candidate.entries.set('a', { ...a, identity: model.identity(a.profile) });
+    const before = model.writes;
+    await assert.rejects(write('a/b/two'), {
+      code: drift === 'held' ? 'SERVICE_MANUAL_CLEANUP' : 'SERVICE_STALE',
+    });
+    assert.equal(model.writes, before);
+    assert.ok(!model.log.includes('begin:two'));
+    access.close();
+  }
+});
+
+test('candidate busy rejection leaves the active path alone, errors and pending publication drain it', async () => {
+  const { model, access, write } = await pathFixture(['a/b/one', 'a/b/two', 'a/b/three']);
+  await write('a/b/one');
+  const active = write('a/b/two');
+  await assert.rejects(write('empty.txt'), { code: 'SERVICE_PENDING' });
+  await active;
+  assert.ok(!model.log.includes('close:b'));
+  await assert.rejects(write('a/b/three', (async function* () { throw new Error('cancel'); })()),
+    { code: 'SERVICE_IO_FAILED' });
+  assert.deepEqual(model.log.slice(-2), ['close:b', 'close:a']);
+  await write('a/b/three');
+  assert.throws(() => access.publishCandidate(), { code: 'SERVICE_PENDING' });
+  assert.deepEqual(model.log.slice(-2), ['close:b', 'close:a']);
+  access.close();
+});
+
+test('Windows application paths still return nested bridge close failures on the original write', async () => {
+  const fixture = applicationFixture({}, 'win32');
+  const model = new ArtifactNativeModel('win32');
+  const access = accessFor(model, 'application', fixture.manifest);
+  await access.stageAsset([fixture.asset]);
+  access.prepareCandidate(fixture.inventoryBytes);
+  model.closeFailure = { name: 'src', remaining: 1 };
+  await assert.rejects(access.writeCandidateFile('bot/src/bot.js', [fixture.files['bot/src/bot.js']]),
+    { code: 'SERVICE_IO_FAILED', operation: 'write_service_candidate_file', ambiguous: true });
+  assert.equal(model.closeFailure.remaining, 0);
+  assert.equal(model.publications, 0);
+});
+
+for (const failure of ['suffix', 'writer', 'publication', 'replay', 'access']) {
+  test(`unconfirmed ${failure} close fences the retained path without a second native close`, async () => {
+    let attempts = 0;
+    const failedName = failure === 'writer' ? 'two' : 'b';
+    const { model, access, write } = await pathFixture(['a/b/one', 'a/b/two'], (bridge) => ({
+      ...bridge,
+      closeHandle(handle, operation) {
+        if (handle.node.name === failedName) attempts += 1;
+        bridge.closeHandle(handle, operation);
+      },
+    }));
+    await write('a/b/one');
+    model.closeFailure = { name: failedName, remaining: 1 };
+    const refused = { code: 'SERVICE_MANUAL_CLEANUP', ambiguous: true };
+    if (failure === 'writer') {
+      model.failNextChunk = true;
+      await assert.rejects(write('a/b/two'), refused);
+    } else if (failure === 'suffix') {
+      await assert.rejects(write('bin/run'), refused);
+    } else if (failure === 'publication') {
+      assert.throws(() => access.publishCandidate(), refused);
+    } else if (failure === 'replay') {
+      let claimed = false;
+      await assert.rejects(write('a/b/one', {
+        [Symbol.iterator]() { claimed = true; return [Buffer.from('a/b/one')].values(); },
+      }), refused);
+      assert.equal(claimed, false);
+    } else {
+      assert.throws(() => access.close(), refused);
+    }
+    const writes = model.writes;
+    assert.throws(() => access.publishCandidate(), refused);
+    await assert.rejects(write('empty.txt'), refused);
+    assert.throws(() => access.close(), refused);
+    assert.equal(attempts, 1);
+    assert.equal(model.writes, writes);
+    assert.equal(model.publications, 0);
+    assert.ok(!model.log.some((event) => ['close:a', 'close:candidate', 'access-closed'].includes(event)));
+  });
+}
+
 test('artifact access publishes raw Shawl by executable digest without inventory', async () => {
   const fixture = shawlFixture();
   const transaction = transactionFor('shawl', fixture.manifest, 'win32');
@@ -933,6 +1492,10 @@ test('artifact access publishes raw Shawl by executable digest without inventory
   await access.writeCandidateFile('shawl.exe', [fixture.asset]);
   const publication = access.publishCandidate();
   assert.equal(publication.purpose, 'shawl');
+  const writesAfterPublication = model.writes;
+  assert.deepEqual(access.publishCandidate(), publication);
+  assert.equal(model.lastPublicationObservation.disposition, 'published');
+  assert.equal(model.writes, writesAfterPublication);
   const target = model.target('shawl', fixture.manifest.executable.sha256);
   assert.ok(target);
   assert.equal(target.entries.get('shawl.exe').profile, 'service-release-executable');
@@ -1056,6 +1619,10 @@ test('artifact access reuses only an exact immutable target and refuses drift', 
   assert.equal(model.publications, 1);
   assert.equal(model.lastPublicationObservation.disposition, 'reused');
   assert.deepEqual(model.lastPublicationObservation.inventory, fixture.inventory);
+  const writesAfterReuse = model.writes;
+  access.publishCandidate();
+  assert.equal(model.lastPublicationObservation.disposition, 'reused');
+  assert.equal(model.writes, writesAfterReuse);
   access.close();
 
   const drift = new ArtifactNativeModel();
@@ -1076,6 +1643,71 @@ test('artifact access reuses only an exact immutable target and refuses drift', 
   access.close();
 });
 
+test('artifact access refuses a same-byte target replacement or restoration after fresh candidate publication', async () => {
+  for (const restoreOriginal of [false, true]) {
+    const fixture = applicationFixture();
+    const transaction = transactionFor('application', fixture.manifest);
+    const model = new ArtifactNativeModel();
+    let original = null;
+    if (restoreOriginal) {
+      const initial = accessFor(model, 'application', fixture.manifest, transaction);
+      await initial.stageAsset([fixture.asset]);
+      await prepareApplication(initial, fixture);
+      initial.publishCandidate();
+      initial.close();
+      original = model.target('releases', fixture.manifest.archive.sha256);
+      model.roots.get('releases').entries.delete(fixture.manifest.archive.sha256);
+    }
+    const bridge = model.bridge();
+    let publishedHandle = null;
+    let swapped = false;
+    model.bridge = () => Object.freeze({
+      ...bridge,
+      publishDirectory(...args) {
+        const receipt = bridge.publishDirectory(...args);
+        publishedHandle = args[0];
+        return receipt;
+      },
+      closeHandle(handle, operation) {
+        bridge.closeHandle(handle, operation);
+        if (handle === publishedHandle && !swapped) {
+          // Keep every signed byte and release profile unchanged, but
+          // replace the named root after closing the published candidate.
+          const replacement = original ?? {
+            ...handle.node,
+            identity: model.identity('service-release-directory'),
+          };
+          model.roots.get('releases').entries.set(fixture.manifest.archive.sha256, replacement);
+          swapped = true;
+        }
+      },
+    });
+    const access = accessFor(model, 'application', fixture.manifest, transaction);
+    await access.stageAsset([fixture.asset]);
+    await prepareApplication(access, fixture);
+    const beforeWrites = model.writes;
+    const beforePublications = model.publications;
+    const lastObservation = model.lastPublicationObservation;
+    let publication = null;
+    assert.throws(() => { publication = access.publishCandidate(); }, (caught) => {
+      assert.equal(caught.code, 'SERVICE_MANUAL_CLEANUP');
+      assert.equal(caught.operation, 'publish_service_candidate');
+      assert.equal(caught.ambiguous, true);
+      assert.equal(caught.writes, model.writes);
+      assert.ok(caught.writes > beforeWrites);
+      return true;
+    });
+    assert.equal(publication, null);
+    assert.equal(swapped, true);
+    assert.equal(model.publications, beforePublications + 1);
+    assert.equal(model.lastPublicationObservation, lastObservation,
+      'the replacement root must not reach publication observation');
+    access.close();
+    assert.equal(model.activeReaders, 0);
+    assert.equal(model.log.at(-1), 'access-closed');
+  }
+});
+
 test('artifact access reopens a sealed candidate still retained under scratch', async () => {
   const fixture = applicationFixture();
   const transaction = transactionFor('application', fixture.manifest);
@@ -1094,8 +1726,12 @@ test('artifact access reopens a sealed candidate still retained under scratch', 
   assert.equal(candidate.profile, 'service-release-directory');
   access.close();
 
+  assert.throws(() => accessFor(model, 'application', fixture.manifest, transaction,
+    () => assert.fail('sealed replay')), { code: 'SERVICE_INVALID' });
   access = accessFor(model, 'application', fixture.manifest, transaction);
-  access.prepareCandidate(fixture.inventoryBytes);
+  assert.deepEqual(access.prepareCandidate(fixture.inventoryBytes), {
+    purpose: 'application', expectedFileCount: fixture.inventory.payloadEntryCount + 1,
+  });
   const publication = access.publishCandidate();
   assert.equal(
     publication.manifestFingerprint,

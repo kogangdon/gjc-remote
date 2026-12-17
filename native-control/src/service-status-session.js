@@ -1,7 +1,11 @@
 import { parseCanonicalJsonBytes, parseStrictJsonBytes } from '@gjc-remote/shared/strict-json';
+import { validateServiceKey } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { ChildProcess } from 'node:child_process';
 import { constants } from 'node:os';
-import { canonicalServiceReceipt } from './service-cli.js';
+import { types } from 'node:util';
+import { ERROR_MESSAGES, canonicalServiceReceipt } from './service-cli.js';
+import { beginServiceOutputInternal } from './service-output-lease.js';
+import { createStatusListenerJournalInternal } from './service-status-ownership.js';
 import { STATUS_MESSAGE_TYPE as T, STATUS_PROTOCOL } from './service-status-protocol.js';
 import { createStatusTransport } from './service-status-transport.js';
 
@@ -9,11 +13,36 @@ const EMPTY = Buffer.alloc(0);
 const OUTPUT_LIMIT = 64 * 1024;
 const REPORT_LIMIT = 4096;
 const JSON_LIMITS = { maxBytes: STATUS_PROTOCOL.maximumPayloadBytes, maxDepth: 64, maxNodes: 100_000 };
-const MAX_NS = (1n << 64n) - 1n;
+const TARGET_KEYS = Object.freeze(['serviceKey', 'component', 'platform', 'architecture']);
+const ABORT_REASONS = new Set(['SIGINT', 'SIGTERM', 'DEADLINE', 'CALLER_ABORT', 'H_SIGNAL']);
+const STOP_REASONS = new Set([...ABORT_REASONS, 'OUTPUT_LIMIT', 'CLOCK_FAILED', 'PROTOCOL', 'PEER_LOSS']);
+const SETTLED_PREPARATION = Object.freeze({ cleanupConfirmed: true, retirementConfirmed: true });
 
 function exact(value, keys) {
   return value !== null && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+}
+
+function requestTarget(value) {
+  if (value === null || typeof value !== 'object' || types.isProxy(value) ||
+      Object.getPrototypeOf(value) !== Object.prototype || Reflect.ownKeys(value).length !== TARGET_KEYS.length) {
+    throw new TypeError('invalid private status target');
+  }
+  const target = {};
+  for (const key of TARGET_KEYS) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value') || typeof descriptor.value !== 'string') {
+      throw new TypeError('invalid private status target');
+    }
+    target[key] = descriptor.value;
+  }
+  if (!['bot', 'daemon'].includes(target.component) ||
+      !['linux:x64', 'linux:arm64', 'win32:x64'].includes(`${target.platform}:${target.architecture}`)) {
+    throw new TypeError('invalid private status target');
+  }
+  try { validateServiceKey(target.serviceKey, target.component); }
+  catch { throw new TypeError('invalid private status target'); }
+  return Object.freeze(target);
 }
 
 function workerReport(bytes) {
@@ -36,7 +65,7 @@ function workerReport(bytes) {
     moduleClose: Object.freeze(report.moduleClose), canonicalModuleClose: Object.freeze(report.canonicalModuleClose) });
 }
 
-// Interpret closure evidence only; argv and command output remain opaque to F.
+// Interpret closure/success evidence only; argv and command output remain opaque.
 function commandEvidence(bytes) {
   if (bytes.length < 40 || bytes.length > 40 + 2 * OUTPUT_LIMIT) throw new Error('result');
   const [version, kind, stage, errno, code, signal, flags, adopted, stdoutBytes, stderrBytes] =
@@ -49,9 +78,7 @@ function commandEvidence(bytes) {
       (kind === 3 && (stage === 0 ||
         ((flags & 8) === 0 && (code !== 0xffffffff || signal !== 0)) ||
         ((flags & 8) !== 0 && !((code <= 255 && signal === 0) ||
-          (code === 0xffffffff && signal >= 1 && signal <= 64)))))) {
-    throw new Error('result');
-  }
+          (code === 0xffffffff && signal >= 1 && signal <= 64)))))) throw new Error('result');
   return Object.freeze({ kind, stage, errno, code, signal, flags, adopted, stdoutBytes, stderrBytes });
 }
 
@@ -62,33 +89,64 @@ function transportEvidence(transport) {
     failed: e.failure !== null });
 }
 
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 /**
- * Private F composition ONLY. The caller has already qualified and started W/H,
- * their private owned fd3 streams and the supplied CLOCK_MONOTONIC budget. In
- * particular this function is not a launcher, qualifier or production entrypoint.
- * A clean protocol/actor shutdown and a refused service receipt are independent.
- * W's private report requires separate bridgeClose, moduleClose (fd5) and
- * canonicalModuleClose (fd6) evidence; neither module closure nor actor exit
- * contributes to H native settlement.
- * No timer, kill, process-death inference or ACK substitutes for explicit closure.
+ * Private synchronous ownership transaction, not a launcher or qualifier.
+ * prepare registers observers without any control/request bytes. Acquisition
+ * retains its handles until commit returns an explicit acknowledgement. Failed
+ * prepare/commit rolls back subscriptions only; acquisition still retires the
+ * actors. activate is a distinct synchronous step AFTER acknowledgement.
+ *
+ * The session owns the linked input-write slot before activation. Its candidate
+ * cannot settle before invoked callbacks, actual closes and deferred listener
+ * retirement. It never samples a final clock: only M can finalize after B and
+ * every other owner have retired. A successful candidate is not public status
+ * evidence; the installed seam additionally requires two real successful probes.
  */
-export async function runStatusActorSessionInternal({ worker, host, nonce, budget } = {}) {
-  if (!budget || typeof budget.checkpoint !== 'function' || typeof budget.stop !== 'function' ||
-      typeof budget.seal !== 'function' || typeof budget.observeFinalClock !== 'function' || !budget.signal ||
-      !worker || !host || worker === host || worker.stdio?.[3] === host.stdio?.[3]) {
+export function prepareStatusActorSessionInternal({
+  worker, host, nonce, budget, target, requestInput = null, preparation = SETTLED_PREPARATION,
+} = {}) {
+  const expectedTarget = requestTarget(target);
+  if (!budget || ['checkpoint', 'stop', 'seal', 'decision'].some((key) => typeof budget[key] !== 'function') ||
+      !budget.signal || !worker || !host || worker === host || worker.stdio?.[3] === host.stdio?.[3] ||
+      (requestInput !== null && (!Buffer.isBuffer(requestInput) || requestInput.length > STATUS_PROTOCOL.maximumPayloadBytes)) ||
+      !exact(preparation, ['cleanupConfirmed', 'retirementConfirmed']) ||
+      preparation.cleanupConfirmed !== true || preparation.retirementConfirmed !== true) {
     throw new TypeError('invalid private status actor session');
   }
+  const publicStreams = [process.stdin, process.stdout, process.stderr];
   for (const actor of [worker, host]) {
     if (typeof actor.on !== 'function' || typeof actor.removeListener !== 'function' ||
-        !actor.stdout || !actor.stderr || !actor.stdio?.[3]) throw new TypeError('invalid private status actor');
+        !actor.stdout || !actor.stderr || !actor.stdio?.[3] ||
+        [actor.stdout, actor.stderr, actor.stdio[3]].some((stream) => publicStreams.includes(stream))) {
+      throw new TypeError('invalid private status actor');
+    }
   }
   const workerInput = worker.stdin ?? null;
-  if (workerInput !== null && (workerInput === process.stdin || typeof workerInput.on !== 'function' ||
-      typeof workerInput.removeListener !== 'function' || typeof workerInput.destroy !== 'function')) {
+  if ((requestInput !== null && workerInput === null) || (workerInput !== null &&
+      (publicStreams.includes(workerInput) || typeof workerInput.on !== 'function' ||
+      typeof workerInput.removeListener !== 'function' || typeof workerInput.destroy !== 'function'))) {
     throw new TypeError('invalid owned private worker input');
   }
+  const listeners = createStatusListenerJournalInternal();
+  const inputListeners = createStatusListenerJournalInternal();
+  const inputClosed = deferred();
+  const inputSlot = { lease: null, endAttempted: false, failed: false, settled: deferred() };
+  const outcome = deferred();
+  let committed = false;
+  let activated = false;
+  let prepared = false;
+  let rolledBack = false;
+  let rollbackPromise = null;
   let failure = null;
+  let settlementFailed = false;
   let receipt = null;
+  let computationAmbiguous = false;
   let computationSettled = false;
   let sealed = false;
   let revoked = null;
@@ -101,45 +159,22 @@ export async function runStatusActorSessionInternal({ worker, host, nonce, budge
   let hostId = 0n;
   let commandsForwarded = 0;
   let commandsSettled = 0;
+  let commandsSucceeded = 0;
   let commandsCanceled = 0;
   let nativeUnknown = false;
   let nativeComplete = true;
   let lastCommand = null;
   let reconciliationScheduled = false;
-  let w;
-  let h;
+  let w, h, ws, hs;
   const inputEvidence = { present: workerInput !== null, releaseAttempted: false,
-    closeObserved: workerInput?.closed === true, failed: false };
-  let resolveInput;
-  const inputClosed = workerInput === null ? Promise.resolve() :
-    new Promise((resolve) => { resolveInput = resolve; });
-  const removers = [];
-  let teardownStarted = false;
-  const teardown = () => {
-    if (teardownStarted) return;
-    teardownStarted = true;
-    sealed = true;
-    let teardownFailed = false;
-    let teardownError;
-    for (const action of [() => budget.seal(), ...removers, () => w?.dispose(), () => h?.dispose()]) {
-      try { action(); } catch (error) {
-        if (!teardownFailed) { teardownFailed = true; teardownError = error; }
-      }
-    }
-    if (teardownFailed) throw teardownError;
+    closeObserved: workerInput?.closed === true, failed: false, endObserved: false };
+  const remember = (phase, code, physical = true) => {
+    failure ??= Object.freeze({ phase, code });
+    if (physical) settlementFailed = true;
   };
-  const remember = (phase, code) => { failure ??= Object.freeze({ phase, code }); };
-  const listen = (emitter, name, callback) => {
-    if (typeof emitter.addEventListener === 'function') {
-      emitter.addEventListener(name, callback);
-      removers.push(() => emitter.removeEventListener(name, callback));
-    } else {
-      emitter.on(name, callback);
-      removers.push(() => emitter.removeListener(name, callback));
-    }
-  };
+  const listen = (emitter, event, callback) => listeners.listen(emitter, event, callback);
   const send = (transport, action, side) => {
-    if (!transport || transport.evidence.failure !== null) return false;
+    if (!activated || !transport || transport.evidence.failure !== null) return false;
     try { action(); return true; }
     catch { broken(side, 'PROTOCOL'); return false; }
   };
@@ -155,40 +190,38 @@ export async function runStatusActorSessionInternal({ worker, host, nonce, budge
     send(transport, () => transport.stop(Buffer.from(revoked, 'ascii')), side);
   };
   const releaseWorkerInput = () => {
-    if (sealed || workerInput === null || inputEvidence.releaseAttempted || workerInput.destroyed ||
+    if (!committed || workerInput === null || inputEvidence.releaseAttempted || workerInput.destroyed ||
         inputEvidence.closeObserved) return;
     inputEvidence.releaseAttempted = true;
-    // Destroy, rather than queue end behind a retained producer write. This
-    // private parent pipe belongs to the actor session, never public stdin.
-    // Its closure only releases bootstrap input; it proves no native cleanup.
     try { workerInput.destroy(); }
     catch { inputEvidence.failed = true; remember('worker-input', 'SERVICE_STATUS_IO_FAILED'); }
   };
   function revoke(reason) {
-    if (revoked === null) revoked = reason;
-    remember('revocation', ['SIGINT', 'SIGTERM', 'DEADLINE'].includes(reason) ?
-      'SERVICE_ABORTED' : 'SERVICE_STATUS_SESSION_REVOKED');
-    budget.stop(reason);
-    // H revocation is never gated on W's CHECK, RESULT, DONE or ACK.
+    if (sealed) return; // A legal late stop never relabels sealed computation.
+    let decision = budget.decision();
+    // B observes main SIGINT/SIGTERM decisions; it must not claim to originate
+    // either POSIX reason through its restricted stop capability.
+    if (decision.state === 'open') { budget.stop(reason); decision = budget.decision(); }
+    if (decision.state === 'sealed') return;
+    revoked ??= decision.state === 'stopped' ? decision.reason : reason;
+    remember('revocation', ABORT_REASONS.has(revoked) ? 'SERVICE_ABORTED' : 'SERVICE_STATUS_SESSION_REVOKED',
+      !ABORT_REASONS.has(revoked));
+    if (!activated) return;
     stopTransport(h, 'host');
     stopTransport(w, 'worker');
     releaseWorkerInput();
     if (pendingCheck !== null) {
       const id = pendingCheck;
       pendingCheck = null;
-      replyWorker(id, EMPTY); // sticky STOP, not a checkpoint grant
+      replyWorker(id, EMPTY);
     }
-    // receive() decodes a whole event batch before dispatching callbacks. A
-    // coalesced STOP + actual RESULT can therefore expose null correlation
-    // during the STOP callback. Retire only after that batch has dispatched;
-    // otherwise we would replace a real admitted command result with EMPTY.
+    // Decode dispatch can expose STOP before a coalesced actual RESULT. Only
+    // retire a genuinely unstarted correlation after that batch has completed.
     if (!reconciliationScheduled) {
       reconciliationScheduled = true;
       const pendingAtStop = hostPending;
       queueMicrotask(() => {
         reconciliationScheduled = false;
-        // STOP can also retract a genuinely unstarted request, for which H owes
-        // no RESULT. This is cancellation, NEVER native command-close proof.
         if (pendingAtStop !== null && hostPending === pendingAtStop && h &&
             h.evidence.failure === null && h.outstandingRequestId === null) {
           hostPending = null;
@@ -205,115 +238,141 @@ export async function runStatusActorSessionInternal({ worker, host, nonce, budge
   function broken(side, reason) {
     remember(side, reason === 'PROTOCOL' ? 'SERVICE_STATUS_PROTOCOL_FAILED' : 'SERVICE_STATUS_PEER_LOSS');
     if (side === 'host' && hostPending?.type === T.INVOKE) nativeUnknown = true;
-    const transport = side === 'worker' ? w : h;
-    // Destroy only our owned endpoint; its actual close remains separately
-    // awaited. Never invent an H RESULT to release a blocked native W.
-    transport?.dispose();
-    revoke(reason);
-    if (side === 'host') w?.dispose(); // real EOF/error, not fabricated RESULT
+    if (!committed) return;
+    (side === 'worker' ? w : h)?.dispose();
+    if (side === 'host') w?.dispose(); // Actual EOF/error, never synthetic H bytes.
+    releaseWorkerInput();
+    if (!sealed) revoke(reason);
   }
-  const checkpoint = () => {
-    // A later STOP in the same decoded batch is already sticky even when its
-    // callback has not run. Never grant from an earlier CHECK/INVOKE callback.
-    if (revoked !== null || sealed) return false;
-    if ((w && w.stopEvidence !== null) || (h && h.stopEvidence !== null)) {
-      remember('peer-stop', 'SERVICE_ABORTED');
-      revoke('PEER_LOSS');
-      return false;
+  const peerStop = (bytes, side) => {
+    const reason = bytes.toString('utf8');
+    if (side === 'worker') {
+      // The fixed W entrypoint/core never calls bridge.stop(). The bridge only
+      // observes F STOP/RESULT snapshots; its optional low-level stop method
+      // accepts arbitrary bytes and is not caller/deadline authority. Tolerate
+      // only an echo of an ALREADY established shared reason, never a new one.
+      const decision = budget.decision();
+      if (decision.state === 'stopped' && reason === decision.reason) { syncStop(); return; }
+      broken('worker', 'PROTOCOL');
+      return;
     }
+    if (side === 'host' && reason === 'OUTPUT_LIMIT') {
+      // Operational failure, not malformed framing or clean cancellation. H
+      // still owes the admitted command's actual RESULT and checked cleanup.
+      remember('host-output', 'SERVICE_STATUS_OUTPUT_LIMIT');
+      if (!sealed) revoke('OUTPUT_LIMIT');
+      return;
+    }
+    if (reason === revoked) return; // RESULT may snapshot our own earlier STOP.
+    if (side === 'host' && !['DEADLINE', 'SIGNAL'].includes(reason)) { broken('host', 'PROTOCOL'); return; }
+    if (sealed) return;
+    revoke(reason === 'DEADLINE' ? 'DEADLINE' : 'H_SIGNAL');
+  };
+  const checkpoint = () => {
+    if (!activated || revoked !== null || sealed) return false;
+    if (w?.stopEvidence !== null && w?.stopEvidence !== undefined) { peerStop(w.stopEvidence, 'worker'); return false; }
+    if (h?.stopEvidence !== null && h?.stopEvidence !== undefined) { peerStop(h.stopEvidence, 'host'); return false; }
     if (h?.evidence.failure) { broken('host', 'PEER_LOSS'); return false; }
+    for (const [actor, side] of [[worker, 'worker'], [host, 'host']]) {
+      if (actor.stdio[3].destroyed || actor.stdio[3].closed) { broken(side, 'PEER_LOSS'); return false; }
+    }
+    // One OPEN-preserving atomic fence admits exactly the next sync action.
     const state = budget.checkpoint();
-    if (!state.admitted || revoked !== null || sealed) return false;
-    return true;
+    return state.admitted && revoked === null && !sealed;
+  };
+  const syncStop = () => {
+    const decision = budget.decision();
+    if (decision.state === 'stopped') revoke(STOP_REASONS.has(decision.reason) ? decision.reason : 'PROTOCOL');
   };
   const grantCheck = () => {
     if (pendingCheck === null || !hostReady) return;
-    if (!checkpoint()) { revoke(budget.signal.reason?.reason ?? 'PROTOCOL'); return; }
     const id = pendingCheck;
     pendingCheck = null;
+    if (!checkpoint()) { syncStop(); replyWorker(id, EMPTY); return; }
     if (replyWorker(id, EMPTY)) initialGranted = true;
   };
   const forward = (event) => {
     if (revoked !== null) { replyWorker(event.requestId, EMPTY); return; }
     if (!hostReady || !initialGranted || hostPending !== null) { broken('worker', 'PROTOCOL'); return; }
-    if (!checkpoint()) {
-      revoke(budget.signal.reason?.reason ?? 'PROTOCOL');
-      replyWorker(event.requestId, EMPTY);
-      return;
-    }
     if (hostId === STATUS_PROTOCOL.maximumUint64) { broken('host', 'PROTOCOL'); return; }
-    hostId += 1n;
+    const id = hostId + 1n;
+    if (!checkpoint()) { syncStop(); replyWorker(event.requestId, EMPTY); return; }
+    hostId = id;
     hostPending = { type: T.INVOKE, hostId, workerId: event.requestId };
     commandsForwarded += 1;
     send(h, () => h.enqueue({ type: T.INVOKE, requestId: hostId, payload: event.payload }), 'host');
   };
   const onWorker = (event) => {
-    if (event.type === T.STOP) { remember('worker', 'SERVICE_ABORTED'); revoke('PEER_LOSS'); }
+    if (event.type === T.STOP) peerStop(event.payload, 'worker');
     else if (event.type === T.CHECK) {
       if (workerDone || pendingCheck !== null) { broken('worker', 'PROTOCOL'); return; }
       pendingCheck = event.requestId;
-      if (revoked !== null) { const id = pendingCheck; pendingCheck = null; replyWorker(id, EMPTY); }
+      if (revoked !== null) { pendingCheck = null; replyWorker(event.requestId, EMPTY); }
       else grantCheck();
     } else if (event.type === T.INVOKE) forward(event);
     else if (event.type === T.DONE) {
       if (hostPending?.type === T.INVOKE || pendingCheck !== null) { broken('worker', 'PROTOCOL'); return; }
       try {
         const parsed = parseCanonicalJsonBytes(event.payload, JSON_LIMITS);
-        if (parsed.operation !== 'status' || parsed.writes !== 0 ||
-            (parsed.status === 'ok' && !initialGranted) ||
+        if (parsed.operation !== 'status' ||
+            (parsed.status === 'ok' && (!initialGranted ||
+              TARGET_KEYS.some((key) => parsed.receipt?.[key] !== expectedTarget[key]))) ||
             !canonicalServiceReceipt(parsed).equals(event.payload)) throw new Error('receipt');
         receipt = parsed;
+        // Preserve the worker's store/write uncertainty before any outer
+        // transport/actor failure can independently increase public ambiguity.
+        computationAmbiguous = parsed.status === 'refused' && parsed.ambiguous;
       } catch { broken('worker', 'PROTOCOL'); return; }
       computationSettled = true;
-      // seal samples the same absolute deadline once; afterward even signals
-      // arriving during report/EOF/close collection cannot relabel the work.
-      budget.seal();
-      sealed = true;
+      // The V2 bootstrap also binds the canonical result to the original
+      // deployment and finishes its typed observation before OPEN->SEALED.
+      budget.seal(receipt);
+      const decision = budget.decision();
+      sealed = decision.state === 'sealed';
+      if (!sealed) syncStop();
       workerDone = true;
-      if (receipt.status !== 'ok') remember('computation', receipt.code);
+      if (receipt.status !== 'ok') remember('computation', receipt.code, false);
       send(w, () => w.acknowledge(), 'worker');
       finishHost();
     } else broken('worker', 'PROTOCOL');
   };
   const onHost = (event) => {
-    if (event.type === T.STOP) { remember('host', 'SERVICE_ABORTED'); revoke('PEER_LOSS'); return; }
+    if (event.type === T.STOP) { peerStop(event.payload, 'host'); return; }
     if (event.type === T.ACK) return;
     if (event.type !== T.RESULT || hostPending === null || event.requestId !== hostPending.hostId) {
       broken('host', 'PROTOCOL'); return;
     }
     const request = hostPending;
     hostPending = null;
-    if (event.stop !== null) { remember('host', 'SERVICE_ABORTED'); revoke('PEER_LOSS'); }
+    if (event.stop !== null) peerStop(event.stop, 'host');
     if (request.type === T.CHECK) {
-      if (!event.canceled && event.stop === null && event.payload.length === 0) {
-        hostReady = true;
-        grantCheck();
-      } else if (!event.canceled && event.payload.length !== 0) broken('host', 'PROTOCOL');
+      if (!event.canceled && event.stop === null && event.payload.length === 0) { hostReady = true; grantCheck(); }
+      else if (!event.canceled && event.payload.length !== 0) broken('host', 'PROTOCOL');
     } else {
       if (event.canceled) commandsCanceled += 1;
       else {
         try {
           lastCommand = commandEvidence(event.payload);
           commandsSettled += 1;
+          if (lastCommand.kind === 1 && lastCommand.code === 0 && lastCommand.signal === 0 && lastCommand.flags === 1023) {
+            commandsSucceeded += 1;
+          }
           nativeComplete = nativeComplete && lastCommand.flags === 1023;
-        }
-        catch { nativeUnknown = true; remember('host-result', 'SERVICE_STATUS_NATIVE_UNRESOLVED'); revoke('PROTOCOL'); }
+        } catch { nativeUnknown = true; remember('host-result', 'SERVICE_STATUS_NATIVE_UNRESOLVED'); revoke('PROTOCOL'); }
       }
-      // Even after STOP an admitted command retires with H's ACTUAL bytes.
-      replyWorker(request.workerId, event.payload);
+      replyWorker(request.workerId, event.payload); // An admitted command owes its actual bytes even after STOP.
     }
     finishHost();
   };
 
   const observeActor = (actor, side) => {
-    let resolveClose;
-    const closed = new Promise((resolve) => { resolveClose = resolve; });
-    let resolveExit;
-    const exited = new Promise((resolve) => { resolveExit = resolve; });
-    const outputs = [actor.stdout, actor.stderr].map((stream) => new Promise((resolve) => {
-      listen(stream, 'end', resolve);
-      listen(stream, 'close', resolve); // Terminal close without EOF is not successful cleanup.
-    }));
+    const close = deferred(), exit = deferred();
+    const outputs = [actor.stdout, actor.stderr].map((stream) => {
+      const done = deferred();
+      listen(stream, 'end', done.resolve);
+      listen(stream, 'close', done.resolve);
+      return done.promise;
+    });
     const state = { exit: null, close: null, error: false, stdoutBytes: 0, stderrBytes: 0,
       stdoutEof: false, stderrEof: false, report: null };
     let reportChunks = [];
@@ -341,9 +400,7 @@ export async function runStatusActorSessionInternal({ worker, host, nonce, budge
           if (!state.report.computationSettled || !state.report.protocolSettled ||
               !state.report.bridgeClose.explicitlyClosed) remember('worker-report', 'SERVICE_STATUS_BRIDGE_UNRESOLVED');
           if (!state.report.moduleClose.explicitlyClosed) remember('worker-report', 'SERVICE_STATUS_MODULE_UNRESOLVED');
-          if (!state.report.canonicalModuleClose.explicitlyClosed) {
-            remember('worker-report', 'SERVICE_STATUS_CANONICAL_MODULE_UNRESOLVED');
-          }
+          if (!state.report.canonicalModuleClose.explicitlyClosed) remember('worker-report', 'SERVICE_STATUS_CANONICAL_MODULE_UNRESOLVED');
         } catch { remember('worker-report', 'SERVICE_STATUS_REPORT_INVALID'); revoke('PROTOCOL'); }
         reportChunks = [];
       }
@@ -355,8 +412,6 @@ export async function runStatusActorSessionInternal({ worker, host, nonce, budge
     let neverStarted = false;
     listen(actor, 'error', () => {
       state.error = true;
-      // A failed Node spawn has no PID and emits error -> close, not exit.
-      // An error on an existing child (e.g. a failed send) makes no such claim.
       if (actor instanceof ChildProcess && actor.pid === undefined) {
         neverStarted = true;
         remember(`${side}-spawn`, 'SERVICE_STATUS_SPAWN_FAILED');
@@ -365,132 +420,162 @@ export async function runStatusActorSessionInternal({ worker, host, nonce, budge
     });
     listen(actor, 'exit', (code, signal) => {
       state.exit = Object.freeze({ code: Number.isInteger(code) ? code : null,
-        signal: signal === 'SIGINT' || signal === 'SIGTERM' || signal === 'SIGKILL' ? signal : signal ? 'OTHER' : null });
-      resolveExit();
+        signal: ['SIGINT', 'SIGTERM', 'SIGKILL'].includes(signal) ? signal : signal ? 'OTHER' : null });
+      exit.resolve();
       if (code !== 0 || signal != null || !(side === 'worker' ? workerDone : hostDone)) broken(side, 'PEER_LOSS');
     });
     listen(actor, 'close', (code, signal) => {
       state.close = Object.freeze({ code: Number.isInteger(code) ? code : null, signaled: signal != null });
       if (code !== 0 || signal != null) broken(side, 'PEER_LOSS');
-      // An actor close does not stand in for fd3 close, EOF or bridge.close().
-      // Only waive the impossible exit wait; keep exit evidence null.
-      if (neverStarted) resolveExit();
-      resolveClose();
+      if (neverStarted) exit.resolve();
+      close.resolve();
     });
-    return { state, closed: Promise.all([closed, exited, ...outputs]) };
+    return { state, closed: Promise.all([close.promise, exit.promise, ...outputs]) };
   };
 
+  const rollback = () => {
+    if (committed) throw new TypeError('committed status session cannot roll back');
+    if (rollbackPromise === null) {
+      rolledBack = true;
+      rollbackPromise = Promise.all([listeners.retire(), inputListeners.retire(), w?.rollback(), h?.rollback()]);
+    }
+    return rollbackPromise;
+  };
   try {
     if (workerInput !== null) {
-      const onInputError = () => {
+      inputListeners.listen(workerInput, 'error', () => {
         inputEvidence.failed = true;
         remember('worker-input', 'SERVICE_STATUS_IO_FAILED');
         if (!sealed) revoke('PEER_LOSS');
-      };
-      const detachInput = () => {
-        workerInput.removeListener('error', onInputError);
-        workerInput.removeListener('close', onInputClose);
-        resolveInput();
-      };
-      let inputRetirementScheduled = false;
-      const onInputClose = () => {
-        inputEvidence.closeObserved = true;
-        // Keep our error guard through queued write callbacks and nextTick
-        // errors. A still-open owned pipe retains its owner indefinitely.
-        if (!inputRetirementScheduled) {
-          inputRetirementScheduled = true;
-          setImmediate(detachInput);
-        }
-      };
-      workerInput.on('error', onInputError);
-      workerInput.on('close', onInputClose);
-      if (workerInput.closed === true) onInputClose();
+      });
+      inputListeners.listen(workerInput, 'finish', () => { inputEvidence.endObserved = true; });
+      inputListeners.listen(workerInput, 'close', () => { inputEvidence.closeObserved = true; inputClosed.resolve(); });
     }
-    w = createStatusTransport({ stream: worker.stdio[3], nonce, role: 'responder', ownership: 'owned', onEvent: onWorker });
-    h = createStatusTransport({ stream: host.stdio[3], nonce, role: 'requester', ownership: 'owned', onEvent: onHost });
-    const ws = observeActor(worker, 'worker');
-    const hs = observeActor(host, 'host');
-    for (const [transport, side] of [[w, 'worker'], [h, 'host']]) {
-      transport.delivery.then((evidence) => { if (evidence.failure) broken(side, 'PROTOCOL'); });
-      transport.closed.then((evidence) => { if (evidence.failure) broken(side, 'PEER_LOSS'); });
+    if (workerInput === null || workerInput.closed === true) inputClosed.resolve();
+    w = createStatusTransport({ stream: worker.stdio[3], nonce, role: 'responder', ownership: 'owned', onEvent: onWorker, deferred: true });
+    h = createStatusTransport({ stream: host.stdio[3], nonce, role: 'requester', ownership: 'owned', onEvent: onHost, deferred: true });
+    w.prepare();
+    h.prepare();
+    ws = observeActor(worker, 'worker');
+    hs = observeActor(host, 'host');
+    listen(budget.signal, 'abort', () => { if (activated && !sealed) syncStop(); });
+    prepared = failure === null;
+  } catch { remember('setup', 'SERVICE_STATUS_SETUP_FAILED'); }
+
+  const startInput = () => {
+    if (requestInput === null) { inputSlot.settled.resolve(); return; }
+    try {
+      inputSlot.lease = beginServiceOutputInternal(workerInput, requestInput, { beforeWrite: checkpoint });
+      const lease = inputSlot.lease;
+      const delivered = lease.completion.then(() => {
+        if (workerInput.destroyed || workerInput.closed) throw new Error('private input closed');
+        inputSlot.endAttempted = true;
+        workerInput.end(); // Retirement, not a new work grant; no extra callback is invoked.
+      });
+      void Promise.all([delivered.catch(() => {
+        if (lease.evidence.writeInvoked) { inputSlot.failed = true; remember('worker-input', 'SERVICE_STATUS_IO_FAILED'); }
+        syncStop();
+        if (!sealed && budget.decision().state === 'open') revoke('PEER_LOSS');
+        releaseWorkerInput();
+      }), lease.ownershipSettled]).then(() => inputSlot.settled.resolve());
+    } catch {
+      inputSlot.failed = true;
+      remember('worker-input', 'SERVICE_STATUS_IO_FAILED');
+      if (!sealed) revoke('PEER_LOSS');
+      releaseWorkerInput();
+      inputSlot.settled.resolve();
     }
-    const onAbort = () => {
-      if (sealed) return;
-      const reason = budget.signal.reason?.reason;
-      remember('budget', reason === 'SIGINT' || reason === 'SIGTERM' || reason === 'DEADLINE' ?
-        'SERVICE_ABORTED' : 'SERVICE_STATUS_BUDGET_FAILED');
-      revoke(['SIGINT', 'SIGTERM', 'DEADLINE', 'CLOCK_FAILED', 'PROTOCOL', 'PEER_LOSS'].includes(reason) ? reason : 'PROTOCOL');
-    };
-    listen(budget.signal, 'abort', onAbort);
-    for (const signal of ['SIGINT', 'SIGTERM']) listen(process, signal, () => { if (!sealed) budget.stop(signal); });
-    // An empty H CHECK proves initialization only, not executable or service
-    // authority. The producer must qualify all artifacts before calling F.
-    if (budget.signal.aborted) onAbort();
-    else if (checkpoint()) {
-      hostId = 1n;
-      hostPending = { type: T.CHECK, hostId };
-      send(h, () => h.enqueue({ type: T.CHECK, requestId: hostId, payload: EMPTY }), 'host');
-    }
-    await Promise.all([w.delivery, h.delivery, w.closed, h.closed,
-      w.ownershipSettled, h.ownershipSettled, ws.closed, hs.closed, inputClosed]);
-    const workerTransport = transportEvidence(w);
-    const hostTransport = transportEvidence(h);
+  };
+  const collect = async () => {
+    await Promise.all([w.delivery, h.delivery, w.closed, h.closed, w.ownershipSettled, h.ownershipSettled,
+      ws.closed, hs.closed, inputClosed.promise, inputSlot.settled.promise]);
+    w.dispose(); h.dispose();
+    await Promise.all([listeners.retire(), inputListeners.retire()]);
+    const workerTransport = transportEvidence(w), hostTransport = transportEvidence(h);
     const transportClean = (e) => e.protocolSettled && e.outboundDelivered && e.readableEnded &&
       e.closeObserved && !e.closeHadError && !e.failed;
     const actorClean = (s) => !s.error && s.exit?.code === 0 && s.exit.signal === null &&
       s.close?.code === 0 && !s.close.signaled && s.stdoutEof && s.stderrEof;
-    const transportClosed = (e) => e.readableEnded && e.closeObserved;
     const actorClosed = (s) => s.exit !== null && s.close !== null && s.stdoutEof && s.stderrEof;
+    const transportClosed = (e) => e.readableEnded && e.closeObserved;
     if (!transportClean(workerTransport) || !transportClean(hostTransport) || !actorClean(ws.state) || !actorClean(hs.state)) {
       remember('settlement', 'SERVICE_STATUS_UNSETTLED');
     }
     if (!ws.state.report?.bridgeClose.explicitlyClosed || !ws.state.report?.computationSettled || !ws.state.report?.protocolSettled) {
       remember('worker-report', 'SERVICE_STATUS_BRIDGE_UNRESOLVED');
     }
-    if (!ws.state.report?.moduleClose.explicitlyClosed) {
-      remember('worker-report', 'SERVICE_STATUS_MODULE_UNRESOLVED');
-    }
-    if (!ws.state.report?.canonicalModuleClose.explicitlyClosed) {
-      remember('worker-report', 'SERVICE_STATUS_CANONICAL_MODULE_UNRESOLVED');
-    }
-    const hostExplicitlyClosed = transportClosed(hostTransport) && actorClosed(hs.state);
+    if (!ws.state.report?.moduleClose.explicitlyClosed) remember('worker-report', 'SERVICE_STATUS_MODULE_UNRESOLVED');
+    if (!ws.state.report?.canonicalModuleClose.explicitlyClosed) remember('worker-report', 'SERVICE_STATUS_CANONICAL_MODULE_UNRESOLVED');
+    // Only H's documented clean exit0 certifies its checked native closes.
+    // Actual exit3 (or any other nonzero/signal) cannot be promoted by fd3 EOF.
+    const hostExplicitlyClosed = transportClean(hostTransport) && actorClean(hs.state);
     const nativeSettled = nativeComplete && !nativeUnknown && hostPending === null && commandsForwarded === commandsSettled;
     if (!nativeSettled) remember('native', 'SERVICE_STATUS_NATIVE_UNRESOLVED');
-    const cleanupConfirmed = transportClosed(workerTransport) && hostExplicitlyClosed && actorClosed(ws.state) &&
-      ws.state.report?.bridgeClose.explicitlyClosed === true && ws.state.report?.moduleClose.explicitlyClosed === true &&
-      ws.state.report?.canonicalModuleClose.explicitlyClosed === true &&
+    const cleanupConfirmed = receipt !== null && !computationAmbiguous && preparation.cleanupConfirmed &&
+      transportClosed(workerTransport) && hostExplicitlyClosed &&
+      actorClosed(ws.state) && ws.state.report?.bridgeClose.explicitlyClosed === true &&
+      ws.state.report?.moduleClose.explicitlyClosed === true && ws.state.report?.canonicalModuleClose.explicitlyClosed === true &&
       nativeSettled && (workerInput === null || inputEvidence.closeObserved);
-    teardown();
-    // Both transport ownership promises and owned-input retirement have already
-    // completed. Neither failed delivery nor actor exit supplies that evidence.
-    let finalClock = Object.freeze({ state: 'not-observed', observedNs: null, reason: 'CLEANUP_UNCONFIRMED' });
-    if (cleanupConfirmed) {
-      try {
-        const observation = budget.observeFinalClock();
-        if (!observation || !Object.isFrozen(observation) ||
-            Reflect.ownKeys(observation).some((key) => typeof key !== 'string' ||
-              !Object.hasOwn(Object.getOwnPropertyDescriptor(observation, key), 'value')) ||
-            Reflect.ownKeys(observation).length !== (observation.state === 'observed' ? 2 : 3) ||
-            (!(exact(observation, ['state', 'observedNs']) && observation.state === 'observed' &&
-              typeof observation.observedNs === 'bigint' && observation.observedNs > 0n && observation.observedNs <= MAX_NS) &&
-            !(exact(observation, ['state', 'observedNs', 'code']) && observation.state === 'failed' &&
-              observation.observedNs === null && observation.code === 'CLOCK_FAILED'))) throw new Error('clock');
-        finalClock = observation;
-      } catch { finalClock = Object.freeze({ state: 'failed', observedNs: null, code: 'CLOCK_FAILED' }); }
+    const settlementConfirmed = !settlementFailed && cleanupConfirmed && transportClean(workerTransport) && actorClean(ws.state) &&
+      ws.state.report?.computationSettled === true && ws.state.report?.protocolSettled === true &&
+      !inputEvidence.failed && !inputSlot.failed;
+    const decision = budget.decision();
+    const ok = failure === null && decision.state === 'sealed' && receipt?.status === 'ok' && computationSettled && settlementConfirmed;
+    if (receipt?.status === 'ok' && !ok) {
+      const code = ABORT_REASONS.has(decision.reason) ? 'SERVICE_ABORTED' : 'SERVICE_IO_FAILED';
+      receipt = Object.freeze({ status: 'refused', operation: 'status', code,
+        message: ERROR_MESSAGES[code], writes: receipt.writes, ambiguous: true });
+    } else if (receipt?.status === 'refused' && (!settlementConfirmed || receipt.writes > 0)) {
+      receipt = Object.freeze({ ...receipt, ambiguous: true });
     }
-    if (finalClock.state !== 'observed') remember('final-clock', 'SERVICE_STATUS_BUDGET_FAILED');
-    return Object.freeze({ ok: failure === null && revoked === null && receipt?.status === 'ok' && computationSettled &&
-      nativeSettled && ws.state.report?.canonicalModuleClose.explicitlyClosed === true && finalClock.state === 'observed',
-      receipt, computationSettled, failure, stop: revoked, finalClock,
-      worker: Object.freeze({ ...ws.state, transport: workerTransport, input: Object.freeze({ ...inputEvidence }) }),
+    const submitted = inputSlot.lease?.evidence.writeInvoked === true;
+    return Object.freeze({ ok, receipt, computationSettled, failure, stop: revoked, decision,
+      writes: Object.freeze({ state: !computationAmbiguous && (receipt !== null || (!submitted && !initialGranted)) ?
+        'confirmed' : 'unknown', count: receipt?.writes ?? 0 }),
+      cleanupConfirmed, retirementConfirmed: true, preparation,
+      worker: Object.freeze({ ...ws.state, transport: workerTransport,
+        input: Object.freeze({ ...inputEvidence, requestSubmitted: submitted, endAttempted: inputSlot.endAttempted,
+          lease: inputSlot.lease?.evidence ?? null }) }),
       host: Object.freeze({ ...hs.state, transport: hostTransport, explicitlyClosed: hostExplicitlyClosed,
-        commandsForwarded, commandsSettled, commandsCanceled, nativeSettled, nativeUnknown, lastCommand }) });
-  } catch (error) {
-    if (!sealed) revoke('PROTOCOL');
-    throw error;
-  } finally {
-    // This is a work seal only, never resource evidence. It also disarms the
-    // supplied budget on setup failure without introducing a cleanup timeout.
-    teardown();
+        commandsForwarded, commandsSettled, commandsSucceeded, commandsCanceled, nativeSettled, nativeUnknown, lastCommand }) });
+  };
+  return Object.freeze({
+    prepared,
+    rollback,
+    commit() {
+      if (!prepared || committed || rolledBack) throw new TypeError('invalid status session commit');
+      committed = true;
+      return Object.freeze({ outcome: outcome.promise, activate() {
+        if (activated) throw new TypeError('status session already activated');
+        activated = true;
+        // Every observer and the empty input-lease slot already has an owner.
+        for (const [transport, side] of [[w, 'worker'], [h, 'host']]) {
+          transport.activate();
+          void transport.delivery.then((e) => { if (e.failure) broken(side, 'PROTOCOL'); });
+          void transport.closed.then((e) => { if (e.failure) broken(side, 'PEER_LOSS'); });
+        }
+        if (budget.decision().state === 'stopped') syncStop();
+        else if (checkpoint()) {
+          hostId = 1n;
+          hostPending = { type: T.CHECK, hostId };
+          send(h, () => h.enqueue({ type: T.CHECK, requestId: hostId, payload: EMPTY }), 'host');
+        } else syncStop();
+        startInput();
+        void collect().then(outcome.resolve);
+      } });
+    },
+  });
+}
+
+// Direct private callers already own both handles and request production. The
+// operation owner uses prepare/commit itself to retain acquisition on failure.
+export async function runStatusActorSessionInternal(options) {
+  const prepared = prepareStatusActorSessionInternal(options);
+  if (!prepared.prepared) {
+    await prepared.rollback();
+    throw new TypeError('private status session preparation failed');
   }
+  const committed = prepared.commit();
+  committed.activate();
+  return committed.outcome;
 }

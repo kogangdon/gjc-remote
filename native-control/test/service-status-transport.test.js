@@ -199,6 +199,38 @@ test('explicit stream ownership and binary role/nonce validation precede listene
   objects.destroy();
 });
 
+test('prepared transport sends no bytes and rollback removes install-then-throw listeners without destroying acquisition streams', async (t) => {
+  const { left } = pair(t);
+  const errors = left.listeners('error');
+  const originalOn = left.on;
+  left.on = function (event, listener) {
+    originalOn.call(this, event, listener);
+    if (event === 'close') throw new Error('installed close observer then failed');
+    return this;
+  };
+  const endpoint = createStatusTransport({ stream: left, nonce: NONCE, role: 'requester',
+    ownership: 'owned', deferred: true, onEvent() {} });
+  assert.throws(() => endpoint.prepare());
+  left.on = originalOn;
+  await endpoint.rollback();
+  assert.equal(left.destroyed, false);
+  assert.equal(left.handoffs.length, 0);
+  assert.deepEqual(left.listeners('error'), errors);
+  assert.throws(() => endpoint.activate(), TypeError);
+});
+
+test('prepared transport cannot dispatch or write before explicit activation', async (t) => {
+  const { left } = pair(t);
+  const endpoint = createStatusTransport({ stream: left, nonce: NONCE, role: 'requester',
+    ownership: 'owned', deferred: true, onEvent() {} });
+  endpoint.prepare();
+  request(endpoint);
+  await turn();
+  assert.equal(left.handoffs.length, 0);
+  await endpoint.rollback();
+  assert.equal(left.destroyed, false);
+});
+
 test('asynchronous fragmented duplex carries correlated requests/results, backpressure, ACK and normal EOF', async (t) => {
   const { left, right } = pair(t, { fragmentBytes: 37 });
   const requested = Buffer.alloc(90001, 0x35);

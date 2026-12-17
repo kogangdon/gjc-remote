@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { EventEmitter, getEventListeners } from 'node:events';
 import { Duplex, PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
-import { buildServiceStatusReceipt } from '@gjc-remote/shared/service-lifecycle-envelope';
+import { buildServiceStatusReceipt, deriveServiceInstanceKey } from '@gjc-remote/shared/service-lifecycle-envelope';
+import { canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
 import { canonicalServiceReceipt } from '../src/service-cli.js';
 import { createStatusOperationBudget } from '../src/service-status-budget.js';
 import { STATUS_MESSAGE_TYPE as T, encodeStatusProtocolFrame } from '../src/service-status-protocol.js';
-import { runStatusActorSessionInternal } from '../src/service-status-session.js';
+import { prepareStatusActorSessionInternal, runStatusActorSessionInternal } from '../src/service-status-session.js';
 import { createStatusTransport } from '../src/service-status-transport.js';
 
 // ASYNCHRONOUS MODEL EVIDENCE ONLY. Real fragmented Duplex streams and the
@@ -15,6 +16,7 @@ import { createStatusTransport } from '../src/service-status-transport.js';
 // CLOCK_MONOTONIC, NAPI, native descriptor close, exec/reap or service proof.
 const NONCE = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
 const EMPTY = Buffer.alloc(0);
+const TARGET = Object.freeze({ serviceKey: 'bot', component: 'bot', platform: 'linux', architecture: 'x64' });
 const diagnosticJson = (value) => JSON.stringify(value, (key, item) => typeof item === 'bigint' ? String(item) : item);
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 const deferred = () => {
@@ -46,18 +48,26 @@ async function until(predicate) {
   }
   assert.fail('model asynchronous condition did not occur');
 }
-function okReceipt() {
+function okReceipt(target = TARGET) {
   return { status: 'ok', operation: 'status', writes: 0, receipt: buildServiceStatusReceipt({
-    component: 'bot', serviceKey: 'bot', platform: 'linux', architecture: 'x64',
+    ...target,
     serviceGeneration: 0, manifestFingerprint: null, resourceProof: null, transactionFingerprint: null,
     ownership: 'absent', service: 'missing', activation: 'disabled-not-startable', tree: 'empty',
     startupEvidence: 'none', connectivityObservation: 'unknown', providerHealth: 'unknown', workspaceHealth: 'unknown',
-    supervisorProvenance: 'not-applicable', recovery: 'clean', observedAtMs: 1,
+    supervisorProvenance: target.platform === 'linux' ? 'not-applicable' : 'unknown', recovery: 'clean', observedAtMs: 1,
   }) };
 }
-function refusedReceipt() {
+function refusedReceipt(fields = {}) {
   return { status: 'refused', operation: 'status', code: 'SERVICE_ABORTED',
-    message: 'service operation aborted', writes: 0, ambiguous: false };
+    message: 'service operation aborted', writes: 0, ambiguous: false, ...fields };
+}
+function assertSettlementRefusal(outcome, code = 'SERVICE_IO_FAILED') {
+  assert.equal(outcome.ok, false);
+  assert.deepEqual(outcome.receipt, { status: 'refused', operation: 'status', code,
+    message: code === 'SERVICE_ABORTED' ? 'service operation aborted' : 'service operation failed',
+    writes: 0, ambiguous: true });
+  assert.ok(Object.isFrozen(outcome.receipt));
+  assert.doesNotThrow(() => canonicalServiceReceipt(outcome.receipt));
 }
 function report(close = {}, moduleClose = {}, canonicalModuleClose = {}) {
   return { computationSettled: true, protocolSettled: true,
@@ -148,17 +158,16 @@ function model(t, options = {}) {
   const worker = actor(t, wp.left, options.workerActorOptions), host = actor(t, hp.left, options.hostActorOptions);
   worker.stdin = options.workerInput ?? null;
   let finalObservations = 0;
-  const actualBudget = createStatusOperationBudget({ clock: options.clock ?? (() => 1n),
-    deadlineNs: options.deadlineNs ?? 9_000_000_000_000_000_000n });
+  const owner = createStatusOperationBudget({ clock: options.clock ?? (() => 1n) });
+  const actualBudget = owner.claim();
   const budget = Object.freeze({ ...actualBudget, seal() {
     options.onSeal?.();
     return actualBudget.seal();
   }, observeFinalClock() {
     finalObservations += 1;
-    options.onFinalClock?.();
-    return options.observeFinalClock ? options.observeFinalClock(actualBudget) : actualBudget.observeFinalClock();
+    throw new Error('session must never acquire the main final-observer capability');
   } });
-  t.after(() => actualBudget.seal());
+  t.after(() => owner.dispose());
   const workerEvents = [], hostEvents = [], replies = new Map();
   let hostCheck = null, invoke = null;
   let workerPeer, hostPeer;
@@ -179,7 +188,7 @@ function model(t, options = {}) {
       } else if (event.type === T.STOP && options.holdStartup && hostCheck) {
         hostPeer.respond(hostCheck.requestId, EMPTY); // actual admitted startup CHECK retirement
         hostCheck = null;
-      } else if (event.type === T.DONE) hostPeer.acknowledge();
+      } else if (event.type === T.DONE && !options.holdHostAck) hostPeer.acknowledge();
     } });
   const workerFinish = deferred();
   if (!options.holdWorkerFinish) workerFinish.resolve();
@@ -194,7 +203,8 @@ function model(t, options = {}) {
     await host.finishModel(EMPTY, options.hostExitCode ?? 0);
   });
   let settled = false;
-  const outcome = runStatusActorSessionInternal({ worker, host, nonce: NONCE, budget });
+  const outcome = runStatusActorSessionInternal({ worker, host, nonce: NONCE, budget,
+    target: Object.hasOwn(options, 'target') ? options.target : TARGET });
   outcome.then(() => { settled = true; }, () => { settled = true; });
   const request = (type, id, payload = EMPTY) => {
     const reply = deferred(); replies.set(id, reply);
@@ -243,9 +253,10 @@ test('model: H startup gates W CHECK; F forwards opaque INVOKEs with independent
   assert.equal(outcome.host.explicitlyClosed, true);
   assert.equal(outcome.host.commandsSettled, 2);
   assert.equal(outcome.host.nativeUnknown, false);
-  assert.deepEqual(outcome.finalClock, { state: 'observed', observedNs: 1n });
-  assert.ok(Object.isFrozen(outcome.finalClock));
-  assert.equal(m.finalObservations, 1);
+  assert.equal(outcome.host.commandsSucceeded, 2);
+  assert.equal(outcome.cleanupConfirmed, true);
+  assert.equal(Object.hasOwn(outcome, 'finalClock'), false);
+  assert.equal(m.finalObservations, 0);
   assert.deepEqual(m.hostEvents.filter((e) => e.type === T.INVOKE).map((e) => e.requestId), [2n, 3n]);
   for (const side of ['worker', 'host']) {
     assert.equal(outcome[side].transport.protocolSettled, true);
@@ -256,6 +267,58 @@ test('model: H startup gates W CHECK; F forwards opaque INVOKEs with independent
   }
   assert.equal(m.worker.listenerCount('error'), 1, 'borrowed caller listener remains');
   assert.equal(m.worker.stdout.listenerCount('data'), 0, 'only F listeners removed');
+});
+
+for (const target of [
+  { ...TARGET, component: 'daemon', serviceKey: deriveServiceInstanceKey('requested-host') },
+  { ...TARGET, architecture: 'arm64' },
+  { ...TARGET, platform: 'win32' },
+]) {
+  test(`model: matching ${target.component}/${target.platform}/${target.architecture} target is accepted independently of F's tuple`, async (t) => {
+    const m = model(t, { target });
+    await m.request(T.CHECK, 1n);
+    const receipt = okReceipt(target);
+    m.done(receipt);
+    const outcome = await m.outcome;
+    assert.equal(outcome.ok, true);
+    assert.deepEqual(outcome.receipt, receipt);
+    assert.equal(outcome.computationSettled, true);
+  });
+}
+
+for (const [name, target, reportedTarget] of [
+  ['service key', { ...TARGET, component: 'daemon', serviceKey: deriveServiceInstanceKey('requested-host') },
+    { ...TARGET, component: 'daemon', serviceKey: deriveServiceInstanceKey('other-host') }],
+  ['component', TARGET, { ...TARGET, component: 'daemon', serviceKey: deriveServiceInstanceKey('other-host') }],
+  ['platform', TARGET, { ...TARGET, platform: 'win32' }],
+  ['architecture', TARGET, { ...TARGET, architecture: 'arm64' }],
+]) {
+  test(`model: a canonical status receipt for a different ${name} is not computation evidence`, async (t) => {
+    const m = model(t, { target });
+    await m.request(T.CHECK, 1n);
+    m.done(okReceipt(reportedTarget));
+    const outcome = await m.outcome;
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.receipt, null);
+    assert.equal(outcome.computationSettled, false);
+    assert.deepEqual(outcome.failure, { phase: 'worker', code: 'SERVICE_STATUS_PROTOCOL_FAILED' });
+    assert.equal(outcome.worker.transport.failed, true);
+    assert.equal(m.workerEvents.some((event) => event.type === T.ACK), false);
+    assert.equal(outcome.host.commandsForwarded, 0);
+  });
+}
+
+test('model: later caller mutation cannot change the snapshotted request target', async (t) => {
+  const target = { ...TARGET };
+  const m = model(t, { target });
+  target.component = 'daemon';
+  target.serviceKey = deriveServiceInstanceKey('other-host');
+  target.architecture = 'arm64';
+  await m.request(T.CHECK, 1n);
+  m.done(okReceipt(TARGET));
+  const outcome = await m.outcome;
+  assert.equal(outcome.ok, true);
+  assert.deepEqual(outcome.receipt, okReceipt(TARGET));
 });
 
 test('model: budget STOP reaches H while W awaits initial CHECK, without waiting for W DONE or ACK', async (t) => {
@@ -320,8 +383,8 @@ for (const [name, fields] of [
     assert.equal(outcome.host.nativeUnknown, false);
     assert.equal(outcome.host.lastCommand.flags, fields.flags);
     assert.equal(outcome.host.nativeSettled, fields.flags === 1023);
-    assert.equal(outcome.finalClock.state, fields.flags === 1023 ? 'observed' : 'not-observed');
-    assert.equal(m.finalObservations, fields.flags === 1023 ? 1 : 0);
+    assert.equal(outcome.cleanupConfirmed, fields.flags === 1023);
+    assert.equal(m.finalObservations, 0);
     assert.equal(outcome.host.explicitlyClosed, true);
     assert.equal(outcome.ok, false, 'command closure and service outcome are separate');
   });
@@ -355,7 +418,7 @@ for (const [name, bytes] of [
     assert.equal(outcome.host.nativeUnknown, true);
     assert.equal(outcome.host.nativeSettled, false);
     assert.equal(outcome.host.commandsSettled, 0);
-    assert.deepEqual(outcome.finalClock, { state: 'not-observed', observedNs: null, reason: 'CLEANUP_UNCONFIRMED' });
+    assert.equal(outcome.cleanupConfirmed, false);
     assert.equal(m.finalObservations, 0);
   });
 }
@@ -427,10 +490,10 @@ test('model: H death with outstanding INVOKE returns uncertainty and never inven
   assert.equal(outcome.host.nativeUnknown, true);
   assert.equal(outcome.host.nativeSettled, false);
   assert.equal(outcome.host.transport.readableEnded, true);
-  assert.equal(outcome.host.explicitlyClosed, true,
-    'physical H descriptor settlement is separate from nonzero exit and missing native result');
+  assert.equal(outcome.host.explicitlyClosed, false,
+    'a nonzero H exit cannot establish its checked native close contract');
   assert.equal(outcome.host.commandsSettled, 0);
-  assert.equal(outcome.finalClock.state, 'not-observed');
+  assert.equal(outcome.cleanupConfirmed, false);
   assert.equal(m.finalObservations, 0);
   assert.equal(m.workerEvents.some((event) => event.type === T.RESULT && event.requestId === 2n), false);
   assert.equal(outcome.worker.transport.failed, true);
@@ -454,13 +517,12 @@ test('model: valid DONE seals computation; late signal cannot STOP or relabel su
   assert.equal(outcome.receipt.status, 'ok');
 });
 
-test('model: explicit W bridge close refusal overrides clean DONE/ACK and actor exit0, without rewriting the receipt', async (t) => {
+test('model: explicit W bridge close refusal replaces inner success despite clean DONE/ACK and actor exit0', async (t) => {
   const m = model(t, { workerReport: report({ explicitlyClosed: false, closeErrno: 4 }) });
   await m.request(T.CHECK, 1n);
   m.done();
   const outcome = await m.outcome;
-  assert.equal(outcome.ok, false);
-  assert.equal(outcome.receipt.status, 'ok');
+  assertSettlementRefusal(outcome);
   assert.equal(outcome.computationSettled, true);
   assert.equal(outcome.worker.transport.protocolSettled, true);
   assert.equal(outcome.worker.close.code, 0);
@@ -468,7 +530,7 @@ test('model: explicit W bridge close refusal overrides clean DONE/ACK and actor 
   assert.equal(outcome.worker.report.bridgeClose.closeErrno, 4);
   assert.equal(outcome.worker.report.moduleClose.explicitlyClosed, true);
   assert.equal(outcome.worker.report.canonicalModuleClose.explicitlyClosed, true);
-  assert.equal(outcome.finalClock.state, 'not-observed');
+  assert.equal(outcome.cleanupConfirmed, false);
   assert.equal(m.finalObservations, 0);
   assert.equal(outcome.host.explicitlyClosed, true);
   assert.deepEqual(outcome.failure, { phase: 'worker-report', code: 'SERVICE_STATUS_BRIDGE_UNRESOLVED' });
@@ -478,8 +540,7 @@ test('model: extra receipt in W private report is refused independently of canon
   const m = model(t, { workerReport: { ...report(), receipt: okReceipt() } });
   await m.request(T.CHECK, 1n); m.done();
   const outcome = await m.outcome;
-  assert.equal(outcome.ok, false);
-  assert.equal(outcome.receipt.status, 'ok');
+  assertSettlementRefusal(outcome);
   assert.equal(outcome.worker.report, null);
   assert.equal(outcome.failure.code, 'SERVICE_STATUS_REPORT_INVALID');
 });
@@ -494,9 +555,7 @@ for (const [name, moduleClose] of [
     await m.request(T.CHECK, 1n);
     m.done();
     const outcome = await m.outcome;
-    assert.equal(outcome.ok, false);
-    assert.equal(outcome.receipt.status, 'ok');
-    assert.equal(outcome.receipt.writes, 0);
+    assertSettlementRefusal(outcome);
     assert.equal(outcome.computationSettled, true);
     assert.equal(outcome.worker.transport.protocolSettled, true);
     assert.equal(outcome.worker.transport.outboundDelivered, true);
@@ -504,7 +563,7 @@ for (const [name, moduleClose] of [
     assert.equal(outcome.worker.report.bridgeClose.explicitlyClosed, true);
     assert.deepEqual(outcome.worker.report.moduleClose, moduleClose);
     assert.equal(outcome.worker.report.canonicalModuleClose.explicitlyClosed, true);
-    assert.equal(outcome.finalClock.state, 'not-observed');
+    assert.equal(outcome.cleanupConfirmed, false);
     assert.equal(m.finalObservations, 0);
     assert.equal(outcome.host.explicitlyClosed, true);
     assert.equal(outcome.host.nativeSettled, true, 'W module evidence must not relabel H settlement');
@@ -538,13 +597,12 @@ for (const [name, moduleClose] of [
     await m.request(T.CHECK, 1n);
     m.done();
     const outcome = await m.outcome;
-    assert.equal(outcome.ok, false);
-    assert.equal(outcome.receipt.status, 'ok');
+    assertSettlementRefusal(outcome);
     assert.equal(outcome.worker.close.code, 0);
     assert.equal(outcome.worker.report, null);
     assert.equal(outcome.host.nativeSettled, true);
     assert.equal(outcome.failure.code, 'SERVICE_STATUS_REPORT_INVALID');
-    assert.equal(outcome.finalClock.state, 'not-observed');
+    assert.equal(outcome.cleanupConfirmed, false);
     assert.equal(m.finalObservations, 0);
   });
 }
@@ -564,7 +622,8 @@ for (const [name, canonicalModuleClose] of [
       m.done(receipt);
       const outcome = await m.outcome;
       assert.equal(outcome.ok, false);
-      assert.deepEqual(outcome.receipt, receipt, 'canonical close never rewrites the service receipt');
+      if (refused) assert.deepEqual(outcome.receipt, { ...receipt, ambiguous: true });
+      else assertSettlementRefusal(outcome);
       assert.equal(outcome.receipt.writes, 0);
       assert.equal(outcome.computationSettled, true);
       assert.equal(outcome.worker.report.computationSettled, true);
@@ -593,7 +652,7 @@ for (const [name, canonicalModuleClose] of [
         flags: 1023, adopted: 0, stdoutBytes: 20, stderrBytes: 20 });
       assert.deepEqual(outcome.failure, refused ? { phase: 'computation', code: 'SERVICE_ABORTED' } :
         { phase: 'worker-report', code: 'SERVICE_STATUS_CANONICAL_MODULE_UNRESOLVED' });
-      assert.deepEqual(outcome.finalClock, { state: 'not-observed', observedNs: null, reason: 'CLEANUP_UNCONFIRMED' });
+      assert.equal(outcome.cleanupConfirmed, false);
       assert.equal(m.finalObservations, 0);
     });
   }
@@ -627,8 +686,7 @@ for (const [name, canonicalModuleClose] of [
     await m.request(T.INVOKE, 2n);
     m.done();
     const outcome = await m.outcome;
-    assert.equal(outcome.ok, false);
-    assert.deepEqual(outcome.receipt, okReceipt());
+    assertSettlementRefusal(outcome);
     assert.equal(outcome.computationSettled, true);
     assert.equal(outcome.worker.report, null);
     assert.equal(outcome.worker.close.code, 0);
@@ -637,7 +695,7 @@ for (const [name, canonicalModuleClose] of [
     assert.equal(outcome.host.nativeUnknown, false);
     assert.equal(outcome.host.commandsSettled, 1);
     assert.deepEqual(outcome.failure, { phase: 'worker-report', code: 'SERVICE_STATUS_REPORT_INVALID' });
-    assert.deepEqual(outcome.finalClock, { state: 'not-observed', observedNs: null, reason: 'CLEANUP_UNCONFIRMED' });
+    assert.equal(outcome.cleanupConfirmed, false);
     assert.equal(m.finalObservations, 0);
   });
 }
@@ -660,12 +718,11 @@ for (const [name, bytes] of [
     await m.request(T.CHECK, 1n);
     m.done();
     const outcome = await m.outcome;
-    assert.equal(outcome.ok, false);
-    assert.deepEqual(outcome.receipt, okReceipt());
+    assertSettlementRefusal(outcome);
     assert.equal(outcome.worker.report, null);
     assert.equal(outcome.host.nativeSettled, true);
     assert.deepEqual(outcome.failure, { phase: 'worker-report', code: 'SERVICE_STATUS_REPORT_INVALID' });
-    assert.equal(outcome.finalClock.state, 'not-observed');
+    assert.equal(outcome.cleanupConfirmed, false);
     assert.equal(m.finalObservations, 0);
   });
 }
@@ -746,7 +803,7 @@ test('model: H canceled-before-admission RESULT is correlation retirement, not n
   assert.equal(outcome.host.nativeSettled, false);
   assert.equal(outcome.host.nativeUnknown, false, 'canceled correlation is not malformed native evidence');
   assert.equal(outcome.host.lastCommand, null);
-  assert.equal(outcome.finalClock.state, 'not-observed');
+  assert.equal(outcome.cleanupConfirmed, false);
   assert.equal(m.finalObservations, 0);
   assert.equal(outcome.host.explicitlyClosed, true, 'H actor descriptor close is separate');
 });
@@ -766,7 +823,7 @@ test('model: wrong H RESULT correlation is protocol failure, not an actual comma
   assert.equal(outcome.host.commandsSettled, 0);
   assert.equal(outcome.host.nativeUnknown, true);
   assert.equal(outcome.host.transport.failed, true);
-  assert.equal(outcome.finalClock.state, 'not-observed');
+  assert.equal(outcome.cleanupConfirmed, false);
   assert.equal(m.finalObservations, 0);
   assert.equal(m.workerEvents.some((event) => event.type === T.RESULT && event.requestId === 2n), false);
 });
@@ -834,7 +891,49 @@ test('model: clean exit0 with a refused service receipt preserves independent pr
   assert.equal(outcome.worker.close.code, 0);
   assert.equal(outcome.worker.report.bridgeClose.explicitlyClosed, true);
   assert.equal(outcome.host.explicitlyClosed, true);
-  assert.deepEqual(outcome.finalClock, { state: 'observed', observedNs: 1n });
+  assert.equal(outcome.cleanupConfirmed, true);
+});
+
+for (const writes of [0, 3, Number.MAX_SAFE_INTEGER]) {
+  for (const ambiguous of [false, true]) {
+    for (const confirmed of [false, true]) {
+      test(`model: refusal writes=${writes}, ambiguous=${ambiguous} survive settlement confirmed=${confirmed}`, async (t) => {
+        const m = model(t, confirmed ? {} : { workerReport: report({}, {},
+          { attempted: true, explicitlyClosed: false, closeErrno: null }) });
+        await m.request(T.CHECK, 1n);
+        const receipt = refusedReceipt({ code: 'SERVICE_ACCESS_DENIED', message: 'service access denied', writes, ambiguous });
+        m.done(receipt);
+        const outcome = await m.outcome;
+        assert.equal(outcome.ok, false);
+        assert.equal(outcome.computationSettled, true);
+        assert.deepEqual(outcome.receipt, { ...receipt, ambiguous: ambiguous || writes > 0 || !confirmed });
+        assert.deepEqual(outcome.failure, { phase: 'computation', code: 'SERVICE_ACCESS_DENIED' });
+        assert.equal(outcome.worker.report.canonicalModuleClose.explicitlyClosed, confirmed);
+        assert.equal(outcome.host.nativeSettled, true);
+        assert.equal(outcome.cleanupConfirmed, confirmed && !ambiguous,
+          'actor/module closure cannot prove store cleanup for an originally ambiguous DONE');
+        assert.deepEqual(outcome.writes, { state: ambiguous ? 'unknown' : 'confirmed', count: writes },
+          'only original worker ambiguity demotes the cumulative count, not outer-only settlement failure');
+        assert.equal(outcome.retirementConfirmed, true);
+        assert.equal(m.finalObservations, 0);
+        assert.doesNotThrow(() => canonicalServiceReceipt(outcome.receipt));
+      });
+    }
+  }
+}
+
+test('model: an actual abort cannot be overwritten by a later inner success with clean physical settlement', async (t) => {
+  const m = model(t);
+  await m.request(T.CHECK, 1n);
+  m.budget.stop('SIGINT');
+  m.done();
+  const outcome = await m.outcome;
+  assertSettlementRefusal(outcome, 'SERVICE_ABORTED');
+  assert.equal(outcome.stop, 'SIGINT');
+  assert.equal(outcome.computationSettled, true);
+  assert.equal(outcome.worker.report.bridgeClose.explicitlyClosed, true);
+  assert.equal(outcome.host.nativeSettled, true);
+  assert.equal(outcome.cleanupConfirmed, true);
 });
 
 test('model: a coalesced H STOP plus actual RESULT never becomes synthetic empty cancellation', async (t) => {
@@ -854,44 +953,210 @@ test('model: a coalesced H STOP plus actual RESULT never becomes synthetic empty
   const reply = await pending;
   assert.deepEqual(reply.payload, actual);
   assert.notEqual(reply.stop, null);
-  m.done(refusedReceipt());
+  const original = refusedReceipt({ code: 'SERVICE_ACCESS_DENIED', message: 'service access denied' });
+  m.done(original);
   const outcome = await m.outcome;
   assert.equal(outcome.host.commandsSettled, 1);
   assert.equal(outcome.host.commandsCanceled, 0);
   assert.equal(outcome.host.lastCommand.code, 7);
   assert.equal(outcome.host.nativeSettled, true);
+  assert.equal(outcome.cleanupConfirmed, true);
+  assert.deepEqual(outcome.receipt, original, 'orderly STOP is not failed physical settlement');
+  assert.equal(outcome.stop, 'DEADLINE');
+  assert.equal(outcome.host.commandsSucceeded, 0, 'a settled nonzero command is not a successful query');
 });
 
-test('model: a later W STOP in the same decoded INVOKE batch revokes before any H forward grant', async (t) => {
+for (const refused of [false, true]) {
+  test(`model: legal H SIGNAL after sealed ${refused ? 'refusal' : 'success'} preserves its outcome and still owes ACK`, async (t) => {
+    const m = model(t, { holdHostAck: true, holdWorkerFinish: true });
+    await m.request(T.CHECK, 1n);
+    const original = refused ? refusedReceipt({ code: 'SERVICE_ACCESS_DENIED', message: 'service access denied' }) : okReceipt();
+    m.done(original);
+    await until(() => m.hostEvents.some((event) => event.type === T.DONE));
+    assert.equal(m.budget.decision().state, 'sealed');
+    m.hostPeer.stop(Buffer.from('SIGNAL'));
+    for (let count = 0; count < 8; count += 1) await turn();
+    assert.equal(m.settled, false, 'legal STOP never substitutes for ACK/actor retirement');
+    assert.equal(m.budget.decision().state, 'sealed');
+    m.hostPeer.acknowledge();
+    m.releaseWorker();
+    const outcome = await m.outcome;
+    assert.equal(outcome.ok, !refused);
+    assert.deepEqual(outcome.receipt, original);
+    assert.equal(outcome.stop, null);
+    assert.equal(outcome.cleanupConfirmed, true);
+  });
+}
+
+test('model: pre-seal H SIGNAL is orderly H_SIGNAL, never main SIGTERM or peer loss', async (t) => {
+  const m = model(t, { holdInvoke: true });
+  await m.request(T.CHECK, 1n);
+  const pending = m.request(T.INVOKE, 2n);
+  await until(() => m.invoke !== null);
+  m.hostPeer.stop(Buffer.from('SIGNAL'));
+  m.hostPeer.respond(m.invoke.requestId, result({ kind: 2, code: 0xffffffff, signal: 15 }));
+  await pending;
+  const original = refusedReceipt();
+  m.done(original);
+  const outcome = await m.outcome;
+  assert.equal(outcome.stop, 'H_SIGNAL');
+  assert.deepEqual(outcome.decision, { state: 'stopped', reason: 'H_SIGNAL' });
+  assert.deepEqual(outcome.receipt, original);
+  assert.equal(outcome.cleanupConfirmed, true);
+});
+
+test('model: a true H error after sealed DONE still refuses despite legal late STOP', async (t) => {
+  const m = model(t, { holdHostAck: true });
+  await m.request(T.CHECK, 1n);
+  m.done();
+  await until(() => m.hostEvents.some((event) => event.type === T.DONE));
+  m.hostPeer.stop(Buffer.from('SIGNAL'));
+  m.host.emit('error', new Error('late physical host failure'));
+  const outcome = await m.outcome;
+  assertSettlementRefusal(outcome);
+  assert.equal(outcome.decision.state, 'sealed');
+  assert.equal(outcome.host.explicitlyClosed, false);
+  assert.equal(outcome.cleanupConfirmed, false);
+});
+
+for (const coalesced of [false, true]) {
+  test(`model: exact native OUTPUT_LIMIT STOP ${coalesced ? 'coalesced with' : 'preceding'} actual RESULT preserves correlation and cleanup evidence`, async (t) => {
+    const m = model(t, { holdInvoke: true });
+    await m.request(T.CHECK, 1n);
+    const pending = m.request(T.INVOKE, 2n);
+    await until(() => m.invoke !== null);
+    const stream = m.hp.left;
+    const read = stream.read;
+    if (coalesced) stream.read = () => null;
+    const stop = Buffer.from('OUTPUT_LIMIT'); // Exact bytes emitted by native H.
+    const actual = result({ kind: 2, code: 0xffffffff, signal: 15 }, Buffer.from('actual bounded output'));
+    m.hostPeer.stop(stop);
+    if (!coalesced) {
+      await until(() => m.budget.decision().reason === 'OUTPUT_LIMIT');
+      assert.equal(stream.destroyed, false, 'operational STOP keeps fd3 for the admitted RESULT');
+      assert.equal(m.settled, false);
+    }
+    m.hostPeer.respond(m.invoke.requestId, actual);
+    if (coalesced) {
+      await until(() => stream.readableLength >= 40 + stop.length + 40 + 13 + stop.length + actual.length);
+      stream.read = read;
+      stream.emit('readable');
+    }
+    const reply = await pending;
+    assert.deepEqual(reply.payload, actual);
+    assert.notEqual(reply.stop, null);
+    const original = refusedReceipt({ code: 'SERVICE_IO_FAILED', message: 'service operation failed' });
+    m.done(original);
+    const outcome = await m.outcome;
+    assert.deepEqual(outcome.failure, { phase: 'host-output', code: 'SERVICE_STATUS_OUTPUT_LIMIT' });
+    assert.deepEqual(outcome.decision, { state: 'stopped', reason: 'OUTPUT_LIMIT' });
+    assert.deepEqual(outcome.receipt, { ...original, ambiguous: true });
+    assert.equal(outcome.host.commandsForwarded, 1);
+    assert.equal(outcome.host.commandsSettled, 1);
+    assert.equal(outcome.host.commandsSucceeded, 0);
+    assert.equal(outcome.host.commandsCanceled, 0);
+    assert.equal(outcome.host.nativeUnknown, false);
+    assert.equal(outcome.host.nativeSettled, true);
+    assert.equal(outcome.host.transport.failed, false);
+    assert.equal(outcome.host.explicitlyClosed, true);
+    assert.equal(outcome.cleanupConfirmed, true);
+    assert.equal(outcome.ok, false);
+  });
+}
+
+test('model: native OUTPUT_LIMIT after sealed DONE is still an operational settlement failure', async (t) => {
+  const m = model(t, { holdHostAck: true, holdWorkerFinish: true });
+  await m.request(T.CHECK, 1n);
+  m.done();
+  await until(() => m.hostEvents.some((event) => event.type === T.DONE));
+  m.hostPeer.stop(Buffer.from('OUTPUT_LIMIT'));
+  m.hostPeer.acknowledge();
+  m.releaseWorker();
+  const outcome = await m.outcome;
+  assertSettlementRefusal(outcome);
+  assert.equal(outcome.decision.state, 'sealed');
+  assert.equal(outcome.stop, null);
+  assert.deepEqual(outcome.failure, { phase: 'host-output', code: 'SERVICE_STATUS_OUTPUT_LIMIT' });
+  assert.equal(outcome.host.transport.failed, false);
+});
+
+test('model: unknown H STOP after sealed DONE is not mistaken for a legal late stop', async (t) => {
+  const m = model(t, { holdHostAck: true });
+  await m.request(T.CHECK, 1n);
+  m.done();
+  await until(() => m.hostEvents.some((event) => event.type === T.DONE));
+  m.hostPeer.stop(Buffer.from('NOT_A_NATIVE_HOST_REASON'));
+  const outcome = await m.outcome;
+  assertSettlementRefusal(outcome);
+  assert.equal(outcome.decision.state, 'sealed');
+  assert.deepEqual(outcome.failure, { phase: 'host', code: 'SERVICE_STATUS_PROTOCOL_FAILED' });
+  assert.equal(outcome.host.transport.failed, true);
+});
+
+test('model: unsolicited W STOP in the same INVOKE batch is protocol failure, never caller authority or an H forward grant', async (t) => {
   const m = model(t);
   await m.request(T.CHECK, 1n);
   const stream = m.wp.left;
   const read = stream.read;
   stream.read = () => null;
   const opaque = Buffer.from('not admitted to H');
-  const pending = m.request(T.INVOKE, 2n, opaque);
+  void m.request(T.INVOKE, 2n, opaque);
   await until(() => stream.readableLength >= 40 + 8 + opaque.length);
   m.workerPeer.stop(Buffer.from('SIGINT'));
   await until(() => stream.readableLength >= 40 + 8 + opaque.length + 40 + 6);
   stream.read = read;
   stream.emit('readable');
-  const reply = await pending;
-  assert.equal(reply.payload.length, 0);
-  assert.notEqual(reply.stop, null);
-  assert.equal(m.hostEvents.some((event) => event.type === T.INVOKE), false);
-  m.done(refusedReceipt());
   const outcome = await m.outcome;
+  assert.equal(m.workerEvents.some((event) => event.type === T.RESULT && event.requestId === 2n), false);
+  assert.equal(m.hostEvents.some((event) => event.type === T.INVOKE), false);
   assert.equal(outcome.ok, false);
+  assert.equal(outcome.receipt, null);
+  assert.deepEqual(outcome.decision, { state: 'stopped', reason: 'PROTOCOL' });
+  assert.deepEqual(outcome.failure, { phase: 'worker', code: 'SERVICE_STATUS_PROTOCOL_FAILED' });
   assert.equal(outcome.host.commandsForwarded, 0);
   assert.equal(outcome.host.lastCommand, null);
   assert.equal(outcome.host.explicitlyClosed, true);
+});
+
+for (const reason of ['SIGINT', 'SIGTERM', 'DEADLINE', 'CALLER_ABORT', 'H_SIGNAL', 'OUTPUT_LIMIT', 'untrusted']) {
+  test(`model: unsolicited W STOP ${reason} cannot fabricate a main signal, deadline or operational reason`, async (t) => {
+    const m = model(t);
+    await m.request(T.CHECK, 1n);
+    m.workerPeer.stop(Buffer.from(reason));
+    const outcome = await m.outcome;
+    assert.equal(outcome.receipt, null);
+    assert.deepEqual(outcome.decision, { state: 'stopped', reason: 'PROTOCOL' });
+    assert.deepEqual(outcome.failure, { phase: 'worker', code: 'SERVICE_STATUS_PROTOCOL_FAILED' });
+    assert.equal(outcome.host.commandsForwarded, 0);
+    assert.equal(outcome.worker.transport.failed, true);
+  });
+}
+
+test('model: W echo of a preceding actual main stop cannot replace its reason or dirty clean cancellation', async (t) => {
+  const m = model(t);
+  await m.request(T.CHECK, 1n);
+  m.budget.stop('SIGINT'); // Main authority wins BEFORE the peer sends its echo.
+  m.workerPeer.stop(Buffer.from('SIGINT'));
+  const original = refusedReceipt();
+  m.done(original);
+  const outcome = await m.outcome;
+  assert.deepEqual(outcome.decision, { state: 'stopped', reason: 'SIGINT' });
+  assert.deepEqual(outcome.receipt, original);
+  assert.equal(outcome.cleanupConfirmed, true);
+  assert.equal(outcome.worker.transport.failed, false);
 });
 
 for (const [name, payload] of [
   ['malformed JSON', Buffer.from('{')],
   ['noncanonical bytes', Buffer.from(JSON.stringify(refusedReceipt()))],
   ['nonstatus receipt', canonicalServiceReceipt({ ...refusedReceipt(), operation: 'install' })],
-  ['nonzero writes', canonicalServiceReceipt({ ...refusedReceipt(), writes: 1 })],
+  ['nonzero success writes', canonicalJsonBytes({ ...okReceipt(), writes: 1 })],
+  ['negative refusal writes', canonicalJsonBytes(refusedReceipt({ writes: -1 }))],
+  ['fractional refusal writes', Buffer.from(canonicalServiceReceipt(refusedReceipt()).toString('utf8')
+    .replace('"writes":0', '"writes":0.5'))],
+  ['unsafe refusal writes', Buffer.from(canonicalServiceReceipt(refusedReceipt()).toString('utf8')
+    .replace('"writes":0', '"writes":9007199254740992'))],
+  ['nonboolean refusal ambiguity', canonicalJsonBytes(refusedReceipt({ ambiguous: null }))],
 ]) {
   test(`model: W DONE with ${name} is not accepted as computation evidence`, async (t) => {
     const m = model(t);
@@ -979,7 +1244,7 @@ test('model: actual private stdin write error revokes H, releases input once, an
   assert.equal(outcome.worker.input.failed, true);
   assert.equal(outcome.worker.input.closeObserved, true);
   assert.equal(outcome.host.explicitlyClosed, true);
-  assert.equal(outcome.finalClock.state, 'observed');
+  assert.equal(outcome.cleanupConfirmed, true);
   assert.equal(diagnosticJson(outcome).includes('diagnostic'), false);
   assert.deepEqual(input.listeners('error'), [externalGuard]);
 });
@@ -1027,10 +1292,9 @@ for (const flags of [52, 383]) {
     assert.equal(outcome.host.nativeUnknown, false);
     assert.equal(outcome.host.nativeSettled, false);
     assert.equal(outcome.host.explicitlyClosed, true);
-    assert.equal(outcome.receipt.status, 'ok');
+    assertSettlementRefusal(outcome);
     assert.deepEqual(outcome.failure, { phase: 'native', code: 'SERVICE_STATUS_NATIVE_UNRESOLVED' });
-    assert.deepEqual(outcome.finalClock, { state: 'not-observed', observedNs: null, reason: 'CLEANUP_UNCONFIRMED' });
-    assert.ok(Object.isFrozen(outcome.finalClock));
+    assert.equal(outcome.cleanupConfirmed, false);
     assert.equal(m.finalObservations, 0);
     assert.equal(outcome.ok, false);
   });
@@ -1052,8 +1316,8 @@ for (const side of ['worker', 'host']) {
       gate.resolve();
       const outcome = await m.outcome;
       assert.equal(outcome.ok, true);
-      assert.equal(outcome.finalClock.state, 'observed');
-      assert.equal(m.finalObservations, 1);
+      assert.equal(outcome.cleanupConfirmed, true);
+      assert.equal(m.finalObservations, 0);
     });
   }
 
@@ -1070,7 +1334,7 @@ for (const side of ['worker', 'host']) {
     const stream = side === 'worker' ? m.wp.left : m.hp.left;
     assert.equal(stream.readableEnded, false);
     gate.resolve();
-    assert.equal((await m.outcome).finalClock.state, 'observed');
+    assert.equal((await m.outcome).cleanupConfirmed, true);
   });
 
   test(`model: withheld ${side} actual fd3 close retains its own guards`, async (t) => {
@@ -1087,11 +1351,11 @@ for (const side of ['worker', 'host']) {
     assert.equal(m.finalObservations, 0);
     assert.deepEqual(stream.listeners('error'), errors);
     close.release();
-    assert.equal((await m.outcome).finalClock.state, 'observed');
+    assert.equal((await m.outcome).cleanupConfirmed, true);
     assert.equal(stream.listeners('error').length, errors.length - 1, 'only F transport guard retired');
   });
 
-  test(`model: actual nonzero ${side} exit with explicit physical cleanup is measured, never successful`, async (t) => {
+  test(`model: actual nonzero ${side} exit cannot masquerade as H checked-close success`, async (t) => {
     const m = model(t, { [`${side}ExitCode`]: 7,
       [`${side}ActorOptions`]: { exitAfterSocketClose: true } });
     await m.request(T.CHECK, 1n);
@@ -1103,12 +1367,12 @@ for (const side of ['worker', 'host']) {
     assert.equal(outcome[side].stdoutEof, true);
     assert.equal(outcome[side].stderrEof, true);
     assert.equal(outcome.host.nativeSettled, true);
-    assert.equal(outcome.host.explicitlyClosed, true);
+    assert.equal(outcome.host.explicitlyClosed, side !== 'host');
     assert.equal(outcome.worker.report.bridgeClose.explicitlyClosed, true);
     assert.equal(outcome.worker.report.moduleClose.explicitlyClosed, true);
     assert.equal(outcome.worker.report.canonicalModuleClose.explicitlyClosed, true);
-    assert.deepEqual(outcome.finalClock, { state: 'observed', observedNs: 1n });
-    assert.equal(outcome.receipt.status, 'ok');
+    assert.equal(outcome.cleanupConfirmed, side !== 'host');
+    assertSettlementRefusal(outcome);
     assert.equal(outcome.computationSettled, true);
     assert.equal(outcome.ok, false);
   });
@@ -1165,9 +1429,9 @@ for (const [side, completeNative] of [['worker', true], ['worker', false], ['hos
       assert.equal(outcome[side].transport.readableEnded, true);
       assert.equal(outcome[side].transport.closeObserved, true);
       assert.equal(outcome.host.nativeSettled, completeNative);
-      assert.equal(outcome.finalClock.state, completeNative ? 'observed' : 'not-observed');
-      assert.equal(m.finalObservations, completeNative ? 1 : 0);
-      assert.equal(outcome.receipt.status, 'ok');
+      assert.equal(outcome.cleanupConfirmed, completeNative && side !== 'host');
+      assert.equal(m.finalObservations, 0);
+      assertSettlementRefusal(outcome);
       assert.equal(outcome.computationSettled, true);
       assert.equal(outcome.ok, false);
       assert.equal(diagnosticJson(outcome).includes('diagnostic'), false);
@@ -1177,7 +1441,7 @@ for (const [side, completeNative] of [['worker', true], ['worker', false], ['hos
   }
 }
 
-test('model: final clock runs after owned input/transport guards and local session teardown', async (t) => {
+test('model: candidate follows owned input/transport guards and local teardown without sampling a final clock', async (t) => {
   const input = new PassThrough();
   input.resume();
   const externalError = () => {};
@@ -1185,8 +1449,8 @@ test('model: final clock runs after owned input/transport guards and local sessi
   t.after(() => input.destroy());
   const signals = ['SIGINT', 'SIGTERM'].map((name) => process.listenerCount(name));
   let observed = false;
-  let m;
-  m = model(t, { workerInput: input, onFinalClock() {
+  const m = model(t, { workerInput: input });
+  void m.outcome.then(() => {
     observed = true;
     assert.deepEqual(input.listeners('error'), [externalError]);
     assert.equal(input.listenerCount('close'), 0);
@@ -1197,7 +1461,7 @@ test('model: final clock runs after owned input/transport guards and local sessi
     assert.equal(m.hp.left.listenerCount('error'), 1);
     assert.equal(getEventListeners(m.budget.signal, 'abort').length, 0);
     assert.deepEqual(['SIGINT', 'SIGTERM'].map((name) => process.listenerCount(name)), signals);
-  } });
+  });
   await m.request(T.CHECK, 1n);
   m.done();
   await m.workerPeer.delivery;
@@ -1216,9 +1480,12 @@ test('model: final clock runs after owned input/transport guards and local sessi
   input.end();
   const outcome = await m.outcome;
   assert.equal(observed, true);
-  assert.equal(outcome.finalClock.state, 'observed');
+  assert.equal(outcome.cleanupConfirmed, true);
+  assert.equal(Object.hasOwn(outcome, 'finalClock'), false);
+  assert.equal(m.finalObservations, 0);
   assert.equal(outcome.worker.input.failed, true);
   assert.equal(outcome.ok, false);
+  assertSettlementRefusal(outcome);
   assert.deepEqual(outcome.failure, { phase: 'worker-input', code: 'SERVICE_STATUS_IO_FAILED' });
   assert.equal(diagnosticJson(outcome).includes('diagnostic'), false);
 });
@@ -1238,7 +1505,7 @@ test('model: an already actually closed owned input retires only F listeners bef
   assert.equal(outcome.worker.input.closeObserved, true);
   assert.equal(outcome.worker.input.releaseAttempted, false);
   assert.deepEqual(input.listeners('error'), [externalError]);
-  assert.equal(outcome.finalClock.state, 'observed');
+  assert.equal(outcome.cleanupConfirmed, true);
 });
 
 for (const bridgeClose of [
@@ -1250,11 +1517,11 @@ for (const bridgeClose of [
     await m.request(T.CHECK, 1n);
     m.done();
     const outcome = await m.outcome;
-    assert.equal(outcome.receipt.status, 'ok');
+    assertSettlementRefusal(outcome);
     assert.equal(outcome.host.nativeSettled, true);
     assert.deepEqual(outcome.worker.report.bridgeClose, bridgeClose);
     assert.deepEqual(outcome.failure, { phase: 'worker-report', code: 'SERVICE_STATUS_BRIDGE_UNRESOLVED' });
-    assert.equal(outcome.finalClock.state, 'not-observed');
+    assert.equal(outcome.cleanupConfirmed, false);
     assert.equal(m.finalObservations, 0);
     assert.equal(outcome.ok, false);
   });
@@ -1270,8 +1537,8 @@ for (const field of ['computationSettled', 'protocolSettled']) {
     assert.equal(outcome.worker.report.bridgeClose.explicitlyClosed, true);
     assert.equal(outcome.worker.report.moduleClose.explicitlyClosed, true);
     assert.equal(outcome.worker.report.canonicalModuleClose.explicitlyClosed, true);
-    assert.deepEqual(outcome.finalClock, { state: 'observed', observedNs: 1n });
-    assert.equal(outcome.receipt.status, 'ok');
+    assert.equal(outcome.cleanupConfirmed, true);
+    assertSettlementRefusal(outcome);
     assert.equal(outcome.computationSettled, true);
     assert.equal(outcome.failure.code, 'SERVICE_STATUS_BRIDGE_UNRESOLVED');
     assert.equal(outcome.ok, false);
@@ -1290,15 +1557,15 @@ test('model: terminal output close without EOF cannot substitute for required re
   const outcome = await m.outcome;
   assert.equal(outcome.worker.stdoutEof, false);
   assert.equal(outcome.worker.report, null);
-  assert.equal(outcome.finalClock.state, 'not-observed');
+  assert.equal(outcome.cleanupConfirmed, false);
   assert.equal(m.finalObservations, 0);
-  assert.equal(outcome.ok, false);
+  assertSettlementRefusal(outcome);
 });
 
-test('model: final measurement after the work deadline does not change sealed work or restore a stopped receipt', async (t) => {
+test('model: retiring a stopped session never performs a final measurement or replaces its first reason', async (t) => {
   let now = 10n;
   let reads = 0;
-  const m = model(t, { holdWorkerFinish: true, deadlineNs: 100n, clock: () => { reads += 1; return now; } });
+  const m = model(t, { holdWorkerFinish: true, clock: () => { reads += 1; return now; } });
   await m.request(T.CHECK, 1n);
   m.budget.stop('SIGINT');
   const first = m.budget.signal.reason;
@@ -1306,12 +1573,13 @@ test('model: final measurement after the work deadline does not change sealed wo
   await m.workerPeer.delivery;
   const sealed = m.budget.checkpoint();
   const before = reads;
-  now = 200n;
+  now = 20_000_000_011n;
   assert.equal(m.finalObservations, 0);
   m.releaseWorker();
   const outcome = await m.outcome;
-  assert.deepEqual(outcome.finalClock, { state: 'observed', observedNs: 200n });
-  assert.equal(reads, before + 1);
+  assert.equal(Object.hasOwn(outcome, 'finalClock'), false);
+  assert.equal(outcome.cleanupConfirmed, true);
+  assert.equal(reads, before);
   assert.strictEqual(m.budget.signal.reason, first);
   assert.deepEqual(m.budget.checkpoint(), sealed);
   assert.equal(outcome.stop, 'SIGINT');
@@ -1321,92 +1589,58 @@ test('model: final measurement after the work deadline does not change sealed wo
   assert.equal(outcome.ok, false);
 });
 
-test('model: cleanup measurement beyond deadline is not a new work-admission or timeliness decision', async (t) => {
+test('model: cleanup beyond the same absolute deadline cannot relabel a sealed candidate or sample a final clock', async (t) => {
   let now = 10n;
-  const m = model(t, { holdWorkerFinish: true, deadlineNs: 100n, clock: () => now });
+  let reads = 0;
+  const m = model(t, { holdWorkerFinish: true, clock: () => { reads += 1; return now; } });
   await m.request(T.CHECK, 1n);
   m.done();
   await m.workerPeer.delivery;
   const sealed = m.budget.checkpoint();
-  now = 101n;
+  const before = reads;
+  now = 20_000_000_011n;
   m.releaseWorker();
   const outcome = await m.outcome;
   assert.equal(outcome.ok, true);
-  assert.deepEqual(outcome.finalClock, { state: 'observed', observedNs: 101n });
+  assert.equal(Object.hasOwn(outcome, 'finalClock'), false);
+  assert.equal(outcome.cleanupConfirmed, true);
+  assert.equal(reads, before);
   assert.equal(outcome.stop, null);
   assert.equal(m.budget.signal.aborted, false);
   assert.deepEqual(m.budget.checkpoint(), sealed);
 });
 
-for (const sample of [0n, -1n, (1n << 64n), 0, null, undefined, '10', 9n, 'throw']) {
-  for (const stopped of [false, true]) {
-    test(`model: final clock ${String(sample)} preserves receipt and first failure (stopped=${stopped})`, async (t) => {
-      let final = false;
-      const m = model(t, { holdWorkerFinish: true, clock: () => {
-        if (!final) return 10n;
-        if (sample === 'throw') throw new Error('private clock diagnostic');
-        return sample;
-      } });
-      await m.request(T.CHECK, 1n);
-      if (stopped) m.budget.stop('SIGINT');
-      const first = m.budget.signal.reason;
-      const receipt = stopped ? refusedReceipt() : okReceipt();
-      m.done(receipt);
-      await m.workerPeer.delivery;
-      const sealed = m.budget.checkpoint();
-      final = true;
-      m.releaseWorker();
-      const outcome = await m.outcome;
-      assert.deepEqual(outcome.finalClock, { state: 'failed', observedNs: null, code: 'CLOCK_FAILED' });
-      assert.ok(Object.isFrozen(outcome.finalClock));
-      assert.strictEqual(m.budget.observeFinalClock(), outcome.finalClock, 'the actual budget caches the failed observation');
-      assert.strictEqual(m.budget.signal.reason, first);
-      assert.deepEqual(m.budget.checkpoint(), sealed);
-      assert.equal(outcome.stop, stopped ? 'SIGINT' : null);
-      assert.deepEqual(outcome.failure, stopped ? { phase: 'budget', code: 'SERVICE_ABORTED' } :
-        { phase: 'final-clock', code: 'SERVICE_STATUS_BUDGET_FAILED' });
-      assert.deepEqual(outcome.receipt, receipt);
-      assert.equal(outcome.computationSettled, true);
-      assert.equal(outcome.ok, false);
-      assert.equal(diagnosticJson(outcome).includes('diagnostic'), false);
-    });
+test('model: request target is required and validated before clock access or owned input listener acquisition', async (t) => {
+  const wp = pair(t), hp = pair(t);
+  const worker = actor(t, wp.left), host = actor(t, hp.left);
+  const input = new PassThrough();
+  t.after(() => input.destroy());
+  worker.stdin = input;
+  let calls = 0;
+  const budget = { checkpoint() { calls += 1; }, stop() { calls += 1; }, seal() { calls += 1; },
+    decision() { calls += 1; }, signal: new AbortController().signal };
+  const accessor = { ...TARGET };
+  Object.defineProperty(accessor, 'component', { enumerable: true, get() { calls += 1; return 'bot'; } });
+  const hidden = { ...TARGET };
+  Object.defineProperty(hidden, 'component', { enumerable: false, value: 'bot' });
+  for (const target of [undefined, null, [], {},
+    { ...TARGET, serviceKey: 'other' }, { ...TARGET, component: 'daemon' },
+    { ...TARGET, platform: 'darwin' }, { ...TARGET, architecture: 'other' },
+    { ...TARGET, platform: 'win32', architecture: 'arm64' },
+    { ...TARGET, extra: true }, { ...TARGET, [Symbol('extra')]: true },
+    Object.create(TARGET), accessor, hidden, new Proxy(TARGET, {}),
+  ]) {
+    await assert.rejects(runStatusActorSessionInternal({ worker, host, nonce: NONCE, budget, target }), TypeError);
   }
-}
+  assert.equal(calls, 0);
+  assert.equal(input.listenerCount('error'), 0);
+  assert.equal(worker.listenerCount('exit'), 0);
+  assert.equal(host.listenerCount('exit'), 0);
+  assert.equal(wp.left.listenerCount('readable'), 0);
+  assert.equal(hp.left.listenerCount('readable'), 0);
+});
 
-for (const [name, observeFinalClock] of [
-  ['throws', () => { throw new Error('private observer diagnostic'); }],
-  ['null', () => null],
-  ['unfrozen', () => ({ state: 'observed', observedNs: 1n })],
-  ['zero', () => Object.freeze({ state: 'observed', observedNs: 0n })],
-  ['number', () => Object.freeze({ state: 'observed', observedNs: 1 })],
-  ['overflow', () => Object.freeze({ state: 'observed', observedNs: 1n << 64n })],
-  ['unknown state', () => Object.freeze({ state: 'other', observedNs: 1n })],
-  ['extra field', () => Object.freeze({ state: 'observed', observedNs: 1n, diagnostic: 'private observer diagnostic' })],
-  ['hidden extra field', () => Object.freeze(Object.defineProperty({ state: 'observed', observedNs: 1n }, 'hidden', { value: 1 }))],
-  ['symbol', () => Object.freeze({ state: 'observed', observedNs: 1n, [Symbol('diagnostic')]: 1 })],
-  ['accessor', () => Object.freeze({ get state() { throw new Error('private accessor diagnostic'); }, observedNs: 1n })],
-  ['bad failure code', () => Object.freeze({ state: 'failed', observedNs: null, code: 'private observer diagnostic' })],
-  ['failure with timestamp', () => Object.freeze({ state: 'failed', observedNs: 1n, code: 'CLOCK_FAILED' })],
-  ['failure record', () => Object.freeze({ state: 'failed', observedNs: null, code: 'CLOCK_FAILED' })],
-]) {
-  test(`model: ${name} observer is sanitized without compatibility fallback or receipt rewriting`, async (t) => {
-    const m = model(t, { observeFinalClock });
-    await m.request(T.CHECK, 1n);
-    m.done();
-    const outcome = await m.outcome;
-    assert.deepEqual(outcome.finalClock, { state: 'failed', observedNs: null, code: 'CLOCK_FAILED' });
-    assert.ok(Object.isFrozen(outcome.finalClock));
-    assert.equal(m.finalObservations, 1);
-    assert.deepEqual(outcome.failure, { phase: 'final-clock', code: 'SERVICE_STATUS_BUDGET_FAILED' });
-    assert.deepEqual(outcome.receipt, okReceipt());
-    assert.equal(outcome.computationSettled, true);
-    assert.equal(outcome.stop, null);
-    assert.equal(outcome.ok, false);
-    assert.equal(diagnosticJson(outcome).includes('diagnostic'), false);
-  });
-}
-
-test('model: observer method is required before clock access or owned input listener acquisition', async (t) => {
+test('model: shared decision method is required before clock access or owned input listener acquisition', async (t) => {
   const wp = pair(t), hp = pair(t);
   const worker = actor(t, wp.left), host = actor(t, hp.left);
   const input = new PassThrough();
@@ -1415,49 +1649,74 @@ test('model: observer method is required before clock access or owned input list
   let calls = 0;
   const budget = { checkpoint() { calls += 1; }, stop() { calls += 1; }, seal() { calls += 1; },
     signal: new AbortController().signal };
-  await assert.rejects(runStatusActorSessionInternal({ worker, host, nonce: NONCE, budget }), TypeError);
+  await assert.rejects(runStatusActorSessionInternal({ worker, host, nonce: NONCE, budget, target: TARGET }), TypeError);
   assert.equal(calls, 0);
   assert.equal(input.listenerCount('error'), 0);
   assert.equal(wp.left.listenerCount('readable'), 0);
 });
 
-test('model: setup rejection never invokes a final observer and retains input guard until actual close retirement', async (t) => {
+test('model: public stdin/stdout/stderr cannot be acquired as private input or control pipes', (t) => {
+  const wp = pair(t), hp = pair(t);
+  const worker = actor(t, wp.left), host = actor(t, hp.left);
+  const owner = createStatusOperationBudget({ clock: () => 1n });
+  t.after(() => owner.dispose());
+  const budget = owner.claim();
+  for (const stream of [process.stdin, process.stdout, process.stderr]) {
+    const guards = stream.listeners('error');
+    worker.stdin = stream;
+    assert.throws(() => prepareStatusActorSessionInternal({ worker, host, nonce: NONCE, budget, target: TARGET }), TypeError);
+    worker.stdin = null;
+    worker.stdio[3] = stream;
+    assert.throws(() => prepareStatusActorSessionInternal({ worker, host, nonce: NONCE, budget, target: TARGET }), TypeError);
+    worker.stdio[3] = wp.left;
+    assert.deepEqual(stream.listeners('error'), guards);
+  }
+});
+
+test('model: synchronous failed prepare rolls back only new subscriptions, never input or actors', async (t) => {
   const wp = pair(t), hp = pair(t);
   const worker = actor(t, wp.left), host = actor(t, hp.left);
   const input = new PassThrough();
   input.resume();
   t.after(() => input.destroy());
-  const inputClose = holdEvents(t, input, ['close']);
   worker.stdin = input;
-  host.stdio[3] = {}; // Invalid host duplex after W and input ownership have been acquired.
-  const actual = createStatusOperationBudget({ clock: () => 1n, deadlineNs: 100n });
-  t.after(() => actual.seal());
-  let observations = 0;
-  const budget = { ...actual, observeFinalClock() { observations += 1; return actual.observeFinalClock(); } };
-  await assert.rejects(runStatusActorSessionInternal({ worker, host, nonce: NONCE, budget }), TypeError);
-  assert.equal(observations, 0);
-  assert.equal(input.listenerCount('error'), 1);
-  await until(() => inputClose.count === 1);
-  inputClose.release();
-  assert.equal(input.listenerCount('error'), 1);
-  await turn();
+  const owner = createStatusOperationBudget({ clock: () => 1n });
+  t.after(() => owner.dispose());
+  const before = hp.left.listeners('error');
+  const originalOn = hp.left.on;
+  hp.left.on = function (event, listener) {
+    originalOn.call(this, event, listener);
+    if (event === 'close') throw new Error('install then throw');
+    return this;
+  };
+  const prepared = prepareStatusActorSessionInternal({ worker, host, nonce: NONCE, budget: owner.claim(), target: TARGET });
+  assert.equal(prepared.prepared, false);
+  assert.throws(() => prepared.commit(), TypeError);
+  hp.left.on = originalOn;
+  await prepared.rollback();
+  assert.equal(input.destroyed, false);
+  assert.equal(wp.left.destroyed, false);
+  assert.equal(hp.left.destroyed, false);
   assert.equal(input.listenerCount('error'), 0);
-  assert.equal(observations, 0);
+  assert.deepEqual(hp.left.listeners('error'), before);
+  assert.equal(wp.left.writableLength, 0);
+  assert.equal(hp.left.writableLength, 0);
 });
 
-test('model: teardown rejection removes other owned listeners and never authorizes final observation', async (t) => {
-  let seals = 0;
-  const m = model(t, { onSeal() {
-    seals += 1;
-    if (seals === 2) throw new Error('injected teardown failure');
-  } });
+test('model: observer-removal uncertainty retains error guards and prevents a terminal candidate', async (t) => {
+  const m = model(t);
   await m.request(T.CHECK, 1n);
+  const remove = m.worker.removeListener;
+  m.worker.removeListener = function (event, listener) {
+    if (event === 'close') throw new Error('uncertain removal');
+    return remove.call(this, event, listener);
+  };
+  t.after(() => { m.worker.removeListener = remove; });
   m.done();
-  await assert.rejects(m.outcome, { message: 'injected teardown failure' });
+  await Promise.all([m.workerPeer.delivery, m.hostPeer.delivery]);
+  for (let count = 0; count < 20; count += 1) await turn();
+  assert.equal(m.settled, false);
   assert.equal(m.finalObservations, 0);
-  assert.equal(m.worker.listenerCount('close'), 0);
-  assert.equal(m.host.listenerCount('exit'), 0);
-  assert.equal(m.wp.left.listenerCount('error'), 1);
-  assert.equal(m.hp.left.listenerCount('error'), 1);
-  assert.equal(getEventListeners(m.budget.signal, 'abort').length, 0);
+  assert.ok(m.worker.listenerCount('error') > 1);
+  assert.ok(m.worker.listenerCount('close') > 0);
 });

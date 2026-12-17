@@ -71,8 +71,9 @@ Use unit-scoped journald queries and retain the host's existing journald storage
 
 Approved native-control targets are Linux x64 and Linux arm64. Native-control has no portable fallback. Build prerequisites include a node-gyp-capable C++ toolchain and the platform ACL headers (`libacl1-dev` on Debian/Ubuntu, or the package that provides `sys/acl.h` elsewhere); a missing prerequisite is an installation error.
 
-The standalone `gjc-remote-service` CLI does not yet wire the Linux service host.
-In current source, a valid `status` request therefore returns `SERVICE_UNSUPPORTED`
+The standalone `gjc-remote-service` CLI dispatches `status` to the Linux service
+host when its fixed installation adapter admits the call. The default package
+ships with no such admission: a valid `status` request returns `SERVICE_UNSUPPORTED`
 (exit 1, `writes: 0`) before querying systemd. This is **not** evidence that
 the service is absent. An invalid request still returns `SERVICE_INVALID` (exit 64).
 The rc.15 JavaScript entrypoint, invoked directly with Node, reports
@@ -81,11 +82,418 @@ The rc.15 JavaScript entrypoint, invoked directly with Node, reports
 receipt when invoked through a Linux package-bin symlink. Empty stdout is
 not a successful status observation.
 
+### First test installation
+
+Start from an empty, separate systemd guest. Do not create an example unit or
+seed a manifest to make the management CLI report ownership. The standard
+Linux package ships without a mutation host; a valid
+offline request on the default package returns `SERVICE_UNSUPPORTED`, exit 1,
+and `writes: 0`. The fixed first-install adapter is distinct from the status
+adapter. The read-only status command host cannot start services.
+
+For the single PREDEPLOYMENT daemon in `gjc-issue240-first-install`, the
+offline commands are:
+
+```sh
+node scripts/verify-linux-first-install.mjs prepare --output "$candidate" --inputs "$inputs"
+node scripts/verify-linux-first-install.mjs inspect-stage --candidate "$candidate"
+node scripts/verify-linux-first-install.mjs verify-reports \
+  --candidate "$candidate" --binding "$independent_binding" --evidence "$reports"
+```
+
+Run these as a nonroot Linux x64 builder with the pinned Node 26.12.1 runtime.
+They inspect or produce an **unapproved** candidate, never dispatch a root
+command. A missing reviewed load route is a preparation failure, not permission
+to use the writable checkout. The production application/embedded native
+keys are not replaced by the disposable controller's keys. In this guest
+only, `direct-reviewed-copy-v1` uses explicit operator authorization and
+independent review of the exact build. There is no installation permit issuer.
+The administrator selects the named guest directly and protects the installed
+copy through use. The offline verifier cannot select a guest or elevate.
+
+In fresh private build inputs only, put the exact bytes of
+`native-control/test-fixtures/service-linux-first-installation.template.mjs`
+at `controller/native-control/src/service-linux-first-installation.js`
+(0444) **before** dependency discovery and measurement. Do not replace the
+stock source or patch a prepared candidate. The status slot and separate
+original-process stop policy are not activated by this step.
+
+**Network choice for this test only.** No production service requires a
+network namespace, a local registry, or a loopback-only endpoint. In a fresh
+test input retain both original systemd sources (the driver reads both, but
+does not install a bot). Before discovery, set
+`controller/native-control/src/service-linux-first-install-network.js` (0444)
+to exactly one of these single lines with a final LF:
+
+* `export const FIRST_INSTALL_NETWORK = 'systemd-private';` — recommended for
+  isolated tests. Start `gjc-first-install-registry.service` first with
+  `PrivateNetwork=yes`. The staged daemon uses `PrivateNetwork=yes` and
+  `JoinsNamespaceOf=gjc-first-install-registry.service`, with `After=` and
+  `Requisite=` on that registry. `Requisite=` does not start the registry.
+  Both processes must share one namespace distinct from the guest's, with
+  only `lo` and no external routes. No manual namespace mount is required.
+* `export const FIRST_INSTALL_NETWORK = 'guest-loopback';` — use the normal
+  guest network for both services (`PrivateNetwork=no`). A dedicated namespace
+  is unnecessary for local registration and heartbeat. Both endpoints must
+  still be `127.0.0.1`. Other guest processes can reach the listening port and
+  outbound traffic is not blocked. Use only disposable credentials and a
+  trusted test guest; this mode is not proof of network isolation.
+
+These are different measured builds, not launcher options. A missing peer,
+unsupported isolation or identity mismatch must not trigger fallback. Compare
+both processes against the guest's PID 1 network namespace and the pinned peer.
+Keep the registry running through the stopped observation. The retained
+`namespace` evidence binds `networkProfile`, `identity`, and `guestIdentity`
+(device/inode pairs). Report `interfaces: ["lo"]` and `externalRoutes: []`
+only for verified isolation; both fields are `null` in `guest-loopback`.
+
+Use the `linux-x64-administered-os-v1` loader profile. Normal Linux administration
+and distribution packages are trusted; no frozen OS image is required. The
+staged `system` inventory is an ELF compatibility reference, **not** a snapshot
+of the guest's active cache, preload configuration, hardware variants or NSS.
+At launch the administrator must ensure system resolution is protected,
+excluding user-writable search paths, aliases and inherited overrides.
+Review the exact product generation, including Node, Bun, the
+controller, the flag-free peer and its license, and all product load paths.
+The full specification has independent installer, peer, Node and Bun roots.
+The generated status inventory is only the physical-route projection from
+the status actors; it does not describe the full first-install graph. Retain
+and authenticate the full specification and both measured trees separately.
+The live status host still verifies its exact `systemctl` image.
+
+Include `/usr/bin/busctl` and its loader dependencies in the managed OS
+reference and pre-execution checks alongside `systemctl` and `journalctl`.
+The private installer brackets a fixed typed D-Bus property read with two
+full manager reads. `[unprintable]` alone never proves an empty condition
+list. A never-started template or suppressed trial can have unset runtime
+UID, empty control group and `no` results with zero evaluation timestamps.
+After start, require actual UID, cgroup, invocation and positive evaluations.
+The systemd 255 journal sequence number and ID must match the cursor.
+
+Keep the offline candidate wrapper private (0700). Inside it the controller
+is public code, not a place for credentials. Use 0755 for the controller
+root, 0755 or 0555 for subdirectories, readable 0644/0444 data and 0755/0555
+executables, respecting the stricter 0555 pins on the runtime and helpers.
+The source files `service-status-native-policy-binding.js` and
+`service-platform-dependencies.js` must be 0644 for offline substitution;
+their resulting staged files are 0444. Set input modes before measuring,
+never on an approved copy.
+The administrator must check effective access through all installed
+ancestors for the peer, daemon and status account, including ACLs.
+
+For the Linux x64 first-install controller only, build the separate
+`native_install_controller` target. In a fresh nonroot build run
+`node native-control/scripts/measure-install-controller.mjs` once before
+preparing inputs. It loads the **local build** via its held descriptor and
+checks the exact private export set, order, signatures and report, including
+`controllerSessionVersion: 3`, `controllerDurability: 'syncfs-v2'` and
+deadline-bearing publication. There is no batch ABI. Retain
+`native-control/build/Release/native_install_controller.measurement.json`
+in that build tree. Copy `native_install_controller.node` to the fresh
+controller input as `native-control/build/Release/native_control.node`
+(0555) before discovery and review. Do not include either a second image
+or the measurement in the input. Offline preparation compares the measured
+image and contract digests before signing; it never loads candidate code.
+The local receipt is build evidence, not independent authorization. Review
+the exact adapter and loader source and mode against independent pins, never
+against pins regenerated from the input. Static checks cannot establish
+runtime descriptor identity: the loader must authenticate and load the same
+held file, then check the contract before retaining private capabilities.
+The signed application keeps its separate stock ABI 5.3 addon (92 exports).
+
+The Linux native build produces `native-control/build/Release/service-host-state`
+alongside the addon. Stage it as a regular executable without setuid bits. This
+one-shot operation accepts only the verified CONTROL binding on stdin. It
+creates only an absent daemon-owned `host-state`, checks the retained parent
+and witnesses, and reports writes even on failure. The installer no longer
+invokes Python; build tooling and separate test observers are outside that claim.
+
+Retain `copySha256` from the independently inspected build outside the
+generation. Unlike `commitmentSha256` (the hash of `candidate.json`), this
+covers all copied entries including hidden files, link targets, modes,
+release, signatures and metadata. It uses a GNU tar stream of NUL-delimited
+`./` paths sorted in C byte order, no recursion, mtime zero and numeric
+owner/group zero. The private wrapper itself is excluded. Prepare a fresh
+root-owned copy under `/opt/gjc-first-install/g003-first-install-v1`, never
+chown a builder's writable tree in place. Check all ancestors and ACLs, and
+verify the **installed** `controller/native-control/scripts/install-linux.sh`
+against the independently reviewed `closure.launcher.sha256` **before Bash
+runs**. A script cannot authenticate its own first instruction.
+
+The guest administrator supplies a clean environment and protected canonical
+stdin. The installer has UID/GID 0 and no supplementary groups other than 0.
+Use root:root for the installed generation, its ancestors and the setup
+directory `/etc/gjc-first-install/g003-first-install-v1`. That directory
+contains `service-authority.json` and the root-only 0600, 32-byte
+`installer-ipc.key`, independent of the daemon token. Keep the daemon's
+`/etc/gjc-remote/daemon-<serviceKey>.env` root-owned 0600.
+
+**Before the one-shot launch**, check the external directories named by
+the reviewed request. For this fresh fixture `/var/lib/gjc-first-install`
+must be a root:root directory (0755). Its `work` and `home` children and
+`/var/log/gjc-first-install` must already be empty directories, 0700,
+UID 997 / GID 988, with no aliases, extended or default ACLs. Verify access
+as the daemon. Stop before claiming the attempt if any check fails.
+These are administrator-provided paths, not the installer-created
+`/var/lib/gjc-remote/host-state`. Do not repair a partial installation by
+adding them after a failed attempt.
+
+Run the real registry with the installed `controller/runtime/bin/node` under
+`/system.slice/gjc-first-install-registry.service` at `ws://127.0.0.1:13791`.
+It owns `/run/gjc-first-install/peer/registry.sock` (0600, parent 0700).
+Apply the same reviewed network choice to the registry and daemon.
+Use the fixed peer account (UID 999, GID 989), daemon (997, 988), management
+(1000, 1000) and recovery (UID 995). The installed launcher interface is
+`/bin/bash --noprofile --norc -p <absolute-installed-launcher> <copySha256> <peerPid> <scopeFingerprint> <environmentSha256>`.
+The scope fingerprint is the validated catalog field, not a digest of the
+whole catalog; the environment digest binds the exact protected EnvironmentFile.
+Never put a token or IPC key on the command line. The launcher rechecks the
+copy and exclusively creates `install-attempt/launch.json` under the setup
+directory, then replaces itself with `gjc-remote-service install`. The record
+binds the attempt to this boot and process, not to a transferable approval.
+Retain even a partial attempt on failure. Count these setup effects separately
+from CLI writes and do not retry or remove the marker.
+
+Launch evidence and `commands.json` bind the operator authorization and
+independent review digests, the reviewed and observed copy hashes, launcher,
+first execution and runtime, and the administrator-controlled OS resolution.
+The guest administrator retains the fixture after the installer exits.
+
+The report command does not issue an approval or run anything in the guest.
+It compares bounded files against an independently supplied binding. A result
+of `CONSISTENT` is a statement about those bytes, **not** authentication of
+their issuer. `OBSERVED_FAILURE` preserves a known product failure even when
+other evidence is missing; `BLOCKED` means the comparison could not be
+established. Do not use any of these reports as the source of their own
+trusted digests.
+
+An ordinary root-owned `/opt` on the host filesystem is sufficient. No dedicated
+mount, disk type, inherited directory descriptor or read-only remount is required.
+The installer and systemd must share the mount namespace and root view.
+Neither `/` nor `/opt` may be a symlink or writable by nonroot accounts.
+Unrelated applications may already be present in `/opt`. For this fresh install,
+`gjc-remote`, `.gjc-service-opt-container.v1` and `.gjc-service-opt-gjc-remote.pending`
+must all be absent there. A previous partial installation is not adopted.
+
+The native store creates staging, release and witness objects as root with
+distinct ACLs from the start. The daemon can read the release, not staging;
+management and recovery cannot rewrite either tree. `linux-package-v3` is
+only for the pinned offline Linux x64 daemon, generation 1 with no previous
+installation. It assumes a trusted administrator, OS, writer and local
+filesystem. No update, network, bot, reused tree or public speed option.
+
+The store claims one authenticated candidate. It verifies the compressed
+package twice on the same descriptor, decompressing once. The authenticated
+inventory bytes go first through the same session as the payload, one file
+at a time in data frames of at most 1 MiB. Strict archive and EOF checks,
+checked source close, compatibility, hashes of actual staged inventory and
+all critical files (including SDK resolution inputs and native aliases),
+and one physical layout check precede sealing. Ordinary file contents are
+not individually hashed here. A same-size corruption or disagreement between
+signed package and inventory can escape detection. Keep independent full
+file verification; neither layout nor activation checks replace it.
+
+Require stable Linux 5.17 or newer; older, release candidate and unknown
+kernels refuse. Keep the four scratch and candidate creation directory
+barriers and all CONTROL and record barriers. Within that private session
+only, defer interior creation, dirty retirement and final directory ACL
+flushes, including the root's final ACL. Keep ACL readback and checked
+child closes. Call `syncfs` once on the original candidate root descriptor
+held since before the first write, before `publication-intent`. This waits for
+the **whole filesystem**, not just the candidate. On a shared filesystem,
+unrelated writes can delay installation or cause a reported error. Any
+`syncfs` failure, even `EINTR`, `ENOSPC` or `EIO` from another application,
+leaves durability uncertain. The installer stops without retry or publication.
+Preserve the attempt for manual review.
+
+The `600000ms` acquisition limit is not a normal installation time target.
+Neither the 180 s and 60 s installation aims nor the isolated staging
+measurements in [ADR 0006](../../adr/0006-native-service-lifecycle.md)
+are product timings or changes to the startup budget.
+Recheck authority, identities, mount, floor, reservation, head, target
+absence and cutoff after sealing before intent and again just before
+no-replace rename. After rename, attempt both parent syncs independently
+and settle even on expiry or cancellation. Require source absence, matching
+destination identity and mount and revalidated authority for observation.
+`publication-intent` without a settled `publication-observed` may already
+have renamed the release. Neither record alone proves sequence or service
+commit. On uncertainty do not advance to sequence commit or activation.
+Preserve both sides, partial trees, reservations, attempt records, cumulative
+writes and any pending head. No automatic retry, recovery, adoption, rollback
+or deletion; a missing receipt does not mean zero effects. Trial, restart and
+boot activation may outlive installer failure; check actual manager and
+process identities before any separately authorized intervention.
+
+For a fresh, independently reviewed V3 test run, the administrator's
+wrapper can capture the first `SERVICE_TRIAL_NOT_OBSERVED` check. Before
+launch, redirect fd 2 exclusively to a **new**, empty, root:root 0600
+regular file `/root/gjc-measure/install-errors.log` in the private 0700
+wrapper directory. Do not reuse or truncate previous evidence. Keep fd 0
+and fd 1 separate. The installer neither opens this path for writing nor
+changes the public receipt. After cleanup it attempts one line on failure,
+for example `SERVICE_TRIAL_NOT_OBSERVED start.tree-fingerprint`. `start`
+identifies the initial post-start check, `startup` the polling loop, `final`
+the last epoch checks, and `journal` the retained log boundary or records.
+`start.policy-<property>` names the first mismatched property, not its
+value. Missing or partial lines are inconclusive. A diagnostic is not proof
+of daemon state, rollback, or permission to retry.
+
+The private first-install driver treats an initial Linux `D` (uninterruptible
+wait) sample as inconclusive only for the daemon it just started. It waits
+100 ms between observations, sharing the 30 start polls and the original
+60-second startup deadline. It does not issue another start. Only `R` or
+`S` on the original process can proceed to the full tree and cgroup checks.
+The boot, manager invocation, PID, start ticks, image, owner, parent and
+live journal action must still match. Persistent `D`, cancellation or
+identity drift cannot produce an observed trial. `start.process-time`
+identifies a clock or deadline refusal during the wait or its final checks;
+`start.process-state` identifies exhausted or invalid state samples.
+A temporary `D` alone is not a terminal diagnostic. This allowance does not apply to a pending action,
+recovery, subsequent startup checks or the stock driver.
+
+**V3 protected evidence.** Require a fresh measurement and matching candidate
+`evidenceProfile`. Package transactions, application bindings, external report
+bindings and protected brackets require `schemaVersion: 3` and
+`evidenceProfile: linux-package-v3`. Do not renumber schema 1 floor records
+or schema 2 code inventories. Only separately qualified read-only status may
+project a committed chain with matching references, head, ownership and
+typed manager bracket. Mixed, pending or spliced proof must refuse. Require
+zero writes in both cases; zero alone is not success. Stock slots stay inert.
+
+Collect the following in **each** before and after snapshot of both
+`protected-running.json` and `protected-stopped.json`. Keep the 16 MiB
+per-bracket limit, external file commitments and canonical `{path,facts,value}`
+records with measured owner, mode and distinct file identities. Verification
+uses retained report bytes only. Missing collection blocks qualification;
+a digest or a later read of the live store cannot replace a record.
+
+* Under `/var/lib/gjc-remote/service-control/floor`, retain
+  `store-registration.json`, `application-linux-x64.json`,
+  `application-linux-x64.witness.json`, `history/registration-incarnation.json`
+  and the measured `history` path, directory identity and bounded listing.
+  Bind roles, platform, CONTROL and history roots to that registration.
+* Retain exactly application revisions 0 bootstrap, 1 reserve and 2 commit
+  (not release sequence 15). Capture each directory path and identity,
+  `state.json` in all three and `intent.json` in 1 and 2. Names start with
+  `application-linux-x64-r` and a 16-digit zero-padded revision, then
+  `-bootstrap` or `-<action>-<transactionFingerprint>-<serviceKey>`.
+  Check the zero floor, each predecessor, intent, state, floor and stable
+  witness against actual records, fingerprints, canonical bytes and facts.
+  No missing, extra, pending or abandoned transition qualifies.
+* Reserve binds the `prepared` transaction; commit binds `sequence-reserved`
+  for the same service, transaction ID, nonce, manifest and sequence. Both
+  publication records and commit's previous floor must match the reserved
+  floor. Join archive, layout, source and destination to the observed
+  settlement, committed publication and release sequence. Match final floor
+  and witness to the committed revision and require unchanged protected
+  history across observations.
+
+**Historical V2 experiment only.** Do not reuse or relabel `dwait` copies,
+approvals or reports for V3. The `dwait` test uses separate **running-only and stopped-only** status
+copies, not the installer or a generic Linux status configuration.
+`scripts/prepare-linux-dwait-status.mjs` stages the running copy as a
+nonroot user; its optional final `stopped` argument selects the other
+build, not a runtime switch. It verifies the original candidate, disables
+the install slot, and measures each graph against the independently reviewed
+systemd 255.4-1ubuntu8.18 OS reference and live files. An OS tool update
+can invalidate a status copy: remeasure and review fresh copies, never
+patch the installed generation or bypass a pin. The external `binding.json` avoids a
+self-referential inventory hash. Neither the binding nor a stage digest
+grants authority. Independent review and administrator verification of the
+whole protected copy, its paths, aliases, permissions and system tools are
+required before running any of its code.
+
+Only the designated unprivileged management account runs the by-name
+`gjc-remote-service status` with canonical stdin, a clean loader environment
+and the reviewed non-setuid launcher. The launcher requires no new privileges
+and Landlock filesystem restrictions; the host command set stays unchanged.
+The bootstrap worker brackets both `systemctl show` calls with typed
+systemd 255 observations under the same deadline. The raw `[unprintable]`
+fields do not prove absence. Both lists must be empty for the pinned
+invocation, with matching successful evaluation and timestamps, before
+success can be sealed. Only the stopped copy accepts the previously
+evaluated original invocation as inactive/dead with MainPID 0, unset
+runtime UID and empty ControlGroup. It does not substitute a runtime UID
+or accept a never-started unit. Neither profile qualifies a replacement
+process, another installation or present-day connectivity.
+
+The historical administrative action is separate from both status calls.
+The daemon UID sends one SIGTERM through the verified original pidfd.
+Uncertain delivery is terminal. `verifyDwaitExactStopEvidence` checks the
+independent records offline: original exit 0, no restart, empty tree and
+retired socket within 35 seconds, then at least 30 seconds of quiescence
+before the stopped call. The enabled installation and registry remain.
+
+**Independent unit inspection.** `node scripts/inspect-linux-first-install-unit.mjs` is a nonroot diagnostic for
+systemd 255. It renders the real drop-in and loads it in `systemd --test`
+for trial, restart-armed and enabled phases. It reports template/drop-in
+hashes and the computed dependency graph without starting a unit or changing
+PID 1. Keep this offline result separate from a live target-epoch observation
+and from a real, committed first installation.
+
+Only `install` of the fixed signed offline daemon is in this profile. The
+installer exits after the transaction. The daemon itself runs as `gjc-daemon`;
+the installed systemd policy is root-owned and not writable by management,
+recovery or the workload. This restriction does **not** change the protected
+store's own role ACLs. To qualify the result, observe `owned/running` via
+nonroot `status` and independent process evidence. The later authorized
+stop is a separate, once-only action on the original verified process. A
+second nonroot status must report `owned/stopped` with the same installation
+generation and proof and zero writes. Stopped is not uninstalled: keep the
+unit, release, endpoint, namespace, credential and application data.
+
+The first-install lifecycle plans the signed component-relative entrypoint
+under `/opt/gjc-remote/releases/<archive SHA-256>/` and checks the actual
+published file and its digest before trial launch. It does not resolve a
+manifest path relative to the caller's directory. The initial systemd probe
+uses the absent-unit projection plus native object checks before `prepared`,
+then rechecks immediately before native publication. A foreign bot drop-in or
+dedicated daemon instance file must not be adopted. These observations are
+not an atomic transaction across all systemd files; keep the managed-unit
+policy and post-publication checks. A refusal after store bootstrap can have
+nonzero writes.
+
+For a daemon trial, use a dedicated local registry and a one-use test token.
+Require a fresh registration and an application PONG on the same socket,
+bound to the actual trial process; neither a login string nor a successful
+`systemctl start` is a startup receipt. Running the signed daemon and registry
+in the foreground on loopback is a useful prerequisite test but is **not**
+a committed install or a managed `running`/`stopped` status test. The latter
+requires the operation-scoped privileged install host, independently observed
+Linux compatibility and startup evidence, and the real CLI transaction.
+
+In the separate Ubuntu 24.04 first-install development guest, the signed
+Linux x64 rc.15 daemon was also run as the main process of a *transient*
+systemd trial (not a `gjc-remote-daemon@…` installation). The daemon ran as
+`gjc-daemon` with no effective capabilities; its peer was the real rc.15
+HostRegistry in a loopback-only network namespace. The peer observed
+registration and application PONG on the same socket; the socket inode,
+executable, MainPID and cgroup matched the running trial. Stopping it left
+the transient unit inactive with MainPID zero. No Discord login, model call,
+owned GJC unit or protected installation record follows from this check.
+
 At the native store boundary all five role UIDs must resolve to accounts in
 the target guest; they must be distinct, with UID 0 for `system`. A
 schema-valid request containing an unknown UID is rejected at
 `open_service_root`, even for a read-only lookup of a missing store. This is
 not an absence result. Use the intended role accounts, not example UID values.
+
+During a single read-only check of the OS directories above the store, the
+controller can reuse a successful UID lookup. For a simple directory ACL
+without named entries or a mask, it skips group enumeration only if the group
+and other classes give the same answer for the requested traversal or read
+and traversal. Each directory still has its own ACL and identity checks.
+Each parent-chain traversal verifies its root once. No access decision carries
+over to a later traversal, lock check or mutation.
+
+While extracting a Linux application, the installer keeps open only the
+directories shared with the preceding path (at most 63 below the candidate).
+It closes changed components from the leaf up. Each new file still requires
+the native check of the held and named ancestors and the artifact lock. The
+installer closes the retained path before replay or publication. An unconfirmed
+close prevents publication. The signed inventory index skips unrelated paths;
+it does not cache file contents or replace the complete before/after checks
+when sealing directories or publishing the release.
 
 When the internal lifecycle finds a managed service manifest, it reads the
 retained, signed application metadata from the protected store before
@@ -119,6 +527,40 @@ control, the host checks real, effective and saved IDs, supplementary groups
 and capability sets, and sets `no_new_privs`. These checks do not attest the
 bootstrap, the interpreter or its dependencies and do not enable public status.
 
+**Deployment contract for the installed status frontend (not an activation
+procedure).** The issuer is the OS deployment provisioner, independent of the
+Node process. For one protected installation generation it must bind the
+by-name bin and first interpreter selection, Node and package resolution,
+the controller inventory digest, the canonical addon signature policy, the
+private bridge/host policy digest, systemctl and its loader closure, and the
+complete role tuple including the management account's primary GID. Neither a
+status request nor an environment variable may choose any of these. The same
+generation must remain protected against replacement and pre-existing writable
+aliases until both actors and their descriptors have been retired. Checking a
+path's owner or hashing files from inside an already running CLI is not this
+guarantee. No deployer-issued status profile ships with the checkout.
+
+For review, the proposed anchor is
+`/etc/gjc-remote/status-deployment-v1.json`, provisioned **outside** the
+package. It would name a single protected installation generation and commit
+the SHA-256 of the exact generated inventory file (not just its parsed
+contents), the private policy and the fixed role/credential bindings. Root
+and the named management caller would use the same anchor; the latter must
+already have the bound primary group and no other supplementary group. An
+independent launch policy must enforce the bound runtime before the first
+Node instruction and pin that generation through cleanup. Merely creating
+this proposed file is **not** admission and does not enable status.
+
+The command host is restricted to the **one unit derived from the request**.
+With no protected service record, the worker asks for exactly `LoadState`,
+`ActiveState`, `SubState` and `MainPID` twice. Both successful observations
+must independently report `not-found`, `inactive`, `dead`, `0`; a foreign
+unit, missing property or manager error is not evidence of absence. This
+four-property query does not relax the managed-unit proof. A worker result
+for a different component, service key, platform or architecture cannot be
+returned as success, nor can a valid inner result survive failed actor
+settlement.
+
 If an actor fails to spawn, Node reports an error and pipe closure without a
 PID or `exit` event. The coordinator refuses the operation, waits for closure
 and for any peer that did start, and leaves the missing actor's exit evidence
@@ -133,22 +575,26 @@ and hashes before handing off read-only descriptors. The application and
 canonical add-on signatures are not substitutes. Matching bytes at measurement
 time does not establish that those bytes remain immutable until launch.
 
-In an already trusted bootstrap worker, host-image preparation copies from
-the verified source descriptor into a sealed command-host image. It reads
-that image through EOF and checks its size and SHA-256 against the verified
-metadata, then closes **both** source descriptors. Only a still-admitted
-operation with confirmed source closes receives the sealed owner. The owner
-is local to that worker: sending its fd number in a message does not transfer
-ownership to the CLI process.
+In an already trusted bootstrap worker, image preparation copies the host,
+bridge and canonical addon into three sealed objects. It checks the raw policy
+commitments, the independent native signatures, and each sealed object's size,
+mode, seals and SHA-256 through EOF. Only a still-admitted operation with
+confirmed source closes receives the image set. The bootstrap retains
+ownership; the host inherits its image as fd4, and the worker inherits the
+bridge and canonical addon as fd5 and fd6. The parent consumes its image-set
+close operation before granting any command. Native host exit 3 means a
+checked descriptor close was not confirmed, even if the parent saw EOF.
 
 The controller inventory builder validates declared files and load paths in
 separate controller and system staging roots. The installed reader parses the
-generated file as data, not executable JavaScript. This is **not** a trust
+generated file as data, not executable JavaScript. Its post-admission reader
+compares the deployment commitment to the raw wrapper bytes, not the decoded
+JSON. This is **not** a trust
 root: the loader and the exact inventory bytes still require independent
 authentication and lifetime protection before use. Neither tool enables
 `status` or changes systemd.
 
-**Manager compatibility:** The driver requires all 45 requested properties
+**Managed-unit compatibility:** The managed driver requires all 45 requested properties
 from `systemctl show`. On the Ubuntu 26.04.1 WSL test host (systemd 259),
 `systemd-journald.service` returned 44: `EnvironmentFiles` was omitted even
 with `--all`. A separate D-Bus read confirmed that this property existed as
@@ -159,7 +605,46 @@ installed bot. Do not treat a missing property as an empty value, drop the
 completeness check, or interpret
 a partial manager response as `service: missing`.
 
+### Nonroot functional test, before release signing
+
+From Windows, run `npm run verify:linux-status:functional -- <absolute-guest-node-path>`.
+It uses Git working-tree sources, the WSL distribution `gjc-issue240-ubuntu`
+and account `gjc-status-test` (UID/GID 1000). On a matching Linux development
+host run `npm run verify:linux-status:functional` with Node 26+ from a distribution
+including npm and Node headers. Prerequisites: running systemd and readable
+manager, existing fixture role UIDs 0/1/2/3/1000, `g++`, libacl headers and
+library, GNU `strip`, `setpriv` with working Landlock support, and cached npm
+dependencies for the `native-control` and `shared` workspaces (`npm install`
+runs offline with lifecycle scripts disabled). The two selected units must
+already be absent; the test never removes a unit to obtain that result.
+
+The harness builds a private temporary installation and invokes its actual npm
+bin **by name**, not an internal status function. It stages the measured Node
+executable and native products, uses two ephemeral fixture-only signing keys
+in memory, and replaces only the *installation adapter* in that package copy.
+No key or signature is installed into the checkout or a release. Both commands
+run with the original nonroot IDs, `no_new_privs`, zero effective capabilities
+and Landlock filesystem write restrictions. This is a controlled development
+experiment, not protection against a hostile administrator or another process
+running as the fixture owner.
+
+The result includes bot/daemon receipts and independent `systemctl show`
+snapshots before and after each call. Both must return the matching absent
+target, `status: ok`, exit 0 and `writes: 0`. The default package and the
+unconfined development adapter are separate negative controls. The temporary
+tree is removed afterward. A pass verifies both **development** paths; it
+does not qualify root, managed services, signed releases or the 12-cell gate.
+
 ### Completion check: installed Linux `status`
+
+Full acceptance requires the installed command by name as both root and the
+bound management account, for the bot and one identified daemon instance,
+each absent, owned-running and owned-stopped (12 independent invocations).
+Each needs a target- and proof-matching canonical receipt, exit 0, confirmed
+zero writes, and independent observations before and after the request. Never
+run the checkout's verifier as root. A missing issuer binding or a missing
+qualified fixture is blocked evidence, not a passed cell. The command below
+is a narrower bot/management development check, not this full acceptance.
 
 On the Windows host, from the clean tracked revision being qualified:
 

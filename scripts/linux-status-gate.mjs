@@ -2,6 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { collectInstalledStatusCase, installedStatusCollectionDetails } from './verify-linux-status.mjs';
 
 const self = fileURLToPath(import.meta.url);
 const project = dirname(dirname(self));
@@ -11,6 +13,7 @@ const codePattern = /^[A-Z][A-Z0-9_]{0,95}$/;
 const verdictExit = Object.freeze({ PASS: 0, FAIL: 1, BLOCKED: 2 });
 const distro = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const limit = 32 * 1024;
+const narrowScope = 'narrow-bot-management-development';
 const fail = (code) => { throw new Error(code); };
 
 function guestPath(path) {
@@ -99,7 +102,7 @@ export function parseGuestResult(r, commit, scenario) {
 export function evaluateGate(config, readHead, executeCase) {
   const checks = [];
   let commit = null;
-  const result = (state, code) => ({ schemaVersion: 1, kind: 'linux-status-completion-gate', state, code, commit, checks });
+  const result = (state, code) => ({ schemaVersion: 1, kind: 'linux-status-completion-gate', scope: narrowScope, state, code, commit, checks });
   try {
     const { root, checkout, nodePath, absentDistro, managedDistro, managedScenario, managedUnitSha256 } = config;
     if (!distro.test(absentDistro ?? '') || !guestPath(checkout) || !guestPath(nodePath) || posix.basename(nodePath) !== 'node' ||
@@ -128,9 +131,70 @@ export function runLinuxStatusGate({ root = project, absentDistro = 'gjc-issue24
   return evaluateGate({ root, checkout, nodePath, absentDistro, managedDistro, managedScenario, managedUnitSha256 }, hostHead, guestCase);
 }
 
+// Only this call's directly collected observations enter the full reducer.
+// Neither serialized PASS rows nor the separate legacy two-row COMPLETE are
+// accepted as installed evidence. Supplying expectations never supplies trust:
+// the explicit independent interfaces have no default privileged implementation.
+export async function runInstalledStatusCases(cases, independent) {
+  const cells = ['root', 'management'].flatMap((caller, callerIndex) => ['bot', 'daemon'].flatMap((component, componentIndex) =>
+    ['absent', 'running', 'stopped'].map((scenario, stateIndex) => ({
+      cell: `M${String(callerIndex * 6 + componentIndex * 3 + stateIndex + 1).padStart(2, '0')}`, caller, component, scenario,
+    }))));
+  const rows = new Map();
+  const errors = [];
+  const failures = [];
+  let qualification = null;
+  let binding = null;
+  let daemonTarget = null;
+  const callers = new Map();
+  if (!Array.isArray(cases) || cases.length > 12) errors.push({ code: 'LINUX_STATUS_CASES_REQUIRED' });
+  else {
+    for (const input of cases) {
+      const row = await collectInstalledStatusCase(input, independent);
+      const details = installedStatusCollectionDetails(row);
+      // Details exist only for a result produced above, not for input receipts.
+      const expected = details?.expected;
+      if (!expected) {
+        errors.push({ code: row.code });
+        continue;
+      }
+      for (const failure of row.failures) failures.push({ cell: expected.cell, ...failure });
+      if (rows.has(expected.cell)) {
+        errors.push({ cell: expected.cell, code: 'LINUX_STATUS_DUPLICATE_CELL' });
+        continue;
+      }
+      rows.set(expected.cell, details.check);
+      qualification ??= expected.qualification;
+      const currentBinding = { roles: expected.roles, hostCredentials: expected.hostCredentials };
+      binding ??= currentBinding;
+      const previousCaller = callers.get(expected.caller.kind);
+      if (!previousCaller) callers.set(expected.caller.kind, expected.caller);
+      if (!isDeepStrictEqual(qualification, expected.qualification) || !isDeepStrictEqual(binding, currentBinding) ||
+          (previousCaller && !isDeepStrictEqual(previousCaller, expected.caller))) {
+        errors.push({ cell: expected.cell, code: 'LINUX_STATUS_QUALIFICATION_MISMATCH' });
+      }
+      if (expected.target.component === 'daemon') {
+        daemonTarget ??= expected.target;
+        if (!isDeepStrictEqual(daemonTarget, expected.target)) errors.push({ cell: expected.cell, code: 'LINUX_STATUS_TARGET_MISMATCH' });
+      }
+    }
+  }
+  const checks = cells.map((cell) => ({ ...cell, ...(rows.get(cell.cell) ?? {
+    attempted: false, verdict: 'BLOCKED', code: 'LINUX_STATUS_CELL_REQUIRED', failures: [],
+    missing: [{ code: 'LINUX_STATUS_CELL_REQUIRED' }],
+  }) }));
+  const missing = [...errors, ...checks.flatMap((check) => check.missing.map((entry) => ({ cell: check.cell, ...entry })))];
+  const state = missing.length ? 'BLOCKED' : failures.length ? 'CONTINUE' : 'COMPLETE';
+  return { schemaVersion: 1, kind: 'linux-installed-status-matrix', scope: 'root-management-bot-daemon-12-cell',
+    state, code: missing[0]?.code ?? failures[0]?.code ?? 'OK',
+    commit: qualification?.commit ?? null,
+    qualification: qualification ? { profile: qualification.profile, generation: qualification.generation, architecture: qualification.architecture } : null,
+    checks, failures, missing };
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === self) {
   const [checkout, nodePath, managedDistro, managedScenario, managedUnitSha256] = process.argv.slice(2);
-  const gate = process.argv.length > 7 ? { state: 'BLOCKED', code: 'INVALID_GATE_CONFIG' } :
+  const gate = process.argv.length > 7 ? { scope: narrowScope, state: 'BLOCKED', code: 'INVALID_GATE_CONFIG' } :
     runLinuxStatusGate({ checkout, nodePath, managedDistro, managedScenario, managedUnitSha256 });
   process.stdout.write(`${JSON.stringify(gate)}\n`);
   process.exitCode = gate.state === 'COMPLETE' ? 0 : gate.state === 'CONTINUE' ? 1 : 2;

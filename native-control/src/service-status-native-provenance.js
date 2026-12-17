@@ -4,6 +4,9 @@ import { constants as osConstants } from 'node:os';
 import { types } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
 import { canonicalJsonBytes, parseCanonicalJsonBytes } from '@gjc-remote/shared/strict-json';
+import { verifyPinnedNativeBuildManifest } from './native-provenance.js';
+import { verifyControllerNativeBuildManifest } from './service-controller-native-provenance.js';
+import { serviceStatusNativePolicyBinding } from './service-status-native-policy-binding.js';
 
 // Private source component, not package authority. Initial CODE-package policy
 // authentication and lifetime protection MUST precede use of this verifier.
@@ -19,16 +22,43 @@ const LIMITS = Object.freeze({
   manifest: Object.freeze({ maxBytes: 4096, maxDepth: 8, maxNodes: 256 }),
   policy: Object.freeze({ maxBytes: 16384, maxDepth: 8, maxNodes: 256 }),
   signature: Object.freeze({ maxBytes: 2048, maxDepth: 4, maxNodes: 32 }),
+  canonicalPolicy: Object.freeze({ maxBytes: 64 * 1024 }),
+  canonicalManifest: Object.freeze({ maxBytes: 1024 * 1024 }),
+  canonicalSignature: Object.freeze({ maxBytes: 16 * 1024 }),
+  canonicalPackage: Object.freeze({ maxBytes: 1024 * 1024 }),
 });
 const BRIDGE = Object.freeze({ target: 'service_status_bridge', productName: 'service-status-bridge', productExtension: 'node', type: 'loadable_module', napi: 8, exports: Object.freeze(['monotonicNs', 'createBridge', 'createSealedFile']) });
 const HOST = Object.freeze({ target: 'service_status_host', productName: 'service-status-host', productExtension: '', type: 'executable' });
-const PATHS = Object.freeze({
+// This module and the static selector are already authenticated CODE inputs.
+// No request, environment or presence probe can select controller authority.
+const PRODUCT_PATHS = Object.freeze({
+  bridge: new URL('../build/Release/service-status-bridge.node', import.meta.url),
+  host: new URL('../build/Release/service-status-host', import.meta.url),
+  canonicalPackage: new URL('../package.json', import.meta.url),
+  canonicalAddon: new URL('../build/Release/native_control.node', import.meta.url),
+});
+const POLICY_BINDINGS = Object.freeze({ production: Object.freeze({
+  ...PRODUCT_PATHS,
   policy: new URL('../release-keys/service-status-native-policy.json', import.meta.url),
   manifest: new URL('../build/Release/service-status-native.manifest.json', import.meta.url),
   signature: new URL('../build/Release/service-status-native.manifest.json.sig', import.meta.url),
-  bridge: new URL('../build/Release/service-status-bridge.node', import.meta.url),
-  host: new URL('../build/Release/service-status-host', import.meta.url),
+  canonicalPolicy: new URL('../release-keys/trusted.json', import.meta.url),
+  canonicalManifest: new URL('../build/Release/native-control.manifest.json', import.meta.url),
+  canonicalSignature: new URL('../build/Release/native-control.manifest.json.sig', import.meta.url),
+}), 'g004-controller': Object.freeze({
+  ...PRODUCT_PATHS,
+  policy: new URL('../controller-keys/service-status-native-policy.json', import.meta.url),
+  manifest: new URL('../controller-metadata/service-status-native.manifest.json', import.meta.url),
+  signature: new URL('../controller-metadata/service-status-native.manifest.json.sig', import.meta.url),
+  canonicalPolicy: new URL('../controller-keys/canonical-policy.json', import.meta.url),
+  canonicalManifest: new URL('../controller-metadata/native-control.manifest.json', import.meta.url),
+  canonicalSignature: new URL('../controller-metadata/native-control.manifest.json.sig', import.meta.url),
+}),
 });
+const PATHS = Object.hasOwn(POLICY_BINDINGS, serviceStatusNativePolicyBinding)
+  ? POLICY_BINDINGS[serviceStatusNativePolicyBinding] : null;
+const IMAGE_KINDS = Object.freeze(['host', 'bridge', 'canonicalAddon']);
+const REQUIRED_IMAGE_SEALS = 0x3f; // WRITE|GROW|SHRINK|SEAL|EXEC|FUTURE_WRITE
 const retainedOwners = new Set();
 const ta = Object.getPrototypeOf(Uint8Array.prototype);
 const backingGetter = Object.getOwnPropertyDescriptor(ta, 'buffer').get;
@@ -210,7 +240,9 @@ export function encodeServiceStatusNativeMetadata(value) {
   return canonicalJsonBytes(manifestFor(arch, { size: bridge.length, sha256: hash(bridge) }, { size: host.length, sha256: hash(host) }), LIMITS.manifest);
 }
 function target() {
+  if (PATHS === null) fail('POLICY_BINDING');
   if (process.platform !== 'linux' || !Number.isInteger(constants.O_NOFOLLOW) || !Number.isInteger(constants.O_NONBLOCK)) fail('TARGET');
+  if (serviceStatusNativePolicyBinding === 'g004-controller' && process.arch !== 'x64') fail('TARGET');
   return architecture(process.arch);
 }
 function zeroargs(count) { if (count !== 0) fail('ARGUMENTS'); }
@@ -269,7 +301,7 @@ async function inspect(owner, maximum, collect = false, checkpoint) {
   if (!same(before, after)) fail('FILE_CHANGED');
   let sha256;
   try { sha256 = hasher.digest('hex'); } catch { fail('HASH_FAILED'); }
-  return { fd: owner.fd, size: length, sha256, bytes: output };
+  return { fd: owner.fd, size: length, sha256, bytes: output, mode: before.mode };
 }
 async function cleanup(owners, primary, failed = false) {
   const diagnostics = primary instanceof PrivateNativeError ? [...primary.cleanup] : [];
@@ -333,7 +365,7 @@ export async function verifyInstalledServiceStatusNative() {
   zeroargs(arguments.length);
   return transaction(verifyInstalledOwned, true);
 }
-async function verifyInstalledOwned(owners, checkpoint) {
+async function verifyInstalledOwned(owners, checkpoint, policyCommitment) {
   checkpoint?.();
   target();
   const inputs = {};
@@ -341,7 +373,9 @@ async function verifyInstalledOwned(owners, checkpoint) {
     checkpoint?.();
     const owner = await acquire(PATHS[kind], owners);
     checkpoint?.();
-    inputs[kind] = (await inspect(owner, LIMITS[kind].maxBytes, true, checkpoint)).bytes;
+    const measured = await inspect(owner, LIMITS[kind].maxBytes, true, checkpoint);
+    if (kind === 'policy' && policyCommitment) matchCommitment(measured, policyCommitment, 'POLICY_MISMATCH');
+    inputs[kind] = measured.bytes;
   }
   checkpoint?.();
   const authenticated = verifyServiceStatusNativeMetadata(inputs.manifest, inputs.policy, inputs.signature);
@@ -358,7 +392,7 @@ async function verifyInstalledOwned(owners, checkpoint) {
   }
   return freeze({ purpose: PURPOSE, architecture: measured.architecture, manifestSha256: authenticated.manifestSha256, policySha256: authenticated.policySha256, keyId: authenticated.keyId, algorithm: authenticated.algorithm, spkiSha256: authenticated.spkiSha256, bridge: measured.bridge, host: measured.host, activation: 'not-performed' });
 }
-function closeHostImage(owner) {
+function closeImage(owner) {
   let explicitlyClosed = false;
   let closeErrno = null;
   try {
@@ -373,16 +407,117 @@ function closeHostImage(owner) {
   } catch {} // No exception, path, borrowed fd or guessed close result escapes.
   return Object.freeze({ attempted: true, explicitlyClosed, closeErrno });
 }
-// Trusted worker-thread bootstrap ONLY. The seed and its complete runtime must
-// already be authenticated and lifetime-protected; being a worker is not that
-// proof. This prepares H's signed, sealed image, not dependency-closure proof or
-// public activation. The returned native owner stays in this isolate: never
-// structured-clone it or promote a borrowed descriptor into raw-fd ownership.
-export async function prepareInstalledStatusHostImageInternal(seed, budget) {
+function matchCommitment(measured, expected, reason = 'PRODUCT_MISMATCH') {
+  if (measured.size !== expected.byteLength || measured.sha256 !== expected.sha256) fail(reason);
+}
+function imageCommitments(value) {
+  const input = record(value, ['architecture', ...IMAGE_KINDS, 'privatePolicy', 'canonicalPolicy']);
+  if (architecture(input.architecture) !== process.arch) fail('TARGET');
+  const result = { architecture: input.architecture };
+  for (const kind of [...IMAGE_KINDS, 'privatePolicy', 'canonicalPolicy']) {
+    const item = record(input[kind], ['byteLength', 'sha256']);
+    const maximum = kind === 'privatePolicy' ? LIMITS.policy.maxBytes
+      : kind === 'canonicalPolicy' ? LIMITS.canonicalPolicy.maxBytes : MAX;
+    if (!Number.isSafeInteger(item.byteLength) || item.byteLength < 1 || item.byteLength > maximum) fail('LENGTH');
+    result[kind] = { byteLength: item.byteLength, sha256: digest(item.sha256) };
+  }
+  return freeze(result);
+}
+async function verifyInstalledCanonicalOwned(owners, checkpoint, commitments) {
+  const inputs = {};
+  for (const kind of ['canonicalPolicy', 'canonicalManifest', 'canonicalSignature', 'canonicalPackage']) {
+    checkpoint();
+    const owner = await acquire(PATHS[kind], owners);
+    checkpoint();
+    const measured = await inspect(owner, LIMITS[kind].maxBytes, true, checkpoint);
+    if (kind === 'canonicalPolicy') matchCommitment(measured, commitments.canonicalPolicy, 'POLICY_MISMATCH');
+    inputs[kind] = measured.bytes;
+  }
+  checkpoint();
+  if (serviceStatusNativePolicyBinding === 'g004-controller') {
+    const owner = await acquire(PATHS.canonicalAddon, owners);
+    checkpoint();
+    // Verify the actual immutable generation's observed bytes, not a manifest
+    // hash standing in for them. This retained FD is also the seal source.
+    const measured = await inspect(owner, commitments.canonicalAddon.byteLength, true, checkpoint);
+    matchCommitment(measured, commitments.canonicalAddon);
+    let authenticated;
+    try {
+      authenticated = verifyControllerNativeBuildManifest({
+        manifestBytes: inputs.canonicalManifest,
+        signatureBytes: inputs.canonicalSignature,
+        packageBytes: inputs.canonicalPackage,
+        policyBytes: inputs.canonicalPolicy,
+        addonBytes: measured.bytes,
+      });
+    } catch { fail('CANONICAL_PROVENANCE'); }
+    checkpoint();
+    if (measured.sha256 !== authenticated.addonSha256) fail('PRODUCT_MISMATCH');
+    return measured;
+  }
+  let authenticated;
+  try {
+    authenticated = verifyPinnedNativeBuildManifest({
+      manifestBytes: inputs.canonicalManifest,
+      signatureBytes: inputs.canonicalSignature,
+      packageBytes: inputs.canonicalPackage,
+      bundledTrustBytes: inputs.canonicalPolicy,
+      platform: 'linux',
+      architecture: commitments.architecture,
+    });
+  } catch (error) {
+    let code;
+    try { code = Object.getOwnPropertyDescriptor(error, 'code')?.value; } catch {}
+    // The pinned verifier intentionally coalesces policy I/O and close
+    // uncertainty. That error cannot prove clean retirement, a close attempt,
+    // or any errno; preserve uncertainty without guessing which one occurred.
+    if (code === 'NATIVE_PROVENANCE_TRUST_UNAVAILABLE') {
+      throw new PrivateNativeError('CANONICAL_PROVENANCE', [Object.freeze({
+        code: 'PRIVATE_NATIVE_VERIFIER_CLEANUP_UNCERTAIN', acquisition: 'canonical-policy-verifier',
+      })]);
+    }
+    fail('CANONICAL_PROVENANCE');
+  }
+  checkpoint();
+  const owner = await acquire(PATHS.canonicalAddon, owners);
+  checkpoint();
+  const measured = await inspect(owner, commitments.canonicalAddon.byteLength, false, checkpoint);
+  matchCommitment(measured, commitments.canonicalAddon);
+  if (measured.sha256 !== authenticated.addonSha256) fail('PRODUCT_MISMATCH');
+  return measured;
+}
+// Private post-P0 worker-thread preparation ONLY. Trusted composition supplies
+// fixed inventory image commitments and raw policy commitments from the same
+// independently qualified immutable generation, never from these measurements.
+// The seed, this code and their complete runtime/closure are already trusted
+// before use; this API neither admits that generation nor activates the CLI.
+// Native owners stay in this isolate. Returned image views only lend descriptors;
+// callers close the SET once, not individual images or borrowed fd numbers.
+export async function prepareInstalledStatusImageSetInternal(seed, budget, commitments) {
   if (isMainThread) fail('BOOTSTRAP_REQUIRED');
-  if (arguments.length !== 2) fail('ARGUMENTS');
+  if (arguments.length !== 3) fail('ARGUMENTS');
   const owners = [];
-  let image = null;
+  const images = { host: null, bridge: null, canonicalAddon: null };
+  let closing = false;
+  let imageCloses = null;
+  const closeImages = () => {
+    if (imageCloses !== null) return imageCloses;
+    if (closing) fail('CLOSE_PENDING');
+    closing = true;
+    const evidence = {};
+    for (const kind of [...IMAGE_KINDS].reverse()) {
+      const ownedImage = images[kind];
+      images[kind] = null; // Consume BEFORE close, including throw/EINTR.
+      evidence[kind] = ownedImage === null
+        ? Object.freeze({ attempted: false, explicitlyClosed: false, closeErrno: null })
+        : closeImage(ownedImage);
+    }
+    imageCloses = Object.freeze({
+      explicitlyClosed: IMAGE_KINDS.every((kind) => !evidence[kind].attempted || evidence[kind].explicitlyClosed),
+      host: evidence.host, bridge: evidence.bridge, canonicalAddon: evidence.canonicalAddon,
+    });
+    return imageCloses;
+  };
   try {
     const checkpoint = () => {
       let admitted = false;
@@ -390,38 +525,62 @@ export async function prepareInstalledStatusHostImageInternal(seed, budget) {
       if (!admitted) fail('ABORTED');
     };
     checkpoint();
-    if (seed === null || typeof seed !== 'object' || types.isProxy(seed) || typeof seed.createSealedFile !== 'function') fail();
-    const verified = await verifyInstalledOwned(owners, checkpoint);
+    target();
+    const expected = imageCommitments(commitments);
+    if (seed === null || typeof seed !== 'object' || types.isProxy(seed)) fail();
+    const seal = Object.getOwnPropertyDescriptor(seed, 'createSealedFile')?.value;
+    if (typeof seal !== 'function') fail();
+    const verified = await verifyInstalledOwned(owners, checkpoint, expected.privatePolicy);
+    matchCommitment(verified.host, expected.host);
+    matchCommitment(verified.bridge, expected.bridge);
+    const canonicalAddon = await verifyInstalledCanonicalOwned(owners, checkpoint, expected);
     checkpoint();
-    // Acquire native ownership before any CHECK, descriptor lookup or await.
-    image = seed.createSealedFile(verified.host.fd, verified.host.size, 'command-host');
-    checkpoint();
-    const fd = image.descriptor();
-    if (!Number.isSafeInteger(fd) || fd < 0 || fd > 0x7fffffff) fail();
-    // Borrowed only: inspect is bounded and positional through EOF, and this
-    // descriptor is NEVER put in the raw-fd cleanup transaction.
-    const measured = await inspect({ fd }, MAX, false, checkpoint);
-    checkpoint();
-    if (measured.size !== verified.host.size || measured.sha256 !== verified.host.sha256) fail('PRODUCT_MISMATCH');
-    // Products were acquired bridge then host. Retire host then bridge even if
-    // either close is uncertain; no STOP can bypass these once-only attempts.
+    const sources = { host: verified.host, bridge: verified.bridge, canonicalAddon };
+    for (const kind of IMAGE_KINDS) {
+      checkpoint();
+      const source = sources[kind];
+      // The returned owner is retained before ANY inspection, CHECK or await.
+      images[kind] = kind === 'host' ? seal.call(seed, source.fd, source.size, 'command-host')
+        : seal.call(seed, source.fd, source.size);
+      checkpoint();
+      const image = images[kind];
+      if (image === null || typeof image !== 'object' || types.isProxy(image) ||
+          image.byteLength !== expected[kind].byteLength || image.seals !== REQUIRED_IMAGE_SEALS) fail('IMAGE_METADATA');
+      const fd = image.descriptor();
+      if (!Number.isSafeInteger(fd) || fd < 0 || fd > 0x7fffffff) fail('IMAGE_METADATA');
+      // Borrowed only: hash THIS final sealed object through EOF. Its descriptor
+      // never enters raw-fd cleanup or crosses an isolate boundary.
+      const measured = await inspect({ fd }, expected[kind].byteLength, false, checkpoint);
+      matchCommitment(measured, expected[kind]);
+      if (measured.mode !== BigInt(constants.S_IFREG | (kind === 'host' ? 0o511 : 0o500))) fail('IMAGE_METADATA');
+    }
+    const view = (kind) => Object.freeze({
+      descriptor() {
+        if (closing || images[kind] === null) fail('IMAGE_CLOSED');
+        return images[kind].descriptor();
+      },
+    });
+    const result = Object.freeze({
+      host: view('host'), bridge: view('bridge'), canonicalAddon: view('canonicalAddon'), close: closeImages,
+    });
+    // Metadata and all three source descriptors retire before image transfer.
+    // Cleanup is never skipped by STOP and an uncertain close refuses the set.
     await cleanup(owners);
     checkpoint();
-    const transferred = image;
-    image = null;
-    return transferred;
+    return result;
   } catch (error) {
     let primary;
     try { await cleanup(owners, error, true); }
     catch (failure) { primary = sanitized(failure); }
-    if (image === null) throw primary;
-    const ownedImage = image;
-    image = null; // Consume ownership BEFORE the sole explicit native close.
-    const imageClose = closeHostImage(ownedImage);
+    const closed = closeImages();
     const diagnostics = [...primary.cleanup];
-    if (!imageClose.explicitlyClosed) diagnostics.push(Object.freeze({ code: 'PRIVATE_NATIVE_CLOSE_UNCERTAIN', acquisition: 'sealed' }));
+    for (const kind of [...IMAGE_KINDS].reverse()) {
+      if (closed[kind].attempted && !closed[kind].explicitlyClosed) {
+        diagnostics.push(Object.freeze({ code: 'PRIVATE_NATIVE_CLOSE_UNCERTAIN', acquisition: `sealed-${kind}` }));
+      }
+    }
     const failure = new PrivateNativeError(primary.code.slice('PRIVATE_NATIVE_'.length), diagnostics);
-    failure.imageClose = imageClose;
+    failure.imageCloses = closed;
     throw failure;
   }
 }

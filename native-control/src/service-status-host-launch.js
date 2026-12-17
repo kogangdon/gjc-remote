@@ -1,22 +1,25 @@
 import { spawn } from 'node:child_process';
 import { types } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { serviceKeyForTarget } from '@gjc-remote/shared/service-lifecycle-envelope';
+import { linuxServiceUnitName } from './service-linux.js';
 
 const MAX_ID = 0x7fffffff;
 const MAX_NS = (1n << 64n) - 1n;
-const INPUT_KEYS = Object.freeze(['hostImageFd', 'uid', 'gid', 'nonce', 'deadlineNs', 'systemctlSha256']);
+const INPUT_KEYS = Object.freeze(['hostImageFd', 'uid', 'gid', 'nonce', 'deadlineNs', 'systemctlSha256', 'target']);
 
 function invalid() {
   throw new TypeError('invalid private status command host launch');
 }
 
-function inputs(value) {
+function inputs(value, fields = INPUT_KEYS) {
   if (value === null || typeof value !== 'object' || types.isProxy(value) ||
       Object.getPrototypeOf(value) !== Object.prototype) invalid();
   const keys = Reflect.ownKeys(value);
-  if (keys.length !== INPUT_KEYS.length || INPUT_KEYS.some((key) => !keys.includes(key))) invalid();
+  if (keys.length !== fields.length || fields.some((key) => !keys.includes(key))) invalid();
   const descriptors = Object.getOwnPropertyDescriptors(value);
   const result = Object.create(null);
-  for (const key of INPUT_KEYS) {
+  for (const key of fields) {
     const descriptor = descriptors[key];
     if (!descriptor || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value')) invalid();
     result[key] = descriptor.value;
@@ -47,7 +50,8 @@ function validId(value) {
  * activate any public status entrypoint.
  */
 export function spawnStatusCommandHostInternal(options) {
-  const { hostImageFd, uid, gid, nonce, deadlineNs, systemctlSha256 } = inputs(options);
+  const { hostImageFd, uid, gid, nonce, deadlineNs, systemctlSha256, target } = inputs(options);
+  const unit = linuxServiceUnitName(target.component, serviceKeyForTarget(target));
   if (process.platform !== 'linux' || !['x64', 'arm64'].includes(process.arch) ||
       !Number.isSafeInteger(hostImageFd) || hostImageFd < 3 || hostImageFd > MAX_ID ||
       !validId(uid) || !validId(gid) ||
@@ -68,6 +72,7 @@ export function spawnStatusCommandHostInternal(options) {
     '--nonce', nonce,
     '--deadline-ns', String(deadlineNs),
     '--executable', '/usr/bin/systemctl',
+    '--unit', unit,
     '--sha256', systemctlSha256,
     '--host-uid', String(uid),
     '--host-gid', String(gid),
@@ -78,5 +83,23 @@ export function spawnStatusCommandHostInternal(options) {
     uid,
     gid,
     shell: false,
+  });
+}
+
+const workerPath = fileURLToPath(new URL('./service-status-worker-entrypoint.js', import.meta.url));
+
+// Post-admission only: the issuer protects the current Node executable, the
+// fixed worker path and their full load closure. The caller retains both
+// borrowed image owners through the spawn and the operation close fence.
+export function spawnStatusWorkerInternal(options) {
+  const { bridgeFd, addonFd, nonce } = inputs(options, ['bridgeFd', 'addonFd', 'nonce']);
+  if (process.platform !== 'linux' || !['arm64', 'x64'].includes(process.arch) ||
+      ![bridgeFd, addonFd].every((fd) => Number.isSafeInteger(fd) && fd >= 3 && fd <= MAX_ID) ||
+      bridgeFd === addonFd || typeof nonce !== 'string' || nonce.length !== 32 || /[^0-9a-f]/.test(nonce)) invalid();
+  // W uses the admitted caller's read authority. Do not substitute H's
+  // credentials, look up node on PATH, or inherit NODE_OPTIONS/loader flags.
+  return spawn('/proc/self/exe', [workerPath, nonce], {
+    cwd: '/', env: { LANG: 'C', LC_ALL: 'C' },
+    stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'ignore', bridgeFd, addonFd], shell: false,
   });
 }

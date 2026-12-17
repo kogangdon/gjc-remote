@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { closeSync, lstatSync, openSync } from 'node:fs';
-import { constants } from 'node:os';
-import { isAbsolute } from 'node:path';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { constants, tmpdir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { buildServiceStatusReceipt } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
 import { STATUS_MESSAGE_TYPE as T } from '../src/service-status-protocol.js';
 import { createStatusTransport } from '../src/service-status-transport.js';
 import { REQUEST_LIMITS } from '../src/service-cli.js';
+import { capabilities, capabilitySignatures, contractRevision } from '../src/capabilities.js';
+import { controllerNativeContract } from '../src/service-controller-native-provenance.js';
 
 // Source invalid-invocation coverage runs on Windows too. Native cases require
 // the owner's unsigned Linux source fixture via --session; no authentication,
@@ -37,7 +42,7 @@ const canonicalFault = (scenario) => scenario.startsWith('canonical-') &&
   !['canonical-missing', 'canonical-wrong-type'].includes(scenario);
 const canonicalUncertain = (scenario) => ['canonical-close-eintr', 'canonical-close-unknown',
   'canonical-close-unknown-errno'].includes(scenario);
-const stopAt = (scenario) => ({ 'initial-stop': 1, 'pre-construct-stop': 2, 'post-construct-stop': 3 })[scenario] ?? 0;
+const stopAt = (scenario) => ({ 'initial-stop': 1, 'pre-construct-stop': 2, 'post-construct-stop': 3, 'unknown-stop': 3 })[scenario] ?? 0;
 const settling = (scenario) => successful(scenario) || canonicalFault(scenario) || stopAt(scenario) !== 0;
 const borrowed = (scenario) => ['input-tty', 'input-pending-eof', 'input-delayed-invalid',
   'input-delayed-overflow', 'input-read-error', 'input-close-without-end',
@@ -267,6 +272,9 @@ function bootstrap(scenario) {
         ...(scenario === 'default-native' ? {} : { lifecycleFactory: (context) => {
           lifecycleCalls += 1;
           assert.equal(typeof context.options.native.open_service_root, 'function');
+          assert.equal('write_service_artifact_batch_v1' in context.options.native, false);
+          assert.equal('write_service_artifact_batch_v2' in context.options.native, false);
+          assert.equal('writeBatch' in context.options.native, false);
           assert.equal(canonicalLoads, 1);
           assert.equal(contractCalls, 1);
           assert.deepEqual(checkpoints, ['INITIAL', 'CONSTRUCT', 'CONSTRUCT']);
@@ -545,7 +553,9 @@ async function run(t, scenario) {
           if (checks <= 3) {
             assert.deepEqual(check, { operation: 'status', phase: ['INITIAL', 'CONSTRUCT', 'CONSTRUCT'][checks - 1] });
           } else assert.ok(['BEFORE', 'AFTER'].includes(check.phase), 'real native/store checkpoints remain acknowledged');
-          if (checks === stopAt(scenario)) transport.stop(Buffer.from('fixture denied checkpoint'));
+          if (checks === stopAt(scenario)) {
+            transport.stop(Buffer.from(scenario === 'unknown-stop' ? 'fixture denied checkpoint' : 'CALLER_ABORT'));
+          }
           transport.respond(event.requestId, Buffer.alloc(0));
         }
         else if (event.type === T.DONE) {
@@ -587,7 +597,11 @@ async function run(t, scenario) {
     assert.ok(checks > 0);
     assert.equal(receipt.status, successful(scenario) ? 'ok' : 'refused');
     assert.equal(receipt.writes, 0);
-    if (stopAt(scenario)) assert.equal(receipt.code, 'SERVICE_ABORTED', 'CHECK refusal stays the primary');
+    if (stopAt(scenario)) {
+      assert.equal(receipt.code, scenario === 'unknown-stop' ? 'SERVICE_IO_FAILED' : 'SERVICE_ABORTED',
+        'CHECK refusal stays the primary');
+      assert.equal(receipt.ambiguous, scenario === 'unknown-stop');
+    }
     if (canonicalFault(scenario)) {
       assert.equal(receipt.code, 'SERVICE_IO_FAILED');
       assert.equal(receipt.ambiguous, true, 'actual post-load activation is not zero-activation proof');
@@ -607,6 +621,89 @@ async function run(t, scenario) {
     assert.deepEqual(Object.keys(close).sort(), ['attempted', 'closeErrno', 'explicitlyClosed']);
   }
   return report;
+}
+
+// Exercise the real worker and CHECK sequence with inert exports only. Static
+// policy selection happens in a disposable source copy, never via worker input.
+for (const policy of ['production', 'g004-controller']) {
+  test(`MODEL-ONLY static ${policy} worker rejects fd6 contract substitution before lifecycle construction`, {
+    skip: process.platform !== 'linux' || process.arch !== 'x64',
+  }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'gjc-worker-policy-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const model = pathToFileURL(join(root, 'model.mjs'));
+    await writeFile(model, `
+      export const process = { platform: 'linux', arch: 'x64', argv: [] };
+      export const fstatSync = fd => ({ isSocket: () => fd === 3, isFile: () => fd === 5 || fd === 6 });
+      export const closeSync = fd => process.closed.push(fd);
+    `);
+    const { process: modeled } = await import(model.href);
+    const binding = './service-status-native-policy-binding.js';
+    const slot = pathToFileURL(join(root, 'binding.mjs'));
+    await writeFile(slot, policy === 'production' ? await readFile(new URL(binding, entry)) :
+      "export const serviceStatusNativePolicyBinding = 'g004-controller';\n");
+    const source = await readFile(new URL(entry), 'utf8');
+    assert.ok(source.includes(`from '${binding}'`));
+    const fsImport = "import { closeSync, fstatSync } from 'node:fs';";
+    assert.ok(source.includes(fsImport), 'never use real descriptors in the model');
+    const copy = pathToFileURL(join(root, 'worker.mjs'));
+    await writeFile(copy, source
+      .replace(fsImport, "import { process, closeSync, fstatSync } from './model.mjs';")
+      .replace(/from '(\.\/[^']+\.js)'/g, (_, path) => `from ${JSON.stringify(path === binding ? slot.href : new URL(path, entry).href)}`));
+    const { runStatusWorkerEntrypointInternal } = await import(copy.href);
+    const stock = { contractVersion: 5, contractRevision, napi: 8, capabilities, capabilitySignatures };
+    for (const [contract, accepted] of [
+      [stock, policy === 'production'],
+      [controllerNativeContract, policy === 'g004-controller'],
+      [{ ...controllerNativeContract, contractRevision: contractRevision + 1 }, false],
+      [{ ...controllerNativeContract, extra: true }, false],
+    ]) {
+      const phases = [], loads = [], receipts = [];
+      let native, operations = 0;
+      modeled.closed = [];
+      modeled.dlopen = (module, path) => {
+        loads.push(path);
+        if (path === '/proc/self/fd/5') {
+          module.exports.createBridge = (fd) => ({
+            request(type, requestId, payload) {
+              phases.push(JSON.parse(payload).phase);
+              return { requestId, canceled: false, stop: null, payload: Buffer.alloc(0) };
+            },
+            finish(payload) { receipts.push(JSON.parse(payload)); return { protocolSettled: true }; },
+            close() { modeled.closed.push(fd); return { closeAttempted: true, explicitlyClosed: true, closeErrno: 0 }; },
+          });
+        } else {
+          for (const name of contract.capabilities) module.exports[name] = () => { operations += 1; };
+          module.exports.native_control_contract = () => contract;
+        }
+      };
+      const stdin = new PassThrough();
+      stdin.end(input);
+      const code = await runStatusWorkerEntrypointInternal({
+        nonce: nonce.toString('hex'), stdin, stdout: new PassThrough(),
+        lifecycleFactory(context) { native = context.options.native; return { status: () => status }; },
+      });
+      assert.equal(code, 0, 'even refusal must settle and close all owners');
+      assert.deepEqual(loads, ['/proc/self/fd/5', '/proc/self/fd/6']);
+      assert.deepEqual(modeled.closed, [5, 6, 3]);
+      assert.equal(operations, 0);
+      assert.equal(receipts.length, 1);
+      assert.equal(receipts[0].writes, 0);
+      if (accepted) {
+        assert.deepEqual(phases, ['INITIAL', 'CONSTRUCT', 'CONSTRUCT']);
+        assert.equal(receipts[0].status, 'ok');
+        assert.equal(typeof native.open_service_root, 'function');
+        assert.equal('write_service_artifact_batch_v1' in native, false);
+        assert.equal('write_service_artifact_batch_v2' in native, false);
+        assert.equal('writeBatch' in native, false);
+      } else {
+        assert.deepEqual(phases, ['INITIAL', 'CONSTRUCT']);
+        assert.equal(receipts[0].code, 'SERVICE_IO_FAILED');
+        assert.equal(receipts[0].ambiguous, true);
+        assert.equal(native, undefined);
+      }
+    }
+  });
 }
 
 test('fixture collector: exact bound, sticky overflow, and stdout/stderr isolation remain bounded', () => {
@@ -735,7 +832,7 @@ test('input refusal plus INJECTED EINTR errno after actual fd5 close/reuse never
   });
 });
 
-for (const scenario of ['initial-stop', 'pre-construct-stop', 'post-construct-stop']) {
+for (const scenario of ['initial-stop', 'pre-construct-stop', 'post-construct-stop', 'unknown-stop']) {
   test(`actual ${scenario} denies service authority; only post-load STOP observes canonical activation`, native, async (t) => {
     assert.deepEqual(await run(t, scenario), {
       computationSettled: true, protocolSettled: true, bridgeClose: closed, moduleClose: closed,

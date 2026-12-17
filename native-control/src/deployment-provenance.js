@@ -67,7 +67,12 @@ export function readDeploymentInputFile(path, maximumBytes) {
   } catch {
     refuse('DEPLOYMENT_FILE_INVALID');
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    if (fd !== undefined) {
+      try { closeSync(fd); }
+      catch { throw Object.assign(new Error('deployment input close unconfirmed'), {
+        code: 'DEPLOYMENT_FILE_CLOSE_UNCONFIRMED', writes: 0, ambiguous: true,
+      }); }
+    }
   }
 }
 
@@ -188,7 +193,8 @@ export function verifyPinnedDeploymentProvenance(input) {
     const trustPath = input.purpose === 'application' ? applicationTrustPath : shawlTrustPath;
     deploymentTrustBytes = readDeploymentInputFile(trustPath, trustLimits.maxBytes);
     nativeTrustBytes = readDeploymentInputFile(nativeTrustPath, trustLimits.maxBytes);
-  } catch {
+  } catch (error) {
+    if (error?.code === 'DEPLOYMENT_FILE_CLOSE_UNCONFIRMED') throw error;
     refuse('DEPLOYMENT_TRUST_UNAVAILABLE');
   }
   const verified = verifyDeploymentProvenance({

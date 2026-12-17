@@ -13,13 +13,17 @@ import {
   buildShawlDeploymentManifest,
 } from '@gjc-remote/shared/deployment-envelope';
 import {
+  LINUX_PACKAGE_PROFILE,
   buildServiceArtifactBinding,
   buildServiceCandidateProof,
   buildServiceFinalProof,
   buildServiceOldProof,
   buildServicePlatformState,
+  buildServiceReferenceRecord,
+  buildServiceReferenceSlot,
   buildServiceTransaction,
   buildServiceTransitionProof,
+  serviceKeyForTarget,
   serviceNativeIdentityFingerprint,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
 import {
@@ -42,6 +46,7 @@ import { createPinnedDeploymentInstallation } from '../test-fixtures/pinned-depl
 const installation = await createPinnedDeploymentInstallation({
   keyIds: ['deployment-test'],
   includeAcquisition: true,
+  includeStore: true,
 });
 after(() => installation.dispose());
 
@@ -164,6 +169,7 @@ function buildRelease({
   invalidArchive = false,
   nativeAddonMismatch = false,
   bundledTrustMismatch = false,
+  entrypointExecutablePolicy = 'forbidden',
   addonExecutablePolicy = 'required',
   omitPrimaryAlias = false,
   corruptPrimaryAlias = false,
@@ -173,6 +179,7 @@ function buildRelease({
   aliasMarkerFile = false,
   nodeModulesOnlyShadowAlias = false,
   additionalPayloadEntries = 0,
+  extraPayload = [],
   applicationSequence = 7,
   shawlSequence = 3,
 } = {}) {
@@ -242,12 +249,12 @@ function buildRelease({
     {
       path: 'bot/src/bot.js',
       bytes: Buffer.from('export const bot = true;\n'),
-      executablePolicy: 'required',
+      executablePolicy: entrypointExecutablePolicy,
     },
     {
       path: 'daemon/src/daemon.js',
       bytes: Buffer.from('export const daemon = true;\n'),
-      executablePolicy: 'required',
+      executablePolicy: entrypointExecutablePolicy,
     },
     ...nativeRoot,
     ...(!omitPrimaryAlias
@@ -292,6 +299,7 @@ function buildRelease({
       bytes: Buffer.alloc(0),
       executablePolicy: 'forbidden',
     })),
+    ...extraPayload,
   ].filter((record) => !omit.includes(record.path));
   const inventory = buildBundleInventory({
     payloadEntries: payload.map((record) => ({
@@ -569,6 +577,86 @@ function deferred() {
   return { promise, resolve };
 }
 
+function modeledLinuxIdentity(profile, path) {
+  return Object.freeze({
+    profile,
+    kind: 'linux-service-object-v1',
+    device: '1',
+    inode: BigInt(`0x${sha256(Buffer.from(path)).slice(0, 16)}`).toString(),
+    mode: profile === 'service-release-directory' ? 0o40750
+      : profile === 'service-release-executable' ? 0o100550 : 0o100440,
+    owner: 'uid:0',
+    securitySha256: sha256(Buffer.from(`protected:${profile}:${path}`)),
+  });
+}
+
+function modeledProtectedApplication(release) {
+  assert.equal(release.platform, 'linux');
+  // This prior bot's committed reference is independent of the new candidate.
+  // Native files are reobserved from separate bytes/identities at publication.
+  const absoluteRoot = `/opt/gjc-remote/releases/${release.application.archive.sha256}`;
+  const directoryIdentity = modeledLinuxIdentity('service-release-directory', absoluteRoot);
+  const binding = Object.freeze(buildServiceArtifactBinding({
+    artifactKind: 'application', rootKind: 'releases',
+    artifactFingerprint: release.application.archive.sha256,
+    manifestFingerprint: release.application.manifestFingerprint,
+    treeFingerprint: release.application.inventory.treeFingerprint,
+    directoryIdentity,
+    directoryIdentityFingerprint: serviceNativeIdentityFingerprint(directoryIdentity, 'linux'),
+  }, 'linux'));
+  const prepared = buildServiceTransaction({
+    ...transactionFor(release),
+    transactionId: 'committed-bot-publication',
+    transactionNonce: '8'.repeat(32),
+  });
+  const journal = Object.freeze(buildServiceTransaction({
+    ...prepared,
+    phase: 'committed',
+    substep: 'observed',
+    previousJournalFingerprint: prepared.transactionFingerprint,
+  }));
+  const reference = Object.freeze(buildServiceReferenceRecord({
+    serviceKey: journal.serviceKey, component: journal.component,
+    platform: release.platform, architecture: release.architecture,
+    serviceGeneration: journal.serviceGeneration,
+    current: Object.freeze(buildServiceReferenceSlot({
+      serviceGeneration: journal.serviceGeneration,
+      transactionId: journal.transactionId, transactionNonce: journal.transactionNonce,
+      artifacts: Object.freeze([binding]),
+    }, { platform: release.platform, component: journal.component })),
+    previous: null, provisional: null,
+  }));
+  const files = new Map(release.payload.map((record) => {
+    const absolutePath = `${absoluteRoot}/${record.path}`;
+    const profile = record.executablePolicy === 'required'
+      ? 'service-release-executable' : 'service-release-file';
+    return [record.path, {
+      bytes: Buffer.from(record.bytes), absolutePath,
+      directoryIdentity: modeledLinuxIdentity('service-release-directory', absolutePath.slice(0, absolutePath.lastIndexOf('/'))),
+      fileIdentity: modeledLinuxIdentity(profile, absolutePath),
+    }];
+  }));
+  return { binding, journal, reference, files };
+}
+
+function observeProtectedApplication(protectedApplication, manifest, component) {
+  const { binding, files } = protectedApplication;
+  const locations = Object.freeze([
+    manifest.entrypoints[component], manifest.nativeControl.manifestPath,
+  ].map((relativePath) => {
+    const file = files.get(relativePath);
+    assert.ok(file, 'modeled existing publication must contain the signed file');
+    return Object.freeze({
+      binding, schemaVersion: 1, publishedPath: relativePath,
+      absolutePath: file.absolutePath,
+      directoryIdentity: file.directoryIdentity,
+      fileIdentity: file.fileIdentity,
+      fileSha256: sha256(file.bytes), writes: 0,
+    });
+  }));
+  return Object.freeze({ binding, locations });
+}
+
 function modeledSession(release, prepared, {
   initialWrites = 2,
   captureApplicationInventoryDigest = false,
@@ -580,9 +668,13 @@ function modeledSession(release, prepared, {
   accessCloseFailureAmbiguous = false,
   retainFailure = null,
   failWritePath = null,
+  corruptConsume = false,
+  onWrite = null,
   failPublish = false,
   mutateIntent = null,
   mutatePublication = null,
+  protectedApplication = null,
+  mutateApplicationPublication = null,
 } = {}) {
   let remainingAccessCloseFailures = accessCloseFailures;
   const plannedLocations = new Map();
@@ -597,6 +689,8 @@ function modeledSession(release, prepared, {
     manifestAuthorities: [],
     afterAccessOpened: null,
     applicationInventoryDigest: null,
+    applicationPublicationReads: [],
+    locationPlanAttempts: [],
   };
   const expectedManifest = (purpose) => purpose === 'application'
     ? release.application
@@ -612,18 +706,64 @@ function modeledSession(release, prepared, {
       owner: facts.owner, securitySha256: facts.securitySha256,
     });
   };
+  const readApplicationPublication = (input) => {
+    assert.deepEqual(Object.keys(input), ['manifest']);
+    const { manifest } = input;
+    assert.equal(release.platform, 'linux');
+    installation.provenance.assertPinnedDeploymentManifest(manifest, 'application');
+    assert.deepEqual(manifest, release.application);
+    state.applicationPublicationReads.push(manifest);
+    state.manifestAuthorities.push({ step: 'read-publication', purpose: 'application', manifest });
+    if (protectedApplication === null || protectedApplication.reference === null) return null;
+    const { reference, journal, binding } = protectedApplication;
+    const slot = ['current', 'previous'].map((name) => reference[name]).find((candidate) =>
+      candidate?.artifacts.some((artifact) => artifact.artifactKind === 'application' &&
+        artifact.artifactFingerprint === manifest.archive.sha256));
+    if (slot === undefined) return null;
+    assert.equal(journal.phase, 'committed');
+    assert.equal(reference.serviceKey, journal.serviceKey);
+    assert.equal(reference.platform, release.platform);
+    assert.equal(reference.architecture, release.architecture);
+    assert.equal(slot.transactionId, journal.transactionId);
+    assert.equal(slot.transactionNonce, journal.transactionNonce);
+    assert.equal(journal.final.applicationManifestFingerprint, manifest.manifestFingerprint);
+    assert.deepEqual(slot.artifacts.find((artifact) => artifact.artifactKind === 'application'), binding);
+    const publication = observeProtectedApplication(protectedApplication, manifest, prepared.component);
+    return mutateApplicationPublication === null ? publication : mutateApplicationPublication(publication);
+  };
   const planArtifactLocation = ({ purpose, manifest, relativePath }) => {
     installation.provenance.assertPinnedDeploymentManifest(manifest, purpose);
     assert.deepEqual(manifest, expectedManifest(purpose));
     assert.equal(typeof relativePath, 'string');
     assert.ok(relativePath.length > 0);
+    state.locationPlanAttempts.push({ purpose, relativePath });
+    if (release.platform === 'linux' && protectedApplication?.files.has(relativePath)) {
+      throw sessionError(state, 'SERVICE_PENDING', true);
+    }
+    if (purpose === 'application') {
+      assert.ok([
+        manifest.entrypoints[prepared.component],
+        manifest.nativeControl.manifestPath,
+      ].includes(relativePath));
+      assert.ok(release.inventory.payloadEntries.some((record) => record.path === relativePath));
+    } else {
+      assert.equal(release.platform, 'win32');
+      assert.equal(relativePath, manifest.executable.name);
+    }
     const rootKind = purpose === 'application' ? 'releases' : 'shawl';
     const artifactFingerprint = purpose === 'application' ? manifest.archive.sha256 : manifest.executable.sha256;
-    const absoluteRoot = `C:\\gjc-remote\\${rootKind === 'shawl' ? 'supervisors\\shawl' : 'releases'}`;
-    const absolutePath = `${absoluteRoot}\\${artifactFingerprint}\\${relativePath.replaceAll('/', '\\')}`;
+    const absoluteRoot = release.platform === 'linux'
+      ? '/opt/gjc-remote/releases'
+      : `C:\\gjc-remote\\${rootKind === 'shawl' ? 'supervisors\\shawl' : 'releases'}`;
+    const absolutePath = release.platform === 'linux'
+      ? `${absoluteRoot}/${artifactFingerprint}/${relativePath}`
+      : `${absoluteRoot}\\${artifactFingerprint}\\${relativePath.replaceAll('/', '\\')}`;
+    const anchorIdentity = release.platform === 'linux'
+      ? modeledLinuxIdentity('service-release-directory', absoluteRoot)
+      : windowsIdentity('service-release-directory', absoluteRoot, 16);
     const fields = {
       schemaVersion: 1, rootKind, artifactFingerprint, relativePath, absoluteRoot, absolutePath,
-      anchorIdentityFingerprint: serviceNativeIdentityFingerprint(windowsIdentity('service-release-directory', absoluteRoot, 16), 'win32'),
+      anchorIdentityFingerprint: serviceNativeIdentityFingerprint(anchorIdentity, release.platform),
       missingSegments: Object.freeze([artifactFingerprint, ...relativePath.split('/')]),
       existingDirectoryIdentity: null, writes: 0,
     };
@@ -631,7 +771,7 @@ function modeledSession(release, prepared, {
     if (!plannedLocations.has(purpose)) plannedLocations.set(purpose, new Map());
     plannedLocations.get(purpose).set(relativePath, intent);
     state.log.push(`plan:${purpose}:${relativePath}`);
-    return mutateIntent === null ? intent : mutateIntent(intent);
+    return mutateIntent === null ? intent : mutateIntent(intent, manifest);
   };
   const assertTransaction = (transaction, phase) => {
     if (!sameJson(transaction, state.journal) || transaction.phase !== phase) {
@@ -713,6 +853,7 @@ function modeledSession(release, prepared, {
       openStagedAsset() {
         ensureOpen();
         if (staged === null) throw sessionError(state, 'SERVICE_PENDING');
+        if (expected !== null && corruptConsume) staged[staged.length - 1] ^= 1;
         state.log.push(`reader:${purpose}:open`);
         let readerClosed = false;
         let claimed = false;
@@ -785,10 +926,12 @@ function modeledSession(release, prepared, {
         written.set(path, bytes);
         state.log.push(`write:${purpose}:${path}`);
         state.writes += 1;
+        onWrite?.(state, path);
         return Object.freeze({ path, size: bytes.length, sha256: sha256(bytes) });
       },
       publishCandidate() {
         ensureOpen();
+        assert.equal(arguments.length, 0);
         if (failPublish) {
           state.writes += 1;
           throw sessionError(state, 'SERVICE_MANUAL_CLEANUP', true);
@@ -797,31 +940,43 @@ function modeledSession(release, prepared, {
             [...expected.keys()].some((path) => !written.has(path))) {
           throw sessionError(state, 'SERVICE_PENDING');
         }
-        let publication = Object.freeze({
-          purpose,
-          manifestFingerprint: manifest.manifestFingerprint,
-          bindingFingerprint: sha256(Buffer.from(`${purpose}:${manifest.manifestFingerprint}`)),
-        });
-        if (release.platform === 'win32') {
-          const intents = [...(plannedLocations.get(purpose)?.values() ?? [])];
-          assert.ok(intents.length > 0, 'Windows publication requires prior signed path intents');
-          const directoryIdentity = windowsIdentity('service-release-directory', `${intents[0].absoluteRoot}\\${intents[0].artifactFingerprint}`, 16);
-          const binding = Object.freeze(buildServiceArtifactBinding({
-            artifactKind: purpose, rootKind: intents[0].rootKind,
-            artifactFingerprint: intents[0].artifactFingerprint,
-            manifestFingerprint: manifest.manifestFingerprint,
-            treeFingerprint: purpose === 'application' ? manifest.inventory.treeFingerprint : null,
-            directoryIdentity,
-            directoryIdentityFingerprint: serviceNativeIdentityFingerprint(directoryIdentity, 'win32'),
-          }, 'win32'));
-          const locations = Object.freeze(intents.map((intent) => Object.freeze({
-            binding, schemaVersion: 1, publishedPath: intent.relativePath,
-            absolutePath: intent.absolutePath, directoryIdentity,
-            fileIdentity: windowsIdentity('service-release-file', intent.absolutePath, 32),
-            fileSha256: sha256(written.get(intent.relativePath)), writes: 0,
-          })));
-          publication = Object.freeze({ binding, locations });
+        if (release.platform === 'linux' && protectedApplication !== null) {
+          const publication = observeProtectedApplication(protectedApplication, manifest, prepared.component);
+          state.log.push(`publish:${purpose}`);
+          return mutatePublication === null ? publication : mutatePublication(publication);
         }
+        const intents = [...(plannedLocations.get(purpose)?.values() ?? [])];
+        assert.ok(intents.length > 0, 'publication requires prior signed path intents');
+        const directoryIdentity = release.platform === 'linux'
+          ? modeledLinuxIdentity('service-release-directory', `${intents[0].absoluteRoot}/${intents[0].artifactFingerprint}`)
+          : windowsIdentity('service-release-directory', `${intents[0].absoluteRoot}\\${intents[0].artifactFingerprint}`, 16);
+        const binding = Object.freeze(buildServiceArtifactBinding({
+          artifactKind: purpose, rootKind: intents[0].rootKind,
+          artifactFingerprint: intents[0].artifactFingerprint,
+          manifestFingerprint: manifest.manifestFingerprint,
+          treeFingerprint: purpose === 'application' ? manifest.inventory.treeFingerprint : null,
+          directoryIdentity,
+          directoryIdentityFingerprint: serviceNativeIdentityFingerprint(directoryIdentity, release.platform),
+        }, release.platform));
+        const locations = Object.freeze(intents.map((intent) => {
+          const record = expected.get(intent.relativePath);
+          assert.ok(record);
+          const profile = record.executablePolicy === 'required'
+            ? 'service-release-executable'
+            : 'service-release-file';
+          return Object.freeze({
+            binding, schemaVersion: 1, publishedPath: intent.relativePath,
+            absolutePath: intent.absolutePath,
+            directoryIdentity: release.platform === 'linux'
+              ? modeledLinuxIdentity('service-release-directory', intent.absolutePath.slice(0, intent.absolutePath.lastIndexOf('/')))
+              : directoryIdentity,
+            fileIdentity: release.platform === 'linux'
+              ? modeledLinuxIdentity(profile, intent.absolutePath)
+              : windowsIdentity('service-release-file', intent.absolutePath, 32),
+            fileSha256: sha256(written.get(intent.relativePath)), writes: 0,
+          });
+        }));
+        const publication = Object.freeze({ binding, locations });
         state.log.push(`publish:${purpose}`);
         state.writes += 1;
         return mutatePublication === null ? publication : mutatePublication(publication);
@@ -869,7 +1024,7 @@ function modeledSession(release, prepared, {
     assertTransaction(input.transaction, 'sequence-reserved');
     if (state.borrowed !== 0) throw sessionError(state, 'SERVICE_PENDING');
     if (!sameJson(input.manifest, expectedManifest(purpose)) ||
-        (release.platform === 'win32' ? input.publication.binding.artifactKind : input.publication.purpose) !== purpose) {
+        input.publication.binding.artifactKind !== purpose) {
       throw sessionError(state, 'SERVICE_STALE');
     }
     state.log.push(`commit:${purpose}`);
@@ -883,6 +1038,7 @@ function modeledSession(release, prepared, {
     serviceKey: prepared.serviceKey,
     platform: release.platform,
     architecture: release.architecture,
+    planArtifactLocation,
     retainDeploymentEnvelope,
     reserveApplicationSequence: (input) => reservePurpose('application', input),
     openArtifactAccess,
@@ -893,9 +1049,10 @@ function modeledSession(release, prepared, {
     },
   };
   if (release.platform === 'win32') {
-    session.planArtifactLocation = planArtifactLocation;
     session.reserveShawlSequence = (input) => reservePurpose('shawl', input);
     session.commitShawlSequence = (input) => commitPurpose('shawl', input);
+  } else {
+    session.readApplicationPublication = readApplicationPublication;
   }
   Object.defineProperty(session, 'writes', {
     enumerable: true,
@@ -917,6 +1074,7 @@ function modeledSession(release, prepared, {
 }
 
 function transactionFor(release, {
+  component = 'bot',
   candidateApplicationFingerprint = release.application.manifestFingerprint,
   phase = 'prepared',
   substep = 'none',
@@ -961,8 +1119,10 @@ function transactionFor(release, {
     transactionId: 'acquisition-tx',
     transactionNonce: '7'.repeat(32),
     operation: 'install',
-    component: 'bot',
-    serviceKey: 'bot',
+    component,
+    serviceKey: serviceKeyForTarget(component === 'bot'
+      ? { component }
+      : { component, hostId: 'acquisition fixture' }),
     platform,
     architecture: release.architecture,
     serviceGeneration: 1,
@@ -985,8 +1145,8 @@ function sequenceReserved(prepared) {
   });
 }
 
-function createHarness(release, sessionOptions = {}, offlineOptions = {}) {
-  const prepared = transactionFor(release);
+function createHarness(release, sessionOptions = {}, offlineOptions = {}, transactionOptions = {}) {
+  const prepared = transactionFor(release, transactionOptions);
   const modeled = modeledSession(release, prepared, sessionOptions);
   const offline = modeledOfflineNative(release, offlineOptions);
   const acquisition = installation.acquisition.createServiceAcquisition({
@@ -1091,6 +1251,34 @@ test('acquisition stays private, frozen, closed-input-only, and captures only th
     source: { kind: 'github-release', tag: 'v1.2.3' },
   });
   await online.close();
+});
+
+test('Linux acquisition requires data-method path planning and protected publication lookup before opening any source', () => {
+  const release = buildRelease();
+  const modeled = modeledSession(release, transactionFor(release), { initialWrites: 0 });
+  const offline = modeledOfflineNative(release);
+  let getterCalls = 0;
+  for (const method of ['planArtifactLocation', 'readApplicationPublication']) {
+    for (const descriptor of [
+      null,
+      { enumerable: true, value: null },
+      { enumerable: true, get() { getterCalls += 1; return modeled.session[method]; } },
+    ]) {
+      const descriptors = Object.getOwnPropertyDescriptors(modeled.session);
+      delete descriptors[method];
+      if (descriptor !== null) descriptors[method] = descriptor;
+      const session = Object.freeze(Object.defineProperties({}, descriptors));
+      assert.throws(() => installation.acquisition.createServiceAcquisition({
+        session, native: offline.native, source: release.source,
+      }), acquisitionError('SERVICE_ACQUISITION_INVALID', 'create_service_acquisition', 0));
+      assert.equal(modeled.controls.state.writes, 0);
+      assert.deepEqual(modeled.controls.state.log, []);
+      assert.deepEqual(modeled.controls.state.applicationPublicationReads, []);
+      assert.deepEqual(offline.opened, []);
+      assert.equal(offline.handles.size, 0);
+    }
+  }
+  assert.equal(getterCalls, 0);
 });
 
 test('factory and runtime diagnostics use a descriptor-safe closed code set', async (t) => {
@@ -1240,7 +1428,16 @@ test('modeled composition: Linux keeps its original brand despite a cloned retai
   assert.equal(Object.isFrozen(read), true);
   assert.equal(read.application.kind, 'application-deployment-manifest');
   assert.equal(read.shawl, null);
+  assert.equal(read.applicationPublication, null);
+  assert.deepEqual(harness.session.controls.state.applicationPublicationReads, [read.application]);
   assert.equal(Object.isFrozen(read.application), true);
+  const entrypoint = release.payload.find((record) => record.path === read.application.entrypoints.bot);
+  assert.deepEqual(read.signedEntrypoint, {
+    path: entrypoint.path,
+    sha256: sha256(entrypoint.bytes),
+    size: entrypoint.bytes.length,
+  });
+  assert.equal(Object.isFrozen(read.signedEntrypoint), true);
   assert.equal(
     installation.provenance.assertPinnedDeploymentManifest(
       read.application,
@@ -1258,8 +1455,14 @@ test('modeled composition: Linux keeps its original brand despite a cloned retai
   assert.deepEqual(harness.offline.opened, [
     release.paths.applicationManifestPath,
     release.paths.applicationSignaturePath,
+    release.paths.applicationArchivePath,
   ]);
-  assert.deepEqual(harness.session.controls.state.log, []);
+  assert.deepEqual(harness.session.controls.state.log, [
+    'plan:application:bot/src/bot.js',
+    `plan:application:${release.application.nativeControl.manifestPath}`,
+  ]);
+  assert.equal(harness.session.controls.state.writes, 2);
+  assert.equal(harness.offline.handles.size, 0);
   release.files.get(release.paths.applicationManifestPath).fill(0);
   release.files.get(release.paths.applicationSignaturePath).fill(0);
 
@@ -1272,10 +1475,12 @@ test('modeled composition: Linux keeps its original brand despite a cloned retai
   assert.equal(reserve.application.purpose, 'application');
   assert.equal(reserve.shawl, null);
   assert.deepEqual(harness.session.controls.state.log, [
+    'plan:application:bot/src/bot.js',
+    `plan:application:${release.application.nativeControl.manifestPath}`,
     'retain:application',
     'reserve:application',
   ]);
-  assert.equal(harness.offline.opened.includes(release.paths.applicationArchivePath), false);
+  assert.equal(harness.offline.opened.filter((path) => path === release.paths.applicationArchivePath).length, 1);
   assert.equal(harness.session.controls.state.log.some((entry) => entry.startsWith('root:')), false);
   assert.throws(() => harness.acquisition.reserve({
     transaction: harness.prepared,
@@ -1301,6 +1506,11 @@ test('modeled composition: Linux keeps its original brand despite a cloned retai
     .filter(({ purpose }) => purpose === 'application')
     .every(({ manifest }) => manifest === read.application));
   const log = harness.session.controls.state.log;
+  assert.deepEqual(log.filter((entry) => entry.startsWith('plan:')), [
+    'plan:application:bot/src/bot.js',
+    `plan:application:${release.application.nativeControl.manifestPath}`,
+  ]);
+  assert.ok(log.indexOf('plan:application:bot/src/bot.js') < log.indexOf('reserve:application'));
   assert.ok(log.indexOf('journal:sequence-reserved') < log.indexOf('root:application'));
   assert.ok(log.indexOf('root:application') < log.indexOf('stage:application:start'));
   assert.ok(log.indexOf('publish:application') < log.indexOf('access:application:close'));
@@ -1332,12 +1542,302 @@ test('modeled composition: Linux keeps its original brand despite a cloned retai
   assert.equal(harness.session.controls.state.sessionCloseCalls, 0);
 });
 
+test('Linux daemon V1 rejects package transactions before retaining the signed manifest', async () => {
+  const release = buildRelease();
+  const harness = createHarness(release, {}, {}, { component: 'daemon' });
+  try {
+    const prepared = buildServiceTransaction({
+      ...harness.prepared, schemaVersion: 3, evidenceProfile: LINUX_PACKAGE_PROFILE, publicationEvidence: null,
+    });
+    await assert.rejects(reserveAndJournal({ ...harness, prepared }),
+      acquisitionError('SERVICE_ACQUISITION_TRANSACTION_MISMATCH', 'reserve_service_acquisition', 2));
+    assert.equal(harness.session.controls.state.retained.size, 0);
+  } finally {
+    await harness.acquisition.close();
+  }
+});
+
+test('Linux signed entrypoints publish exact protected locations for both components and architectures', async (t) => {
+  for (const architecture of ['x64', 'arm64']) {
+    for (const component of ['bot', 'daemon']) {
+      const entrypointExecutablePolicy = architecture === 'x64' ? 'forbidden' : 'required';
+      await t.test(`${architecture}:${component}:${entrypointExecutablePolicy}`, async () => {
+        const release = buildRelease({ architecture, entrypointExecutablePolicy });
+        const harness = createHarness(release, { initialWrites: 0 }, {}, { component });
+        try {
+          const read = await harness.acquisition.readManifests();
+          assert.equal(read.applicationPublication, null);
+          assert.deepEqual(harness.session.controls.state.applicationPublicationReads, [read.application]);
+          const entrypoint = release.payload.find((record) => record.path === read.application.entrypoints[component]);
+          assert.deepEqual(read.signedEntrypoint, {
+            path: entrypoint.path, sha256: sha256(entrypoint.bytes), size: entrypoint.bytes.length,
+          });
+          assert.equal(Object.isFrozen(read.signedEntrypoint), true);
+          const paths = [entrypoint.path, read.application.nativeControl.manifestPath];
+          const plans = paths.map((path) => `plan:application:${path}`);
+          assert.deepEqual(harness.session.controls.state.log, plans);
+          assert.equal(harness.session.controls.state.writes, 0);
+          assert.equal(harness.offline.handles.size, 0);
+          const opened = [...harness.offline.opened];
+
+          harness.acquisition.reserve({
+            transaction: harness.prepared,
+            currentApplicationSequence: 0,
+            currentShawlSequence: null,
+          });
+          assert.deepEqual(harness.offline.opened, opened);
+          harness.session.controls.appendSequenceReserved(harness.reserved);
+          const published = await harness.acquisition.publish({ transaction: harness.reserved });
+          const { binding, locations } = published.application.publication;
+          assert.equal(Object.isFrozen(published.application.publication), true);
+          assert.equal(Object.isFrozen(binding), true);
+          assert.equal(Object.isFrozen(locations), true);
+          assert.equal(binding.artifactKind, 'application');
+          assert.equal(binding.rootKind, 'releases');
+          assert.equal(binding.artifactFingerprint, read.application.archive.sha256);
+          assert.notEqual(binding.artifactFingerprint, read.application.manifestFingerprint);
+          assert.equal(binding.manifestFingerprint, read.application.manifestFingerprint);
+          assert.equal(binding.treeFingerprint, read.application.inventory.treeFingerprint);
+          assert.equal(binding.directoryIdentity.kind, 'linux-service-object-v1');
+          assert.equal(binding.directoryIdentity.owner, 'uid:0');
+          assert.equal(binding.directoryIdentityFingerprint, serviceNativeIdentityFingerprint(binding.directoryIdentity, 'linux'));
+          assert.deepEqual(locations.map((location) => location.publishedPath), paths);
+          for (const location of locations) {
+            const record = release.inventory.payloadEntries.find((candidate) => candidate.path === location.publishedPath);
+            assert.equal(Object.isFrozen(location), true);
+            assert.equal(location.binding, binding);
+            assert.equal(location.absolutePath, `/opt/gjc-remote/releases/${binding.artifactFingerprint}/${record.path}`);
+            assert.equal(location.directoryIdentity.kind, 'linux-service-object-v1');
+            assert.equal(location.directoryIdentity.profile, 'service-release-directory');
+            assert.notDeepEqual(location.directoryIdentity, binding.directoryIdentity);
+            assert.equal(location.directoryIdentity.owner, binding.directoryIdentity.owner);
+            assert.equal(location.fileIdentity.kind, 'linux-service-object-v1');
+            assert.equal(location.fileIdentity.profile, record.executablePolicy === 'required'
+              ? 'service-release-executable' : 'service-release-file');
+            assert.equal(location.fileIdentity.owner, binding.directoryIdentity.owner);
+            assert.equal(location.fileSha256, record.sha256);
+            if (record.path === entrypoint.path) assert.equal(location.fileSha256, read.signedEntrypoint.sha256);
+            assert.equal(location.writes, 0);
+          }
+          const { state } = harness.session.controls;
+          assert.deepEqual(state.log.filter((entry) => entry.startsWith('plan:')), plans,
+            'Linux publication reuses the write-free intents captured before staging');
+          assert.ok(state.log.indexOf(plans[1]) < state.log.indexOf('reserve:application'));
+          assert.ok(state.log.indexOf('publish:application') < state.log.indexOf('access:application:close'));
+          assert.ok(state.log.indexOf('access:application:close') < state.log.indexOf('commit:application'));
+          assert.equal(harness.offline.opened.filter((path) => path === release.paths.applicationArchivePath).length, 2);
+          assert.equal(state.borrowed, 0);
+          assert.equal(harness.offline.handles.size, 0);
+        } finally {
+          await harness.acquisition.close();
+        }
+      });
+    }
+  }
+});
+
+test('Linux second-component acquisition reuses independent committed publication proof without absence planning or double-counting writes', async (t) => {
+  for (const architecture of ['x64', 'arm64']) {
+    await t.test(architecture, async () => {
+      const release = buildRelease({ architecture });
+      const protectedApplication = modeledProtectedApplication(release);
+      const referenceFingerprint = protectedApplication.reference.referenceRecordFingerprint;
+      const harness = createHarness(release, {
+        initialWrites: 4, protectedApplication,
+        mutateIntent: () => assert.fail('an existing protected publication cannot be planned as absent'),
+      }, {}, { component: 'daemon' });
+      try {
+        assert.equal(protectedApplication.reference.component, 'bot');
+        assert.equal(protectedApplication.journal.phase, 'committed');
+        assert.notEqual(protectedApplication.journal.transactionId, harness.prepared.transactionId);
+        const read = await harness.acquisition.readManifests();
+        const { state } = harness.session.controls;
+        assert.equal(Object.isFrozen(read.applicationPublication), true);
+        assert.equal(Object.isFrozen(read.applicationPublication.locations), true);
+        assert.deepEqual(read.applicationPublication, observeProtectedApplication(protectedApplication, read.application, 'daemon'));
+        assert.deepEqual(state.applicationPublicationReads, [read.application]);
+        assert.deepEqual(state.locationPlanAttempts, []);
+        assert.deepEqual(state.log, []);
+        assert.equal(state.writes, 4);
+        assert.equal(state.borrowed, 0);
+        assert.equal(harness.offline.handles.size, 0);
+        const entrypoint = read.applicationPublication.locations[0];
+        assert.equal(entrypoint.publishedPath, read.application.entrypoints.daemon);
+        assert.equal(entrypoint.absolutePath, `/opt/gjc-remote/releases/${read.application.archive.sha256}/${entrypoint.publishedPath}`);
+        assert.equal(entrypoint.fileSha256, read.signedEntrypoint.sha256);
+        assert.notDeepEqual(entrypoint.directoryIdentity, read.applicationPublication.binding.directoryIdentity);
+
+        harness.acquisition.reserve({
+          transaction: harness.prepared, currentApplicationSequence: 0, currentShawlSequence: null,
+        });
+        harness.session.controls.appendSequenceReserved(harness.reserved);
+        const beforePublish = state.writes;
+        const published = await harness.acquisition.publish({ transaction: harness.reserved });
+        assert.notEqual(published.application.publication, read.applicationPublication,
+          'publication must independently reobserve the existing protected tree');
+        assert.deepEqual(published.application.publication, read.applicationPublication);
+        assert.equal(state.writes, beforePublish + release.payload.length + 5,
+          'count access, staging, candidate files and one commit, but no immutable publication write');
+        assert.equal(state.log.filter((entry) => entry === 'commit:application').length, 1);
+        assert.equal(state.log.filter((entry) => entry === 'publish:application').length, 1);
+        assert.deepEqual(state.locationPlanAttempts, []);
+        assert.equal(state.applicationPublicationReads.length, 1);
+        assert.equal(protectedApplication.reference.referenceRecordFingerprint, referenceFingerprint);
+        assert.equal(state.borrowed, 0);
+        assert.equal(harness.offline.handles.size, 0);
+      } finally {
+        await harness.acquisition.close();
+      }
+    });
+  }
+});
+
+test('Linux acquisition never treats an unreferenced or provisional existing directory as committed reuse authority', async (t) => {
+  for (const provisionalOnly of [false, true]) {
+    await t.test(provisionalOnly ? 'provisional reference only' : 'no protected reference', async () => {
+      const release = buildRelease();
+      const protectedApplication = modeledProtectedApplication(release);
+      protectedApplication.reference = provisionalOnly
+        ? Object.freeze(buildServiceReferenceRecord({
+          ...protectedApplication.reference,
+          serviceGeneration: 0, current: null, provisional: protectedApplication.reference.current,
+        }))
+        : null;
+      const harness = createHarness(release, { initialWrites: 0, protectedApplication }, {}, { component: 'daemon' });
+      try {
+        await assert.rejects(harness.acquisition.readManifests(),
+          acquisitionError('SERVICE_PENDING', 'read_service_acquisition_manifests', 0, true));
+        const { state } = harness.session.controls;
+        assert.equal(state.applicationPublicationReads.length, 1);
+        assert.deepEqual(state.locationPlanAttempts, [{ purpose: 'application', relativePath: release.application.entrypoints.daemon }]);
+        assert.deepEqual(state.log, []);
+        assert.equal(state.writes, 0);
+        assert.equal(state.borrowed, 0);
+        assert.equal(harness.offline.handles.size, 0);
+      } finally {
+        await harness.acquisition.close();
+      }
+    });
+  }
+});
+
+test('Linux acquisition refuses malformed existing publication proof before reservation without falling back to absence', async (t) => {
+  const cases = [
+    ['missing receipt', () => undefined],
+    ['legacy receipt', () => ({ purpose: 'application' })],
+    ['invalid binding fingerprint', (receipt) => ({ ...receipt, binding: { ...receipt.binding, bindingFingerprint: '0'.repeat(64) } })],
+    ['invalid root identity fingerprint', (receipt) => ({
+      ...receipt, binding: { ...receipt.binding, directoryIdentityFingerprint: '0'.repeat(64) },
+    })],
+    ['missing native manifest location', (receipt) => ({ ...receipt, locations: receipt.locations.slice(0, 1) })],
+    ['malformed parent identity', (receipt) => ({
+      ...receipt, locations: receipt.locations.map((location) => ({
+        ...location, directoryIdentity: { ...location.directoryIdentity, kind: 'win32-service-object-v1' },
+      })),
+    })],
+    ['foreign file owner', (receipt) => ({
+      ...receipt, locations: receipt.locations.map((location) => ({
+        ...location, fileIdentity: { ...location.fileIdentity, owner: 'uid:1001' },
+      })),
+    })],
+    ['wrong signed digest', (receipt) => ({
+      ...receipt, locations: receipt.locations.map((location) => ({ ...location, fileSha256: '0'.repeat(64) })),
+    })],
+  ];
+  for (const [name, mutateApplicationPublication] of cases) {
+    await t.test(name, async () => {
+      const release = buildRelease();
+      const harness = createHarness(release, {
+        initialWrites: 6, protectedApplication: modeledProtectedApplication(release), mutateApplicationPublication,
+      }, {}, { component: 'daemon' });
+      try {
+        await assert.rejects(harness.acquisition.readManifests(),
+          acquisitionError('SERVICE_ACQUISITION_NATIVE_METADATA_INVALID', 'read_service_acquisition_manifests', 6));
+        const { state } = harness.session.controls;
+        assert.equal(state.applicationPublicationReads.length, 1);
+        assert.deepEqual(state.locationPlanAttempts, []);
+        assert.deepEqual(state.log, []);
+        assert.equal(state.writes, 6);
+        assert.equal(state.borrowed, 0);
+        assert.equal(harness.offline.handles.size, 0);
+      } finally {
+        await harness.acquisition.close();
+      }
+    });
+  }
+});
+
+test('Linux reused publication refuses replaced root, parent, file identities or signed bytes after the read-only proof', async (t) => {
+  const replaceIdentity = (identity) => Object.freeze({ ...identity, inode: identity.inode === '100' ? '101' : '100' });
+  const cases = [
+    ['release root', (model) => {
+      const directoryIdentity = replaceIdentity(model.binding.directoryIdentity);
+      model.binding = Object.freeze(buildServiceArtifactBinding({
+        ...model.binding, directoryIdentity,
+        directoryIdentityFingerprint: serviceNativeIdentityFingerprint(directoryIdentity, 'linux'),
+      }, 'linux'));
+    }],
+    ...['daemon/src/daemon.js', 'native-control/build/Release/native-control.manifest.json'].flatMap((path) => [
+      [`${path}:parent`, (model) => {
+        const file = model.files.get(path);
+        file.directoryIdentity = replaceIdentity(file.directoryIdentity);
+      }],
+      [`${path}:file`, (model) => {
+        const file = model.files.get(path);
+        file.fileIdentity = replaceIdentity(file.fileIdentity);
+      }],
+      [`${path}:digest`, (model) => {
+        const file = model.files.get(path);
+        file.bytes = Buffer.from(file.bytes);
+        file.bytes[0] ^= 1;
+      }],
+    ]),
+  ];
+  for (const [name, replace] of cases) {
+    await t.test(name, async () => {
+      const release = buildRelease();
+      const protectedApplication = modeledProtectedApplication(release);
+      const harness = createHarness(release, { initialWrites: 5, protectedApplication }, {}, { component: 'daemon' });
+      try {
+        const read = await harness.acquisition.readManifests();
+        const proofFingerprint = canonicalJsonHash(read.applicationPublication);
+        harness.acquisition.reserve({
+          transaction: harness.prepared, currentApplicationSequence: 0, currentShawlSequence: null,
+        });
+        harness.session.controls.appendSequenceReserved(harness.reserved);
+        const { state } = harness.session.controls;
+        const beforePublish = state.writes;
+        replace(protectedApplication);
+        assert.equal(canonicalJsonHash(read.applicationPublication), proofFingerprint,
+          'the preinspection proof must not alias replaceable native observations');
+        await assert.rejects(harness.acquisition.publish({ transaction: harness.reserved }), (error) => {
+          acquisitionError('SERVICE_ACQUISITION_NATIVE_METADATA_INVALID', 'publish_service_acquisition')(error);
+          assert.equal(error.writes, state.writes);
+          assert.equal(error.writes, beforePublish + release.payload.length + 4,
+            'preserve staging and file effects exactly, without publication or commit double-counting');
+          return true;
+        });
+        assert.equal(state.log.includes('publish:application'), true);
+        assert.equal(state.log.includes('commit:application'), false);
+        assert.deepEqual(state.locationPlanAttempts, []);
+        assert.equal(state.applicationPublicationReads.length, 1);
+        assert.equal(state.borrowed, 0);
+        assert.equal(harness.offline.handles.size, 0);
+      } finally {
+        await harness.acquisition.close();
+      }
+    });
+  }
+});
+
 test('modeled composition: Windows retains both envelopes before either floor and publishes application then Shawl', async () => {
   const release = buildRelease({ platform: 'win32' });
   const harness = createHarness(release);
   const read = await harness.acquisition.readManifests();
   assert.equal(read.application.kind, 'application-deployment-manifest');
   assert.equal(read.shawl.kind, 'shawl-deployment-manifest');
+  assert.equal(Object.hasOwn(read, 'applicationPublication'), false);
+  assert.deepEqual(harness.session.controls.state.applicationPublicationReads, []);
   assert.equal(
     installation.provenance.assertPinnedDeploymentManifest(read.shawl, 'shawl'),
     read.shawl,
@@ -1525,16 +2025,145 @@ test('Windows acquisition refuses altered path intents and publication evidence 
   }
 });
 
-test('asset bodies and staging roots remain inaccessible before both reservation and the sequence-reserved journal', async (t) => {
+test('Linux acquisition refuses divergent protected path intents during write-free preinspection', async (t) => {
+  const cases = [
+    ['wrong root kind', (intent) => ({ ...intent, rootKind: 'control' })],
+    ['manifest fingerprint used as archive identity', (intent, manifest) => ({ ...intent, artifactFingerprint: manifest.manifestFingerprint })],
+    ['wrong signed relative path', (intent) => ({ ...intent, relativePath: intent.relativePath.toUpperCase() })],
+    ['caller-controlled root', (intent) => ({ ...intent, absoluteRoot: '/tmp/releases' })],
+    ['case-folded root', (intent) => ({ ...intent, absolutePath: intent.absolutePath.replace('/opt/', '/OPT/') })],
+    ['case-folded entrypoint', (intent) => ({ ...intent, absolutePath: intent.absolutePath.replace('/bot/', '/Bot/') })],
+    ['traversal alias', (intent) => ({ ...intent, absolutePath: intent.absolutePath.replace('/bot/', '/bot/../bot/') })],
+    ['repeated separator alias', (intent) => ({ ...intent, absolutePath: intent.absolutePath.replace('/bot/', '/bot//') })],
+    ['extra release segment', (intent) => ({ ...intent, absolutePath: intent.absolutePath.replace('/releases/', '/releases/other/') })],
+    ['Windows separators', (intent) => ({ ...intent, absolutePath: intent.absolutePath.replaceAll('/', '\\') })],
+    ['planner claims a write', (intent) => ({ ...intent, writes: 1 })],
+    ['unrecognized intent field', (intent) => ({ ...intent, callerPath: '/tmp/entry.js' })],
+  ];
+  for (const [name, mutateIntent] of cases) {
+    await t.test(name, async () => {
+      const release = buildRelease();
+      const harness = createHarness(release, { initialWrites: 0, mutateIntent });
+      try {
+        await assert.rejects(
+          harness.acquisition.readManifests(),
+          acquisitionError('SERVICE_ACQUISITION_NATIVE_METADATA_INVALID', 'read_service_acquisition_manifests', 0),
+        );
+        const { state } = harness.session.controls;
+        assert.equal(state.writes, 0);
+        assert.deepEqual(state.log, ['plan:application:bot/src/bot.js']);
+        assert.deepEqual(harness.offline.opened, [
+          release.paths.applicationManifestPath,
+          release.paths.applicationSignaturePath,
+          release.paths.applicationArchivePath,
+        ]);
+        assert.equal(state.borrowed, 0);
+        assert.equal(harness.offline.handles.size, 0);
+        assert.throws(() => harness.acquisition.reserve({
+          transaction: harness.prepared,
+          currentApplicationSequence: 0,
+          currentShawlSequence: null,
+        }), acquisitionError('SERVICE_ACQUISITION_STATE_INVALID', 'reserve_service_acquisition', 0));
+      } finally {
+        await harness.acquisition.close();
+      }
+    });
+  }
+});
+
+test('Linux acquisition refuses divergent publication evidence without committing or losing prior writes', async (t) => {
+  const cases = [
+    ['legacy receipt without observed locations', () => ({ purpose: 'application', manifestFingerprint: '0'.repeat(64) })],
+    ['wrong observed path', (receipt) => ({
+      ...receipt, locations: receipt.locations.map((location) => ({ ...location, absolutePath: '/tmp/entry.js' })),
+    })],
+    ['case-folded entrypoint', (receipt) => ({
+      ...receipt, locations: receipt.locations.map((location) => ({
+        ...location, absolutePath: location.absolutePath.replace('/bot/', '/Bot/'),
+      })),
+    })],
+    ['traversal alias', (receipt) => ({
+      ...receipt, locations: receipt.locations.map((location) => ({
+        ...location, absolutePath: location.absolutePath.replace('/bot/', '/bot/../bot/'),
+      })),
+    })],
+    ['wrong signed file hash', (receipt) => ({
+      ...receipt, locations: receipt.locations.map((location) => ({ ...location, fileSha256: '0'.repeat(64) })),
+    })],
+    ['wrong signed tree', (receipt) => ({ ...receipt, binding: { ...receipt.binding, treeFingerprint: '0'.repeat(64) } })],
+    ['manifest fingerprint used as archive identity', (receipt) => ({
+      ...receipt, binding: { ...receipt.binding, artifactFingerprint: receipt.binding.manifestFingerprint },
+    })],
+    ['missing native manifest location', (receipt) => ({ ...receipt, locations: receipt.locations.slice(0, 1) })],
+    ['duplicate entrypoint location', (receipt) => ({ ...receipt, locations: [receipt.locations[0], receipt.locations[0]] })],
+    ['foreign location binding', (receipt) => ({
+      ...receipt, locations: receipt.locations.map((location) => ({
+        ...location, binding: { ...location.binding, bindingFingerprint: '0'.repeat(64) },
+      })),
+    })],
+    ['wrong executable policy identity', (receipt) => ({
+      ...receipt, locations: receipt.locations.map((location) => ({
+        ...location, fileIdentity: { ...location.fileIdentity, profile: 'service-release-executable' },
+      })),
+    })],
+    ['foreign file owner', (receipt) => ({
+      ...receipt, locations: receipt.locations.map((location) => ({
+        ...location, fileIdentity: { ...location.fileIdentity, owner: 'uid:1001' },
+      })),
+    })],
+    ['foreign containing directory owner', (receipt) => ({
+      ...receipt, locations: receipt.locations.map((location) => ({
+        ...location, directoryIdentity: { ...location.directoryIdentity, owner: 'uid:1001' },
+      })),
+    })],
+    ['Windows file identity', (receipt) => ({
+      ...receipt, locations: receipt.locations.map((location) => ({
+        ...location, fileIdentity: { ...location.fileIdentity, kind: 'win32-service-object-v1' },
+      })),
+    })],
+    ['observation claims a write', (receipt) => ({
+      ...receipt, locations: receipt.locations.map((location) => ({ ...location, writes: 1 })),
+    })],
+  ];
+  for (const [name, mutatePublication] of cases) {
+    await t.test(name, async () => {
+      const harness = createHarness(buildRelease(), { mutatePublication });
+      try {
+        await reserveAndJournal(harness);
+        const priorWrites = harness.session.controls.state.writes;
+        await assert.rejects(
+          harness.acquisition.publish({ transaction: harness.reserved }),
+          (error) => {
+            acquisitionError('SERVICE_ACQUISITION_NATIVE_METADATA_INVALID', 'publish_service_acquisition')(error);
+            assert.equal(error.writes, harness.session.controls.state.writes);
+            assert.ok(error.writes > priorWrites);
+            return true;
+          },
+        );
+        const { state } = harness.session.controls;
+        assert.equal(state.log.includes('publish:application'), true);
+        assert.equal(state.log.some((entry) => entry.startsWith('commit:')), false);
+        assert.equal(state.borrowed, 0);
+        assert.equal(harness.offline.handles.size, 0);
+      } finally {
+        await harness.acquisition.close();
+      }
+    });
+  }
+});
+
+test('read-only archive inspection cannot open staging roots or republish assets before reservation and the sequence-reserved journal', async (t) => {
   await t.test('before reserve', async () => {
     const release = buildRelease();
     const harness = createHarness(release);
     await harness.acquisition.readManifests();
+    const opened = [...harness.offline.opened];
     await assert.rejects(
       harness.acquisition.publish({ transaction: harness.reserved }),
       acquisitionError('SERVICE_ACQUISITION_STATE_INVALID', 'publish_service_acquisition', 2),
     );
-    assert.equal(harness.offline.opened.includes(release.paths.applicationArchivePath), false);
+    assert.deepEqual(harness.offline.opened, opened);
+    assert.equal(harness.offline.opened.filter((path) => path === release.paths.applicationArchivePath).length, 1);
     assert.equal(harness.session.controls.state.log.some((entry) => entry.startsWith('root:')), false);
     await harness.acquisition.close();
   });
@@ -1543,6 +2172,7 @@ test('asset bodies and staging roots remain inaccessible before both reservation
     const release = buildRelease();
     const harness = createHarness(release);
     await harness.acquisition.readManifests();
+    const opened = [...harness.offline.opened];
     harness.acquisition.reserve({
       transaction: harness.prepared,
       currentApplicationSequence: 0,
@@ -1553,13 +2183,14 @@ test('asset bodies and staging roots remain inaccessible before both reservation
       harness.acquisition.publish({ transaction: harness.reserved }),
       acquisitionError('SERVICE_PENDING', 'publish_service_acquisition', writes),
     );
-    assert.equal(harness.offline.opened.includes(release.paths.applicationArchivePath), false);
+    assert.deepEqual(harness.offline.opened, opened);
+    assert.equal(harness.offline.opened.filter((path) => path === release.paths.applicationArchivePath).length, 1);
     assert.equal(harness.session.controls.state.log.includes('root:application'), false);
     await harness.acquisition.close();
   });
 });
 
-test('genuine isolated signature failures and transaction identity forks refuse before artifact requests', async (t) => {
+test('genuine isolated signature failures and transaction identity forks refuse before reservation or staging', async (t) => {
   await t.test('wrong-purpose signature', async () => {
     const release = buildRelease({ platform: 'win32' });
     release.files.set(
@@ -1576,6 +2207,7 @@ test('genuine isolated signature failures and transaction identity forks refuse 
       ),
     );
     assert.equal(harness.session.controls.state.log.length, 0);
+    assert.equal(harness.offline.opened.includes(release.paths.applicationArchivePath), false);
     assert.equal(harness.offline.handles.size, 0);
     await harness.acquisition.close();
   });
@@ -1593,6 +2225,7 @@ test('genuine isolated signature failures and transaction identity forks refuse 
       acquisitionError('DEPLOYMENT_SIGNATURE_INVALID', 'read_service_acquisition_manifests', 5),
     );
     assert.equal(harness.session.controls.state.log.length, 0);
+    assert.equal(harness.offline.opened.includes(release.paths.applicationArchivePath), false);
     assert.equal(harness.offline.handles.size, 0);
     await harness.acquisition.close();
   });
@@ -1611,6 +2244,7 @@ test('genuine isolated signature failures and transaction identity forks refuse 
         acquisitionError('DEPLOYMENT_SIGNATURE_INVALID', 'read_service_acquisition_manifests', 2),
       );
       assert.equal(harness.session.controls.state.log.length, 0);
+      assert.equal(harness.offline.opened.includes(release.paths.applicationArchivePath), false);
       await harness.acquisition.close();
     } finally {
       foreign.dispose();
@@ -1630,17 +2264,25 @@ test('genuine isolated signature failures and transaction identity forks refuse 
       source: release.source,
     });
     await acquisition.readManifests();
+    const opened = [...offline.opened];
     await assert.rejects(async () => acquisition.reserve({
       transaction: prepared,
       currentApplicationSequence: 0,
       currentShawlSequence: null,
     }), acquisitionError('SERVICE_SCOPE_MISMATCH', 'reserve_service_acquisition', 2));
-    assert.equal(offline.opened.includes(release.paths.applicationArchivePath), false);
+    assert.deepEqual(offline.opened, opened);
+    assert.equal(offline.opened.filter((path) => path === release.paths.applicationArchivePath).length, 1);
+    assert.deepEqual(modeled.controls.state.log, [
+      'plan:application:bot/src/bot.js',
+      `plan:application:${release.application.nativeControl.manifestPath}`,
+    ]);
+    assert.equal(modeled.controls.state.writes, 2);
+    assert.equal(offline.handles.size, 0);
     await acquisition.close();
   });
 });
 
-test('archive, native digest, bundled trust and missing native metadata all fail before immutable publication', async (t) => {
+test('Linux signed archive preinspection refuses corruption and missing declared payload before any reservation or store write', async (t) => {
   const cases = [
     ['signed archive digest mismatch', {}, 'DEPLOYMENT_SOURCE_IDENTITY_MISMATCH', (release) => {
       const corrupted = Buffer.from(release.archiveBytes);
@@ -1648,6 +2290,47 @@ test('archive, native digest, bundled trust and missing native metadata all fail
       release.files.set(release.paths.applicationArchivePath, corrupted);
     }],
     ['invalid archive', { invalidArchive: true }, /^SERVICE_ARCHIVE_/, null],
+    ['missing signed bot entrypoint', {
+      omit: ['bot/src/bot.js'],
+    }, 'SERVICE_ARCHIVE_INVENTORY_INVALID', null],
+    ['missing signed daemon entrypoint', {
+      omit: ['daemon/src/daemon.js'],
+    }, 'SERVICE_ARCHIVE_INVENTORY_INVALID', null],
+    ['missing declared native manifest', {
+      omit: ['native-control/build/Release/native-control.manifest.json'],
+    }, 'SERVICE_ARCHIVE_INVENTORY_INVALID', null],
+  ];
+  for (const [name, releaseOptions, expectedCode, mutate] of cases) {
+    await t.test(name, async () => {
+      const release = buildRelease(releaseOptions);
+      mutate?.(release);
+      const harness = createHarness(release, { initialWrites: 0 });
+      try {
+        await assert.rejects(harness.acquisition.readManifests(), (error) => {
+          if (expectedCode instanceof RegExp) assert.match(error.code, expectedCode);
+          else assert.equal(error.code, expectedCode);
+          acquisitionError(error.code, 'read_service_acquisition_manifests', 0)(error);
+          return true;
+        });
+        const { state } = harness.session.controls;
+        assert.equal(state.writes, 0);
+        assert.deepEqual(state.log, []);
+        assert.equal(state.borrowed, 0);
+        assert.equal(harness.offline.handles.size, 0);
+        assert.throws(() => harness.acquisition.reserve({
+          transaction: harness.prepared,
+          currentApplicationSequence: 0,
+          currentShawlSequence: null,
+        }), acquisitionError('SERVICE_ACQUISITION_STATE_INVALID', 'reserve_service_acquisition', 0));
+      } finally {
+        await harness.acquisition.close();
+      }
+    });
+  }
+});
+
+test('native digest, bundled trust and missing native metadata all fail before immutable publication', async (t) => {
+  const cases = [
     ['native addon digest mismatch', { nativeAddonMismatch: true }, 'SERVICE_ACQUISITION_NATIVE_AUTHORITY_INVALID', null],
     ['native addon lacks executable policy', {
       addonExecutablePolicy: 'forbidden',
@@ -1726,22 +2409,114 @@ test('archive, native digest, bundled trust and missing native metadata all fail
   }
 });
 
+test('Linux V1 streams every file in archive order across empty, small and large siblings', async () => {
+  const limit = 1024 * 1024;
+  const file = (path, size) => ({ path, bytes: Buffer.alloc(size, 42), executablePolicy: 'forbidden' });
+  const release = buildRelease({
+    additionalPayloadEntries: 17,
+    extraPayload: [
+      file('bounds/a', limit - 1), file('bounds/b', 1), file('bounds/c', 0),
+      file('bounds/d', 1), file('bounds/e', 1), file('bounds/large', limit + 1),
+      file('bounds/f', limit), file('bounds/sub/g', 2), file('bounds/h', 0),
+      file('tail/a', 0), file('tail/b', 0),
+    ],
+  });
+  const harness = createHarness(release);
+  await reserveAndJournal(harness);
+  const result = await harness.acquisition.publish({ transaction: harness.reserved });
+  const { log } = harness.session.controls.state;
+  assert.equal(result.application.nativeMetadata.manifestFingerprint, release.application.nativeControl.manifestFingerprint);
+  const written = log.filter((entry) => entry.startsWith('write:application:'))
+    .map((entry) => entry.slice('write:application:'.length));
+  assert.deepEqual(written, [APPLICATION_BUNDLE_INVENTORY_PATH, ...release.payload.map(({ path }) => path)]);
+  assert.ok(log.includes('commit:application'));
+  await harness.acquisition.close();
+});
+
+async function rejectStreamPublication(harness, code, ambiguous = false) {
+  const { state } = harness.session.controls;
+  await reserveAndJournal(harness);
+  await assert.rejects(harness.acquisition.publish({ transaction: harness.reserved }), (error) => {
+    if (code instanceof RegExp) assert.match(error.code, code);
+    else assert.equal(error.code, code);
+    assert.equal(error.operation, 'publish_service_acquisition');
+    assert.equal(error.ambiguous, ambiguous);
+    assert.equal(error.writes, state.writes);
+    return true;
+  });
+  await harness.acquisition.close();
+  assert.equal(state.borrowed, 0);
+  assert.equal(harness.offline.handles.size, 0);
+  assert.equal(state.log.some((entry) => /^(publish|commit):/.test(entry)), false);
+  return state;
+}
+
+test('Linux V1 stops dispatch after cancellation, expiry, malformed archive or uncertain writes', async (t) => {
+  for (const mode of ['close', 'expire', 'close and fail', 'expire and fail', 'fail']) {
+    await t.test(mode, async (t) => {
+      const now = Date.now();
+      let elapsed = 0;
+      t.mock.method(Date, 'now', () => now + elapsed);
+      let closing;
+      const uncertain = mode.endsWith('fail');
+      let calls = 0;
+      const harness = createHarness(buildRelease(), {
+        onWrite(state) {
+          if (++calls !== 2) return;
+          if (mode.startsWith('close')) closing = harness.acquisition.close();
+          if (mode.startsWith('expire')) elapsed = 10 * 60_000;
+          if (uncertain) throw sessionError(state, 'SERVICE_MANUAL_CLEANUP', true);
+        },
+      });
+      const code = uncertain
+        ? 'SERVICE_MANUAL_CLEANUP'
+        : mode === 'close' ? 'SERVICE_ACQUISITION_CLOSED' : 'SERVICE_ACQUISITION_DEADLINE_EXCEEDED';
+      await rejectStreamPublication(harness, code, uncertain);
+      await closing;
+      assert.equal(calls, 2);
+    });
+  }
+  await t.test('corrupt archive trailer prevents publication after streaming', async () => {
+    const harness = createHarness(buildRelease({ additionalPayloadEntries: 16 }), {
+      corruptConsume: true,
+    });
+    await rejectStreamPublication(harness, /^SERVICE_ARCHIVE_/);
+  });
+  await t.test('tail failure is not retried during cleanup', async () => {
+    const harness = createHarness(buildRelease({ additionalPayloadEntries: 2 }), {
+      onWrite(state, path) {
+        if (path.startsWith('large-inventory/')) throw sessionError(state, 'SERVICE_MANUAL_CLEANUP', true);
+      },
+    });
+    const state = await rejectStreamPublication(harness, 'SERVICE_MANUAL_CLEANUP', true);
+    assert.equal(state.log.filter((line) => line.startsWith('write:application:large-inventory/')).length, 1);
+  });
+  await t.test('streamed native metadata still requires pinned trust', async () => {
+    const harness = createHarness(buildRelease({ bundledTrustMismatch: true }));
+    const state = await rejectStreamPublication(harness, 'NATIVE_PROVENANCE_TRUST_INVALID');
+    assert.ok(state.log.includes('write:application:native-control/build/Release/native-control.manifest.json'));
+  });
+});
+
 test('errors retain cumulative session writes and preserve manual-cleanup ambiguity without double counting', async (t) => {
-  await t.test('pure parser error after retained/floor/journal writes', async () => {
+  await t.test('pure parser error during preinspection preserves earlier caller writes without reserving', async () => {
     const release = buildRelease({ invalidArchive: true });
     const harness = createHarness(release, { initialWrites: 4 });
-    await reserveAndJournal(harness);
     const priorWrites = harness.session.controls.state.writes;
     await assert.rejects(
-      harness.acquisition.publish({ transaction: harness.reserved }),
+      harness.acquisition.readManifests(),
       (error) => {
         assert.match(error.code, /^SERVICE_ARCHIVE_/);
+        assert.equal(error.operation, 'read_service_acquisition_manifests');
         assert.equal(error.writes, harness.session.controls.state.writes);
-        assert.ok(error.writes > priorWrites);
+        assert.equal(error.writes, priorWrites);
         assert.equal(error.ambiguous, false);
         return true;
       },
     );
+    assert.deepEqual(harness.session.controls.state.log, []);
+    assert.equal(harness.session.controls.state.borrowed, 0);
+    assert.equal(harness.offline.handles.size, 0);
     await harness.acquisition.close();
   });
 
@@ -1913,6 +2688,7 @@ test('fixed acquisition deadline closes the offline source and forbids later wor
   assert.equal(timers[0].milliseconds, 10 * 60_000);
   assert.equal(timers[0].unrefCalled, true);
   await harness.acquisition.readManifests();
+  const opened = [...harness.offline.opened];
   timers[0].callback();
   await Promise.resolve();
   assert.throws(
@@ -1927,7 +2703,8 @@ test('fixed acquisition deadline closes the offline source and forbids later wor
       2,
     ),
   );
-  assert.equal(harness.offline.opened.includes(release.paths.applicationArchivePath), false);
+  assert.deepEqual(harness.offline.opened, opened);
+  assert.equal(harness.offline.opened.filter((path) => path === release.paths.applicationArchivePath).length, 1);
   assert.equal(harness.session.controls.state.sessionCloseCalls, 0);
   await harness.acquisition.close();
 });
@@ -1985,6 +2762,7 @@ test('phase, tuple, one-use and closed-state guards fail before new source or ro
     assert.deepEqual(harness.offline.opened, [
       release.paths.applicationManifestPath,
       release.paths.applicationSignaturePath,
+      release.paths.applicationArchivePath,
     ]);
     assert.equal(harness.offline.handles.size, 0);
     await harness.acquisition.close();
@@ -1994,6 +2772,7 @@ test('phase, tuple, one-use and closed-state guards fail before new source or ro
     const release = buildRelease();
     const harness = createHarness(release);
     await harness.acquisition.readManifests();
+    const planned = [...harness.session.controls.state.log];
     assert.throws(() => harness.acquisition.reserve({
       transaction: harness.reserved,
       currentApplicationSequence: 0,
@@ -2009,7 +2788,8 @@ test('phase, tuple, one-use and closed-state guards fail before new source or ro
       currentApplicationSequence: 0,
       currentShawlSequence: 0,
     }), acquisitionError('SERVICE_ACQUISITION_INVALID', 'reserve_service_acquisition', 2));
-    assert.equal(harness.session.controls.state.log.length, 0);
+    assert.deepEqual(harness.session.controls.state.log, planned);
+    assert.equal(harness.session.controls.state.writes, 2);
     await harness.acquisition.close();
 
     const windowsRelease = buildRelease({ platform: 'win32' });

@@ -8,6 +8,8 @@ import {
 } from '@gjc-remote/shared/strict-json';
 import {
   SERVICE_LIFECYCLE_LIMITS,
+  LINUX_PACKAGE_PROFILE,
+  buildServiceTransaction,
   buildServiceArtifactCleanup,
   buildServiceArtifactScratchCleanup,
   buildServiceArtifactBinding,
@@ -19,6 +21,7 @@ import {
   buildServiceStoreRegistration,
   buildServiceStoreRegistrationIncarnation,
   buildServiceZeroReferenceObservation,
+  validateLinuxPackageJournalPrefix,
   validateServiceTrialBoundary,
   validateServiceTrialBoundarySuccessor,
   serviceKeyForTarget,
@@ -53,8 +56,9 @@ import {
   validateServiceTransitionProof,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { createHash } from 'node:crypto';
+import { types } from 'node:util';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { win32 as windowsPath } from 'node:path';
+import { posix as posixPath, win32 as windowsPath } from 'node:path';
 import {
   APPLICATION_BUNDLE_INVENTORY_PATH,
   DEPLOYMENT_ENVELOPE_LIMITS,
@@ -72,6 +76,7 @@ import {
   createScratchArtifactCollectorInternal,
 } from './service-artifacts.js';
 import { inspectApplicationArchive } from './service-archive.js';
+import { installLinuxCandidateInternal, pendingLinuxCandidateInternal } from './service-linux-install-candidate.js';
 
 export const SERVICE_STORE_LIMITS = Object.freeze({
   recordBytes: 16 * 1024 * 1024,
@@ -120,15 +125,14 @@ const ARTIFACT_NATIVE = Object.freeze([
 const REQUIRED_NATIVE = Object.freeze([
   ...METADATA_NATIVE,
   ...ARTIFACT_NATIVE,
+  'plan_service_artifact_location',
+  'resolve_service_artifact_location',
 ]);
 const OPTIONAL_NATIVE = Object.freeze([
   'open_linux_service_scope',
   'read_linux_service_object',
 ]);
-const WINDOWS_LOCATION_NATIVE = Object.freeze([
-  'plan_service_artifact_location',
-  'resolve_service_artifact_location',
-]);
+const LINUX_RELEASE_ROOT = '/opt/gjc-remote/releases';
 const ROLE_KEYS = Object.freeze(['management', 'bot', 'recovery', 'daemon', 'system']);
 const OPEN_NAMESPACES = Object.freeze(['transaction', 'manifest', 'reference', 'tombstone', 'floor', 'manual']);
 const SERVICE_DIRECT = Object.freeze(['transaction', 'manifest', 'tombstone', 'manual']);
@@ -186,6 +190,7 @@ const publicationBindings = new WeakMap();
 const locationIntentBindings = new WeakMap();
 const publishedLocationBindings = new WeakMap();
 const driverLockBindings = new WeakMap();
+const linuxControlRootReaders = new WeakMap();
 const LOCATION_INTENT_KEYS = Object.freeze([
   'schemaVersion',
   'rootKind',
@@ -282,6 +287,11 @@ function sameJson(left, right) {
 }
 
 function artifactFactsMatchIdentity(facts, identity) {
+  if (facts?.kind === 'linux-file-v1' && identity?.kind === 'linux-service-object-v1') {
+    return facts.device === identity.device && facts.inode === identity.inode &&
+      facts.mode === identity.mode && facts.owner === identity.owner &&
+      facts.securitySha256 === identity.securitySha256;
+  }
   return facts?.kind === 'win32-file-v1' &&
     identity?.kind === 'win32-service-object-v1' &&
     facts.volumeSerial === identity.volumeSerial &&
@@ -295,17 +305,37 @@ function locationIntentKey(purpose, manifestFingerprint, relativePath) {
   return canonicalJson([purpose, manifestFingerprint, relativePath]);
 }
 
-function captureNative(native, platform) {
+function validLocationRelativePath(value, platform) {
+  if (typeof value !== 'string' || value.length === 0 ||
+      Buffer.byteLength(value, 'utf8') > DEPLOYMENT_ENVELOPE_LIMITS.pathBytes ||
+      /[\\\0]/.test(value) || /^[A-Za-z]:/.test(value)) return false;
+  const segments = value.split('/');
+  return segments.length <= DEPLOYMENT_ENVELOPE_LIMITS.pathSegments &&
+    segments.every((segment) => segment.length > 0 && segment !== '.' &&
+      segment !== '..' && (platform !== 'win32' || !segment.includes(':')));
+}
+
+function validLocationAbsolutePath(value, platform) {
+  return typeof value === 'string' && value.length > 0 &&
+    !value.includes('\0') && (platform === 'win32'
+      ? value.length <= 32768 && windowsPath.isAbsolute(value)
+      : Buffer.byteLength(value, 'utf8') < 4096 &&
+        !value.includes('\\') && posixPath.isAbsolute(value) &&
+        posixPath.normalize(value) === value);
+}
+
+function linuxArtifactPath(artifactFingerprint, relativePath) {
+  return `${LINUX_RELEASE_ROOT}/${artifactFingerprint}/${relativePath}`;
+}
+
+function captureNative(native) {
   if (native === null || (typeof native !== 'object' && typeof native !== 'function')) {
     throwStore('SERVICE_INVALID', 'create_service_store');
   }
   let descriptors;
   try { descriptors = Object.getOwnPropertyDescriptors(native); } catch { throwStore('SERVICE_INVALID', 'create_service_store'); }
   const captured = Object.create(null);
-  for (const name of [
-    ...REQUIRED_NATIVE,
-    ...(platform === 'win32' ? WINDOWS_LOCATION_NATIVE : []),
-  ]) {
+  for (const name of REQUIRED_NATIVE) {
     const descriptor = descriptors[name];
     if (!descriptor || descriptor.get !== undefined || descriptor.set !== undefined ||
         !Object.hasOwn(descriptor, 'value') || typeof descriptor.value !== 'function') {
@@ -709,15 +739,35 @@ class Calls {
       if (finishing.state !== 'open') this.error('SERVICE_STALE', name);
       finishing.state = 'attempted-unconfirmed';
     }
-    const publishing = name === 'publish_service_directory_no_replace' ? this.handles.get(args[0]) : null;
+    const publishing = name === 'publish_install_v3' ? this.handles.get(this.installRoot)
+      : name === 'publish_service_directory_no_replace' ? this.handles.get(args[0]) : null;
     const destination = publishing ? this.handles.get(args[1]) : null;
     const addedDestination = publishing && destination && !publishing.dependencies.has(destination);
+    const install = name.endsWith('_install_v3');
     // Until the publication receipt is validated, either parent may retain the
     // native child. Fence the destination before crossing the native boundary.
     if (addedDestination) this.addDependency(publishing, destination);
     let value;
     try { value = Reflect.apply(this.native[name], undefined, args); }
     catch (error) {
+      if (install) {
+        const safe = !types.isProxy(error);
+        const writes = safe && ownValue(error, 'writes');
+        const code = safe && ownValue(error, 'code');
+        const ambiguous = safe && ownValue(error, 'ambiguous');
+        if (validWrites(writes)) this.writes += writes;
+        if (!validWrites(writes) || typeof ambiguous !== 'boolean' ||
+            ownValue(error, 'operation') !== name ||
+            !['SERVICE_INVALID', 'SERVICE_IO_FAILED', 'SERVICE_ALREADY_EXISTS',
+              'SERVICE_MANUAL_CLEANUP', 'SERVICE_ACQUISITION_DEADLINE_EXCEEDED'].includes(code) ||
+            (!ambiguous && (writes !== 0 || code === 'SERVICE_MANUAL_CLEANUP'))) {
+          // Never release a publication dependency on uncertain evidence.
+          this.writesKnown = false;
+          throwStore('SERVICE_MANUAL_CLEANUP', name, this.writes, true);
+        }
+        if (addedDestination && !ambiguous) this.removeDependency(publishing, destination);
+        throwStore(code, name, this.writes, ambiguous, error);
+      }
       let writes;
       try {
         // Keep the native boundary's existing property-read semantics,
@@ -749,6 +799,10 @@ class Calls {
         }
         throw translated;
       }
+    }
+    if (install && types.isProxy(value)) {
+      this.writesKnown = false;
+      this.error('SERVICE_MANUAL_CLEANUP', name, true);
     }
     if (closing) this.confirmClosed(closing);
     if (Object.hasOwn(HANDLE_RESOURCES, name)) {
@@ -788,13 +842,14 @@ class Calls {
       }
 
     }
-    if (this.writeReceipts?.has(name) &&
+    if ((install || this.writeReceipts?.has(name)) &&
         (value === null || typeof value !== 'object' || !Object.hasOwn(value, 'writes'))) {
       this.writesKnown = false;
     }
     if (value !== null && typeof value === 'object' && Object.hasOwn(value, 'writes')) {
       let writes;
-      try { writes = value.writes; } catch (error) { this.writesKnown = false; throw error; }
+      try { writes = install ? ownValue(value, 'writes') : value.writes; }
+      catch (error) { this.writesKnown = false; throw error; }
       if (!validWrites(writes)) {
         this.writesKnown = false;
         throwStore('SERVICE_INVALID', name, this.writes, this.writes > 0);
@@ -1131,7 +1186,7 @@ function validateListResult(calls, result, platform) {
   });
 }
 
-function validateArtifactListResult(calls, result, platform, expectedIdentity) {
+function validateArtifactListResult(calls, result, platform, expectedIdentity, packageInstall = false) {
   return calls.validate('list_service_directory', () => {
     if (!exact(result, ['directoryIdentity', 'entries', 'writes']) ||
         result.writes !== 0 || !Array.isArray(result.entries) ||
@@ -1144,7 +1199,10 @@ function validateArtifactListResult(calls, result, platform, expectedIdentity) {
     }
     let previous = null;
     for (const entry of result.entries) {
-      if (!exact(entry, ['name', 'identity']) ||
+      const sized = packageInstall && expectedIdentity.profile === 'service-staging-directory' &&
+        ['service-release-file', 'service-release-executable'].includes(entry?.identity?.profile);
+      if (!exact(entry, sized ? ['name', 'identity', 'size'] : ['name', 'identity']) ||
+          (sized && (!Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > 2 ** 31)) ||
           typeof entry.name !== 'string' || entry.name.length === 0 ||
           Buffer.byteLength(entry.name, 'utf8') > 255) {
         throw new TypeError('artifact list entry');
@@ -1483,7 +1541,7 @@ function optionsSnapshot(options) {
     throwStore('SERVICE_INVALID', 'create_service_store', 0, false, error);
   }
   return {
-    native: captureNative(values.native, values.platform),
+    native: captureNative(values.native),
     roles: cloneJson(roles),
     platform: values.platform,
     architecture: values.architecture,
@@ -1493,7 +1551,61 @@ function optionsSnapshot(options) {
 }
 
 export function createServiceStore(options) {
+  return assembleServiceStore(optionsSnapshot(options));
+}
+
+// This projection is selected only by the separately pinned controller worker.
+// It has no install capability, bootstrap, recovery or writable session factory.
+export function createLinuxPackageStatusStoreInternal(options) {
   const config = optionsSnapshot(options);
+  if (config.platform !== 'linux' || config.architecture !== 'x64' || config.component !== 'daemon') {
+    throwStore('SERVICE_UNSUPPORTED', 'create_service_store');
+  }
+  return assembleServiceStore({ ...config, packageStatus: true });
+}
+
+const packageAcquisitions = new WeakMap();
+const installClaims = new WeakMap();
+
+// No supplied bridge or callbacks can authorize candidate consumption. Only
+// the live store borrow below can mint this unobservable, one-use handle.
+export function takeLinuxInstallClaimInternal(token, candidate) {
+  const claim = installClaims.get(token);
+  if (!claim || candidate !== claim.candidate || !installClaims.delete(token)) return null;
+  return claim;
+}
+
+// The genuine session and candidate are both required. Nothing on the driver's
+// lock handoff, or on a copied session, can recover this single-use operation.
+export function bindLinuxPackageAcquisitionInternal(session, candidate, source, createdAt) {
+  const bind = packageAcquisitions.get(session);
+  if (!bind || arguments.length !== 4) throwStore('SERVICE_SCOPE_MISMATCH', 'bind_package_acquisition');
+  packageAcquisitions.delete(session);
+  return bind(candidate, source, createdAt);
+}
+
+export function createLinuxInstallStoreInternal(options, installSession, context) {
+  const config = optionsSnapshot(options);
+  const keys = ['begin', 'consume', 'seal', 'publish', 'close'];
+  const extension = types.isProxy(installSession) ? null : dataValues(installSession, keys);
+  const install = types.isProxy(context) ? null : dataValues(context,
+    ['candidate', 'compatibility', 'binding', 'request', 'checkpoint', 'preparedState']);
+  if (arguments.length !== 3 || config.platform !== 'linux' || config.architecture !== 'x64' ||
+      config.component !== 'daemon' || !extension || !Object.isFrozen(installSession) ||
+      keys.some((key) => typeof extension[key] !== 'function' || types.isProxy(extension[key]) ||
+        types.isAsyncFunction(extension[key]) || types.isGeneratorFunction(extension[key])) ||
+      !install || !Object.isFrozen(context) || install.binding?.serviceKey !== config.serviceKey ||
+      !pendingLinuxCandidateInternal(install.candidate, install.binding.source) ||
+      typeof install.compatibility?.verifyCandidate !== 'function' ||
+      typeof install.preparedState !== 'function' || typeof install.checkpoint !== 'function') {
+    throwStore('SERVICE_INVALID', 'create_service_store');
+  }
+  const methods = Object.fromEntries(keys.map((key) => [`${key}_install_v3`, extension[key]]));
+  config.native = Object.freeze({ ...config.native, ...methods });
+  return assembleServiceStore({ ...config, install: Object.freeze(install) });
+}
+
+function assembleServiceStore(config) {
   const scopes = scopesFor(config.platform, config.architecture);
   const rolesFingerprint = serviceRolesFingerprint(config.roles, config.platform);
 
@@ -1666,12 +1778,26 @@ export function createServiceStore(options) {
     serviceKey: config.serviceKey,
     platform: config.platform,
     architecture: config.architecture,
-    bootstrap,
     openReadOnly: () => openExisting('read-only'),
-    openMutation: () => openExisting('mutation'),
-    openRecovery: () => openExisting('recovery'),
+    ...(config.packageStatus ? {} : {
+      bootstrap,
+      openMutation: () => openExisting('mutation'),
+      openRecovery: () => openExisting('recovery'),
+    }),
   });
   return storeApi;
+}
+
+// Only genuine sessions from this module instance can cross the fixed OS
+// preparer's data-only boundary. A copied method or structural lookalike is not
+// a store session, and no native handle is exported by this reader.
+export function getVerifiedLinuxControlRootBindingInternal(session) {
+  if (arguments.length !== 1 || !objectKey(session)) {
+    throwStore('SERVICE_INVALID', 'get_verified_linux_control_root_binding');
+  }
+  const read = linuxControlRootReaders.get(session);
+  if (!read) throwStore('SERVICE_INVALID', 'get_verified_linux_control_root_binding');
+  return read();
 }
 
 class Session {
@@ -1699,6 +1825,7 @@ class Session {
   #references;
   #observedPublications = new Map();
   #plannedArtifactLocations = new Map();
+  #reusedApplicationPublications = new Map();
   #observedSharedTemplateBindings = new Set();
   #driverLockHandoff;
   #provisionalMetadata = null;
@@ -1746,6 +1873,7 @@ class Session {
       platform: this.#config.platform,
       architecture: this.#config.architecture,
       get writes() { return self.#calls.writes; },
+      getVerifiedLinuxControlRootBinding: (...args) => self.getVerifiedLinuxControlRootBinding(args),
       handoffDriverLocks: () => self.handoffDriverLocks(),
       close: () => self.close(),
       readManifest: (slot) => self.readManifest(slot),
@@ -1764,7 +1892,7 @@ class Session {
       appendJournal: (value) => self.appendJournal(value),
       retainDeploymentEnvelope: (input) => self.retainDeploymentEnvelope(input),
       readRetainedDeploymentEnvelope: (input) => self.readRetainedDeploymentEnvelope(input),
-      openArtifactAccess: (input) => self.openArtifactAccess(input),
+      ...(this.#config.install ? {} : { openArtifactAccess: (input) => self.openArtifactAccess(input) }),
       readTombstone: () => self.readTombstone(),
       publishTombstone: (value, expected) => self.publishTombstone(value, expected),
       readManualCleanup: () => self.readManualCleanup(),
@@ -1773,6 +1901,7 @@ class Session {
       readReferences: () => self.readReferences(),
       readSiblingReferences: () => self.readSiblingReferences(),
       readPublicationReceipt: (input) => self.readPublicationReceipt(input),
+      readApplicationPublication: (...args) => self.readApplicationPublication(...args),
       planArtifactLocation: (...args) => self.planArtifactLocation(...args),
       publishReferences: (value, expected) => self.publishReferences(value, expected),
       observeZeroReferences: (artifact) => self.observeZeroReferences(artifact),
@@ -1784,7 +1913,9 @@ class Session {
         self.collectScratchArtifacts(args),
       recoverScratchArtifactCollection: (...args) =>
         self.recoverScratchArtifactCollection(args),
-      observeApplicationPublication: (manifest, identity) => self.observeApplicationPublication(manifest, identity),
+      ...(this.#config.install ? {} : {
+        observeApplicationPublication: (manifest, identity) => self.observeApplicationPublication(manifest, identity),
+      }),
       observeShawlPublication: (manifest, identity) => self.observeShawlPublication(manifest, identity),
       createSharedTemplateBinding: (...args) => self.createSharedTemplateBinding(...args),
       readApplicationFloor: () => self.readFloor(`application:${self.#config.platform}:${self.#config.architecture}`),
@@ -1801,8 +1932,50 @@ class Session {
       abandonShawlSequence: (input) => self.abandonShawlSequence(input),
       assertShawlRollback: (input) => self.assertShawlRollback(input),
     });
+    if (this.#config.install && this.#mode === 'mutation') {
+      packageAcquisitions.set(api, (candidate, source, createdAt) =>
+        self.#bindPackage(api, candidate, source, createdAt));
+    }
+    linuxControlRootReaders.set(api, () => self.getVerifiedLinuxControlRootBinding([]));
     publishServiceCleanupOutcome(api, this.#calls.outcome);
     return api;
+  }
+
+  getVerifiedLinuxControlRootBinding(args) {
+    const operation = 'get_verified_linux_control_root_binding';
+    this.#ensureWritable(operation);
+    if (args.length !== 0 || this.#config.platform !== 'linux' ||
+        this.#config.component !== 'daemon' || this.#mode !== 'mutation') {
+      throwStore('SERVICE_ACCESS_DENIED', operation, this.#calls.writes);
+    }
+    const root = this.#root.rootBinding;
+    if (root.rootPath !== '/var/lib/gjc-remote/service-control' ||
+        !sameJson(root, this.#registration.rootBinding) ||
+        this.blocked() || this.#journal.entries.length !== 0 ||
+        this.#references.present || this.readManifest('current').present ||
+        this.readManifest('previous').present ||
+        [...this.#floors.values()].some(({ floor, historyPhase }) =>
+          historyPhase !== 'stable' || floor.value.revision !== 0 ||
+          floor.value.highestReservedSequence !== 0 ||
+          floor.value.committedSequence !== 0 ||
+          floor.value.activeReservation !== null)) {
+      throwStore('SERVICE_STALE', operation, this.#calls.writes);
+    }
+    // Native listing revalidates the original retained root, parent/container
+    // witnesses and roles before and after observation. Do not reopen a path
+    // here and mistake it for the session's original descriptor.
+    const listing = this.#list(this.#root.handle);
+    if (!sameJson(listing.directoryIdentity, root.identity)) {
+      throwStore('SERVICE_STALE', operation, this.#calls.writes, true);
+    }
+    return cloneJson({
+      platform: 'linux',
+      path: root.rootPath,
+      device: root.identity.device,
+      inode: root.identity.inode,
+      rootNonce: root.rootNonce,
+      roles: this.#config.roles,
+    });
   }
 
   #ensureOpen(operation) {
@@ -1913,6 +2086,10 @@ class Session {
 
   #publish(handle, name, value, validator, expected, logical, lock = this.#service.handle) {
     this.#ensureWritable(logical);
+    return this.#publishAuthorized(handle, name, value, validator, expected, logical, lock);
+  }
+
+  #publishAuthorized(handle, name, value, validator, expected, logical, lock) {
     const prior = this.#boundReceipt(expected, logical, logical);
     let bytes;
     let frozen;
@@ -2053,6 +2230,24 @@ class Session {
     return binding.native;
   }
 
+  #initialPair(scope, historyEntryIdentityFingerprint) {
+    const base = { scope, revision: 0, historyEntryIdentityFingerprint, previousHistoryStateFingerprint: null };
+    const floor = buildServiceSequenceFloor({
+      ...base, highestReservedSequence: 0, highestReservedManifestFingerprint: null,
+      committedSequence: 0, committedManifestFingerprint: null, committedPublicationFingerprint: null,
+      committedTransactionId: null, committedTransactionNonce: null, committedTransactionFingerprint: null,
+      activeReservation: null,
+    });
+    const witness = buildServiceFloorWitness({
+      ...base, platform: this.#config.platform, architecture: this.#config.architecture,
+      rootBindingFingerprint: this.#root.rootBinding.bindingFingerprint,
+      state: 'stable', action: null, component: null, serviceKey: null,
+      currentFloorFingerprint: floor.floorFingerprint, intendedFloorFingerprint: null,
+      transactionId: null, transactionNonce: null, transactionFingerprint: null,
+    });
+    return { floor, witness };
+  }
+
   bootstrap() {
     this.#ensureWritable('bootstrap_service_store');
     const registration = buildServiceStoreRegistration({
@@ -2107,43 +2302,11 @@ class Session {
         this.#config.platform,
         'service-control-directory',
       );
-      const floor = buildServiceSequenceFloor({
-        scope,
-        revision: 0,
-        historyEntryIdentityFingerprint,
-        previousHistoryStateFingerprint: null,
-        highestReservedSequence: 0,
-        highestReservedManifestFingerprint: null,
-        committedSequence: 0,
-        committedManifestFingerprint: null,
-        committedPublicationFingerprint: null,
-        committedTransactionId: null,
-        committedTransactionNonce: null,
-        committedTransactionFingerprint: null,
-        activeReservation: null,
-      });
+      const { floor, witness } = this.#initialPair(scope, historyEntryIdentityFingerprint);
       const floorReceipt = this.#publish(
         this.#namespaces.floor.handle, floorName(scope), floor, validateServiceSequenceFloor,
         this.#makeReceipt(`floor:${scope}`, null, null), `floor:${scope}`, this.#artifact.handle,
       );
-      const witness = buildServiceFloorWitness({
-        scope,
-        platform: this.#config.platform,
-        architecture: this.#config.architecture,
-        rootBindingFingerprint: this.#root.rootBinding.bindingFingerprint,
-        revision: 0,
-        historyEntryIdentityFingerprint,
-        previousHistoryStateFingerprint: null,
-        state: 'stable',
-        action: null,
-        component: null,
-        serviceKey: null,
-        currentFloorFingerprint: floor.floorFingerprint,
-        intendedFloorFingerprint: null,
-        transactionId: null,
-        transactionNonce: null,
-        transactionFingerprint: null,
-      });
       const witnessReceipt = this.#publish(
         this.#namespaces.floor.handle, floorWitnessName(scope), witness, validateServiceFloorWitness,
         this.#makeReceipt(`floor-witness:${scope}`, null, null), `floor-witness:${scope}`, this.#artifact.handle,
@@ -2408,7 +2571,8 @@ class Session {
          slot.transactionNonce !== transaction.transactionNonce)) return false;
     const application = slot.artifacts.find(({ artifactKind }) => artifactKind === 'application');
     const shawl = slot.artifacts.find(({ artifactKind }) => artifactKind === 'shawl');
-    return application?.manifestFingerprint === proof.applicationManifestFingerprint &&
+    return application?.schemaVersion === (transaction?.schemaVersion ?? 1) &&
+      application.manifestFingerprint === proof.applicationManifestFingerprint &&
       (this.#config.platform === 'win32'
         ? shawl?.manifestFingerprint === proof.shawlManifestFingerprint
         : shawl === undefined && proof.shawlManifestFingerprint === null);
@@ -2466,6 +2630,30 @@ class Session {
         this.#tombstone.present) {
       throwStore('SERVICE_MANUAL_CLEANUP', 'validate_committed_service_records', this.#calls.writes, true);
     }
+    if (transaction.schemaVersion === 3) {
+      const [, reserved, , observed] = journal.entries;
+      const binding = references.value.current.artifacts[0];
+      this.#validatePackageFloor(journal.entries, 2);
+      const { floor, pending } = this.readFloor('application:linux:x64');
+      if (pending || floor.activeReservation !== null || binding.schemaVersion !== 3 ||
+          binding.evidenceProfile !== LINUX_PACKAGE_PROFILE ||
+          floor.committedSequence !== transaction.candidate.releaseSequence ||
+          floor.committedManifestFingerprint !== binding.manifestFingerprint ||
+          floor.committedPublicationFingerprint !== binding.bindingFingerprint ||
+          floor.committedTransactionId !== transaction.transactionId ||
+          floor.committedTransactionNonce !== transaction.transactionNonce ||
+          floor.committedTransactionFingerprint !== reserved.transactionFingerprint ||
+          observed?.phase !== 'publication-observed' ||
+          this.#floors.get('application:linux:x64').reservation.intendedFloor.floorFingerprint !==
+            observed.publicationEvidence.floorFingerprint ||
+          observed.transactionFingerprint !== binding.settlementFingerprint ||
+          observed.publicationEvidence.layoutSha256 !== binding.layoutSha256 ||
+          observed.publicationEvidence.archiveSha256 !== binding.artifactFingerprint ||
+          !sameJson(observed.publicationEvidence.sourceIdentity, binding.directoryIdentity) ||
+          binding.treeFingerprint !== transaction.candidate.releaseTreeFingerprint) {
+        throwStore('SERVICE_MANUAL_CLEANUP', 'validate_package_settlement', this.#calls.writes, true);
+      }
+    }
     if (transaction.old.disposition === 'absent') {
       if (previousManifest.present || previousResource.present ||
           references.value.previous !== null ||
@@ -2519,6 +2707,9 @@ class Session {
     }
     const lifecyclePending = journal.pending !== null ||
       (latestTransaction !== undefined && latestTransaction.phase !== 'committed');
+    if (this.#config.packageStatus && (lifecyclePending || this.#artifactCleanup.present)) {
+      throwStore('SERVICE_PENDING', 'validate_package_settlement', this.#calls.writes);
+    }
     if (latestTransaction === undefined &&
         (currentManifest.present || previousManifest.present ||
          currentResource.present || previousResource.present || startup.present ||
@@ -3141,6 +3332,7 @@ class Session {
         throwStore('SERVICE_PENDING', 'close_service_store', this.#calls.writes);
       }
       this.#plannedArtifactLocations.clear();
+      this.#reusedApplicationPublications.clear();
       this.#closed = true;
       this.#closeReport = report;
       return report;
@@ -3499,16 +3691,20 @@ class Session {
     return receipt;
   }
 
+  get #artifactOwner() {
+    const { platform, roles } = this.#config;
+    return platform === 'linux' ? roles.system.value : roles.management.value;
+  }
+
   #validateArtifactCleanupHost(record, serviceKey, operation) {
-    const rootOwner = this.#root.rootBinding.identity.owner;
-    const management = this.#config.roles.management.value;
+    const artifactOwner = this.#artifactOwner;
     const targetOwners = record.scope === 'scratch'
       ? [
         record.stagingRootIdentity.owner,
         record.scratchIdentity.owner,
         record.markerFacts.owner,
-        record.assetFacts?.owner ?? management,
-        record.candidateIdentity?.owner ?? management,
+        record.assetFacts?.owner ?? artifactOwner,
+        record.candidateIdentity?.owner ?? artifactOwner,
       ]
       : [record.artifactRootIdentity.owner];
     if (record.serviceKey !== serviceKey ||
@@ -3516,7 +3712,7 @@ class Session {
         record.architecture !== this.#config.architecture ||
         record.rolesFingerprint !== this.#rolesFingerprint ||
         !sameJson(record.roles, this.#config.roles) ||
-        targetOwners.some((owner) => owner !== rootOwner) ||
+        targetOwners.some((owner) => owner !== artifactOwner) ||
         record.artifactLockIdentity.owner !==
           this.#artifact.identity.owner ||
         !sameJson(record.artifactLockIdentity, this.#artifact.identity) ||
@@ -3798,6 +3994,11 @@ class Session {
 
   #validateTransaction(value, operation) {
     value = this.#snapshot(value, validateServiceTransaction, operation);
+    const packageEvidence = (this.#config.install && this.#mode === 'mutation') ||
+      (this.#config.packageStatus && this.#mode === 'read-only');
+    if (value.schemaVersion !== (packageEvidence ? 3 : 1)) {
+      throwStore('SERVICE_UNSUPPORTED', operation, this.#calls.writes);
+    }
     try {
       validateServiceOldProof(value.old, this.#config.platform);
       validateServiceCandidateProof(value.candidate, this.#config.platform);
@@ -3812,6 +4013,7 @@ class Session {
 
   #transactionIdentity(value) {
     return canonicalJsonHash({
+      ...(value.schemaVersion === 3 ? { schemaVersion: 3, evidenceProfile: value.evidenceProfile } : {}),
       transactionId: value.transactionId,
       transactionNonce: value.transactionNonce,
       operation: value.operation,
@@ -3837,9 +4039,14 @@ class Session {
       this.#transactionIdentity(anchored) === this.#transactionIdentity(current);
   }
 
-  #assertJournalLink(previous, value, operation) {
+  #assertJournalLink(entries, value, operation) {
+    const previous = entries.at(-1);
     if (value.previousJournalFingerprint !== (previous?.transactionFingerprint ?? null)) {
       throwStore('SERVICE_STALE', operation, this.#calls.writes);
+    }
+    if (value.schemaVersion === 3) {
+      try { validateLinuxPackageJournalPrefix([...entries, value]); }
+      catch { throwStore('SERVICE_SCOPE_MISMATCH', operation, this.#calls.writes); }
     }
     if (!previous) return;
     const sameTransaction = previous.transactionId === value.transactionId && previous.transactionNonce === value.transactionNonce;
@@ -3895,7 +4102,7 @@ class Session {
       const receipt = this.#read(directory.handle, names[index], validateServiceTransaction, `journal-entry:${sequence}`);
       if (!receipt.present) throwStore('SERVICE_MANUAL_CLEANUP', 'read_service_journal', this.#calls.writes, true);
       this.#validateTransaction(receipt.value, 'read_service_journal');
-      try { this.#assertJournalLink(entries.at(-1), receipt.value, 'read_service_journal'); }
+      try { this.#assertJournalLink(entries, receipt.value, 'read_service_journal'); }
       catch (error) { throwStore('SERVICE_MANUAL_CLEANUP', 'read_service_journal', this.#calls.writes, true, error); }
       entries.push(receipt.value);
       entryReceipts.push(receipt);
@@ -3924,6 +4131,11 @@ class Session {
   appendJournal(value) {
     this.#ensureWritable('append_service_journal');
     value = this.#validateTransaction(value, 'append_service_journal');
+    if (value.schemaVersion === 3 && (value.publicationEvidence !== null ||
+        (value.phase === 'release-published' &&
+         this.readFloor('application:linux:x64').floor.committedTransactionId !== value.transactionId))) {
+      throwStore('SERVICE_PENDING', 'append_service_journal', this.#calls.writes);
+    }
     this.#authorizeRecoveryTransaction(value, 'append_service_journal');
     if (this.#tombstone?.present &&
         (value.operation !== 'uninstall' || value.transactionId !== this.#tombstone.value.transactionId)) {
@@ -3941,7 +4153,7 @@ class Session {
     if (journal.entries.length > 0 && sameJson(journal.entries.at(-1), value)) {
       return this.#completeJournalAppend(value, journal.head);
     }
-    this.#assertJournalLink(journal.entries.at(-1), value, 'append_service_journal');
+    this.#assertJournalLink(journal.entries, value, 'append_service_journal');
     const previous = journal.entries.at(-1);
     if (!previous || previous.transactionId !== value.transactionId ||
         previous.transactionNonce !== value.transactionNonce) {
@@ -3991,10 +4203,10 @@ class Session {
       transactionFingerprint: value.transactionFingerprint,
       previousJournalFingerprint: value.previousJournalFingerprint,
     });
-    return this.#publish(
-      this.#serviceDirectory('transaction', true).handle,
+    return this.#publishAuthorized(
+      this.#serviceDirectory('transaction', false).handle,
       SERVICE_STORE_LAYOUT.journalHead, head, validateServiceJournalHead,
-      expected, 'journal-head',
+      expected, 'journal-head', this.#service.handle,
     );
   }
 
@@ -4456,6 +4668,18 @@ class Session {
         fields.purpose,
         verified.manifest,
       ));
+    if (this.#config.packageStatus) {
+      // A reference only pins the archive and inventory. Status must also
+      // bind the committed sequence and compatibility contract to the signed
+      // deployment, never to a pending floor or journal fallback.
+      const committed = this.#journal.entries.at(-1);
+      if (!referenceMatches || this.#journal.pending !== null ||
+          committed?.phase !== 'committed' || committed.substep !== 'observed' ||
+          !this.#transactionCandidateMatchesDeployment(committed, fields.purpose, verified.manifest)) {
+        throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+      }
+      return verified;
+    }
     const transactionMatches = pendingTransaction !== null &&
       this.#transactionCandidateMatchesDeployment(
         pendingTransaction,
@@ -4498,9 +4722,13 @@ class Session {
     }
   }
 
-  #artifactBridge() {
+  #artifactBridge(installation = null) {
     const identities = new Map();
     const readers = new Map();
+    const validArtifactAccess = ({ owner, mode }) =>
+      owner === this.#artifactOwner &&
+      (this.#config.platform !== 'linux' ||
+       ((mode & ~0o777) === 0o100000 && (mode & 0o022) === 0 && (mode & 0o440) === 0o440));
     const operationCall = (operation, callback) =>
       this.#artifactCall(operation, callback);
     const closeInvalidHandle = (error, handle) => {
@@ -4525,7 +4753,7 @@ class Session {
         raw,
         this.#config.platform,
         rootKind,
-        this.#config.roles.management.value,
+        this.#artifactOwner,
       );
       const writesValid = access === 'create-new'
         ? result.writes >= 1
@@ -4630,6 +4858,8 @@ class Session {
           ? result.writes >= 1
           : result.writes === 0;
         if (!validWrites ||
+            (this.#config.platform === 'linux' &&
+             !['service-staging-directory', 'service-release-directory'].includes(result.identity.profile)) ||
             (expectedIdentity !== null &&
              !sameJson(result.identity, expectedIdentity))) {
           let error;
@@ -4666,7 +4896,7 @@ class Session {
             result.facts,
             this.#config.platform,
           );
-          if (result.facts.owner !== this.#config.roles.management.value ||
+          if (!validArtifactAccess(result.facts) ||
               result.facts.size !== result.bytes.length) {
             throwStore(
               'SERVICE_MANUAL_CLEANUP',
@@ -4698,7 +4928,7 @@ class Session {
             result.facts,
             this.#config.platform,
           );
-          if (result.facts.owner !== this.#config.roles.management.value) {
+          if (!validArtifactAccess(result.facts)) {
             throwStore(
               'SERVICE_MANUAL_CLEANUP',
               operation,
@@ -4723,12 +4953,14 @@ class Session {
           ),
           this.#config.platform,
           identity,
+          installation !== null,
         );
         return Object.freeze({
           directoryIdentity: cloneJson(result.directoryIdentity),
           entries: Object.freeze(result.entries.map((entry) => Object.freeze({
             name: entry.name,
             identity: cloneJson(entry.identity),
+            ...(Object.hasOwn(entry, 'size') ? { size: entry.size } : {}),
           }))),
         });
       }),
@@ -4811,7 +5043,7 @@ class Session {
             result.facts,
             this.#config.platform,
           );
-          if (result.facts.owner !== this.#config.roles.management.value) {
+          if (!validArtifactAccess(result.facts)) {
             throwStore(
               'SERVICE_MANUAL_CLEANUP',
               operation,
@@ -4869,8 +5101,7 @@ class Session {
         } catch {
           factsValid = false;
         }
-        if (!factsValid ||
-            result.facts.owner !== this.#config.roles.management.value) {
+        if (!factsValid || !validArtifactAccess(result.facts)) {
           let error;
           try {
             this.#calls.error(
@@ -4938,6 +5169,9 @@ class Session {
             expectedFacts,
             this.#config.platform,
           );
+          if (this.#config.platform === 'linux' && !validArtifactAccess(expectedFacts)) {
+            throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+          }
           const result = this.#calls.invoke(
             'remove_service_artifact_file_exact',
             parent,
@@ -4995,12 +5229,9 @@ class Session {
         }),
       sealDirectory: (directory, expectedIdentity, operation) =>
         operationCall(operation, () => {
-          const result = this.#calls.invoke(
-            'seal_service_directory',
-            directory,
-            expectedIdentity,
-            this.#artifact.handle,
-          );
+          const result = installation
+            ? installation.seal(directory, expectedIdentity)
+            : this.#calls.invoke('seal_service_directory', directory, expectedIdentity, this.#artifact.handle);
           if (!exact(result, ['handle', 'identity', 'writes']) ||
               result.handle !== directory || !validWrites(result.writes)) {
             throwStore(
@@ -5027,15 +5258,19 @@ class Session {
         name,
         expectedIdentity,
         operation,
+        deadlineMs,
       ) => operationCall(operation, () => {
-        const result = this.#calls.invoke(
-          'publish_service_directory_no_replace',
-          source,
-          destination,
-          name,
-          expectedIdentity,
-          this.#artifact.handle,
-        );
+        if (this.#config.platform === 'linux') {
+          for (const publication of this.#reusedApplicationPublications.values()) {
+            if (publication.binding.artifactFingerprint === name) {
+              throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+            }
+          }
+        }
+        const result = installation
+          ? installation.publish(source, destination, name, expectedIdentity, deadlineMs)
+          : this.#calls.invoke('publish_service_directory_no_replace',
+            source, destination, name, expectedIdentity, this.#artifact.handle);
         if (!exact(result, ['handle', 'identity', 'writes']) ||
             result.handle !== source || !validWrites(result.writes) ||
             result.writes < 1 ||
@@ -5083,9 +5318,212 @@ class Session {
     });
   }
 
-  openArtifactAccess(input) {
+  #bindPackage(api, candidate, source, createdAt) {
+    const { install } = this.#config;
+    const operation = 'bind_package_acquisition';
+    this.#ensureWritable(operation);
+    const deadlineMs = createdAt + DEPLOYMENT_ENVELOPE_LIMITS.acquisitionTimeoutMs;
+    if (!Number.isSafeInteger(createdAt) || !Number.isSafeInteger(deadlineMs) ||
+        createdAt > Date.now() || candidate !== install.candidate ||
+        !sameJson(source, install.binding.source) || !pendingLinuxCandidateInternal(candidate, source)) {
+      throwStore('SERVICE_SCOPE_MISMATCH', operation, this.#calls.writes);
+    }
+    const check = () => {
+      install.checkpoint();
+      const now = Date.now();
+      if (now < createdAt || now >= deadlineMs) {
+        throwStore('SERVICE_ACQUISITION_DEADLINE_EXCEEDED', operation, this.#calls.writes);
+      }
+      return deadlineMs;
+    };
+    let used = false;
+    return Object.freeze({
+      check,
+      installVerifiedPackage: (...args) => {
+        if (used) throwStore('SERVICE_STALE', operation, this.#calls.writes);
+        used = true;
+        const fields = args.length === 1 && !types.isProxy(args[0]) &&
+          dataValues(args[0], ['manifest', 'transaction']);
+        if (!fields || !sameJson(fields.manifest, candidate.manifest)) {
+          throwStore('SERVICE_SCOPE_MISMATCH', operation, this.#calls.writes);
+        }
+        check();
+        return this.openArtifactAccess({
+          purpose: 'application', manifest: candidate.manifest, transaction: fields.transaction,
+        }, { check, api });
+      },
+    });
+  }
+
+  // Only this admitted borrow may record the two publication edges. Never
+  // release the locks or temporarily expose unrestricted journal mutation.
+  #packageSettlement(transaction, manifest, check) {
+    const scope = 'application:linux:x64';
+    const reservation = this.#floors.get(scope).floor.value.floorFingerprint;
+    let prior = transaction;
+    const revalidate = () => {
+      const operation = 'settle_package_publication';
+      this.#ensureOpen(operation);
+      if (this.#artifactAccesses !== 1 || this.#mode !== 'mutation' ||
+          this.#manual?.present || this.#artifactCleanup?.present || this.#artifactCleanupUncertain) {
+        throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+      }
+      // Reopen and authenticate floor, witness and history on both sides of
+      // rename. An in-memory reservation is not proof of the live records.
+      this.#loadFloor(scope);
+      this.#assertArtifactFloorAdmission('application', manifest, transaction, operation);
+      const floor = this.#floors.get(scope).floor.value;
+      const journal = this.readJournal();
+      this.#validatePackageFloor(journal.entries, 1);
+      if (!floor.activeReservation || floor.floorFingerprint !== reservation || journal.pending !== null ||
+          !sameJson(journal.entries.at(-1), prior) ||
+          journal.head.value.transactionFingerprint !== prior.transactionFingerprint) {
+        throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+      }
+      return journal;
+    };
+    const record = (phase, info) => {
+      const operation = 'settle_package_publication';
+      const intent = phase === 'publication-intent';
+      if (prior.phase !== (intent ? 'sequence-reserved' : 'publication-intent')) {
+        throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+      }
+      const journal = revalidate();
+      const value = buildServiceTransaction({
+        ...transaction, phase, substep: intent ? 'intent' : 'observed',
+        previousJournalFingerprint: prior.transactionFingerprint,
+        publicationEvidence: {
+          ...info, archiveSha256: manifest.archive.sha256, floorFingerprint: reservation,
+          expectedAbsent: true,
+        },
+      });
+      this.#assertJournalLink(journal.entries, value, operation);
+      const sequence = journal.head.value.sequence + 1;
+      const logical = `journal-entry:${sequence}`;
+      if (intent) check();
+      this.#publishAuthorized(
+        this.#serviceDirectory('transaction', false).handle, journalName(sequence),
+        value, validateServiceTransaction, this.#makeReceipt(logical, null, null), logical, this.#service.handle,
+      );
+      this.#writeJournalHead(value, journal.head, sequence);
+      this.#journal = this.readJournal();
+      if (this.#journal.pending !== null || !sameJson(this.#journal.entries.at(-1), value)) {
+        throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+      }
+      prior = this.#journal.entries.at(-1);
+    };
+    return Object.freeze({
+      revalidate,
+      reservation,
+      intent: (info) => record('publication-intent', info),
+      observed: (info) => record('publication-observed', info),
+    });
+  }
+
+  async #installPackage(values, { check, api }) {
+    const { candidate, binding, request, compatibility, preparedState } = this.#config.install;
+    const { manifest, transaction } = values;
+    const calls = this.#calls;
+    const operation = 'install_verified_package';
+    const fail = () => calls.error('SERVICE_MANUAL_CLEANUP', operation, true);
+    const invoke = (method, args, keys, writes) => {
+      const before = calls.writes;
+      const result = calls.invoke(method, ...args);
+      const receipt = dataValues(result, keys);
+      if (!receipt || receipt.writes !== writes || calls.writes - before !== writes) {
+        calls.writesKnown = false;
+        fail();
+      }
+      return receipt;
+    };
+    try {
+      const hostState = preparedState(api);
+      const settlement = this.#packageSettlement(transaction, manifest, check);
+      settlement.revalidate();
+      const deadlineMs = check();
+      const archiveSha256 = manifest.archive.sha256;
+      let token, bindingSha256;
+      const begin = (root, identities) => {
+        if (token || calls.installRoot || identities.files !== manifest.archive.entryCount ||
+            identities.bytes !== manifest.inventory.byteLength + manifest.inventory.unpackedPayloadBytes) fail();
+        settlement.revalidate();
+        bindingSha256 = canonicalJsonHash({
+          schemaVersion: 3, evidenceProfile: LINUX_PACKAGE_PROFILE, deadlineMs, identities,
+          transaction: transaction.transactionFingerprint, reservation: settlement.reservation,
+          authority: this.#root.rootBinding.bindingFingerprint, roles: this.#rolesFingerprint,
+          manifest: manifest.manifestFingerprint, inventory: manifest.inventory.sha256, archiveSha256,
+        });
+        check();
+        const descriptor = {
+          serviceKey: values.serviceKey, transactionNonce: transaction.transactionNonce,
+          bindingSha256, archiveSha256, deadlineMs, files: identities.files, bytes: identities.bytes,
+        };
+        const result = invoke('begin_install_v3', [root, this.#artifact.handle, descriptor], ['session', 'writes'], 0);
+        if (types.isProxy(result.session) || !plain(result.session)) fail();
+        token = result.session;
+        calls.installRoot = root;
+      };
+      const consume = (frame) => {
+        const writes = (frame.offset === 0 ? (frame.size === 0 ? 2 : 3) : 0) + Number(frame.final);
+        const { identity } = invoke('consume_install_v3', [token, frame], ['identity', 'writes'], writes);
+        if (frame.final) {
+          const profile = frame.executable ? 'service-release-executable' : 'service-release-file';
+          if (types.isProxy(identity) || !dataValues(identity,
+            ['kind', 'device', 'inode', 'profile', 'mode', 'owner', 'securitySha256'])) fail();
+          validateServiceNativeIdentity(identity, 'linux', profile);
+          if (identity.owner !== this.#artifactOwner || (identity.mode & ~0o777) !== 0o100000 ||
+              (identity.mode & 0o022) || (identity.mode & 0o440) !== 0o440 ||
+              Boolean(identity.mode & 0o111) !== frame.executable) fail();
+        } else if (identity !== null) fail();
+        return identity;
+      };
+      const directoryKeys = ['handle', 'identity', 'writes'];
+      const bridge = this.#artifactBridge({
+        seal: (handle, identity) => {
+          if (handle === calls.installRoot) settlement.revalidate();
+          check();
+          return { ...invoke('seal_install_v3', [token, handle, identity], directoryKeys, 1) };
+        },
+        publish: (source, destination, name, sourceIdentity, cutoff) => {
+          if (source !== calls.installRoot || name !== archiveSha256 || cutoff !== deadlineMs) fail();
+          settlement.revalidate();
+          check();
+          return { ...invoke('publish_install_v3', [token, destination, { bindingSha256, sourceIdentity }],
+            directoryKeys, 1) };
+        },
+      });
+      const install = {
+        begin, consume, check, intent: settlement.intent, observed: settlement.observed,
+        verify: async (captured) => {
+          const result = await compatibility.verifyCandidate({
+            candidate, source: binding.source, request, binding, session: api, hostState, captured,
+          });
+          settlement.revalidate();
+          return result;
+        },
+        close: () => {
+          if (!token) return;
+          const current = token;
+          token = null;
+          invoke('close_install_v3', [current], ['writes'], 0);
+          calls.installRoot = null;
+        },
+      };
+      const claim = Object.freeze({});
+      installClaims.set(claim, { candidate, input: { ...values, bridge }, install });
+      return await installLinuxCandidateInternal(candidate, claim);
+    } catch (error) {
+      throwStore(error?.code ?? 'SERVICE_IO_FAILED', operation, calls.writes,
+        error?.ambiguous !== false || !calls.writesKnown, error);
+    } finally {
+      values.onClose();
+    }
+  }
+
+  openArtifactAccess(input, claim = null) {
     const operation = 'open_service_artifact_access';
     this.#ensureWritable(operation);
+    if (!!claim !== !!this.#config.install) throwStore('SERVICE_UNSUPPORTED', operation, this.#calls.writes);
     const fields = dataValues(input, ['purpose', 'manifest', 'transaction']);
     if (fields === null || !['application', 'shawl'].includes(fields.purpose)) {
       throwStore('SERVICE_INVALID', operation, this.#calls.writes);
@@ -5149,8 +5587,11 @@ class Session {
     };
     this.#artifactAccesses += 1;
     try {
-      return createServiceArtifactAccessInternal({
-        bridge: this.#artifactBridge(),
+      if (claim && (transaction.phase !== 'sequence-reserved' || transaction.serviceGeneration !== 1 ||
+          !sameJson(transaction, this.#journal.entries.at(-1)) || this.#journal.pending !== null)) {
+        throwStore('SERVICE_PENDING', operation, this.#calls.writes);
+      }
+      const values = {
         purpose: fields.purpose,
         manifest: fields.manifest,
         transaction,
@@ -5162,7 +5603,9 @@ class Session {
         component: this.#config.component,
         serviceKey: this.#config.serviceKey,
         onClose,
-      });
+      };
+      if (claim) return this.#installPackage(values, claim);
+      return createServiceArtifactAccessInternal({ ...values, bridge: this.#artifactBridge() });
     } catch (error) {
       onClose();
       throw error;
@@ -5171,6 +5614,7 @@ class Session {
 
   #assertArtifactCleanupTransaction(transaction, operation) {
     transaction = this.#validateTransaction(transaction, operation);
+    if (transaction.schemaVersion !== 1) throwStore('SERVICE_UNSUPPORTED', operation, this.#calls.writes);
     this.#scope(transaction, operation);
     const retained = this.#retainedTransactionByFingerprint(
       transaction.transactionFingerprint,
@@ -6257,12 +6701,13 @@ class Session {
           validateServiceTransaction,
           'validate_reference_inventory',
         );
-        if (!transaction || transaction.serviceKey !== serviceKey ||
+        if (!transaction || transaction.schemaVersion !== (this.#config.install || this.#config.packageStatus ? 3 : 1) ||
+            transaction.serviceKey !== serviceKey ||
             transaction.platform !== this.#config.platform ||
             transaction.architecture !== this.#config.architecture) {
           throwStore('SERVICE_MANUAL_CLEANUP', 'validate_reference_inventory', this.#calls.writes, true);
         }
-        try { this.#assertJournalLink(entries.at(-1), transaction, 'validate_reference_inventory'); }
+        try { this.#assertJournalLink(entries, transaction, 'validate_reference_inventory'); }
         catch (error) {
           throwStore('SERVICE_MANUAL_CLEANUP', 'validate_reference_inventory', this.#calls.writes, true, error);
         }
@@ -6932,7 +7377,7 @@ class Session {
       (value) => validateServiceArtifactBinding(value, this.#config.platform),
       operation,
     );
-    if (artifact.artifactKind === 'shared-template') {
+    if (artifact.schemaVersion === 3 || artifact.artifactKind === 'shared-template') {
       throwStore('SERVICE_INVALID', operation, this.#calls.writes);
     }
     const inventory = this.#readCompleteReferenceInventory();
@@ -7036,7 +7481,7 @@ class Session {
   #locationManifestPaths(manifest, purpose, operation) {
     const paths = new Map();
     const add = (relativePath, expectedFileSha256 = null) => {
-      if (typeof relativePath !== 'string' ||
+      if (!validLocationRelativePath(relativePath, this.#config.platform) ||
           (expectedFileSha256 !== null && !isHex64(expectedFileSha256))) {
         throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
       }
@@ -7092,7 +7537,7 @@ class Session {
   #artifactLocationRequests(manifest, purpose, inventory, operation) {
     if (purpose === 'application') {
       try {
-        validateBundleInventory(inventory, { platform: 'win32' });
+        validateBundleInventory(inventory, { platform: this.#config.platform });
         validateApplicationDeploymentManifest(manifest, inventory);
       } catch (error) {
         throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true, error);
@@ -7156,7 +7601,7 @@ class Session {
       this.#config.platform,
       'service-release-file',
     );
-    if (entry.identity.owner !== this.#config.roles.management.value) {
+    if (entry.identity.owner !== this.#artifactOwner) {
       throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
     }
 
@@ -7208,7 +7653,7 @@ class Session {
     let inventory;
     try {
       inventory = parseCanonicalJsonBytes(bytes, INVENTORY_LIMITS);
-      validateBundleInventory(inventory, { platform: 'win32' });
+      validateBundleInventory(inventory, { platform: this.#config.platform });
       validateApplicationDeploymentManifest(manifest, inventory);
     } catch (error) {
       throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true, error);
@@ -7217,8 +7662,8 @@ class Session {
   }
 
   #resolvePublishedLocations(binding, manifest, directoryHandle, inventory, operation) {
-    if (this.#config.platform !== 'win32') return Object.freeze([]);
     if (!['application', 'shawl'].includes(binding.artifactKind) ||
+        (this.#config.platform === 'linux' && binding.artifactKind !== 'application') ||
         binding.manifestFingerprint !== manifest.manifestFingerprint ||
         !this.#artifactMatchesDeployment(
           binding,
@@ -7256,33 +7701,34 @@ class Session {
       const result = dataValues(raw, PUBLISHED_LOCATION_KEYS);
       let valid = result !== null && result.schemaVersion === 1 &&
         result.publishedPath === request.relativePath &&
-        typeof result.absolutePath === 'string' &&
-        windowsPath.isAbsolute(result.absolutePath) &&
-        result.absolutePath.length <= 32768 &&
-        !result.absolutePath.includes('\0') &&
-        result.absolutePath.toLowerCase().endsWith(
-          `\\${request.relativePath.replaceAll('/', '\\')}`.toLowerCase(),
-        ) &&
+        validLocationAbsolutePath(result.absolutePath, this.#config.platform) &&
+        (this.#config.platform === 'win32'
+          ? result.absolutePath.toLowerCase().endsWith(
+            `\\${request.relativePath.replaceAll('/', '\\')}`.toLowerCase(),
+          )
+          : result.absolutePath === linuxArtifactPath(
+            binding.artifactFingerprint, request.relativePath,
+          )) &&
         result.fileSha256 === request.expectedFileSha256 &&
         result.writes === 0;
       if (valid) {
         try {
           validateServiceNativeIdentity(
             result.directoryIdentity,
-            'win32',
+            this.#config.platform,
             'service-release-directory',
           );
           validateServiceNativeIdentity(
             result.fileIdentity,
-            'win32',
+            this.#config.platform,
             request.profile,
           );
         } catch {
           valid = false;
         }
       }
-      if (!valid || result.directoryIdentity.owner !== this.#config.roles.management.value ||
-          result.fileIdentity.owner !== this.#config.roles.management.value) {
+      if (!valid || result.directoryIdentity.owner !== this.#artifactOwner ||
+          result.fileIdentity.owner !== this.#artifactOwner) {
         throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
       }
 
@@ -7326,6 +7772,85 @@ class Session {
     return Object.freeze(locations);
   }
 
+  readApplicationPublication(input) {
+    const operation = 'read_application_publication';
+    this.#ensureOpen(operation);
+    const fields = dataValues(input, ['manifest']);
+    if (arguments.length !== 1 || fields === null) {
+      throwStore('SERVICE_INVALID', operation, this.#calls.writes);
+    }
+    if (this.#config.platform !== 'linux') {
+      throwStore('SERVICE_UNSUPPORTED', operation, this.#calls.writes);
+    }
+    this.#assertPinnedManifest(fields.manifest, 'application');
+    const manifest = this.#snapshot(fields.manifest, validateApplicationDeploymentManifest, operation);
+    if (manifest.target.platform !== this.#config.platform ||
+        manifest.target.architecture !== this.#config.architecture) {
+      throwStore('SERVICE_SCOPE_MISMATCH', operation, this.#calls.writes);
+    }
+
+    // A content-addressed name alone grants no reuse authority. Locate an
+    // exact protected binding from a committed service, including another
+    // component, before reopening any existing release directory.
+    const listing = this.#list(this.#namespaces.reference.handle, this.#artifact.handle);
+    let directories = null;
+    let identity = null;
+    for (const entry of listing.entries) {
+      const serviceKey = referenceServiceKey(entry.name);
+      const reference = this.#readInventoryRecord(
+        this.#namespaces.reference.handle, entry.name,
+        validateServiceReferenceRecord, operation,
+      );
+      if (serviceKey === null || reference === null || reference.serviceKey !== serviceKey ||
+          reference.platform !== this.#config.platform ||
+          reference.architecture !== this.#config.architecture) {
+        throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+      }
+      const matches = ['current', 'previous'].flatMap((slot) =>
+        reference[slot]?.artifacts.filter((artifact) => artifact.artifactKind === 'application' &&
+          artifact.artifactFingerprint === manifest.archive.sha256) ?? []);
+      if (matches.length === 0) continue;
+      if (this.#config.install || matches.some((binding) => binding.schemaVersion !== 1)) {
+        throwStore('SERVICE_UNSUPPORTED', operation, this.#calls.writes);
+      }
+      if (directories === null) {
+        directories = Object.fromEntries(['transaction', 'manual', 'manifest', 'tombstone'].map((namespace) =>
+          [namespace, new Map(this.#namespaceEntries(namespace).map((directory) => [directory.name, directory]))]));
+      }
+      const transactionEntry = directories.transaction.get(serviceKey);
+      const manual = this.#readInventoryManual(
+        directories.manual.get(serviceKey), serviceKey,
+      );
+      if (!transactionEntry || manual.manual !== null) {
+        throwStore(manual.manual !== null ? 'SERVICE_PENDING' : 'SERVICE_MANUAL_CLEANUP',
+          operation, this.#calls.writes, manual.manual === null);
+      }
+      this.#validateInventoryCommittedState(
+        serviceKey,
+        this.#readInventoryJournal(transactionEntry, serviceKey),
+        this.#readInventoryManifest(
+          directories.manifest.get(serviceKey), serviceKey,
+        ),
+        reference,
+        this.#readInventoryTombstone(
+          directories.tombstone.get(serviceKey), serviceKey,
+        ),
+      );
+      for (const binding of matches) {
+        if (!this.#artifactMatchesDeployment(binding, 'application', manifest) ||
+            binding.directoryIdentity.owner !== this.#artifactOwner ||
+            (identity !== null && !sameJson(identity, binding.directoryIdentity))) {
+          throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+        }
+        identity = binding.directoryIdentity;
+      }
+    }
+    if (identity === null) return null;
+    const publication = this.#observePublication(fields.manifest, identity, 'application');
+    this.#reusedApplicationPublications.set(manifest.manifestFingerprint, publication);
+    return publication;
+  }
+
   planArtifactLocation(input) {
     const operation = 'plan_service_artifact_location';
     this.#ensureOpen(operation);
@@ -7335,7 +7860,7 @@ class Session {
         typeof fields.relativePath !== 'string') {
       throwStore('SERVICE_INVALID', operation, this.#calls.writes);
     }
-    if (this.#config.platform !== 'win32') {
+    if (this.#config.platform === 'linux' && fields.purpose !== 'application') {
       throwStore('SERVICE_UNSUPPORTED', operation, this.#calls.writes);
     }
     this.#assertPinnedManifest(fields.manifest, fields.purpose);
@@ -7346,7 +7871,7 @@ class Session {
         : validateShawlDeploymentManifest,
       operation,
     );
-    if (manifest.target.platform !== 'win32' ||
+    if (manifest.target.platform !== this.#config.platform ||
         manifest.target.architecture !== this.#config.architecture ||
         (fields.purpose === 'shawl' && this.#config.architecture !== 'x64')) {
       throwStore('SERVICE_SCOPE_MISMATCH', operation, this.#calls.writes);
@@ -7370,23 +7895,21 @@ class Session {
       result.rootKind === rootKind &&
       result.artifactFingerprint === artifactFingerprint &&
       result.relativePath === fields.relativePath &&
-      typeof result.absoluteRoot === 'string' &&
-      typeof result.absolutePath === 'string' &&
-      windowsPath.isAbsolute(result.absoluteRoot) &&
-      windowsPath.isAbsolute(result.absolutePath) &&
-      result.absoluteRoot.length <= 32768 &&
-      result.absolutePath.length <= 32768 &&
-      !result.absoluteRoot.includes('\0') &&
-      !result.absolutePath.includes('\0') &&
+      validLocationAbsolutePath(result.absoluteRoot, this.#config.platform) &&
+      validLocationAbsolutePath(result.absolutePath, this.#config.platform) &&
       isHex64(result.anchorIdentityFingerprint) &&
       isHex64(result.intentFingerprint) &&
       Array.isArray(result.missingSegments) &&
       result.missingSegments.length > 0 &&
       result.missingSegments.every((segment) => typeof segment === 'string' &&
-        segment.length > 0 && !/[\\/:\0]/.test(segment) &&
+        segment.length > 0 && !/[\\/\0]/.test(segment) &&
+        (this.#config.platform !== 'win32' || !segment.includes(':')) &&
         segment !== '.' && segment !== '..') &&
       result.writes === 0;
-    if (valid) {
+    if (valid && this.#config.platform === 'linux') {
+      valid = result.absoluteRoot === LINUX_RELEASE_ROOT &&
+        result.absolutePath === linuxArtifactPath(artifactFingerprint, fields.relativePath);
+    } else if (valid) {
       const rootPrefix = result.absoluteRoot.endsWith('\\')
         ? result.absoluteRoot
         : `${result.absoluteRoot}\\`;
@@ -7398,11 +7921,10 @@ class Session {
       try {
         validateServiceNativeIdentity(
           result.existingDirectoryIdentity,
-          'win32',
+          this.#config.platform,
           'service-release-directory',
         );
-        valid = result.existingDirectoryIdentity.owner ===
-          this.#config.roles.management.value;
+        valid = result.existingDirectoryIdentity.owner === this.#artifactOwner;
       } catch {
         valid = false;
       }
@@ -7464,18 +7986,15 @@ class Session {
     const binding = slot?.artifacts?.find((artifact) => artifact.artifactKind === input.artifactKind) ?? null;
     if (binding === null) throwStore('SERVICE_STALE', 'read_publication_receipt', this.#calls.writes);
     const rootKind = input.artifactKind === 'application' ? 'releases' : 'shawl';
-    let manifest = null;
-    if (this.#config.platform === 'win32') {
-      const retained = this.#readVerifiedRetainedDeploymentForArtifact(
-        input.artifactKind,
-        binding.manifestFingerprint,
-        'read_publication_receipt',
-      );
-      manifest = retained.verified.manifest;
-      this.#assertPinnedManifest(manifest, input.artifactKind);
-      if (!this.#artifactMatchesDeployment(binding, input.artifactKind, manifest)) {
-        throwStore('SERVICE_MANUAL_CLEANUP', 'read_publication_receipt', this.#calls.writes, true);
-      }
+    const retained = this.#readVerifiedRetainedDeploymentForArtifact(
+      input.artifactKind,
+      binding.manifestFingerprint,
+      'read_publication_receipt',
+    );
+    const manifest = retained.verified.manifest;
+    this.#assertPinnedManifest(manifest, input.artifactKind);
+    if (!this.#artifactMatchesDeployment(binding, input.artifactKind, manifest)) {
+      throwStore('SERVICE_MANUAL_CLEANUP', 'read_publication_receipt', this.#calls.writes, true);
     }
     let root = null;
     let directory = null;
@@ -7487,9 +8006,10 @@ class Session {
         this.#calls.invoke('open_service_root', rootKind, 'read-existing'),
         this.#config.platform,
         rootKind,
-        this.#config.roles.management.value,
+        this.#artifactOwner,
       );
-      if (root.writes !== 0 || root.rootBinding.rolesFingerprint !== this.#root.rootBinding.rolesFingerprint) {
+      if (root.writes !== 0 || root.rootBinding.rolesFingerprint !== this.#root.rootBinding.rolesFingerprint ||
+          (this.#config.platform === 'linux' && root.rootBinding.rootPath !== LINUX_RELEASE_ROOT)) {
         throwStore('SERVICE_MANUAL_CLEANUP', 'read_publication_receipt', this.#calls.writes, true);
       }
       directory = validateOwnedDirectoryResult(this.#calls, this.#calls.invoke(
@@ -7500,24 +8020,20 @@ class Session {
           canonicalJsonHash(directory.identity) !== binding.directoryIdentityFingerprint) {
         throwStore('SERVICE_MANUAL_CLEANUP', 'read_publication_receipt', this.#calls.writes, true);
       }
-      if (manifest !== null) {
-        locations = this.#resolvePublishedLocations(
-          binding,
-          manifest,
-          directory.handle,
-          null,
-          'read_publication_receipt',
-        );
-      }
+      locations = this.#resolvePublishedLocations(
+        binding,
+        manifest,
+        directory.handle,
+        null,
+        'read_publication_receipt',
+      );
     } catch (error) {
       primary.hasPrimary = true; primary.value = error;
       throw error;
     } finally {
       finishCleanup(this.#calls, primary, [root?.handle, directory?.handle]);
     }
-    const receipt = locations === null
-      ? Object.freeze({ binding: cloneJson(binding) })
-      : Object.freeze({ binding: cloneJson(binding), locations });
+    const receipt = Object.freeze({ binding: cloneJson(binding), locations });
     publicationBindings.set(receipt, {
       token: this.#token,
       fingerprint: binding.bindingFingerprint,
@@ -7591,16 +8107,29 @@ class Session {
         raw,
         this.#config.platform,
         rootKind,
-        this.#config.roles.management.value,
+        this.#artifactOwner,
       );
-      if (root.writes !== 0 || root.rootBinding.rolesFingerprint !== this.#root.rootBinding.rolesFingerprint) {
+      if (root.writes !== 0 || root.rootBinding.rolesFingerprint !== this.#root.rootBinding.rolesFingerprint ||
+          (this.#config.platform === 'linux' && root.rootBinding.rootPath !== LINUX_RELEASE_ROOT)) {
         throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
       }
       directory = validateOwnedDirectoryResult(this.#calls, this.#calls.invoke(
         'open_service_directory', root.handle, artifactFingerprint, 'read-existing', identity, null,
       ), this.#config.platform);
       if (directory.writes !== 0) throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+      const settlement = this.#config.install ? this.#journal.entries.at(-1) : null;
+      if (this.#config.install && (disposition !== 'published' || settlement?.phase !== 'publication-observed' ||
+          settlement.publicationEvidence.archiveSha256 !== artifactFingerprint ||
+          !sameJson(settlement.publicationEvidence.sourceIdentity, directory.identity) ||
+          !sameJson(settlement.publicationEvidence.destinationRootIdentity, root.rootBinding.identity))) {
+        throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+      }
       const binding = buildServiceArtifactBinding({
+        ...(settlement ? {
+          schemaVersion: 3, evidenceProfile: LINUX_PACKAGE_PROFILE,
+          layoutSha256: settlement.publicationEvidence.layoutSha256,
+          settlementFingerprint: settlement.transactionFingerprint,
+        } : {}),
         artifactKind: kind,
         rootKind,
         artifactFingerprint,
@@ -7613,25 +8142,32 @@ class Session {
         binding,
         operation,
       );
-      const locations = this.#config.platform === 'win32'
-        ? this.#resolvePublishedLocations(
-          binding,
-          manifest,
-          directory.handle,
-          inventory,
-          operation,
-        )
-        : null;
+      const locations = this.#resolvePublishedLocations(
+        binding,
+        manifest,
+        directory.handle,
+        inventory,
+        operation,
+      );
       this.#calls.invoke('close_service_handle', directory.handle);
       directory = undefined;
       this.#calls.invoke('close_service_handle', root.handle);
       root = undefined;
-      const receipt = locations === null
-        ? Object.freeze({ binding: cloneJson(binding) })
-        : Object.freeze({
-          binding: cloneJson(binding),
-          locations,
-        });
+      const receipt = Object.freeze({ binding: cloneJson(binding), locations });
+      const reused = this.#config.platform === 'linux' && kind === 'application'
+        ? this.#reusedApplicationPublications.get(manifest.manifestFingerprint) ?? null
+        : null;
+      // A target appearing after absence planning is not a committed reuse
+      // authority, even if its bytes and profiles match the signed tree.
+      if (this.#config.platform === 'linux' && kind === 'application' &&
+          ((disposition === 'reused' && reused === null) ||
+           (disposition === 'published' && reused !== null))) {
+        throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+      }
+      if (reused !== null && !sameJson(reused, receipt)) {
+        throwStore(disposition === null ? 'SERVICE_STALE' : 'SERVICE_MANUAL_CLEANUP',
+          operation, this.#calls.writes, disposition !== null);
+      }
       publicationBindings.set(receipt, {
         token: this.#token,
         fingerprint: binding.bindingFingerprint,
@@ -7675,15 +8211,18 @@ class Session {
     let scope = null;
     const primary = { hasPrimary: false, value: undefined };
     try {
-      const opened = this.#calls.invoke('open_linux_service_scope', this.#config.roles, null, 'read-existing');
+      const opened = this.#calls.invoke('open_linux_service_scope', null, 'read-existing');
       if (!opened || typeof opened !== 'object' || opened.handle === null || opened.writes !== 0) {
         throwStore('SERVICE_MANUAL_CLEANUP', 'create_shared_template_binding', this.#calls.writes, true);
       }
       scope = opened.handle;
       const result = this.#calls.invoke('read_linux_service_object', scope, 'daemon-template');
       const snapshot = result?.snapshot;
-      if (!snapshot || snapshot.state !== 'file' || !Buffer.isBuffer(snapshot.bytes) ||
-          !snapshot.facts || snapshot.facts.sha256 !== createHash('sha256').update(snapshot.bytes).digest('hex')) {
+      if (result?.writes !== 0 || !snapshot || snapshot.objectKind !== 'daemon-template' ||
+          snapshot.state !== 'file' || !Buffer.isBuffer(snapshot.bytes) || !snapshot.facts ||
+          snapshot.facts.owner !== 'uid:0' || snapshot.facts.mode !== 0o100644 ||
+          snapshot.facts.size !== snapshot.bytes.length ||
+          snapshot.facts.sha256 !== createHash('sha256').update(snapshot.bytes).digest('hex')) {
         throwStore('SERVICE_PENDING', 'create_shared_template_binding', this.#calls.writes);
       }
       const binding = cloneJson(buildServiceArtifactBinding({
@@ -7751,6 +8290,7 @@ class Session {
     }
     let previousState = null;
     let latest = null;
+    let reservation = null;
     for (let index = 0; index < entries.length; index += 1) {
       const { entry, descriptor } = entries[index];
       const { revision } = descriptor;
@@ -7821,6 +8361,17 @@ class Session {
           throwStore('SERVICE_MANUAL_CLEANUP', 'read_floor_history', this.#calls.writes, true);
         }
         this.#validateHistoryCommon(state.value, scope, revision, directory, 'read_floor_history');
+        if (this.#config.install || this.#config.packageStatus) {
+          if (revision === 0) {
+            const initial = this.#initialPair(scope, state.value.historyEntryIdentityFingerprint);
+            if (state.value.floorFingerprint !== initial.floor.floorFingerprint ||
+                state.value.witnessFingerprint !== initial.witness.witnessFingerprint ||
+                state.value.floorRecordSha256 !== canonicalJsonHash(initial.floor) ||
+                state.value.witnessRecordSha256 !== canonicalJsonHash(initial.witness)) {
+              throwStore('SERVICE_MANUAL_CLEANUP', 'read_floor_history', this.#calls.writes, true);
+            }
+          } else if (revision === 1) reservation = intent.value;
+        }
         if (state.value.previousHistoryStateFingerprint !==
               (previousState?.value.stateFingerprint ?? null) ||
             state.value.intentFingerprint !== (intent?.value.intentFingerprint ?? null)) {
@@ -7843,7 +8394,7 @@ class Session {
       } else if (index !== entries.length - 1) {
         throwStore('SERVICE_MANUAL_CLEANUP', 'read_floor_history', this.#calls.writes, true);
       }
-      latest = Object.freeze({ revision, descriptor, directory, intent, state, previousState });
+      latest = Object.freeze({ revision, descriptor, directory, intent, state, previousState, reservation });
       if (index !== entries.length - 1) {
         this.#calls.invoke('close_service_handle', directory.handle);
         this.#historyDirectories.delete(entry.name);
@@ -7944,10 +8495,40 @@ class Session {
       historyDirectory: history.directory,
       historyState: history.state,
       historyIntent: history.intent,
+      reservation: history.reservation,
       historyDescriptor: history.descriptor,
       previousHistoryState: history.previousState,
       historyPhase,
     });
+  }
+
+  // A fresh install has no previous publication, abandoned reservation or
+  // recovery prefix. Hash linkage alone cannot identify the journal phase.
+  #validatePackageFloor(entries, revision) {
+    const pair = this.#floors.get('application:linux:x64');
+    const fail = () => throwStore('SERVICE_MANUAL_CLEANUP', 'validate_package_settlement', this.#calls.writes, true);
+    if (pair.historyPhase !== 'stable' || pair.floor.value.revision !== revision) fail();
+    if (!revision) return;
+    const [prepared, reserved] = entries;
+    const intent = pair.reservation;
+    const floor = intent?.intendedFloor;
+    const matches = (value, tx) => !!value && !!tx && value.component === tx.component &&
+      value.serviceKey === tx.serviceKey && value.transactionId === tx.transactionId &&
+      value.transactionNonce === tx.transactionNonce && value.transactionFingerprint === tx.transactionFingerprint;
+    if (prepared?.phase !== 'prepared' || intent?.action !== 'reserve' || !matches(intent, prepared) ||
+        !matches(floor.activeReservation, prepared) || floor.committedSequence !== 0 ||
+        floor.activeReservation.sequence !== prepared.candidate.releaseSequence ||
+        floor.activeReservation.manifestFingerprint !== prepared.candidate.applicationManifestFingerprint ||
+        floor.highestReservedSequence !== floor.activeReservation.sequence ||
+        floor.highestReservedManifestFingerprint !== floor.activeReservation.manifestFingerprint) fail();
+    if (revision === 2) {
+      const commit = pair.historyIntent.value;
+      if (reserved?.phase !== 'sequence-reserved' || commit.action !== 'commit' || !matches(commit, reserved) ||
+          commit.previousFloorFingerprint !== floor.floorFingerprint ||
+          commit.intendedFloor.highestReservedSequence !== floor.highestReservedSequence ||
+          commit.intendedFloor.highestReservedManifestFingerprint !== floor.highestReservedManifestFingerprint ||
+          !sameJson(commit.intendedFloor, pair.floor.value) || !sameJson(commit.stableWitness, pair.witness.value)) fail();
+    }
   }
 
   readFloor(scope) {
@@ -8388,6 +8969,14 @@ class Session {
     if (!Number.isSafeInteger(currentSequence) || currentSequence < 0) throwStore('SERVICE_INVALID', `reserve_${kind}_sequence`, this.#calls.writes);
     const tx = this.#transaction(transaction, `reserve_${kind}_sequence`);
     transaction = tx.transaction;
+    if (transaction.schemaVersion === 3) {
+      this.#loadFloor(scope);
+      const journal = this.readJournal();
+      if (journal.pending || journal.entries.length !== 1 || !sameJson(journal.entries[0], transaction)) {
+        throwStore('SERVICE_PENDING', 'reserve_application_sequence', this.#calls.writes);
+      }
+      this.#validatePackageFloor(journal.entries, 0);
+    }
     const transactionManifestFingerprint = kind === 'application'
       ? transaction.candidate.applicationManifestFingerprint
       : transaction.candidate.shawlManifestFingerprint;
@@ -8516,9 +9105,23 @@ class Session {
   #commit(scope, manifest, transaction, publication, kind) {
     this.#ensureWritable(`commit_${kind}_sequence`);
     const tx = this.#transaction(transaction, `commit_${kind}_sequence`);
+    transaction = tx.transaction;
+    const binding = this.#publication(publication, manifest.manifestFingerprint, kind, `commit_${kind}_sequence`);
+    if (transaction.schemaVersion === 3) {
+      this.#loadFloor(scope);
+      const journal = this.readJournal();
+      if (journal.pending || journal.entries.length !== 4 || !sameJson(journal.entries[1], transaction) ||
+          journal.entries[3].transactionFingerprint !== binding.settlementFingerprint ||
+          journal.entries[3].publicationEvidence.floorFingerprint !== this.#floors.get(scope).floor.value.floorFingerprint) {
+        throwStore('SERVICE_PENDING', 'commit_application_sequence', this.#calls.writes);
+      }
+      this.#validatePackageFloor(journal.entries, 1);
+    }
     const pair = this.#floors.get(scope);
     const current = pair.floor.value;
-    const binding = this.#publication(publication, manifest.manifestFingerprint, kind, `commit_${kind}_sequence`);
+    if (binding.schemaVersion !== transaction.schemaVersion) {
+      throwStore('SERVICE_PENDING', `commit_${kind}_sequence`, this.#calls.writes);
+    }
     const active = current.activeReservation;
     if (!active && pair.historyPhase === 'stable' &&
         current.committedTransactionId === tx.transactionId &&
@@ -8602,6 +9205,7 @@ class Session {
 
   #abandon(scope, transaction, kind) {
     this.#ensureWritable(`abandon_${kind}_sequence`);
+    if (this.#config.install) throwStore('SERVICE_UNSUPPORTED', `abandon_${kind}_sequence`, this.#calls.writes);
     const tx = this.#transaction(transaction, `abandon_${kind}_sequence`);
     const pair = this.#floors.get(scope);
     const current = pair.floor.value;

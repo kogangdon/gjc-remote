@@ -94,10 +94,10 @@ function instrument(source) {
 #endif
   if (!diagnostic_anchor_opened) {`);
   return replaceUnique(source, `  ServiceStoreIdentity anchor_identity;
-  if (!VerifyBootstrapAnchor(anchor, roles, true) ||
+  if (!anchor_verified ||
       !CaptureExternalAncestorIdentity(
           anchor, &anchor_identity)) {`, `  ServiceStoreIdentity anchor_identity;
-  const bool diagnostic_anchor_verified = VerifyBootstrapAnchor(anchor, roles, true);
+  const bool diagnostic_anchor_verified = anchor_verified;
   const bool diagnostic_identity = diagnostic_anchor_verified &&
       CaptureExternalAncestorIdentity(anchor, &anchor_identity);
 #ifdef _WIN32
@@ -169,7 +169,8 @@ export async function diagnoseInventoryBootstrapRefusal(roles, driveRoot) {
   // on failure and success; no cleanup can remove an unproven path.
   const owned = await mkdtemp(join(tmpdir(), 'gjc-inventory-bootstrap-diagnostic-'));
   await mkdir(join(owned, 'src'));
-  await copyFile(new URL('../src/addon.cc', import.meta.url), join(owned, 'src', 'addon.cc'));
+  await copyFile(new URL('../src/windows-lineage.h', import.meta.url),
+    join(owned, 'src', 'windows-lineage.h'));
   await copyFile(new URL('../src/service-log-observer.inc', import.meta.url),
     join(owned, 'src', 'service-log-observer.inc'));
   await copyFile(new URL('../binding.gyp', import.meta.url), join(owned, 'binding.gyp'));

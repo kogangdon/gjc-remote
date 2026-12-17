@@ -7,7 +7,7 @@ const terminate = () => abort.abort('SIGTERM');
 process.on('SIGINT', interrupt);
 process.on('SIGTERM', terminate);
 try {
-  const result = await runServiceEntrypoint({ signal: abort.signal });
+  const result = await runServiceEntrypoint({ processSignal: abort.signal });
   process.exitCode = result.exitCode;
 } catch {
   // Delivery may have started. Never append a second receipt.

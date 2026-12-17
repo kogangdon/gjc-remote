@@ -641,6 +641,12 @@ export function assertReleaseTransitionCompatible({ current, candidate, predeces
 }
 
 const SERVICE_SCOPE_ROOT_PROFILES = new Set(["config", "retained-state", "sdk-install"]);
+export const LINUX_FIRST_INSTALL_SCOPE_ROOT_IDS = Object.freeze([
+  "daemon-home-root", "daemon-host-state-root", "daemon-sdk-cache-root",
+  "daemon-sdk-config-root", "daemon-sdk-data-root", "daemon-sdk-profile-root",
+  "daemon-sdk-state-root", "daemon-workdir-project", "daemon-workdir-root",
+  "daemon-workdir-session", "service-authority-catalog",
+]);
 const SERVICE_SCOPE_ROOT_KEYS = [
   "rootId", "profile", "pathFingerprint", "rootIdentityFingerprint", "absenceFingerprint",
   "listingFingerprint", "entryCount", "markerBytes",
@@ -698,10 +704,11 @@ function validateFirstInstallFormats(value, component, name) {
   return snapshot;
 }
 
-function validateFirstInstallScopeReceipt(value, component) {
+function validateFirstInstallScopeReceipt(value, component, platform) {
   const receipt = captureExactRecord(value, SERVICE_SCOPE_RECEIPT_KEYS, "first-install scope receipt");
   if (receipt.schemaVersion !== 1 || !isHex64(receipt.scopeFingerprint) ||
-      receipt.coverage !== "declared-roots-only" || !isHex64(receipt.receiptFingerprint)) {
+      receipt.coverage !== (platform === "linux" ? "linux-effective-roots" : "declared-roots-only") ||
+      !isHex64(receipt.receiptFingerprint)) {
     fail("first-install scope receipt fields");
   }
   validateServiceScopeKey(receipt.serviceKey, component);
@@ -739,6 +746,25 @@ function validateFirstInstallScopeReceipt(value, component) {
     previousRootId = root.rootId;
     rootIds.add(root.rootId);
   }
+  if (platform === "linux") {
+    if (LINUX_FIRST_INSTALL_SCOPE_ROOT_IDS.some((id) => !rootIds.has(id)) ||
+        rootIds.has("daemon-sdk-candidate") === rootIds.has("daemon-sdk-published")) {
+      fail("Linux first-install effective root coverage");
+    }
+    const roots = new Map(rootObservations.map((root) => [root.rootId, root]));
+    for (const id of ["daemon-home-root", "daemon-host-state-root", "daemon-workdir-root", "service-authority-catalog",
+      rootIds.has("daemon-sdk-candidate") ? "daemon-sdk-candidate" : "daemon-sdk-published"]) {
+      if (roots.get(id).rootIdentityFingerprint === null) fail("Linux first-install required root absent");
+    }
+    for (const [id, root] of roots) {
+      const expectedProfile = id === "service-authority-catalog" ? "config" :
+        id === "daemon-sdk-candidate" || id === "daemon-sdk-published" ? "sdk-install" : "retained-state";
+      if (root.profile !== expectedProfile ||
+          (!LINUX_FIRST_INSTALL_SCOPE_ROOT_IDS.includes(id) &&
+           !["daemon-sdk-candidate", "daemon-sdk-published"].includes(id) &&
+           !/^daemon-project-ancestor-[0-9]{4}$/.test(id))) fail("Linux first-install root role");
+    }
+  }
   if (fingerprint(receipt, "receiptFingerprint") !== receipt.receiptFingerprint) {
     fail("first-install scope receipt fingerprint");
   }
@@ -766,9 +792,10 @@ export function assertFirstServiceInstallCompatible(input) {
   const { candidate, component } = fields;
   if (!FORMAT_DOMAINS[component]) fail("first-install component");
   validateApplicationDeploymentManifest(candidate);
-  if (candidate.target.platform !== "win32" || candidate.target.architecture !== "x64" ||
+  if (!["win32", "linux"].includes(candidate.target.platform) || candidate.target.architecture !== "x64" ||
+      (candidate.target.platform === "linux" && component !== "daemon") ||
       candidate.entrypoints[component] === undefined) fail("first-install target/component");
-  const { receipt, formats } = validateFirstInstallScopeReceipt(fields.scopeReceipt, component);
+  const { receipt, formats } = validateFirstInstallScopeReceipt(fields.scopeReceipt, component, candidate.target.platform);
   const observedFormats = validateFirstInstallFormats(fields.observedRetainedFormats, component, "observed retained formats");
   if (canonicalJsonHash(formats) !== canonicalJsonHash(observedFormats)) {
     fail("scope receipt retained format relation");
@@ -790,4 +817,33 @@ export function assertFirstServiceInstallCompatible(input) {
     }
   }
   return candidate;
+}
+
+/** Content relation only: each physical SDK subject must be observed separately by native code. */
+export function assertFirstServiceInstallSdkContentCompatible(input) {
+  const fields = captureExactRecord(input, ["manifest", "candidate", "published"], "first-install SDK subjects");
+  const manifest = validateApplicationDeploymentManifest(fields.manifest);
+  if (manifest.target.platform !== "linux" || manifest.target.architecture !== "x64") fail("first-install SDK target");
+  const keys = ["manifestFingerprint", "inventorySha256", "treeFingerprint", "closureFingerprint",
+    "resolutionFingerprint", "sdkExternalStateContractFingerprint", "pathSource"];
+  const subjects = [fields.candidate, fields.published].map((value) => {
+    const subject = captureExactRecord(value, keys, "first-install SDK subject");
+    if (keys.filter((key) => key !== "pathSource").some((key) => !isHex64(subject[key])) ||
+        subject.manifestFingerprint !== manifest.manifestFingerprint ||
+        subject.inventorySha256 !== manifest.inventory.sha256 || subject.treeFingerprint !== manifest.inventory.treeFingerprint ||
+        subject.sdkExternalStateContractFingerprint !== manifest.compatibility.roles.daemon.sdkExternalStateContractFingerprint) {
+      fail("first-install SDK signed subject relation");
+    }
+    const source = captureExactRecord(subject.pathSource,
+      ["packageRoot", "packageVersion", "packageSha256", "dirsSha256", "envFileSha256"], "first-install SDK path source");
+    if (typeof source.packageRoot !== "string" || source.packageRoot.length === 0) fail("first-install SDK path source fields");
+    validateBundlePath(`${source.packageRoot}/package.json`, "linux", "first-install SDK path package");
+    if (typeof source.packageVersion !== "string" || !SEMVER.test(source.packageVersion) ||
+        [source.packageSha256, source.dirsSha256, source.envFileSha256].some((hash) => !isHex64(hash))) {
+      fail("first-install SDK path source fields");
+    }
+    return { ...subject, pathSource: source };
+  });
+  if (canonicalJsonHash(subjects[0]) !== canonicalJsonHash(subjects[1])) fail("first-install SDK candidate/publication mismatch");
+  return fields.published;
 }

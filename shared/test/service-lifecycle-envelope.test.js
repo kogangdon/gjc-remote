@@ -1,31 +1,224 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  LINUX_PACKAGE_PROFILE,
   SERVICE_LIFECYCLE_LIMITS,
+  buildServiceArtifactBinding,
   buildServiceBootClock,
+  buildServiceCandidateProof,
   buildServiceCursorSet,
   buildServiceFamilyCursor,
   buildServiceFileCursor,
   buildServiceFinalProof,
   buildServiceLogEvidence,
   buildServiceOldProof,
+  buildServiceReferenceRecord,
+  buildServiceReferenceSlot,
   buildServiceStartupProof,
+  buildServiceTransaction,
+  buildServiceTransitionProof,
   buildServiceTrialBoundary,
   buildServicePlatformState,
+  serviceArtifactBindingFingerprint,
+  serviceKeyForTarget,
+  serviceTransactionFingerprint,
   serviceTrialDeadlineTickMs,
   serviceTrialBoundaryFingerprint,
   serviceNativeIdentityFingerprint,
+  validateLinuxPackageJournalPrefix,
+  validateServiceArtifactBinding,
   validateServiceBootClock,
   validateServiceCursorSet,
   validateServiceLogEvidence,
   validateServiceNativeIdentity,
   validateServiceStartupProof,
+  validateServiceTransaction,
   validateServiceTrialBoundary,
   validateServiceTrialBoundarySuccessor,
   win32PhysicalSecurityIdentityFingerprint,
 } from "../service-lifecycle-envelope.js";
 
 const hash = (character) => character.repeat(64);
+
+const packageScope = {
+  component: "daemon", platform: "linux", architecture: "x64",
+  serviceKey: serviceKeyForTarget({ component: "daemon", hostId: "package-test" }),
+};
+const packageVersion = { schemaVersion: 3, evidenceProfile: "linux-package-v3" };
+const packageIdentity = {
+  kind: "linux-service-object-v1", device: "1", inode: "2", owner: "uid:0", securitySha256: hash("a"),
+  profile: "service-release-directory", mode: 0o40750,
+};
+const invalidVersions = [
+  { schemaVersion: 1 }, { schemaVersion: 2 }, { schemaVersion: 4 },
+  { schemaVersion: 2, evidenceProfile: "linux-package-v2" },
+  { evidenceProfile: "linux-package-v2" }, { evidenceProfile: "linux-package-v4" }, { extra: true },
+];
+
+function packageTransactionFields() {
+  const old = buildServiceOldProof({
+    disposition: "absent", manifestFingerprint: null, resourceProof: null,
+    applicationManifestFingerprint: null, shawlManifestFingerprint: null,
+    serviceGeneration: 0, activation: "disabled-not-startable",
+  }, "linux");
+  const candidate = buildServiceCandidateProof({
+    disposition: "release", applicationManifestFingerprint: hash("1"), shawlManifestFingerprint: null,
+    releaseSequence: 15, releaseTreeFingerprint: hash("2"), compatibilityFingerprint: hash("3"),
+  }, "linux");
+  const transition = buildServiceTransitionProof({
+    oldFingerprint: old.oldFingerprint, candidateFingerprint: candidate.candidateFingerprint,
+    expectedBeforeResourceFingerprint: null, expectedAfterResourceFingerprint: hash("4"),
+    platformResourceFingerprint: hash("5"), platformState: buildServicePlatformState("linux", "trial"),
+  }, "linux");
+  const final = buildServiceFinalProof({
+    disposition: "stable", manifestFingerprint: hash("6"), resourceProof: hash("7"),
+    applicationManifestFingerprint: hash("1"), shawlManifestFingerprint: null,
+    serviceGeneration: 1, activation: "enabled",
+  }, "linux");
+  return {
+    ...packageScope, transactionId: "tx-package", transactionNonce: "a".repeat(32), serviceGeneration: 1,
+    operation: "install", old, candidate, transition, final, phase: "prepared", substep: "none",
+    previousJournalFingerprint: null,
+  };
+}
+
+const publicationEvidence = {
+  scratchIdentity: { ...packageIdentity, profile: "service-staging-directory", mode: 0o40700, inode: "3" },
+  sourceIdentity: packageIdentity, destinationRootIdentity: { ...packageIdentity, inode: "4" },
+  archiveSha256: hash("8"), layoutSha256: hash("9"), floorFingerprint: hash("a"), expectedAbsent: true,
+};
+
+test("package transactions require exact V3 scope and publication phase evidence", () => {
+  assert.equal(LINUX_PACKAGE_PROFILE, packageVersion.evidenceProfile);
+  const fields = packageTransactionFields();
+  const stock = buildServiceTransaction(fields);
+  const prepared = buildServiceTransaction({ ...fields, ...packageVersion, publicationEvidence: null });
+  assert.equal(stock.schemaVersion, 1);
+  assert.notEqual(prepared.transactionFingerprint, stock.transactionFingerprint);
+  const oldFingerprint = serviceTransactionFingerprint({ ...prepared, schemaVersion: 2, evidenceProfile: "linux-package-v2" });
+  assert.throws(() => validateServiceTransaction({ ...prepared, transactionFingerprint: oldFingerprint }), /transaction fingerprint/);
+  for (const change of [...invalidVersions, { architecture: "arm64" }, { serviceGeneration: 2 },
+    { component: "bot", serviceKey: "bot" }, { serviceKey: "bot" }, { previousJournalFingerprint: hash("a") }]) {
+    assert.throws(() => buildServiceTransaction({ ...prepared, ...change }), /INVALID/);
+  }
+  const reserved = buildServiceTransaction({
+    ...prepared, phase: "sequence-reserved", substep: "observed", previousJournalFingerprint: prepared.transactionFingerprint,
+  });
+  const intent = buildServiceTransaction({
+    ...reserved, phase: "publication-intent", substep: "intent", publicationEvidence,
+    previousJournalFingerprint: reserved.transactionFingerprint,
+  });
+  const observed = buildServiceTransaction({
+    ...intent, phase: "publication-observed", substep: "observed", previousJournalFingerprint: intent.transactionFingerprint,
+  });
+  assert.throws(() => buildServiceTransaction({ ...reserved, publicationEvidence }), /unexpected publication/);
+  assert.throws(() => buildServiceTransaction({ ...intent, substep: "observed" }), /publication evidence/);
+  assert.throws(() => buildServiceTransaction({ ...observed, publicationEvidence: null }), /publication evidence/);
+  for (const change of [{ expectedAbsent: false }, { extra: true }, { archiveSha256: null },
+    { layoutSha256: null }, { floorFingerprint: null }, { destinationRootIdentity: packageIdentity },
+    { sourceIdentity: { ...packageIdentity, device: "2" } }]) {
+    assert.throws(() => buildServiceTransaction({
+      ...intent, publicationEvidence: { ...publicationEvidence, ...change },
+    }), /package publication/);
+  }
+});
+
+test("fresh V3 journal admits every durable prefix and only complete driver actions before commit", () => {
+  const fields = packageTransactionFields();
+  function journal(transitionCount, activationCount) {
+    const entries = [];
+    function append(phase, substep, evidence = null) {
+      entries.push(buildServiceTransaction({
+        ...fields, ...packageVersion, phase, substep, publicationEvidence: evidence,
+        previousJournalFingerprint: entries.at(-1)?.transactionFingerprint ?? null,
+      }));
+    }
+    function actions(phase, count) {
+      for (let i = 0; i < count; i++) {
+        append(phase, "intent");
+        append(phase, "action");
+        append(phase, "observed");
+      }
+    }
+    append("prepared", "none");
+    append("sequence-reserved", "observed");
+    append("publication-intent", "intent", publicationEvidence);
+    append("publication-observed", "observed", publicationEvidence);
+    append("release-published", "observed");
+    actions("transition-marker-intent", transitionCount);
+    append("trial-start-intent", "intent");
+    append("trial-start-intent", "action");
+    append("trial-start-observed", "observed");
+    append("starting", "intent");
+    append("startup-observed", "observed");
+    actions("activation-observed", activationCount);
+    append("committed", "observed");
+    return entries;
+  }
+  for (const count of [4, 5]) {
+    const entries = journal(4, count);
+    for (let size = 0; size <= entries.length; size++) {
+      const prefix = entries.slice(0, size);
+      assert.equal(validateLinuxPackageJournalPrefix(prefix), prefix);
+    }
+    for (let i = 1; i < entries.length; i++) {
+      if (entries[i].publicationEvidence) continue;
+      const substep = entries[i].substep === "intent" ? "observed" : "intent";
+      const wrong = buildServiceTransaction({ ...entries[i], substep });
+      assert.throws(() => validateLinuxPackageJournalPrefix([...entries.slice(0, i), wrong]), /package journal prefix/);
+    }
+    const extra = buildServiceTransaction({ ...entries.at(-1), previousJournalFingerprint: entries.at(-1).transactionFingerprint });
+    assert.throws(() => validateLinuxPackageJournalPrefix([...entries, extra]), /package journal prefix/);
+  }
+  for (const counts of [[3, 4], [5, 4], [4, 3], [4, 6]]) {
+    const invalid = journal(...counts);
+    assert.throws(() => validateLinuxPackageJournalPrefix(invalid), /package journal prefix/);
+  }
+  const [prepared, reserved, intent, observed] = journal(4, 4);
+  const changed = buildServiceTransaction({ ...observed, publicationEvidence: { ...publicationEvidence, layoutSha256: hash("f") } });
+  assert.throws(() => validateLinuxPackageJournalPrefix([prepared, reserved, intent, changed]), /package journal publication pair/);
+  const unlinked = buildServiceTransaction({ ...reserved, previousJournalFingerprint: hash("b") });
+  assert.throws(() => validateLinuxPackageJournalPrefix([prepared, unlinked]), /package journal prefix/);
+  assert.throws(() => validateLinuxPackageJournalPrefix([buildServiceTransaction(fields)]), /package journal prefix/);
+});
+
+test("only a generation-one Linux x64 daemon slot can carry a V3 application alongside its V1 template", () => {
+  const fields = {
+    artifactKind: "application", rootKind: "releases", artifactFingerprint: hash("1"),
+    manifestFingerprint: hash("2"), treeFingerprint: hash("3"), directoryIdentity: packageIdentity,
+    directoryIdentityFingerprint: serviceNativeIdentityFingerprint(packageIdentity, "linux", "service-release-directory"),
+  };
+  const application = buildServiceArtifactBinding({
+    ...fields, ...packageVersion, layoutSha256: hash("4"), settlementFingerprint: hash("5"),
+  }, "linux");
+  const template = buildServiceArtifactBinding({
+    artifactKind: "shared-template", rootKind: null, artifactFingerprint: hash("6"),
+    manifestFingerprint: null, treeFingerprint: null, directoryIdentity: null, directoryIdentityFingerprint: null,
+  }, "linux");
+  const stock = buildServiceArtifactBinding(fields, "linux");
+  assert.notEqual(stock.bindingFingerprint, application.bindingFingerprint);
+  const oldFingerprint = serviceArtifactBindingFingerprint({ ...application, schemaVersion: 2, evidenceProfile: "linux-package-v2" });
+  assert.throws(() => validateServiceArtifactBinding({ ...application, bindingFingerprint: oldFingerprint }, "linux"), /binding fingerprint/);
+  for (const change of [...invalidVersions, { layoutSha256: null }, { settlementFingerprint: null }]) {
+    assert.throws(() => buildServiceArtifactBinding({ ...application, ...change }, "linux"), /INVALID/);
+  }
+  assert.throws(() => buildServiceArtifactBinding({ ...application, artifactKind: "shared-template" }, "linux"), /package artifact/);
+  const slot = buildServiceReferenceSlot({
+    serviceGeneration: 1, transactionId: "tx-package", transactionNonce: "a".repeat(32), artifacts: [application, template],
+  }, packageScope);
+  const current = buildServiceReferenceRecord({
+    ...packageScope, serviceGeneration: 1, current: slot, previous: null, provisional: null,
+  });
+  const provisional = buildServiceReferenceRecord({ ...current, serviceGeneration: 0, current: null, provisional: slot });
+  assert.equal(provisional.provisional.slotFingerprint, current.current.slotFingerprint);
+  assert.throws(() => buildServiceReferenceSlot({ ...slot, serviceGeneration: 2 }, packageScope), /package reference scope/);
+  assert.throws(() => buildServiceReferenceRecord({ ...current, architecture: "arm64" }), /mixed package/);
+  const next = buildServiceReferenceSlot({ ...slot, serviceGeneration: 2, artifacts: [stock, template] }, packageScope);
+  assert.throws(() => buildServiceReferenceRecord({ ...current, provisional: next }), /mixed package/);
+  assert.throws(() => buildServiceReferenceRecord({
+    ...current, serviceGeneration: 2, current: next, previous: slot,
+  }), /mixed package/);
+});
 
 for (const platform of ["linux", "win32"]) {
   test(`${platform} absent old and final proofs require zero generation, null fingerprints, and disabled activation`, () => {
@@ -479,6 +672,30 @@ test("Windows startup proof has only boot-tick authorization; Linux wall schema 
   });
   assert.equal(validateServiceStartupProof(linux), linux);
   assert.equal(Object.hasOwn(linux, "clockKind"), false);
+});
+
+test("Linux managed artifact identities require root, safe modes and profile access, not an exact ACL mask", () => {
+  const base = {
+    kind: "linux-service-object-v1", device: "1", inode: "2", owner: "uid:0", securitySha256: hash("a"),
+  };
+  for (const [profile, mode, observed, wrongAccess] of [
+    ["service-staging-directory", 0o40750, 0o40555, 0o40740],
+    ["service-release-directory", 0o40750, 0o40555, 0o40650],
+    ["service-staging-file", 0o100640, 0o100444, 0o100600],
+    ["service-release-file", 0o100440, 0o100444, 0o100550],
+    ["service-release-executable", 0o100550, 0o100555, 0o100440],
+  ]) {
+    const identity = { ...base, profile, mode };
+    assert.equal(validateServiceNativeIdentity(identity, "linux"), identity);
+    validateServiceNativeIdentity({ ...identity, mode: observed }, "linux");
+    assert.throws(() => validateServiceNativeIdentity({ ...identity, owner: "uid:1000" }, "linux"), /INVALID/);
+    for (const invalid of [mode | 0o020, mode | 0o002, mode | 0o4000, mode | 0o2000, mode | 0o1000,
+      (mode & 0o777) | 0o120000, wrongAccess]) {
+      assert.throws(() => validateServiceNativeIdentity({ ...identity, mode: invalid }, "linux"), /INVALID/);
+    }
+  }
+  const control = { ...base, profile: "service-control-file", owner: "uid:1000", mode: 0o100600 };
+  assert.equal(validateServiceNativeIdentity(control, "linux"), control);
 });
 
 test("Windows external-object identities use exact scoped profiles and the existing identity shape", () => {

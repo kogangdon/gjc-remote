@@ -17,6 +17,7 @@
     "smoke:windows-host-fixture": "node scripts/windows-host-smoke.js",
     "verify:portable-windows": "node scripts/verify-portable-windows.mjs",
     "verify:linux-status": "node scripts/linux-status-gate.mjs",
+    "verify:linux-status:functional": "node scripts/verify-linux-status-functional.mjs",
     "release": "node scripts/release.js",
     "test:scripts": "node --test scripts/test/*.test.js",
     "verify:service-release": "node native-control/scripts/build-service-release.mjs verify",

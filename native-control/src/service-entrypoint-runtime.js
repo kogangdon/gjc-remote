@@ -1,8 +1,18 @@
-import { createServiceNative } from './index.js';
-import { createLinuxServiceDriver } from './service-linux.js';
+import { createServiceNative, createDefaultWindowsHostOperation } from './service-platform-dependencies.js';
+import { types } from 'node:util';
+import { createLinuxPackageStatusDriver, createLinuxServiceDriver } from './service-linux.js';
+import { observeLinuxServiceAbsence } from './service-linux-status.js';
 import { createServiceAcquisition } from './service-acquisition.js';
 import { createServiceLifecycle } from './service-lifecycle.js';
-import { createServiceStore } from './service-store.js';
+import { createLinuxPackageStatusStoreInternal, createServiceStore } from './service-store.js';
+import { beginServiceOutputInternal } from './service-output-lease.js';
+import * as statusSlot from './service-linux-status-installation.js';
+import { computeQualifiedLinuxStatusInternal } from './service-linux-status-host.js';
+import { linuxFirstInstallation } from './service-linux-first-installation.js';
+import { createLinuxFirstInstallHost } from './service-linux-install-host.js';
+import { bindLinuxFirstInstallRequest } from './service-linux-first-install-config.js';
+import { snapshotLinuxFirstInstallAdapterBindingInternal } from './service-linux-first-install-adapter.js';
+import { snapshotStatusInstallationBindingInternal } from './service-status-thread-operation.js';
 import {
   ERROR_MESSAGES,
   REQUEST_LIMITS,
@@ -165,114 +175,11 @@ async function readBoundedStdin(stream, limit = REQUEST_LIMITS.maxBytes, signal)
   });
 }
 
-// One write only. A callback proves local acceptance, not downstream receipt;
-// backpressure additionally requires drain. No timeout invents settlement.
-function beginServiceOutputInternal(stream, bytes) {
-  const write = stream?.write;
-  if (!stream || typeof write !== 'function' || typeof stream.on !== 'function' ||
-      typeof stream.removeListener !== 'function') throw new TypeError('invalid service output stream');
-  let resolveCompletion, rejectCompletion, resolveOwnership;
-  const completion = new Promise((resolve, reject) => {
-    resolveCompletion = resolve;
-    rejectCompletion = reject;
-  });
-  const ownershipSettled = new Promise((resolve) => { resolveOwnership = resolve; });
-  let invocationFinished = false;
-  let writeInvoked = false;
-  let writeThrew = false;
-  let callbackDone = false;
-  let needsDrain = null;
-  let drained = false;
-  let failed = false;
-  let settled = false;
-  let scheduled = false;
-  let removalAttempted = false;
-  let removalFailed = false;
-  let retired = false;
-  const owned = [];
-  const callbackRetired = () => !writeInvoked || callbackDone;
-  const logicalReady = () => failed || (callbackDone && needsDrain !== null && (!needsDrain || drained));
-  const check = () => {
-    if (!invocationFinished || scheduled || !logicalReady() ||
-        (settled && (removalAttempted || !callbackRetired()))) return;
-    scheduled = true;
-    // Node may emit a nextTick error from a callback that ran in a microtask.
-    // Failure can return before the callback, but its guards cannot retire then.
-    setImmediate(() => {
-      if (!removalAttempted && callbackRetired() && logicalReady()) {
-        removalAttempted = true;
-        for (let index = owned.length - 1; index >= 0; index -= 1) {
-          const [event, listener] = owned[index];
-          // Policy A: removal uncertainty is diagnostic, not logical failure.
-          // Keep the terminal error guard if any other removal is uncertain.
-          if (event === 'error' && removalFailed) break;
-          try { stream.removeListener(event, listener); } catch { removalFailed = true; }
-        }
-        if (!removalFailed) {
-          retired = true;
-          resolveOwnership();
-        }
-      }
-      if (!settled && logicalReady()) {
-        settled = true;
-        if (failed) rejectCompletion(new Error('service output failed'));
-        else resolveCompletion();
-      }
-      scheduled = false;
-    });
-  };
-  const onError = () => { failed = true; check(); };
-  const onDrain = () => { drained = true; check(); };
-  try {
-    for (const entry of [['error', onError], ['close', onError], ['drain', onDrain]]) {
-      // Record before calling on: a registration can install and then throw.
-      owned.push(entry);
-      stream.on(...entry);
-    }
-    if (stream.destroyed || stream.closed || stream.writableEnded) {
-      failed = true;
-    } else {
-      writeInvoked = true;
-      try {
-        needsDrain = write.call(stream, bytes, (error) => {
-          callbackDone = true;
-          if (error) failed = true;
-          check();
-        }) === false;
-      } catch {
-        writeThrew = true;
-        failed = true;
-      }
-    }
-  } catch {
-    failed = true;
-  }
-  invocationFinished = true;
-  check();
-  return Object.freeze({
-    completion,
-    ownershipSettled,
-    get evidence() {
-      return Object.freeze({
-        writeInvoked,
-        invocationFinished,
-        callbackObserved: callbackDone,
-        callback: !writeInvoked ? 'not-owed' : callbackDone ? 'observed' : writeThrew ? 'uncertain' : 'pending',
-        drain: drained ? 'observed' : !writeInvoked || needsDrain === false ? 'not-required' :
-          failed ? 'terminal-unavailable' : 'pending',
-        listenersRemoved: retired,
-        retirement: removalFailed || (writeThrew && !callbackDone) ? 'uncertain' : retired ? 'confirmed' : 'pending',
-        removalFailed,
-      });
-    },
-  });
-}
-
-async function deliverServiceReceipt(stdout, receipt, signalName, inputGuard) {
+async function deliverServiceReceipt(stdout, receipt, signalName, inputGuard, computationExitCode) {
   let lease = null;
   try {
     const encoded = serviceReceiptBytes(receipt);
-    const exitCode = exitCodeFor(receipt, signalName);
+    const exitCode = computationExitCode ?? exitCodeFor(receipt, signalName);
     try {
       lease = beginServiceOutputInternal(stdout, encoded);
       if (inputGuard) void lease.ownershipSettled.then(() => inputGuard.settleOutput()).catch(() => {});
@@ -301,7 +208,112 @@ function exitCodeFor(receipt, signalName = null) {
 
 const MUTATION_SET = new Set(SERVICE_MUTATION_OPERATIONS);
 
-export function productionLifecycle({ options, operation, request, platform, architecture }) {
+// Static package composition only. Shape checks do not authenticate an install;
+// the fixed adapter owns admission and may return no authority. A denial never
+// selects another loader, profile, path, native clock or lifecycle fallback.
+const statusCleanupUnconfirmed = Symbol('status cleanup unconfirmed');
+function acquireLinuxStatusInstallationInternal() {
+  try {
+    const installation = statusSlot.linuxStatusInstallation;
+    if (installation === null || typeof installation !== 'object' || types.isProxy(installation) ||
+        Object.getPrototypeOf(installation) !== Object.prototype || !Object.isFrozen(installation) ||
+        Reflect.ownKeys(installation).length !== 1) return null;
+    const acquire = Object.getOwnPropertyDescriptor(installation, 'acquire');
+    if (!acquire?.enumerable || !Object.hasOwn(acquire, 'value') ||
+        typeof acquire.value !== 'function' || types.isAsyncFunction(acquire.value)) return null;
+    const acquired = Reflect.apply(acquire.value, installation, []);
+    if (acquired === null || typeof acquired !== 'object' || types.isProxy(acquired) ||
+        Object.getPrototypeOf(acquired) !== Object.prototype || Reflect.ownKeys(acquired).length !== 2) return null;
+    const bindingField = Object.getOwnPropertyDescriptor(acquired, 'binding');
+    const seedField = Object.getOwnPropertyDescriptor(acquired, 'seed');
+    if (!bindingField || !Object.hasOwn(bindingField, 'value') ||
+        !seedField || !Object.hasOwn(seedField, 'value')) return null;
+    const { value: binding } = bindingField;
+    const { value: seed } = seedField;
+    if (binding === null || typeof binding !== 'object' || types.isProxy(binding) ||
+        seed === null || typeof seed !== 'object' || types.isProxy(seed)) return null;
+    const generation = Object.getOwnPropertyDescriptor(binding, 'generation');
+    if (!generation || !Object.hasOwn(generation, 'value')) return null;
+    const fixedBinding = snapshotStatusInstallationBindingInternal(binding, generation.value);
+    const clock = Object.getOwnPropertyDescriptor(seed, 'monotonicNs');
+    if (!clock || !Object.hasOwn(clock, 'value') || typeof clock.value !== 'function' ||
+        types.isAsyncFunction(clock.value)) return null;
+    return Object.freeze({ binding: fixedBinding, seed });
+  } catch (error) {
+    if (error && typeof error === 'object' && !types.isProxy(error) &&
+        Object.getOwnPropertyDescriptor(error, 'cleanupUncertain')?.value === true) throw statusCleanupUnconfirmed;
+    return null; // Preserve ordinary malformed-input validation without diagnostics.
+  }
+}
+
+// Independent install-only composition. The adapter never receives request
+// data and cannot be selected by flags, environment, status authority or paths.
+function acquireLinuxFirstInstallationInternal(request) {
+    // Do not open the launch record at module import. Only a validated root
+    // install can select this adapter or receive a descriptor retirement error.
+    if (typeof linuxFirstInstallation !== 'function' || types.isProxy(linuxFirstInstallation) ||
+        types.isAsyncFunction(linuxFirstInstallation) || types.isGeneratorFunction(linuxFirstInstallation)) return null;
+    let adapter;
+    try { adapter = linuxFirstInstallation(); }
+    catch {
+      throw Object.assign(new Error('first-install selection failed'), {
+        code: 'SERVICE_IO_FAILED', writes: 0, ambiguous: true,
+      });
+    }
+    if (adapter === null || typeof adapter !== 'object' || types.isProxy(adapter) ||
+        Object.getPrototypeOf(adapter) !== Object.prototype || !Object.isFrozen(adapter) ||
+        Reflect.ownKeys(adapter).length !== 2) return null;
+    const binding = Object.getOwnPropertyDescriptor(adapter, 'binding');
+    const acquire = Object.getOwnPropertyDescriptor(adapter, 'acquire');
+    if (!binding?.enumerable || !Object.hasOwn(binding, 'value') ||
+        !acquire?.enumerable || !Object.hasOwn(acquire, 'value') ||
+        typeof acquire.value !== 'function' || types.isProxy(acquire.value) ||
+        types.isAsyncFunction(acquire.value) || types.isGeneratorFunction(acquire.value)) return null;
+    try {
+      const fixed = snapshotLinuxFirstInstallAdapterBindingInternal(binding.value);
+      const roles = Object.getOwnPropertyDescriptor(binding.value, 'roles').value;
+      if (!Object.isFrozen(binding.value) || !Object.isFrozen(roles) ||
+          Object.keys(fixed.roles).some((role) => !Object.isFrozen(Object.getOwnPropertyDescriptor(roles, role).value))) return null;
+      // Canonical syntax alone is insufficient. A valid but differently bound
+      // target/source/role/configuration must not load an addon or consume once.
+      bindLinuxFirstInstallRequest(fixed, request);
+    } catch { return null; }
+    let installation;
+    try { installation = Reflect.apply(acquire.value, adapter, []); }
+    catch (cause) {
+      // A null return is a clean denial. An invoked acquisition may already
+      // have opened and unsuccessfully closed an image; do not turn it into
+      // the indistinguishable clean "unconfigured" result.
+      const field = (key) => cause && typeof cause === 'object' && !types.isProxy(cause)
+        ? Object.getOwnPropertyDescriptor(cause, key)?.value : undefined;
+      const writes = field('writes');
+      const known = Number.isSafeInteger(writes) && writes >= 0;
+      const code = field('code');
+      throw Object.assign(new Error('first-install acquisition failed'), {
+        code: ['SERVICE_UNSUPPORTED', 'SERVICE_ACCESS_DENIED', 'SERVICE_IO_FAILED', 'SERVICE_STALE',
+          'SERVICE_MANUAL_CLEANUP'].includes(code) ? code : 'SERVICE_IO_FAILED',
+        writes: known ? writes : 0,
+        ambiguous: !known || field('ambiguous') !== false,
+      });
+    }
+    if (installation === null || typeof installation !== 'object' || types.isProxy(installation) ||
+        Object.getPrototypeOf(installation) !== Object.prototype) return null;
+    // The fixed host, not a second runtime schema, validates the authority.
+    return installation;
+}
+
+export function productionLifecycle(context) {
+  return composeLifecycle(context, createServiceStore);
+}
+
+export function linuxPackageStatusLifecycleInternal(context) {
+  if (context.operation !== 'status' || context.platform !== 'linux' || context.architecture !== 'x64') {
+    throw Object.assign(new Error('unsupported package status'), { code: 'SERVICE_UNSUPPORTED', writes: 0 });
+  }
+  return composeLifecycle(context, createLinuxPackageStatusStoreInternal);
+}
+
+function composeLifecycle({ options, operation, request, platform, architecture }, storeFactory) {
   const unavailable = (message, code = 'SERVICE_INVALID') => {
     const error = new Error(message);
     error.code = code;
@@ -371,7 +383,7 @@ export function productionLifecycle({ options, operation, request, platform, arc
   }
   let store;
   try {
-    store = createServiceStore({ native, roles, target, platform, architecture });
+    store = storeFactory({ native, roles, target, platform, architecture });
   } catch {
     unavailable('service store authority is unavailable');
   }
@@ -400,15 +412,23 @@ export function productionLifecycle({ options, operation, request, platform, arc
     const common = { native, session, locks, roles, configuration: request.configuration ?? configuration };
     if (platform === 'linux') {
       if (typeof options.invoke !== 'function') unavailable('linux service driver authority is unavailable');
-      return createLinuxServiceDriver({
+      const driverOptions = {
         ...common, invoke: options.invoke, clock: options.clock, sleep: options.sleep,
         templates: options.templates ?? undefined,
-      });
+      };
+      return storeFactory === createLinuxPackageStatusStoreInternal
+        ? createLinuxPackageStatusDriver(driverOptions, statusSlot.matchesRunningProjection)
+        : createLinuxServiceDriver(driverOptions);
     }
     return options.createWindowsDriver({ session, request, release, locks });
   };
   const composed = createServiceLifecycle({
     platform, architecture, native, store, acquisition, createDriver,
+    ...(platform === 'linux' && operation === 'status' ? {
+      observeLinuxAbsence: ({ component, serviceKey }) => observeLinuxServiceAbsence({
+        invoke: options.invoke, component, serviceKey,
+      }),
+    } : {}),
     ...((mutation || recovery) ? { observeApplication: options.observeApplication, compatibility: options.compatibility, ...(acquisition ? { acquisition } : {}) } : {}),
     ...(mutation && operation !== 'uninstall' ? { planResource: options.planResource } : {}),
     clock: options.clock,
@@ -431,10 +451,13 @@ export async function runServiceEntrypoint({
   platform = process.platform,
   architecture = process.arch,
   signal,
+  processSignal,
   signalName = null,
 } = {}) {
   const currentSignalName = () => signalName ??
+    (processSignal?.aborted && (processSignal.reason === 'SIGINT' || processSignal.reason === 'SIGTERM') ? processSignal.reason : null) ??
     (signal?.aborted && (signal.reason === 'SIGINT' || signal.reason === 'SIGTERM') ? signal.reason : null);
+  const inputSignal = signal ?? processSignal;
   let inputGuard = null;
   let outputDelegated = false;
   // Delivery owns the physical subscription once entered; logical failure may
@@ -444,17 +467,37 @@ export async function runServiceEntrypoint({
     let stdinIsTTY = false;
     let preflight = null;
     if (bytes === undefined) {
+      let installation = null;
       try {
         if (stdin && typeof stdin.on === 'function' && typeof stdin.removeListener === 'function') {
           inputGuard = createServiceInputGuardInternal(stdin);
         }
-        preflight = await readBoundedStdin(stdin, REQUEST_LIMITS.maxBytes, signal);
-        if (inputGuard?.failed) throw new Error('service input failed');
+        const eligible = process.platform === 'linux' && platform === 'linux' && architecture === process.arch &&
+          ['x64', 'arm64'].includes(architecture) && Array.isArray(argv) && argv.length === 1 && argv[0] === 'status' &&
+          lifecycle === undefined && lifecycleOptions === undefined && inputGuard !== null && stdin.isTTY !== true &&
+          !signal?.aborted && !processSignal?.aborted;
+        installation = eligible ? acquireLinuxStatusInstallationInternal() : null;
+        if (installation === null) {
+          preflight = await readBoundedStdin(stdin, REQUEST_LIMITS.maxBytes, inputSignal);
+          if (inputGuard?.failed) throw new Error('service input failed');
+        }
       } catch (error) {
-        const receipt = failureReceipt(error?.code === 'SERVICE_ABORTED' ? 'SERVICE_ABORTED' : 'SERVICE_IO_FAILED');
+        const receipt = error === statusCleanupUnconfirmed
+          ? Object.freeze({ ...failureReceipt('SERVICE_IO_FAILED', 'status'), ambiguous: true })
+          : failureReceipt(error?.code === 'SERVICE_ABORTED' ? 'SERVICE_ABORTED' : 'SERVICE_IO_FAILED');
         const deliverySignalName = currentSignalName();
         outputDelegated = true;
         return await deliverServiceReceipt(stdout, receipt, deliverySignalName, inputGuard);
+      }
+      if (installation !== null) {
+        // Do not put admitted work under the unqualified read-error handler:
+        // unexpected computation failure cannot manufacture a clean-zero result
+        // or cause a second stdin read. The owner handles admitted failures.
+        const result = await computeQualifiedLinuxStatusInternal({ ...installation, stdin, inputGuard, signal, processSignal });
+        outputDelegated = true;
+        // The winning shared decision already fixed this exit code. A late
+        // delivery-time signal cannot relabel a sealed result or first stop.
+        return await deliverServiceReceipt(stdout, result.receipt, null, inputGuard, result.exitCode);
       }
       bytes = preflight.bytes;
       stdinIsTTY = preflight.isTTY === true;
@@ -471,11 +514,10 @@ export async function runServiceEntrypoint({
     // producer. It is loaded only on win32 and only when nothing was injected.
     let host = null;
     if (lifecycle === undefined && lifecycleOptions === undefined && platform === 'win32') {
-      const { createWindowsHostOperation } = await import('./service-windows-host.js');
-      host = createWindowsHostOperation();
+      host = await createDefaultWindowsHostOperation();
     }
-    // Linux production is status-only until the full authority stack is admitted.
-    // Even inspecting a refused operation's preflight may acquire authority.
+    // Linux first-install admission occurs only after canonical validation in
+    // the lifecycle factory. Do not inspect preflight on a refused route.
     const hostPreflight = platform === 'linux' ? undefined
       : host !== null ? host.effectiveConfigPreflight : lifecycleOptions?.effectiveConfigPreflight;
     try {
@@ -484,16 +526,27 @@ export async function runServiceEntrypoint({
         input: bytes,
         lifecycle,
         lifecycleFactory: lifecycle === undefined
-          ? (context) => productionLifecycle({
-            options: host !== null ? host.lifecycleOptions(context) : lifecycleOptions,
-            ...context, platform, architecture,
-          })
+          ? (context) => {
+            const { request, operation } = context;
+            if (input === undefined && lifecycleOptions === undefined && operation === 'install' &&
+                process.platform === 'linux' && process.arch === 'x64' && platform === 'linux' && architecture === 'x64' &&
+                process.getuid() === 0 && process.geteuid() === 0 && request.target.component === 'daemon' &&
+                request.source.kind === 'offline' && request.expected.serviceGeneration === 0 &&
+                request.expected.resourceProof === null && request.expected.applicationSequenceFloor === 0) {
+              const installation = acquireLinuxFirstInstallationInternal(request);
+              if (installation !== null) return createLinuxFirstInstallHost({ installation, context });
+            }
+            return productionLifecycle({
+              options: host !== null ? host.lifecycleOptions(context) : lifecycleOptions,
+              ...context, platform, architecture,
+            });
+          }
           : undefined,
         effectiveConfigPreflight: lifecycle === undefined && mutation ? hostPreflight : undefined,
         platform,
         architecture,
         stdinIsTTY,
-        signal,
+        signal: inputSignal,
       });
     } finally {
       host?.close();
