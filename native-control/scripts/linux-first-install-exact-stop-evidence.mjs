@@ -29,6 +29,9 @@ const DWAIT_SCOPE = Object.freeze({
   dispatchPath: '/etc/gjc-stop-dwait-v1/exact-stop-dispatch.json',
 });
 const LIMITS = Object.freeze({ maxBytes: 1024 * 1024, maxDepth: 32, maxNodes: 10_000 });
+// A full observation repeats the manager and physical policy on every
+// sample. Keep the same byte/depth ceilings and the smaller per-record cap.
+const OBSERVATION_LIMITS = Object.freeze({ ...LIMITS, maxNodes: 40_000 });
 const MAX_AGE = 30_000_000_000n;
 const EXIT_BOUND = 35_000_000_000n;
 const QUIET_BOUND = 30_000_000_000n;
@@ -59,14 +62,14 @@ function decimal(value) {
   require(typeof value === 'string' && /^(?:0|[1-9][0-9]{0,19})$/.test(value));
   return BigInt(value);
 }
-function parse(bytes, line = false) {
+function parse(bytes, line = false, limits = LIMITS) {
   require(!types.isProxy(bytes) && (Buffer.isBuffer(bytes) || bytes instanceof Uint8Array) &&
-    bytes.byteLength > 0 && bytes.byteLength <= LIMITS.maxBytes + (line ? 1 : 0));
+    bytes.byteLength > 0 && bytes.byteLength <= limits.maxBytes + (line ? 1 : 0));
   const input = Buffer.from(bytes);
   if (line) require(input.at(-1) === 0x0a);
   const body = line ? input.subarray(0, -1) : input;
-  const value = parseStrictJsonBytes(body, LIMITS);
-  require(canonicalJsonBytes(value, LIMITS).equals(body));
+  const value = parseStrictJsonBytes(body, limits);
+  require(canonicalJsonBytes(value, limits).equals(body));
   return value;
 }
 function file(value, policy = false) {
@@ -242,7 +245,7 @@ function verify(inputs, trusted, scope) {
       admin.stoppedAccepted === false && completed >= at);
     const { permit, evidence, managementUid } = documents(inputs, trusted, at, scope);
     const target = permit.original;
-    const observation = parse(inputs.observationBytes);
+    const observation = parse(inputs.observationBytes, false, OBSERVATION_LIMITS);
     exact(observation, ['schema', 'commitmentSha256', 'permitSha256', 'bootId', 'actors', 'coverage', 'samples', 'stoppedStatus']);
     require(observation.schema === 'exact-stop-observation/v1' && observation.commitmentSha256 === trusted.commitmentSha256 &&
       observation.permitSha256 === admin.permitSha256 && observation.bootId === target.bootId);
@@ -259,6 +262,9 @@ function verify(inputs, trusted, scope) {
       coverage.originalPidfdHeld === true && same(coverage.invocationIds, [target.invocationId]) &&
       coverage.replacementObserved === false && coverage.pendingRestartObserved === false);
     require(Array.isArray(observation.samples) && observation.samples.length >= 3 && observation.samples.length <= 1024);
+    const stoppedManager = { ...evidence.manager, ActiveState: 'inactive', SubState: 'dead', MainPID: '0',
+      InvocationID: target.invocationId, ExecMainPID: String(target.pid), UID: '[not set]', ControlGroup: '',
+      ExecMainCode: '1', ExecMainStatus: '0' };
     let quietStart;
     let previous;
     observation.samples.forEach((sample, index) => {
@@ -274,19 +280,7 @@ function verify(inputs, trusted, scope) {
       } else {
         if (index === 1) { quietStart = moment; require(moment >= at && moment - at <= EXIT_BOUND); }
         else require(moment - previous <= SAMPLE_GAP);
-        const expected = { ...evidence.manager, ActiveState: 'inactive', SubState: 'dead', MainPID: '0',
-          ExecMainCode: '1', ExecMainStatus: '0' };
-        if (scope === DWAIT_SCOPE) {
-          expected.ExecMainPID = String(target.pid);
-          expected.UID = '[not set]';
-          expected.ControlGroup = '';
-        } else {
-          require(sample.manager.InvocationID === '' || sample.manager.InvocationID === target.invocationId);
-          require(sample.manager.ControlGroup === '' || sample.manager.ControlGroup === target.cgroup);
-          expected.InvocationID = sample.manager.InvocationID;
-          expected.ControlGroup = sample.manager.ControlGroup;
-        }
-        require(same(sample.manager, expected) && sample.originalExited === true && sample.exitEvidence === 'original-pidfd-readable' &&
+        require(same(sample.manager, stoppedManager) && sample.originalExited === true && sample.exitEvidence === 'original-pidfd-readable' &&
           same(sample.cgroupPids, []) && same(sample.descendants, []) && sample.trialSocketRetired === true &&
           sample.retiredSocketInode === target.trialSocketInode);
       }

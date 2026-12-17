@@ -387,6 +387,15 @@ manager observations before sealing success; an unconfirmed descriptor
 close is never retried or reported as clean. This does not activate status
 in the stock package or change the signed command host.
 
+For the [V3 first-install observation](../docs/deployment/platforms/linux.md#first-test-installation),
+`scripts/prepare-linux-v3-status.mjs` builds separate nonroot readers from
+the independently inspected private candidate and committed journal entry.
+It does not reuse a `dwait` installation or select a service at runtime.
+The observation verifier accepts up to 40,000 JSON nodes for the repeated
+samples only, still within 1 MiB and depth 32. All other exact-stop documents
+retain their 10,000-node bound. Neither a successful status nor a validated
+offline observation alone proves a complete installation report.
+
 An owned reader retains its parent/root and artifact fence. An external-source
 reader retains every no-follow ancestor and the regular file, grants no write
 authority, and checks physical/security identity and digest through EOF.

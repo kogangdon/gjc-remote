@@ -22,8 +22,9 @@ function fixture(dwait = false, overrides = {}) {
   const identity = dwait ? {
     invocationId: '9d655aa08cfd45f393e5ae3b7a0bbb33', pid: 27131, startTicks: '14881821',
     owner: { uid: 997, gid: 988, groups: [988] }, ...overrides,
-  } : { invocationId: 'e'.repeat(32), pid: 42001, startTicks: '123456', owner: { uid: 1003, gid: 1003, groups: [1003] } };
-  const trusted = { commitmentSha256: '3'.repeat(64), helperSha256: '6'.repeat(64), originalCollectorSha256: '4'.repeat(64),
+  } : { invocationId: 'e'.repeat(32), pid: 42001, startTicks: '123456', owner: { uid: 1003, gid: 1003, groups: [1003] }, ...overrides };
+  const trusted = { commitmentSha256: dwait ? hash('dwait candidate') : '3'.repeat(64),
+    helperSha256: dwait ? hash('dwait helper') : '6'.repeat(64), originalCollectorSha256: '4'.repeat(64),
     managementCollectorSha256: '7'.repeat(64), daemonCollectorSha256: '8'.repeat(64) };
   const serviceKey = `g004-${'a'.repeat(64)}`;
   const roles = Object.fromEntries(Object.entries({ system: 0, management: 1000, bot: 1001, recovery: 1002, daemon: identity.owner.uid })
@@ -79,7 +80,7 @@ function fixture(dwait = false, overrides = {}) {
   for (let second = 0; second <= 31; second += 1) {
     samples.push({ atBootNs: ns(103 + second), proof: structuredClone(proof), policy: structuredClone(policy),
       manager: { ...manager, ActiveState: 'inactive', SubState: 'dead', MainPID: '0', ControlGroup: '', ExecMainCode: '1', ExecMainStatus: '0',
-        ...(dwait ? { ExecMainPID: String(original.pid), UID: '[not set]' } : { InvocationID: '' }) },
+        ExecMainPID: String(original.pid), UID: '[not set]' },
       originalExited: true, exitEvidence: 'original-pidfd-readable', cgroupPids: [], descendants: [], trialSocketRetired: true,
       retiredSocketInode: original.trialSocketInode });
   }
@@ -110,6 +111,34 @@ function preparation({ permitBytes, originalBytes, dispatchBytes }) {
   return { permitBytes, originalBytes, dispatchBytes };
 }
 
+function denseObservation(count, tamper = false) {
+  const value = fixture();
+  const input = value.inputs();
+  const { samples, stoppedStatus } = value.observation;
+  // Subdivide the first 30 seconds. Retain the original final bracket.
+  const dense = Array.from({ length: count - 3 }, (_, index) => ({
+    ...samples[1], atBootNs: String(103_000_000_000n + 30_000_000_000n * BigInt(index) / BigInt(count - 3)),
+  }));
+  if (tamper) dense[50].manager = { ...dense[50].manager, NRestarts: '1' };
+  value.observation.samples = [samples[0], ...dense, ...samples.slice(-2)];
+  stoppedStatus.beforeSample = count - 2;
+  stoppedStatus.afterSample = count - 1;
+  input.observationBytes = canonicalJsonBytes(value.observation, { maxDepth: 32, maxNodes: 50_000 });
+  assert.ok(input.observationBytes.length < 1024 * 1024);
+  return { input, trusted: value.trusted };
+}
+
+test('dense stop observations validate every sample without relaxing the observation cap', () => {
+  for (const count of [106, 344]) {
+    const { input, trusted } = denseObservation(count);
+    assert.equal(verifyExactStopEvidence(input, trusted).observedQuiescenceNs, ns(31));
+  }
+  // 35 fixed nodes plus 116 per sample: 344 fits, 345 exceeds 40,000.
+  for (const { input, trusted } of [denseObservation(106, true), denseObservation(345)]) {
+    assert.throws(() => verifyExactStopEvidence(input, trusted), invalid);
+  }
+});
+
 function refuseDwait(value) {
   const input = value.inputs();
   assert.throws(() => validateDwaitExactStopPreparation(preparation(input), value.trusted, ns(102)), invalid);
@@ -130,11 +159,19 @@ test('dwait is an explicit offline join, not a profile selected by the permit', 
   assert.throws(() => verifyExactStopEvidence(input, value.trusted), invalid);
   refuseDwait(fixture());
   value.permit.guest = EXACT_STOP_SCOPE.guest;
+  assert.throws(() => verifyExactStopEvidence({ ...input, permitBytes: bytes(value.permit) }, value.trusted), invalid);
   refuseDwait(value);
-  assert.throws(() => verifyExactStopEvidence(value.inputs(), value.trusted), invalid);
-  const legacy = fixture();
-  legacy.permit.guest = 'gjc-issue240-dwait';
-  refuseDwait(legacy);
+  const firstInstall = fixture();
+  // Recompute every dependent digest after relabeling the guest. Neither
+  // independent first-install pin can authorize the old observation.
+  const rebound = value.inputs();
+  for (const key of ['commitmentSha256', 'helperSha256']) {
+    const pins = { ...value.trusted, [key]: firstInstall.trusted[key] };
+    assert.throws(() => validateExactStopPreparation(preparation(rebound), pins, ns(102)), invalid);
+    assert.throws(() => verifyExactStopEvidence(rebound, pins), invalid);
+  }
+  firstInstall.permit.guest = 'gjc-issue240-dwait';
+  refuseDwait(firstInstall);
 });
 
 for (const [name, overrides] of [
@@ -161,22 +198,32 @@ test('dwait running manager must retain its exact original shape in preparation 
 });
 
 for (const [name, mutate] of [
+  ['former first-install shape', (manager, original) => {
+    delete manager.ExecMainPID;
+    manager.UID = String(original.owner.uid);
+    manager.InvocationID = '';
+  }],
   ['missing previous PID', (manager) => { delete manager.ExecMainPID; }],
-  ['changed previous PID', (manager) => { manager.ExecMainPID = '27132'; }],
-  ['numeric previous PID', (manager) => { manager.ExecMainPID = 27131; }],
-  ['synthetic UID', (manager) => { manager.UID = '997'; }],
+  ['changed previous PID', (manager, original) => { manager.ExecMainPID = String(original.pid + 1); }],
+  ['numeric previous PID', (manager, original) => { manager.ExecMainPID = original.pid; }],
+  ['numeric UID', (manager, original) => { manager.UID = String(original.owner.uid); }],
   ['empty UID', (manager) => { manager.UID = ''; }],
+  ['missing invocation', (manager) => { delete manager.InvocationID; }],
   ['empty invocation', (manager) => { manager.InvocationID = ''; }],
   ['new invocation', (manager) => { manager.InvocationID = 'f'.repeat(32); }],
   ['retained cgroup', (manager, original) => { manager.ControlGroup = original.cgroup; }],
-  ['nonzero main PID', (manager) => { manager.MainPID = '27131'; }],
+  ['nonzero main PID', (manager, original) => { manager.MainPID = String(original.pid); }],
+  ['active state', (manager) => { manager.ActiveState = 'active'; }],
+  ['running substate', (manager) => { manager.SubState = 'running'; }],
   ['never-started exit code', (manager) => { manager.ExecMainCode = '0'; }],
   ['extra property', (manager) => { manager.profile = 'dwait'; }],
 ]) {
-  test(`dwait refuses stopped manager drift: ${name}`, () => {
-    const value = fixture(true);
-    mutate(value.observation.samples.at(-1).manager, value.original);
-    assert.throws(() => verifyDwaitExactStopEvidence(value.inputs(), value.trusted), invalid);
+  test(`both scopes refuse stopped manager drift: ${name}`, () => {
+    for (const [dwait, verify] of [[false, verifyExactStopEvidence], [true, verifyDwaitExactStopEvidence]]) {
+      const value = fixture(dwait);
+      mutate(value.observation.samples.at(-1).manager, value.original);
+      assert.throws(() => verify(value.inputs(), value.trusted), invalid);
+    }
   });
 }
 
@@ -239,6 +286,7 @@ for (const [name, mutate] of [
   ['daemon ended by signal', (value) => { value.observation.samples[1].manager.ExecMainCode = '2'; }],
   ['manager failure', (value) => { value.observation.samples[1].manager.Result = 'exit-code'; }],
   ['restart occurred', (value) => { value.observation.samples[1].manager.NRestarts = '1'; }],
+  ['restart only in an intermediate sample', (value) => { value.observation.samples[16].manager.NRestarts = '1'; }],
   ['late snapshot misses restart interval', (value) => { value.observation.samples[2].atBootNs = '104000000001'; }],
   ['stopped status too early', (value) => { value.observation.stoppedStatus.beforeSample = 30; }],
   ['status not bracketed', (value) => { value.observation.stoppedStatus.endedAtBootNs = ns(135); }],
@@ -255,13 +303,11 @@ for (const [name, mutate] of [
   });
 }
 
-test('clean inactive manager may retain original invocation/cgroup without inventing a replacement', () => {
-  const value = fixture();
-  for (const sample of value.observation.samples.slice(1)) {
-    sample.manager.InvocationID = value.original.invocationId;
-    sample.manager.ControlGroup = value.original.cgroup;
-  }
+test('first install binds stopped samples to an independently supplied original PID and invocation', () => {
+  const value = fixture(false, { pid: 53007, invocationId: 'b'.repeat(32) });
   assert.equal(verifyExactStopEvidence(value.inputs(), value.trusted).consistent, true);
+  value.observation.samples[16].manager.ExecMainPID = '27131';
+  assert.throws(() => verifyExactStopEvidence(value.inputs(), value.trusted), invalid);
 });
 
 test('exit later than 35 seconds or quiescence shorter than 30 seconds cannot pass', () => {

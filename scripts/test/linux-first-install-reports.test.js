@@ -18,6 +18,7 @@ import {
 import { canonicalServiceReceipt } from '../../native-control/src/service-cli.js';
 import { exactStopRunningManager } from '../../native-control/scripts/linux-first-install-exact-stop-evidence.mjs';
 import { FIRST_INSTALL_FIXED } from '../linux-first-install-stage.mjs';
+import { statusPins } from '../prepare-linux-v3-status.mjs';
 
 // Controlled OFFLINE JOIN tests. Only candidate inspection is a data-only double;
 // real public/shared/exact-stop validators and bounded filesystem reads execute.
@@ -123,7 +124,7 @@ function floorHistory(roles, base = 700) {
   return { history, records, append };
 }
 
-async function fixture(t, { networkProfile = 'systemd-private', mutatePeer, mutateStartup,
+async function fixture(t, { networkProfile = 'systemd-private', daemonPid = 42001, mutatePeer, mutateStartup,
   legacyJournal = false, legacyApplication = false, intentOverrides, applicationOverrides, spliceHistory = false,
   reserveTransaction = 0, commitTransaction = 1, illegalPhase } = {}) {
   const privateNetwork = networkProfile === 'systemd-private';
@@ -222,7 +223,7 @@ async function fixture(t, { networkProfile = 'systemd-private', mutatePeer, muta
   }
   const original = { serviceKey, serviceGeneration: 1, manifestFingerprint: manifest.manifestFingerprint, resourceProof: resource.resourceProof,
     applicationManifestFingerprint: FIRST_INSTALL_FIXED.applicationFingerprint, bootId: '01234567-89ab-cdef-0123-456789abcdef', invocationId: 'c'.repeat(32),
-    pid: 42001, startTicks: '123456', owner: { uid: 1003, gid: 1003, groups: [1003] },
+    pid: daemonPid, startTicks: '123456', owner: { uid: 1003, gid: 1003, groups: [1003] },
     executable: { path: configuration.runtimePath, device: '1', inode: '100', sha256: candidate.tree.controller[0].sha256 },
     cgroup: `/system.slice/gjc-remote-daemon@${serviceKey}.service`, networkNamespace: { device: '4', inode: '200' },
     pidNamespace: { device: '4', inode: '201' }, mountNamespace: { device: '4', inode: '202' }, trialSocketInode: '777' };
@@ -337,7 +338,8 @@ async function fixture(t, { networkProfile = 'systemd-private', mutatePeer, muta
   const samples = [{ atBootNs: '101900000000', proof: clone(proof), policy: clone(policy), manager: clone(manager), originalExited: false,
     exitEvidence: 'not-exited', cgroupPids: [original.pid], descendants: [], trialSocketRetired: false, retiredSocketInode: null }];
   for (let second = 103; second <= 134; second += 1) samples.push({ atBootNs: ns(second), proof: clone(proof), policy: clone(policy),
-    manager: { ...manager, ActiveState: 'inactive', SubState: 'dead', MainPID: '0', ExecMainCode: '1', ExecMainStatus: '0' },
+    manager: { ...manager, ActiveState: 'inactive', SubState: 'dead', MainPID: '0', ExecMainCode: '1', ExecMainStatus: '0',
+      ExecMainPID: String(original.pid), UID: '[not set]', ControlGroup: '' },
     originalExited: true, exitEvidence: 'original-pidfd-readable', cgroupPids: [], descendants: [], trialSocketRetired: true, retiredSocketInode: original.trialSocketInode });
   const observation = { schema: 'exact-stop-observation/v1', commitmentSha256: candidate.commitmentSha256, permitSha256: null, bootId: original.bootId,
     actors: { management: { uid: 1000, codeSha256: collectors.management, capabilities: 'none', tracing: false },
@@ -395,6 +397,55 @@ async function fixture(t, { networkProfile = 'systemd-private', mutatePeer, muta
   };
   await value.save(); return value;
 }
+
+test('V3 status binds the final journal head and two distinct manager projections', async t => {
+  const { candidate, journal } = await fixture(t);
+  const head = journal.at(-1);
+  const reviewed = {
+    generation: candidate.commitmentSha256, copySha256: candidate.copySha256, sourceCommit: candidate.sourceCommit,
+    machine: '1'.repeat(32), boot: 'abcdecab-1234-5678-1234-567890abcdef', invocation: '2'.repeat(32),
+    pid: 42001, conditionTime: 100, assertTime: 101, head: head.transactionFingerprint,
+    manifest: head.final.manifestFingerprint, resource: head.final.resourceProof,
+    platformResource: head.transition.expectedAfterResourceFingerprint,
+  };
+  candidate.tree.system.push({ kind: 'file', path: 'usr/bin/busctl', sha256: hash('busctl') });
+  candidate.tree.controller.push({ kind: 'file', path: 'native-control/build/Release/service-status-bridge.node', sha256: hash('bridge') });
+  candidate.policies = { canonicalPolicy: { sha256: hash('canonical') }, privatePolicy: { sha256: hash('private') } };
+  const template = await readFile(new URL('../../native-control/test-fixtures/service-linux-v3-status.template.mjs', import.meta.url), 'utf8');
+  const source = template
+    .replace("'./service-linux.js'", JSON.stringify(new URL('../../native-control/src/service-linux.js', import.meta.url).href))
+    .replace("'../../shared/strict-json.js'", JSON.stringify(new URL('../../shared/strict-json.js', import.meta.url).href));
+  const manager = { User: 'gjc-daemon', InvocationID: reviewed.invocation, LoadState: 'loaded', UnitFileState: 'enabled',
+    ConditionResult: 'yes', AssertResult: 'yes', Conditions: '[unprintable]', Asserts: '[unprintable]' };
+  const running = { ...manager, MainPID: '42001', ActiveState: 'active', SubState: 'running', UID: '997',
+    ControlGroup: `/system.slice/gjc-remote-daemon@${head.serviceKey}.service` };
+  const stopped = { ...manager, MainPID: '0', ActiveState: 'inactive', SubState: 'dead', UID: '[not set]', ControlGroup: '' };
+  for (const [mode, expected, other] of [['running', running, stopped], ['stopped', stopped, running]]) {
+    const pins = statusPins(candidate, reviewed, head, mode);
+    const code = `const pins = Object.freeze(${canonicalJsonBytes(pins)});\n${source}`;
+    const { matchesRunningProjection: matches } = await import(`data:text/javascript,${encodeURIComponent(code)}`);
+    const boot = `linux:${reviewed.boot}`;
+    assert.equal(matches(head, boot, expected), true);
+    assert.equal(matches(head, boot, other), false);
+    assert.equal(matches(head, 'linux:another-boot', expected), false);
+    for (const change of [{ InvocationID: '3'.repeat(32) }, { UID: other.UID }, { ControlGroup: other.ControlGroup },
+      { MainPID: '42002' }, { ConditionResult: 'no' }, { Asserts: '' }]) {
+      assert.equal(matches(head, boot, { ...expected, ...change }), false);
+    }
+    for (const change of [{ schemaVersion: 2 }, { evidenceProfile: 'linux-package-v2' }, { phase: 'prepared' },
+      { transactionFingerprint: journal[0].transactionFingerprint }, { final: { ...head.final, resourceProof: hash('wrong') } },
+      { transition: { ...head.transition, expectedAfterResourceFingerprint: hash('other platform') } }]) {
+      assert.equal(matches({ ...head, ...change }, boot, expected), false);
+    }
+  }
+  for (const change of [{ head: journal[0].transactionFingerprint }, { generation: hash('other') }, { copySha256: hash('other') },
+    { invocation: '0'.repeat(32) }, { pid: 1 }, { pid: 0x80000000 }, { conditionTime: 0 }, { assertTime: -1 },
+    { root: '/tmp' }, { manifest: hash('other') }, { resource: hash('other') }, { platformResource: hash('other') }]) {
+    assert.throws(() => statusPins(candidate, { ...reviewed, ...change }, head, 'running'));
+  }
+  assert.throws(() => statusPins(candidate, reviewed, head, 'automatic'));
+  assert.throws(() => statusPins(candidate, reviewed, journal[0], 'running'));
+});
 
 async function assertBlockedJoin(value) {
   const result = await verifyFirstInstallReports(value.input());
@@ -511,11 +562,29 @@ for (const [name, mutate] of [
   });
 }
 
+for (const [name, mutate] of [
+  ['missing exit PID', (manager) => { delete manager.ExecMainPID; }],
+  ['DWAIT PID instead of original PID', (manager) => { manager.ExecMainPID = '27131'; }],
+  ['missing invocation', (manager) => { delete manager.InvocationID; }],
+  ['empty invocation', (manager) => { manager.InvocationID = ''; }],
+  ['replacement invocation', (manager) => { manager.InvocationID = 'f'.repeat(32); }],
+  ['numeric UID', (manager, original) => { manager.UID = String(original.owner.uid); }],
+  ['retained cgroup', (manager, original) => { manager.ControlGroup = original.cgroup; }],
+  ['intermediate restart', (manager) => { manager.NRestarts = '1'; }],
+]) {
+  test(`V3 JOIN refuses ${name} in a single intermediate stopped sample`, linux, async (t) => {
+    const value = await fixture(t);
+    mutate(value.documents['exact-stop-observation.json'].samples[16].manager, value.documents['exact-stop.json'].original);
+    await value.save(); await assertBlockedJoin(value);
+  });
+}
+
 for (const networkProfile of ['systemd-private', 'guest-loopback']) {
   const privateNetwork = networkProfile === 'systemd-private';
   const otherProfile = privateNetwork ? 'guest-loopback' : 'systemd-private';
   test(`${networkProfile} complete JOIN is byte-consistent but never authenticated/approved or dispatched`, linux, async (t) => {
-    const value = await fixture(t, { networkProfile }), result = await verifyFirstInstallReports(value.input());
+    const value = await fixture(t, { networkProfile, daemonPid: privateNetwork ? 42001 : 53007 });
+    const result = await verifyFirstInstallReports(value.input());
     assert.equal(result.status, 'CONSISTENT', JSON.stringify(result.issues));
     assert.equal(result.schemaVersion, 3); assert.equal(result.evidenceProfile, 'linux-package-v3');
     assert.equal(result.scope, 'offline-byte-consistency'); assert.equal(result.externalBindingAuthenticated, false);
