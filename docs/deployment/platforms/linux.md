@@ -388,6 +388,49 @@ a digest or a later read of the live store cannot replace a record.
   and witness to the committed revision and require unchanged protected
   history across observations.
 
+**V3 observation copies (test only, Linux x64).** Keep the private, nonroot
+build candidate for `inspect-stage`; do not run the reader from that tree.
+After the initial install commits, collect the final transaction entry and
+independently review the following canonical JSON fields in a separate file:
+
+- `generation` (candidate commitment), `copySha256` (installation tar digest),
+  `sourceCommit`, `machine` (machine-id), `boot` (raw boot UUID);
+- `head` (committed transaction fingerprint, **not** the prepared receipt),
+  `manifest`, `resource`, `platformResource` (final manifest fingerprint,
+  resource proof and expected-after platform resource fingerprint);
+- `invocation` (original InvocationID), `pid` (original numeric MainPID),
+  `conditionTime` and `assertTime` (positive numeric monotonic timestamps
+  from the two typed systemd evaluations).
+
+As UID/GID 1000 with no other groups, in a private build directory, use
+the reviewed Node 26.12.1 binary to prepare each reader separately:
+
+```sh
+node scripts/prepare-linux-v3-status.mjs "$candidate" "$reviewed" "$committed_entry" running
+node scripts/prepare-linux-v3-status.mjs "$candidate" "$reviewed" "$committed_entry" stopped
+```
+
+The builder rechecks the signed candidate and OS reference, disables the
+install slot and measures a status-specific graph. It does not issue an
+authorization, publish, stop or query. Independently verify both complete
+copies, including each external binding, inventory wrapper and launcher.
+Provision only fresh protected `/opt/gjc-running-v3` and `/opt/gjc-stopped-v3`
+roots; keep paths and loader inputs protected throughout use. Run the
+appropriate `gjc-remote-service status` by name from that copy's `bin` with
+a clean environment, pipes and canonical input as the management account.
+The launcher enforces Landlock; the reader checks the boot, original
+invocation, transaction and typed manager observations on both sides.
+Neither copy is a generic service reader. Do not modify the original
+installation or activate a stock slot.
+
+Require original-process exit evidence independently of the stopped CLI.
+After a separately authorized single pidfd SIGTERM, every stopped sample
+must retain the original InvocationID and ExecMainPID, with MainPID 0,
+UID `[not set]`, empty ControlGroup, inactive/dead and successful exit.
+Require empty tree and retired socket within 35 seconds, then at least
+30 seconds without restart before the stopped lookup. Never select a
+replacement or retry an uncertain signal.
+
 **Historical V2 experiment only.** Do not reuse or relabel `dwait` copies,
 approvals or reports for V3. The `dwait` test uses separate **running-only and stopped-only** status
 copies, not the installer or a generic Linux status configuration.
