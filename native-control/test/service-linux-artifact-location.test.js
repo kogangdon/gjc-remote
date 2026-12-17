@@ -182,7 +182,7 @@ test('native Linux input, role, unsupported-root, and forged-handle refusals are
     zeroWriteError('SERVICE_INVALID', 'invalid-input'));
 });
 
-test('native non-root Linux first install plans a relative release layout under an absent protected namespace without creating it', (context) => {
+test('native non-root Linux first install requires protected anchors to plan a release without creating it', (context) => {
   const addon = nativeLinux(context);
   if (addon === null) return;
   const observedPaths = [
@@ -196,9 +196,18 @@ test('native non-root Linux first install plans a relative release layout under 
   }
   const roles = rolesFor(addon);
   const before = observedPaths.map(snapshot);
+  // Hosted runners can use a writable /opt for tool caches. Determine the
+  // expected outcome independently, never from the addon's return code.
+  const unsafe = before.slice(0, 2).some(({ uid, mode }) => uid !== 0n || (mode & 0o7022n) !== 0n);
+  context.diagnostic(`anchor uid:mode ${before.slice(0, 2).map(s => `${s.uid}:${s.mode.toString(8)}`).join(' ')}`);
   const names = readdirSync('/opt').sort();
   for (const relativePath of ['bot/src/bot.js', 'bin/Entry.js', 'bin/entry.js']) {
     const fingerprint = createHash('sha256').update(`linux-location:${relativePath}`).digest('hex');
+    if (unsafe) {
+      assert.throws(() => addon.plan_service_artifact_location('releases', fingerprint, relativePath, roles),
+        zeroWriteError('SERVICE_ACCESS_DENIED', 'access-denied'));
+      continue;
+    }
     const receipt = addon.plan_service_artifact_location('releases', fingerprint, relativePath, roles);
     assert.deepEqual(Object.keys(receipt), planFields);
     assert.equal(receipt.schemaVersion, 1);

@@ -275,12 +275,13 @@ test('native Linux observes only owned temporary objects; helper results are not
     }
   });
 
-  await context.test('public optional absence is anchored to actual retained /opt, closes explicitly, and never creates a name', () => {
-    // This reads a unique absent name, not any service namespace or virgin
-    // install baseline. /opt itself must satisfy the actual protected policy.
-    const absent = `/opt/${basename(base)}/missing-config`;
-    assert.throws(() => lstatSync(`/opt/${basename(base)}`), { code: 'ENOENT' });
-    const before = facts('/opt');
+  await context.test('public optional absence retains a protected ancestor, closes explicitly, and never creates a name', () => {
+    // Unlike the fixed release root, a config path need not be under /opt.
+    // Exercise the positive path even when /opt is a writable tool cache.
+    const parent = '/usr';
+    const absent = `${parent}/${basename(base)}/missing-config`;
+    assert.throws(() => lstatSync(`${parent}/${basename(base)}`), { code: 'ENOENT' });
+    const before = facts(parent);
     const descriptors = readdirSync('/proc/self/fd').length;
     const opened = native.open_service_external_root(absent, 'config', roles);
     try {
@@ -289,7 +290,7 @@ test('native Linux observes only owned temporary objects; helper results are not
       assert.equal(opened.absolutePath, absent);
       assert.equal(opened.rootIdentity, null);
       assert.equal(opened.writes, 0);
-      actualIdentity(opened.absence.parentIdentity, '/opt', 'service-preserved-container-directory');
+      actualIdentity(opened.absence.parentIdentity, parent, 'service-preserved-container-directory');
       assert.match(serviceNativeIdentityFingerprint(opened.absence.parentIdentity, 'linux',
         'service-preserved-container-directory'), /^[a-f0-9]{64}$/);
       assert.throws(() => serviceNativeIdentityFingerprint(opened.absence.parentIdentity, 'linux'));
@@ -310,8 +311,8 @@ test('native Linux observes only owned temporary objects; helper results are not
     assert.equal(native.close_service_handle(opened.handle), undefined);
     assert.throws(() => native.read_service_external_object(opened.handle, 'entry.json', 'facts', 0),
       zeroWrite('SERVICE_INVALID', 'invalid-input'));
-    assert.deepEqual(facts('/opt'), before);
+    assert.deepEqual(facts(parent), before);
     assert.equal(readdirSync('/proc/self/fd').length, descriptors);
-    assert.throws(() => lstatSync(`/opt/${basename(base)}`), { code: 'ENOENT' });
+    assert.throws(() => lstatSync(`${parent}/${basename(base)}`), { code: 'ENOENT' });
   });
 });

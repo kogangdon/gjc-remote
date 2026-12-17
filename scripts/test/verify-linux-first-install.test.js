@@ -84,7 +84,9 @@ test('incomplete declaration fails before creating a candidate or generating pol
   await writeFile(inputs, JSON.stringify({ schemaVersion: 1, kind: 'gjc-first-install-offline-inputs', sourceCommit: 'a'.repeat(40),
     reviewedTreeSha256: 'b'.repeat(64), controllerRoot: '/not-read', systemRoot: '/not-read', releaseDirectory: '/not-read',
     loadSpecification: specification, subjects: {} }));
-  await assert.rejects(prepareFirstInstallCandidate({ output, inputs }), incomplete);
+  // The offline installer rejects non-x64 hosts before reading the declaration.
+  const expected = process.arch === 'x64' ? incomplete : { code: 'FIRST_INSTALL_NONROOT_LINUX_REQUIRED' };
+  await assert.rejects(prepareFirstInstallCandidate({ output, inputs }), expected);
   await assert.rejects(lstat(output), { code: 'ENOENT' });
 });
 
