@@ -3,9 +3,9 @@ import { canonicalJsonBytes, canonicalJsonHash as hash } from '../../shared/stri
 import {
   buildServiceArtifactBinding, buildServiceCandidateProof, buildServiceFinalProof, serviceJournalHeadFingerprint,
   buildServiceManifest, buildServiceOldProof, buildServiceResourceProof, buildServiceTombstone, buildServiceStartupProof,
-  validateLinuxPackageJournalPrefix, validateServiceTransaction,
+  validateLinuxPackageJournalPrefix, validateServiceTransaction, validateServiceReferenceRecord,
 } from '../../shared/service-lifecycle-envelope.js';
-import { inspectLinuxSuccessorJournal } from '../linux-successor-journal.mjs';
+import { checkLinuxSuccessorReferences, inspectLinuxSuccessorJournal, projectLinuxSuccessorReferences } from '../linux-successor-journal.mjs';
 
 const encode = value => canonicalJsonBytes(value, { maxBytes: 16 << 20, maxNodes: 500000, maxDepth: 48 });
 const fingerprint = value => hash(value, { maxBytes: 16 << 20, maxNodes: 500000, maxDepth: 48 });
@@ -150,7 +150,7 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
       templateSha256: candidate.template.staged.sha256 } };
   const anchorFingerprint = fingerprint(anchor);
   const origin = snapshot.records.journalHead.value;
-  function inspect(entries, pending = 0, changes = {}, originData = anchor) {
+  function input(entries, pending = 0, changes = {}, originData = anchor) {
     const count = entries.length - pending;
     const tail = entries[count - 1];
     const head = tail ? { ...origin, serviceGeneration: tail.serviceGeneration,
@@ -159,10 +159,93 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
     if (tail) head.headFingerprint = serviceJournalHeadFingerprint(head);
     const pins = { anchorFingerprint, headFingerprint: head.headFingerprint,
       pendingFingerprint: pending ? entries.at(-1).transactionFingerprint : null, ...changes };
-    return inspectLinuxSuccessorJournal(encode({ anchor: originData, entries, head }), encode(pins));
+    return [encode({ anchor: originData, entries, head }), encode(pins)];
   }
+  const inspect = (...args) => inspectLinuxSuccessorJournal(...input(...args));
   for (const direct of [false, true]) {
     const entries = history(anchor, direct);
+    const first = snapshot.records.references.value;
+    let priorBytes = encode(first);
+    const publication = entries.find(row => row.action === 'publish-release' && row.substep === 'observed')?.evidence;
+    for (const [i, tx] of entries.entries()) {
+      if (tx.substep !== 'observed' || !['protect-provisional','promote-references','release-references'].includes(tx.action)) continue;
+      const pending = input(entries.slice(0, i + 1), 1);
+      const published = input(entries.slice(0, i + 1));
+      checkLinuxSuccessorReferences(...pending, priorBytes);
+      assert.throws(() => checkLinuxSuccessorReferences(...published, priorBytes), invalid);
+      const bytes = projectLinuxSuccessorReferences(...published);
+      checkLinuxSuccessorReferences(...published, bytes);
+      assert.throws(() => checkLinuxSuccessorReferences(...pending, bytes), invalid);
+      const record = JSON.parse(bytes);
+      assert.throws(() => validateServiceReferenceRecord(record));
+      assert.equal(record.schemaVersion, 4);
+      assert.equal(record.anchorFingerprint, anchorFingerprint);
+      assert.equal(record.serviceGeneration, tx.references.current?.generation ?? tx.serviceGeneration);
+      for (const slot of ['current', 'previous', 'provisional']) {
+        const label = tx.references[slot];
+        if (!label) { assert.equal(record[slot], null); continue; }
+        const { slotFingerprint, ...body } = record[slot];
+        assert.equal(slotFingerprint, hash(body));
+        assert.equal(body.serviceGeneration, label.generation);
+        assert.equal(body.transactionId, label.transactionId);
+        assert.equal(body.transactionNonce, label.transactionNonce);
+        assert.deepEqual(body.artifacts[0], label.generation === 2 ? publication : first.current.artifacts[0]);
+        assert.deepEqual(body.artifacts[1], first.current.artifacts[1]);
+      }
+      const { referenceRecordFingerprint, ...body } = record;
+      assert.equal(referenceRecordFingerprint, hash(body));
+      const mutations = [r => { r.serviceGeneration = 0; }, r => { r.anchorFingerprint = hash('other'); }];
+      if (record.current) mutations.push(
+        r => { r.current.transactionNonce = 'a'.repeat(32); },
+        r => { r.current.artifacts[1] = buildServiceArtifactBinding({ ...r.current.artifacts[1], artifactFingerprint: hash('different template') }, 'linux'); },
+        r => {
+          const app = r.current.artifacts[0];
+          const change = app.schemaVersion === 3 ? { settlementFingerprint: hash('wrong settlement') } : { treeFingerprint: hash('wrong B') };
+          r.current.artifacts[0] = buildServiceArtifactBinding({ ...app, ...change }, 'linux');
+        });
+      for (const mutate of mutations) {
+        const altered = structuredClone(body);
+        mutate(altered);
+        if (altered.current) {
+          delete altered.current.slotFingerprint;
+          altered.current.slotFingerprint = hash(altered.current);
+        }
+        const tampered = encode({ ...altered, referenceRecordFingerprint: hash(altered) });
+        assert.throws(() => checkLinuxSuccessorReferences(...published, tampered), invalid);
+      }
+      priorBytes = bytes;
+    }
+    checkLinuxSuccessorReferences(...input(entries), priorBytes);
+    // Nothing has changed the references before the first observed change.
+    const g1Bytes = encode(first);
+    const firstChange = entries.findIndex(row => row.substep === 'observed' &&
+      ['protect-provisional', 'release-references'].includes(row.action));
+    assert.ok(firstChange > 0);
+    for (const count of [0, 1, firstChange]) {
+      assert.deepEqual(projectLinuxSuccessorReferences(...input(entries.slice(0, count))), g1Bytes);
+    }
+    // The references API refuses the same shared, proxied or relabelled bytes.
+    const published = input(entries);
+    const shared = Buffer.from(new SharedArrayBuffer(priorBytes.length));
+    shared.set(priorBytes);
+    const disguised = Buffer.from(shared.buffer);
+    Object.defineProperty(disguised, 'buffer', { value: new ArrayBuffer(priorBytes.length) });
+    const relabelled = Buffer.from(encode({ other: true }));
+    Object.defineProperty(relabelled, 'length', { value: priorBytes.length });
+    Object.defineProperty(relabelled, 'valueOf', { value: () => priorBytes });
+    for (const candidate of [shared, disguised, relabelled, new Proxy(priorBytes, {}), new Uint8Array(priorBytes),
+      priorBytes.toString(), Buffer.alloc(0), null, Buffer.concat([priorBytes, Buffer.from(' ')])]) {
+      assert.throws(() => checkLinuxSuccessorReferences(...published, candidate), invalid);
+    }
+    for (const position of [0, 1]) {
+      const forged = [...published];
+      const copy = Buffer.from(new SharedArrayBuffer(forged[position].length));
+      copy.set(forged[position]);
+      forged[position] = copy;
+      assert.throws(() => inspectLinuxSuccessorJournal(...forged), invalid);
+      assert.throws(() => projectLinuxSuccessorReferences(...forged), invalid);
+      assert.throws(() => checkLinuxSuccessorReferences(...forged, priorBytes), invalid);
+    }
     assert.throws(() => validateServiceTransaction(entries[0]));
     assert.throws(() => validateLinuxPackageJournalPrefix([...snapshot.journalEntries.map(row => row.value), entries[0]]));
     for (let i = 0; i <= entries.length; i++) {
@@ -188,7 +271,22 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
       const prefix = [...entries.slice(0, index), forged];
       assert.throws(() => inspect(prefix), invalid);
       assert.throws(() => inspect(prefix, 1), invalid);
+      // A forged entry yields no projection, published or merely pending,
+      // although the entries before it are valid on their own.
+      for (const pending of [0, 1]) {
+        const forgedInput = input(prefix, pending);
+        assert.throws(() => projectLinuxSuccessorReferences(...forgedInput), invalid);
+        assert.throws(() => checkLinuxSuccessorReferences(...forgedInput, g1Bytes), invalid);
+      }
+      assert.ok(projectLinuxSuccessorReferences(...input(prefix.slice(0, index))).length > 0);
     };
+    // Wrong retained commitments never release a projection either.
+    for (const [pending, changes] of [[1, { pendingFingerprint: hash('substitute') }], [1, { pendingFingerprint: null }],
+      [0, { pendingFingerprint: entries.at(-1).transactionFingerprint }], [0, { headFingerprint: hash('wrong') }],
+      [0, { anchorFingerprint: hash('wrong') }]]) {
+      assert.throws(() => projectLinuxSuccessorReferences(...input(entries, pending, changes)), invalid);
+    }
+    assert.throws(() => projectLinuxSuccessorReferences(...input(entries, 2)), invalid);
     invalidTail(0, row => { row.transactionNonce = origin.transactionNonce; });
     invalidTail(0, row => { row.transactionId = 'bad:id'; });
     invalidTail(0, row => { row.plan.suppressedOld = hash('substitute'); });
