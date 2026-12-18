@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Native service update candidate preparation
+
+- Prepare `0.4.0-rc.16` (sequence 16) with SDK 0.20.0 and native contract
+  5.3 unchanged. The Linux first-install verifier still checks the original
+  signed rc.15 payload against its pinned contract. This does not authorize
+  signing, publishing or transitioning between native builds.
+
 ### Windows service release candidate preparation
 
 - Prepare application `0.4.0-rc.15` (sequence 15) for SDK 0.20.0. The

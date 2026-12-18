@@ -11,7 +11,7 @@ import { serviceKeyForTarget, validateServiceRoles } from '../shared/service-lif
 import { verifyPinnedDeploymentProvenance } from '../native-control/src/deployment-provenance.js';
 import { verifyPinnedNativeBuildManifest } from '../native-control/src/native-provenance.js';
 import { inspectApplicationArchive, consumeApplicationArchive } from '../native-control/src/service-archive.js';
-import { verifyUnsignedServiceRelease } from '../native-control/scripts/build-service-release.mjs';
+import { matchesLinuxFirstInstallRelease, verifyLinuxFirstInstallRelease } from '../native-control/scripts/build-service-release.mjs';
 import { parseControllerInventorySpecification, verifyControllerInventoryStaging } from '../native-control/scripts/build-controller-inventory.mjs';
 import { compareControllerLoadEdges, renderControllerInventoryModule, validateFirstInstallGraph } from '../native-control/src/service-controller-inventory.js';
 import { encodeServiceStatusNativeMetadata, parseServiceStatusNativeManifest, serviceStatusNativeSignaturePreimage, verifyServiceStatusNativeMetadata } from '../native-control/src/service-status-native-provenance.js';
@@ -1095,7 +1095,7 @@ async function packageRoute({ root, assertion, objects, discover = false }) {
         if (keys.some((item) => item.startsWith('.')) && keys.some((item) => !item.startsWith('.'))) refuse('unsupported-package-exports');
         if (keys.some((item) => item.startsWith('.'))) {
           if (Object.hasOwn(exports, key)) exports = exports[key];
-          else if (name === '@gjc-remote/shared' && pkg.version === '0.4.0-rc.15' && exports['./*'] === './*' &&
+          else if (name === '@gjc-remote/shared' && pkg.version === '0.4.0-rc.16' && exports['./*'] === './*' &&
               keys.filter((item) => item.includes('*')).every((item) => item === './*') && key.startsWith('./')) exports = key;
           else if (keys.some((item) => item.includes('*'))) refuse('unsupported-package-exports-pattern');
           else exports = null;
@@ -1812,7 +1812,8 @@ async function releaseEvidence(directoryPath, signaturePath) {
   const signatureBytes = (await regular(signaturePath, 16384)).bytes;
   const checked = verifyPinnedDeploymentProvenance({ purpose: 'application', manifestBytes, signatureBytes, platform: 'linux', architecture: 'x64' });
   const manifest = checked.manifest;
-  if (checked.manifestFingerprint !== FIRST_INSTALL_FIXED.applicationFingerprint || manifest.archive.sha256 !== FIRST_INSTALL_FIXED.archiveSha256 ||
+  if (!matchesLinuxFirstInstallRelease(manifest) ||
+      checked.manifestFingerprint !== FIRST_INSTALL_FIXED.applicationFingerprint || manifest.archive.sha256 !== FIRST_INSTALL_FIXED.archiveSha256 ||
       manifest.archive.name !== FIRST_INSTALL_FIXED.archiveName || manifest.releaseSequence !== 15 || manifest.entrypoints.daemon !== 'daemon/src/daemon.js') fail('FIRST_INSTALL_FIXED_RELEASE_MISMATCH');
   const archive = join(directoryPath, FIRST_INSTALL_FIXED.archiveName);
   const inspection = await inspectApplicationArchive({ chunks: chunks(archive), manifest });
@@ -2049,7 +2050,7 @@ export async function prepareFirstInstallCandidate({ output, inputs }) {
   for (const name of Object.values({ a: FIRST_INSTALL_FIXED.manifestName, b: FIRST_INSTALL_FIXED.archiveName })) await copyStream(join(input.releaseDirectory, name), join(releaseDirectory, name));
   await copyStream(join(input.releaseDirectory, FIRST_INSTALL_FIXED.signatureName), join(output, FIRST_INSTALL_FIXED.signatureName));
   // Reuse the maintained production archive/package/SDK/native closure contract.
-  await verifyUnsignedServiceRelease({ candidateDirectory: releaseDirectory });
+  await verifyLinuxFirstInstallRelease({ candidateDirectory: releaseDirectory });
   // Preserve the maintained verifier's strict two-file candidate directory.
   const release = await releaseEvidence(releaseDirectory, join(output, FIRST_INSTALL_FIXED.signatureName));
   const template = await templateEvidence(roots.controller, true);
@@ -2131,7 +2132,7 @@ export async function inspectFirstInstallCandidate({ candidate }) {
   }
   if (hashJson(await templateEvidence(roots.controller)) !== hashJson(receipt.template)) fail('FIRST_INSTALL_TEMPLATE_INVALID');
   if (hashJson(await verifyControllerMetadata(roots.controller, receipt.reviewedTreeSha256)) !== hashJson(receipt.policies)) fail('FIRST_INSTALL_CANDIDATE_MISMATCH');
-  await verifyUnsignedServiceRelease({ candidateDirectory: join(candidate, 'release') });
+  await verifyLinuxFirstInstallRelease({ candidateDirectory: join(candidate, 'release') });
   const release = await releaseEvidence(join(candidate, 'release'), join(candidate, FIRST_INSTALL_FIXED.signatureName));
   if (release.applicationFingerprint !== receipt.release.applicationFingerprint || release.archiveSha256 !== receipt.release.archiveSha256 ||
       release.treeFingerprint !== receipt.release.treeFingerprint || release.bundledNativeManifest !== receipt.release.bundledNativeManifest) fail('FIRST_INSTALL_CANDIDATE_MISMATCH');

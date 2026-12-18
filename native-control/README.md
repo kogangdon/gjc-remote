@@ -770,9 +770,14 @@ release. Build takes exactly `--source`, `--output`, `--platform`,
 `--architecture`, `--release-sequence`, `--signing-key-id`, `--native-addon`,
 `--native-manifest`, and `--native-signature`. Verify takes only `--candidate`.
 Output must be a new directory outside the source tree.
-The rc.15 candidate uses `--release-sequence 15`, SDK 0.20.0, and the
-existing native and deployment trust roots. Build from the reviewed final
-merge tagged `v0.4.0-rc.15`, not from the preparation branch.
+The rc.16 candidate uses `--release-sequence 16`, SDK 0.20.0, and the
+existing native and deployment trust roots. Build only from the reviewed
+final merge tagged `v0.4.0-rc.16`, not from the preparation branch.
+The general builder and verifier do not accept rc.15. The separate Linux
+first-install path verifies only the original Linux x64 rc.15 application
+from `1c5c6d4ee81f3ca6261937180a778891f62301ce`, including the historical
+contract, archive and manifest pins. Its controller source is measured
+separately. No historical release can be rebuilt through this path.
 For the historical rc.14 candidate, `--release-sequence 14` matched the pinned contract;
 its build and candidate verification rejected every other sequence. That historical
 recipe does not authorize building the current SDK source under the rc.14 identity.

@@ -7,6 +7,7 @@ import test from 'node:test';
 import { canonicalJsonBytes, utf8Compare } from '../../shared/strict-json.js';
 import { capabilities, capabilitySignatures, contractRevision } from '../../native-control/src/capabilities.js';
 import { verifyPinnedNativeBuildManifest } from '../../native-control/src/native-provenance.js';
+import { matchesLinuxFirstInstallRelease, verifyLinuxFirstInstallRelease } from '../../native-control/scripts/build-service-release.mjs';
 import { compareControllerLoadEdges, validateControllerInventory, validateFirstInstallGraph } from '../../native-control/src/service-controller-inventory.js';
 import { CONTROLLER_NATIVE_PURPOSE, controllerNativeContract, controllerNativeSignaturePreimage, verifyControllerNativeBuildManifest } from '../../native-control/src/service-controller-native-provenance.js';
 import { parseFirstInstallArguments, runFirstInstallOffline } from '../verify-linux-first-install.mjs';
@@ -48,6 +49,27 @@ test('release and guest scope is pinned to the unchanged signed rc15 subject, no
   assert.equal(FIRST_INSTALL_FIXED.guest, 'gjc-issue240-first-install');
   assert.equal(FIRST_INSTALL_FIXED.generationPath, '/opt/gjc-first-install/g003-first-install-v1');
   assert.ok(Object.isFrozen(FIRST_INSTALL_FIXED));
+});
+
+test('the historical application identity is independent of the controller source and cannot be selected by callers', async (t) => {
+  const manifest = {
+    target: { platform: 'linux', architecture: 'x64' },
+    source: { commit: '1c5c6d4ee81f3ca6261937180a778891f62301ce' },
+    manifestFingerprint: FIRST_INSTALL_FIXED.applicationFingerprint,
+    archive: { sha256: FIRST_INSTALL_FIXED.archiveSha256 },
+  };
+  assert.equal(matchesLinuxFirstInstallRelease(manifest), true);
+  for (const change of [{ source: { commit: 'a'.repeat(40) } }, { manifestFingerprint: 'b'.repeat(64) },
+    { archive: { sha256: 'c'.repeat(64) } }, { target: { platform: 'linux', architecture: 'arm64' } },
+    { target: { platform: 'win32', architecture: 'x64' } }]) {
+    assert.equal(matchesLinuxFirstInstallRelease({ ...manifest, ...change }), false);
+  }
+  const candidateDirectory = await realpath(await fixture(t));
+  await assert.rejects(verifyLinuxFirstInstallRelease({ candidateDirectory, releaseSequence: 16 }),
+    { code: 'SERVICE_RELEASE_INPUT_INVALID' });
+  // Exercise the complete historical contract hash before the empty directory is refused.
+  await assert.rejects(verifyLinuxFirstInstallRelease({ candidateDirectory }),
+    { code: 'SERVICE_RELEASE_CANDIDATE_INVALID' });
 });
 
 test('first-install manager programs require literal spawn targets, matching guards and fixed forwarding', async () => {
@@ -534,6 +556,22 @@ for (const [name, path, mechanism] of [
     assert.ok(result.metadataPaths.includes(`node_modules/${name}/package.json`));
   });
 }
+
+test('the controller shared wildcard is not selected by the historical application version', linux, async t => {
+  const name = '@gjc-remote/shared';
+  const f = await realPackageFixture(t, name, `node_modules/${name}/work-dir.js`);
+  const metadata = f.objects.find(item => item.path === `node_modules/${name}/package.json`);
+  const file = join(f.root, metadata.path);
+  const original = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(original.version, '0.4.0-rc.16');
+  for (const version of ['0.4.0-rc.15', '0.4.0-rc.17']) {
+    const bytes = Buffer.from(JSON.stringify({ ...original, version }));
+    await writeFile(file, bytes);
+    Object.assign(metadata, { byteLength: bytes.length, sha256: digest(bytes) });
+    await assert.rejects(verifyFirstInstallPackageRoute({ root: f.root, objects: f.objects,
+      assertion: packageAssertion(f, `${name}/work-dir.js`) }), incomplete);
+  }
+});
 
 test('a nearer same-named package, wrong import/require condition or outside-root package alias cannot pass', linux, async (t) => {
   const nearer = await realPackageFixture(t, 'tar', 'node_modules/tar/dist/esm/index.min.js');

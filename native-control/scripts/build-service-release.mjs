@@ -457,8 +457,8 @@ function parseContract(bytes) {
   ];
   if (!exact(contract, keys) || contract.schemaVersion !== 1 ||
       contract.kind !== 'gjc-remote-application-release-contract' ||
-      contract.repository !== 'kogangdon/gjc-remote' || contract.releaseVersion !== '0.4.0-rc.15' ||
-      contract.releaseTag !== 'v0.4.0-rc.15' || contract.releaseSequence !== 15 ||
+      contract.repository !== 'kogangdon/gjc-remote' || contract.releaseVersion !== '0.4.0-rc.16' ||
+      contract.releaseTag !== 'v0.4.0-rc.16' || contract.releaseSequence !== 16 ||
       !exact(contract.entrypoints, ['bot', 'daemon']) ||
       contract.entrypoints.bot !== 'bot/src/bot.js' || contract.entrypoints.daemon !== 'daemon/src/daemon.js' ||
       !exact(contract.runtimes, ['node', 'bun']) || contract.runtimes.node?.minimumVersion !== '26.0.0' ||
@@ -514,14 +514,14 @@ function parseContract(bytes) {
         'path', 'packageName', 'packageVersion', 'productionRoots',
       ]) || workspace.path !== SOURCE_WORKSPACES[index] || !Array.isArray(workspace.productionRoots))) fail(CODES.contract);
   const expectedWorkspace = [
-    ['bot', '@gjc-remote/bot', '0.4.0-rc.15', ['package.json', 'src']],
-    ['daemon', '@gjc-remote/daemon', '0.4.0-rc.15', ['package.json', 'src']],
+    ['bot', '@gjc-remote/bot', '0.4.0-rc.16', ['package.json', 'src']],
+    ['daemon', '@gjc-remote/daemon', '0.4.0-rc.16', ['package.json', 'src']],
     ['native-control', '@gjc-remote/native-control', '2.1.0', [
       'deployment-keys/application-trusted.json',
       'deployment-keys/shawl-trusted.json', 'package.json',
       'release-keys/trusted.json', 'src',
     ]],
-    ['shared', '@gjc-remote/shared', '0.4.0-rc.15', ['package.json', '*.js']],
+    ['shared', '@gjc-remote/shared', '0.4.0-rc.16', ['package.json', '*.js']],
   ];
   if (contract.sourceWorkspaces.some((workspace, index) =>
     workspace.path !== expectedWorkspace[index][0] || workspace.packageName !== expectedWorkspace[index][1] ||
@@ -1474,6 +1474,35 @@ function candidateAssetNames(contract, platform, architecture) {
 }
 
 export async function verifyUnsignedServiceRelease(input = {}) {
+  return verifyCandidate(input, false);
+}
+
+export function matchesLinuxFirstInstallRelease(manifest) {
+  return manifest.target.platform === 'linux' && manifest.target.architecture === 'x64' &&
+    manifest.source.commit === '1c5c6d4ee81f3ca6261937180a778891f62301ce' &&
+    manifest.manifestFingerprint === '7fcce1e7e07fcd4e06ff2ba74c6cec3990d10431ea65692575f9bdfb4b499b2e' &&
+    manifest.archive.sha256 === '6c4fd377c178a2c474e2196fb6bfe827739dbbe0a383f336441e9678562bed7d';
+}
+
+export async function verifyLinuxFirstInstallRelease(input) {
+  return verifyCandidate(input, true);
+}
+
+// Only the fixed Linux first-install verifier consumes this historical
+// release. Bind the entire reconstructed contract (including the registry)
+// to the tagged snapshot; never select a contract from untrusted metadata.
+function firstInstallContract(current) {
+  const releaseVersion = '0.4.0-rc.15';
+  const snapshot = {
+    ...current, releaseVersion, releaseTag: `v${releaseVersion}`, releaseSequence: 15,
+    sourceWorkspaces: current.sourceWorkspaces.map(workspace => workspace.path === 'native-control'
+      ? workspace : { ...workspace, packageVersion: releaseVersion }),
+  };
+  if (canonicalJsonHash(snapshot) !== '92a4c05ec16e4019f5a75082885250ba5700d0b9d614d36347bd1f2cafe87261') fail(CODES.contract);
+  return deepFreeze(snapshot);
+}
+
+async function verifyCandidate(input, firstInstall) {
   let candidateDirectory;
   try {
     if (!exact(input, ['candidateDirectory'])) fail(CODES.input);
@@ -1484,7 +1513,8 @@ export async function verifyUnsignedServiceRelease(input = {}) {
   } catch (error) {
     throw bounded(error, CODES.input);
   }
-  const contract = await loadServiceReleaseContract();
+  const current = await loadServiceReleaseContract();
+  const contract = firstInstall ? firstInstallContract(current) : current;
   let entries;
   try {
     const rootFacts = await lstat(candidateDirectory);
@@ -1506,6 +1536,7 @@ export async function verifyUnsignedServiceRelease(input = {}) {
   } catch (error) {
     throw bounded(error, CODES.candidate);
   }
+  if (firstInstall && !matchesLinuxFirstInstallRelease(manifest)) fail(CODES.candidate);
   if (manifest.releaseVersion !== contract.releaseVersion || manifest.releaseId !== contract.releaseTag ||
       manifest.releaseSequence !== contract.releaseSequence ||
       manifest.source.repository !== contract.repository || !TARGETS.has(`${manifest.target.platform}:${manifest.target.architecture}`) ||
