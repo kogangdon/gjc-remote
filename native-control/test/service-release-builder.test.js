@@ -451,6 +451,8 @@ function materializeModeledProduction(cwd, {
   omitSdkLeaf = false,
   omitTar = false,
   omitTarget = false,
+  modeFixtures = false,
+  sdkLeafResourceMode = 0o644,
   targetPlatform = POSITIVE_PLATFORM,
   targetArchitecture = POSITIVE_ARCHITECTURE,
 } = {}) {
@@ -490,7 +492,16 @@ function materializeModeledProduction(cwd, {
     writeJson(join(consumer, 'package.json'), {
       ...models.consumer,
       version: consumerVersion,
+      ...(modeFixtures ? { bin: { 'fixture-tool': './bin/tool.js' } } : {}),
     });
+    if (modeFixtures) {
+      // A package bin without an executable bit, and non-bin files with one.
+      // Real dependency tarballs ship both shapes.
+      write(join(consumer, 'bin/tool.js'), '#!/usr/bin/env node\n', 0o644);
+      write(join(consumer, 'lib/exec-bit.js'), 'export const helper = true;\n', 0o755);
+      write(join(consumer, 'resources/exec-bit.dat'), 'data with an executable bit\n', 0o755);
+      write(join(consumer, 'lib/plain.js'), 'export const plain = true;\n', 0o644);
+    }
     write(join(consumer, 'index.js'), 'export const consumer = true;\n');
     write(join(consumer, 'resources/complete.dat'), 'consumer complete production resource\n');
     write(join(consumer, LONG_UTF8_RESOURCE), 'portable long UTF-8 path\n');
@@ -543,7 +554,7 @@ function materializeModeledProduction(cwd, {
   if (!omitSdkLeaf) {
     const leaf = join(modules, 'fixture-sdk-leaf');
     writeJson(join(leaf, 'package.json'), models.sdkLeaf);
-    write(join(leaf, 'resource.txt'), sdkLeafBytes);
+    write(join(leaf, 'resource.txt'), sdkLeafBytes, sdkLeafResourceMode);
   }
   if (includeSdkOptionalPeer) {
     const peer = join(modules, 'fixture-optional-peer');
@@ -2626,4 +2637,125 @@ test('root package exposes only explicit unsigned build and verify commands whil
   assert.equal(rootPackage.scripts['build:service-release'], 'node native-control/scripts/build-service-release.mjs build');
   assert.equal(rootPackage.scripts['verify:service-release'], 'node native-control/scripts/build-service-release.mjs verify');
   assert.equal(Object.keys(rootPackage.scripts).some((name) => /sign|publish|deploy/.test(name)), false);
+});
+
+const MODE_FIXTURE_PREFIX = 'node_modules/fixture-consumer/';
+
+async function buildModePolicies(t, platform, architecture, boundaryOptions = {}) {
+  const root = mkdtempSync(join(tmpdir(), `gjc-release-mode-${platform}-`));
+  const fixture = await createFixture(t, {
+    modeFixtures: true, targetPlatform: platform, targetArchitecture: architecture, ...boundaryOptions,
+  });
+  try {
+    const models = packageModels({ targetPlatform: platform, targetArchitecture: architecture });
+    const source = createSourceRepository(root, fixture.installation, { models, lockBytes: bunLock(models) });
+    const native = createNativeInputs(root, fixture.installation, source.models.native, { platform, architecture });
+    const input = await inputFor(root, source.source, native, 'candidate-mode', { platform, architecture });
+    await fixture.installation.releaseBuilder.buildUnsignedServiceRelease(input);
+    const manifest = parseCanonicalJsonBytes(
+      readFileSync(join(input.outputDirectory, `gjc-remote-service-${platform}-${architecture}.manifest.json`)),
+      { maxBytes: 1024 * 1024, maxDepth: 32, maxNodes: 10_000 },
+    );
+    const payload = await readReleasePayload(input.outputDirectory, manifest);
+    const policies = new Map(payload.map(({ path, executablePolicy }) => [path, executablePolicy]));
+    policies.sdkFingerprint = manifest.compatibility.roles.daemon.sdkExternalStateContractFingerprint;
+    return policies;
+  } finally {
+    fixture.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// On a POSIX host the non-bin files really carry an executable bit, so this
+// shows that a win32 bundle does not depend on the producing host. On a
+// Windows host no such bit exists and the test shows only the same outcome.
+test('a win32 target requires package bins only, whatever mode the producing host reports',
+  async (t) => {
+    const policies = await buildModePolicies(t, 'win32', 'x64');
+    assert.equal(policies.get(`${MODE_FIXTURE_PREFIX}bin/tool.js`), 'required');
+    assert.equal(policies.get(`${MODE_FIXTURE_PREFIX}lib/exec-bit.js`), 'forbidden');
+    assert.equal(policies.get(`${MODE_FIXTURE_PREFIX}resources/exec-bit.dat`), 'forbidden');
+    assert.equal(policies.get(`${MODE_FIXTURE_PREFIX}lib/plain.js`), 'forbidden');
+  });
+
+test('linux target keeps producer filesystem mode as executable authority',
+  { skip: process.platform === 'win32' && 'Windows cannot create POSIX executable bits' }, async (t) => {
+    const policies = await buildModePolicies(t, 'linux', POSITIVE_ARCHITECTURE);
+    assert.equal(policies.get(`${MODE_FIXTURE_PREFIX}bin/tool.js`), 'required');
+    assert.equal(policies.get(`${MODE_FIXTURE_PREFIX}lib/exec-bit.js`), 'required');
+    assert.equal(policies.get(`${MODE_FIXTURE_PREFIX}resources/exec-bit.dat`), 'required');
+    assert.equal(policies.get(`${MODE_FIXTURE_PREFIX}lib/plain.js`), 'forbidden');
+  });
+
+// The value that actually differed between the signed win32 rc.15 and rc.16
+// bundles is the SDK external-state contract fingerprint, which covers the
+// executable policy of every file in the SDK closure. Put an executable bit on
+// a non-bin file inside that closure and compare the fingerprint itself.
+test('an executable bit inside the SDK closure changes the SDK fingerprint of a linux target but not of a win32 target',
+  { skip: process.platform === 'win32' && 'Windows cannot create POSIX executable bits' }, async (t) => {
+    const leaf = 'node_modules/fixture-sdk-leaf/resource.txt';
+    const build = async (platform, architecture, mode) => {
+      const policies = await buildModePolicies(t, platform, architecture, { sdkLeafResourceMode: mode });
+      return { policy: policies.get(leaf), fingerprint: policies.sdkFingerprint };
+    };
+    const win32Plain = await build('win32', 'x64', 0o644);
+    const win32Executable = await build('win32', 'x64', 0o755);
+    assert.equal(win32Plain.policy, 'forbidden');
+    assert.equal(win32Executable.policy, 'forbidden');
+    assert.match(win32Plain.fingerprint, /^[0-9a-f]{64}$/);
+    assert.equal(win32Executable.fingerprint, win32Plain.fingerprint);
+    const linuxPlain = await build('linux', POSITIVE_ARCHITECTURE, 0o644);
+    const linuxExecutable = await build('linux', POSITIVE_ARCHITECTURE, 0o755);
+    assert.equal(linuxPlain.policy, 'forbidden');
+    assert.equal(linuxExecutable.policy, 'required');
+    assert.notEqual(linuxExecutable.fingerprint, linuxPlain.fingerprint);
+  });
+
+test('per-target executable authority is closed and the rc15 historical contract hash is preserved', async (t) => {
+  const fixture = await createFixture(t);
+  try {
+    const contractPath = join(
+      dirname(dirname(dirname(fileURLToPath(fixture.installation.releaseBuilderUrl)))),
+      'deploy', 'native', 'release-contract.json',
+    );
+    const rawBytes = readFileSync(contractPath);
+    const raw = JSON.parse(rawBytes.toString('utf8'));
+    const contract = await fixture.installation.releaseBuilder.loadServiceReleaseContract();
+    assert.deepEqual(contract.producer.executableModeAuthority, {
+      gitExecutableBlobs: 'required',
+      packageBins: 'required',
+      nativeAddon: 'required',
+      otherMaterializedFiles: { linux: 'producer-filesystem-mode', win32: 'forbidden' },
+      windowsProducerToLinuxTarget: 'refused-before-writes-or-network',
+    });
+    const authority = raw.producer.executableModeAuthority;
+    for (const executableModeAuthority of [
+      { ...authority, otherMaterializedFiles: 'producer-filesystem-mode' },
+      { ...authority, otherMaterializedFiles: { linux: 'producer-filesystem-mode', win32: 'producer-filesystem-mode' } },
+      { ...authority, otherMaterializedFiles: { linux: 'forbidden', win32: 'forbidden' } },
+      { ...authority, otherMaterializedFiles: { ...authority.otherMaterializedFiles, darwin: 'forbidden' } },
+      { ...authority, otherMaterializedFiles: { linux: authority.otherMaterializedFiles.linux } },
+      { ...authority, extra: 'required' },
+    ]) {
+      writeJson(contractPath, { ...raw, producer: { ...raw.producer, executableModeAuthority } });
+      await assert.rejects(
+        fixture.installation.releaseBuilder.loadServiceReleaseContract(),
+        { code: 'SERVICE_RELEASE_CONTRACT_INVALID', writes: 0 },
+      );
+    }
+    writeFileSync(contractPath, rawBytes);
+
+    // Reaching the candidate-directory check proves the rc.15 snapshot hash matched.
+    const empty = await realpath(mkdtempSync(join(tmpdir(), 'gjc-release-rc15-hash-')));
+    try {
+      await assert.rejects(
+        fixture.installation.releaseBuilder.verifyLinuxFirstInstallRelease({ candidateDirectory: empty }),
+        { code: 'SERVICE_RELEASE_CANDIDATE_INVALID' },
+      );
+    } finally {
+      rmSync(empty, { recursive: true, force: true });
+    }
+  } finally {
+    fixture.dispose();
+  }
 });

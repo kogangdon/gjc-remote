@@ -25,7 +25,10 @@
       "gitExecutableBlobs": "required",
       "packageBins": "required",
       "nativeAddon": "required",
-      "otherMaterializedFiles": "producer-filesystem-mode",
+      "otherMaterializedFiles": {
+        "linux": "producer-filesystem-mode",
+        "win32": "forbidden"
+      },
       "windowsProducerToLinuxTarget": "refused-before-writes-or-network"
     },
     "installArguments": [
