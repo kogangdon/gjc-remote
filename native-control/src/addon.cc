@@ -79,7 +79,11 @@ namespace {
 // Even temporary probe descriptors belong to its operation. Once retirement
 // is uncertain the process can only drain handles; never retry close(2).
 thread_local bool successor_retirement_uncertain = false;
+// Set only by the artifact-root wrapper so one shared body reports the right export name.
+thread_local bool successor_artifact_root_call = false;
 int close(int fd) {
+  // A negative descriptor retires nothing; a rejected call must not freeze the process.
+  if (fd < 0) { errno = EBADF; return -1; }
   const int result = ::close(fd);
   if (result != 0) successor_retirement_uncertain = true;
   return result;
@@ -5478,6 +5482,8 @@ void ServiceError(napi_env env, const char* code, const char* operation,
 #ifdef GJC_SUCCESSOR_LOCKS
   if (std::strcmp(operation, "acquire_service_lock") == 0) operation = "acquire_successor_lock";
   if (std::strcmp(operation, "open_service_root") == 0) operation = "open_successor_control";
+  if (successor_artifact_root_call && std::strcmp(operation, "open_successor_control") == 0)
+    operation = "open_successor_artifact_root";
   if (successor_retirement_uncertain) {
     code = "SERVICE_MANUAL_CLEANUP";
     ambiguous = true;
@@ -5856,8 +5862,10 @@ uint8_t ServiceRoleMode(ServiceAclProfile profile, size_t role) {
   if (profile == ServiceAclProfile::StagingDirectory ||
       profile == ServiceAclProfile::StagingFile) {
     if (role == 4) return directory ? 7 : 6;
-#ifdef GJC_INSTALL_SESSION_V3
+#if defined(GJC_INSTALL_SESSION_V3) || defined(GJC_SUCCESSOR_LOCKS)
     // No non-root traversal while candidate files acquire their release ACL.
+    // The successor build must accept exactly the roots and scratch the
+    // first-install build created under this rule.
     if (directory) return 0;
 #endif
 #ifdef __linux__
@@ -13859,6 +13867,11 @@ bool RevalidateServiceStoreRoot(ServiceStoreHandle* root) {
       root->kind != ServiceStoreHandleKind::Root ||
       root->root != root) return false;
 #ifdef GJC_SUCCESSOR_LOCKS
+  // The recorded origin binds the CONTROL root only. A staging/releases root
+  // is opened from the held CONTROL root and has its own opt-root checks below.
+  if (root->root_kind != "control") {
+    if (!SuccessorOptRootAllowed(root)) return false;
+  } else
   if (!CheckSuccessorOrigin(root)) return false;
 #endif
 #ifdef __linux__
@@ -13959,7 +13972,7 @@ bool RevalidateServiceStoreRoot(ServiceStoreHandle* root) {
   CloseHandle(named_parent);
   HANDLE named_root = INVALID_HANDLE_VALUE;
 #else
-#ifdef GJC_INSTALL_SESSION_V3
+#if defined(GJC_INSTALL_SESSION_V3) || defined(GJC_SUCCESSOR_LOCKS)
   if (ServiceOptRoot(root->root_kind)) {
     parent_named = parent_named && InstallSameMount(root->binding_parent, named_parent) &&
         InstallSameMount(root->binding_parent, root->object, root->name.c_str());
@@ -13976,7 +13989,7 @@ bool RevalidateServiceStoreRoot(ServiceStoreHandle* root) {
           root->identity, &named_root)) return false;
 #ifdef _WIN32
   CloseHandle(named_root);
-#elif defined(GJC_INSTALL_SESSION_V3)
+#elif defined(GJC_INSTALL_SESSION_V3) || defined(GJC_SUCCESSOR_LOCKS)
   if (close(named_root) != 0) return false;
 #else
   close(named_root);
@@ -13994,7 +14007,7 @@ bool RevalidateServiceStoreRoot(ServiceStoreHandle* root) {
     }
 #ifdef _WIN32
     CloseHandle(child);
-#elif defined(GJC_INSTALL_SESSION_V3)
+#elif defined(GJC_INSTALL_SESSION_V3) || defined(GJC_SUCCESSOR_LOCKS)
     if (close(child) != 0) return false;
 #else
     close(child);
@@ -14094,7 +14107,7 @@ bool RevalidateServiceStoreHandle(ServiceStoreHandle* handle) {
             handle->identity, &named)) return false;
 #ifdef _WIN32
     CloseHandle(named);
-#elif defined(GJC_INSTALL_SESSION_V3)
+#elif defined(GJC_INSTALL_SESSION_V3) || defined(GJC_SUCCESSOR_LOCKS)
     if (handle->root_kind == "staging" || handle->root_kind == "releases") {
       const bool same_mount = InstallSameMount(handle->parent->object, handle->object) &&
           InstallSameMount(handle->parent->object, named);
@@ -14249,12 +14262,29 @@ napi_value OpenServiceRoot(napi_env env, napi_callback_info info) {
   std::string parent_path, name, witness_name;
 #ifdef GJC_SUCCESSOR_LOCKS
   SuccessorOrigin origin;
-  root_kind = "control";
+  ServiceStoreHandle* control = nullptr;
   access = ServiceStoreAccess::Write;
-  if (!InventoryArgs(env, info, 2, args) || !InventoryRolesArg(env, args[0], &roles) ||
-      !SuccessorActor(roles) || !SuccessorOriginArg(env, args[1], &origin)) {
-    ServiceError(env, "SERVICE_INVALID", "open_successor_control");
-    return nullptr;
+  if (successor_artifact_root_call) {
+    // open_successor_artifact_root(controlRootHandle, rootKind): existing
+    // staging or releases only, under the three held locks. Roles come from
+    // the held CONTROL root, never from the caller.
+    ServiceStoreHandle* gated = nullptr;
+    if (!InventoryArgs(env, info, 2, args) ||
+        !ServiceStoreHandleArg(env, args[0], &control) ||
+        !InventoryString(env, args[1], &root_kind) ||
+        (root_kind != "staging" && root_kind != "releases") ||
+        !SuccessorAllLocksHeld(env, &gated) || gated != control) {
+      ServiceError(env, "SERVICE_INVALID", "open_successor_artifact_root");
+      return nullptr;
+    }
+    roles = control->roles;
+  } else {
+    root_kind = "control";
+    if (!InventoryArgs(env, info, 2, args) || !InventoryRolesArg(env, args[0], &roles) ||
+        !SuccessorActor(roles) || !SuccessorOriginArg(env, args[1], &origin)) {
+      ServiceError(env, "SERVICE_INVALID", "open_successor_control");
+      return nullptr;
+    }
   }
 #else
   if (!InventoryArgs(env, info, 3, args) ||
@@ -14821,6 +14851,19 @@ napi_value OpenServiceRoot(napi_env env, napi_callback_info info) {
   handle->binding_parent = parent;
   handle->root = handle;
   handle->root_path = root_path;
+#ifdef GJC_SUCCESSOR_LOCKS
+  if (control) {
+    // The opt root cannot outlive, and must be closed before, the held CONTROL root.
+    handle->parent = control;
+    ++control->children;
+    if (napi_create_reference(env, args[0], 1, &handle->parent_ref) != napi_ok) {
+      CloseServiceStoreNative(handle, true);
+      delete handle;
+      ServiceError(env, "SERVICE_MANUAL_CLEANUP", "open_service_root", writes, true);
+      return nullptr;
+    }
+  }
+#endif
   napi_value wrapped = WrapServiceStoreHandle(env, handle);
   if (!wrapped) {
     ServiceError(env,
@@ -23467,10 +23510,366 @@ napi_value EnumerateWorkspaceProcessHolders(napi_env env, napi_callback_info inf
   InventoryError(env, "CONTAINMENT_UNSUPPORTED", "enumerate_workspace_process_holders"); return nullptr;
 #endif
 }
+
+#ifdef GJC_SUCCESSOR_LOCKS
+// Restricted successor exports. Each wrapper first requires the three held
+// exclusive locks, then applies a pure refusal rule (service-successor-locks-
+// linux.inc), and only then delegates to the unchanged shared implementation
+// with the same callback info. A refusal throws SERVICE_INVALID, writes 0, and
+// touches no descriptor, so it can never latch successor_retirement_uncertain.
+napi_value SuccessorRefuse(napi_env env, const char* operation) {
+  ServiceError(env, "SERVICE_INVALID", operation);
+  return nullptr;
+}
+
+bool SuccessorGate(napi_env env, napi_callback_info info, size_t count, napi_value* args,
+                   const char* operation, ServiceStoreHandle** control) {
+  if (!InventoryArgs(env, info, count, args) || !SuccessorAllLocksHeld(env, control)) {
+    ServiceError(env, "SERVICE_INVALID", operation);
+    return false;
+  }
+  return true;
+}
+
+bool SuccessorStagingScratchHandle(napi_env env, napi_value value, ServiceStoreHandle* control,
+                                   ServiceStoreHandle** handle) {
+  SuccessorPlace place;
+  return ServiceStoreHandleArg(env, value, handle) &&
+      (*handle)->kind == ServiceStoreHandleKind::Directory &&
+      SuccessorPlaceOf(*handle, control, &place) && SuccessorStagingScratch(place);
+}
+
+struct SuccessorArtifactRootCall {
+  SuccessorArtifactRootCall() { successor_artifact_root_call = true; }
+  ~SuccessorArtifactRootCall() { successor_artifact_root_call = false; }
+};
+
+napi_value OpenSuccessorArtifactRoot(napi_env env, napi_callback_info info) {
+  SuccessorArtifactRootCall scope;
+  return OpenServiceRoot(env, info);
+}
+
+napi_value SuccessorOpenDirectory(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "open_service_directory";
+  napi_value args[5];
+  ServiceStoreHandle *control = nullptr, *parent = nullptr, *lock = nullptr;
+  std::string name, access;
+  SuccessorPlace place;
+  if (!SuccessorGate(env, info, 5, args, operation, &control)) return nullptr;
+  const bool null_lock = ServiceStoreNull(env, args[4]);
+  if (!ServiceStoreHandleArg(env, args[0], &parent) ||
+      !InventoryString(env, args[1], &name) || !InventoryString(env, args[2], &access) ||
+      (access != "read-existing" && access != "write-existing" && access != "create-new") ||
+      !SuccessorPlaceOf(parent, control, &place) ||
+      !SuccessorDirectoryOpenAllowed(place, name, access == "create-new", access != "read-existing") ||
+      (null_lock ? access != "read-existing" : !SuccessorHeldLockArg(env, args[4], &lock))) {
+    return SuccessorRefuse(env, operation);
+  }
+  return OpenServiceDirectory(env, info);
+}
+
+napi_value SuccessorReadFile(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "read_service_file";
+  napi_value args[3];
+  ServiceStoreHandle *control = nullptr, *parent = nullptr;
+  SuccessorPlace place;
+  if (!SuccessorGate(env, info, 3, args, operation, &control)) return nullptr;
+  if (!ServiceStoreHandleArg(env, args[0], &parent) ||
+      !SuccessorPlaceOf(parent, control, &place) || !SuccessorControlPlace(place)) {
+    return SuccessorRefuse(env, operation);
+  }
+  return ReadServiceFile(env, info);
+}
+
+napi_value SuccessorListDirectory(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "list_service_directory";
+  napi_value args[3];
+  ServiceStoreHandle *control = nullptr, *directory = nullptr, *lock = nullptr;
+  SuccessorPlace place;
+  if (!SuccessorGate(env, info, 3, args, operation, &control)) return nullptr;
+  if (!ServiceStoreHandleArg(env, args[0], &directory) ||
+      !SuccessorPlaceOf(directory, control, &place) ||
+      !SuccessorHeldLockArg(env, args[2], &lock)) {
+    return SuccessorRefuse(env, operation);
+  }
+  return ListServiceDirectory(env, info);
+}
+
+napi_value SuccessorPublishFile(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "publish_service_file_atomic";
+  napi_value args[5];
+  ServiceStoreHandle *control = nullptr, *parent = nullptr, *lock = nullptr;
+  std::string name;
+  SuccessorPlace place;
+  if (!SuccessorGate(env, info, 5, args, operation, &control)) return nullptr;
+  if (!ServiceStoreHandleArg(env, args[0], &parent) || !InventoryString(env, args[1], &name) ||
+      !SuccessorPlaceOf(parent, control, &place) ||
+      !SuccessorPublishAllowed(place, name, ServiceStoreNull(env, args[3])) ||
+      !SuccessorHeldLockArg(env, args[4], &lock)) {
+    return SuccessorRefuse(env, operation);
+  }
+  return PublishServiceFileAtomic(env, info);
+}
+
+napi_value SuccessorRemoveObject(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "remove_service_object_exact";
+  napi_value args[4];
+  ServiceStoreHandle *control = nullptr, *parent = nullptr, *lock = nullptr;
+  std::string name;
+  SuccessorPlace place;
+  if (!SuccessorGate(env, info, 4, args, operation, &control)) return nullptr;
+  // Only a file-shaped expected operand is accepted: no directory removal.
+  ServiceStoreFileFacts expected_facts;
+  std::vector<uint8_t> expected_bytes;
+  bool expected_present = false;
+  const bool file_shaped = ServiceStoreExpectedFileArg(
+      env, args[2], &expected_present, &expected_facts, &expected_bytes) && expected_present;
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
+    napi_value ignored;
+    napi_get_and_clear_last_exception(env, &ignored);
+  }
+  if (!ServiceStoreHandleArg(env, args[0], &parent) || !InventoryString(env, args[1], &name) ||
+      !SuccessorPlaceOf(parent, control, &place) || !SuccessorRemoveAllowed(place, name) ||
+      !file_shaped || !SuccessorHeldLockArg(env, args[3], &lock)) {
+    return SuccessorRefuse(env, operation);
+  }
+  return RemoveServiceObjectExact(env, info);
+}
+
+napi_value SuccessorBeginArtifactWrite(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "begin_service_artifact_write";
+  napi_value args[5];
+  ServiceStoreHandle *control = nullptr, *parent = nullptr, *lock = nullptr;
+  if (!SuccessorGate(env, info, 5, args, operation, &control)) return nullptr;
+  if (!SuccessorStagingScratchHandle(env, args[0], control, &parent) ||
+      !SuccessorHeldLockArg(env, args[4], &lock)) {
+    return SuccessorRefuse(env, operation);
+  }
+  return BeginServiceArtifactWrite(env, info);
+}
+
+bool SuccessorWriterArg(napi_env env, napi_value value, ServiceStoreHandle* control) {
+  ServiceStoreHandle* writer = nullptr;
+  SuccessorPlace place;
+  return ServiceStoreHandleArg(env, value, &writer) &&
+      writer->kind == ServiceStoreHandleKind::ArtifactWriter && writer->parent &&
+      SuccessorPlaceOf(writer->parent, control, &place) && SuccessorStagingScratch(place);
+}
+
+napi_value SuccessorWriteArtifactChunk(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "write_service_artifact_chunk";
+  napi_value args[3];
+  ServiceStoreHandle* control = nullptr;
+  if (!SuccessorGate(env, info, 3, args, operation, &control)) return nullptr;
+  if (!SuccessorWriterArg(env, args[0], control)) return SuccessorRefuse(env, operation);
+  return WriteServiceArtifactChunk(env, info);
+}
+
+napi_value SuccessorFinishArtifactWrite(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "finish_service_artifact_write";
+  napi_value args[2];
+  ServiceStoreHandle* control = nullptr;
+  std::string profile;
+  if (!SuccessorGate(env, info, 2, args, operation, &control)) return nullptr;
+  if (!SuccessorWriterArg(env, args[0], control) || !InventoryString(env, args[1], &profile) ||
+      (profile != "service-release-file" && profile != "service-release-executable")) {
+    return SuccessorRefuse(env, operation);
+  }
+  return FinishServiceArtifactWrite(env, info);
+}
+
+napi_value SuccessorSealDirectory(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "seal_service_directory";
+  napi_value args[3];
+  ServiceStoreHandle *control = nullptr, *directory = nullptr, *lock = nullptr;
+  if (!SuccessorGate(env, info, 3, args, operation, &control)) return nullptr;
+  if (!SuccessorStagingScratchHandle(env, args[0], control, &directory) ||
+      !SuccessorHeldLockArg(env, args[2], &lock)) {
+    return SuccessorRefuse(env, operation);
+  }
+  return SealServiceDirectory(env, info);
+}
+
+napi_value SuccessorPublishDirectory(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "publish_service_directory_no_replace";
+  napi_value args[5];
+  ServiceStoreHandle *control = nullptr, *source = nullptr, *destination = nullptr, *lock = nullptr;
+  std::string name;
+  SuccessorPlace place;
+  if (!SuccessorGate(env, info, 5, args, operation, &control)) return nullptr;
+  if (!SuccessorStagingScratchHandle(env, args[0], control, &source) ||
+      !ServiceStoreHandleArg(env, args[1], &destination) ||
+      !SuccessorPlaceOf(destination, control, &place) || !place.root ||
+      place.root->root_kind != "releases" || !place.path.empty() ||
+      !InventoryString(env, args[2], &name) || !ValidServiceFingerprint(name) ||
+      !SuccessorHeldLockArg(env, args[4], &lock)) {
+    return SuccessorRefuse(env, operation);
+  }
+  return PublishServiceDirectoryNoReplace(env, info);
+}
+
+napi_value SuccessorOpenExternalRoot(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "open_service_external_root";
+  napi_value args[3];
+  ServiceStoreHandle* control = nullptr;
+  std::string path, profile;
+  InventoryRoles roles{};
+  if (!SuccessorGate(env, info, 3, args, operation, &control)) return nullptr;
+  if (!InventoryString(env, args[0], &path) || !SuccessorReleasesPath(path, true) ||
+      !InventoryString(env, args[1], &profile) || profile != "sdk-install" ||
+      !InventoryRolesArg(env, args[2], &roles) || !SuccessorSameRoles(roles, control->roles)) {
+    return SuccessorRefuse(env, operation);
+  }
+  return OpenServiceExternalRoot(env, info);
+}
+
+napi_value SuccessorReadExternalObject(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "read_service_external_object";
+  napi_value args[4];
+  ServiceStoreHandle *control = nullptr, *external = nullptr;
+  if (!SuccessorGate(env, info, 4, args, operation, &control)) return nullptr;
+  if (!ServiceStoreHandleArg(env, args[0], &external) ||
+      external->kind != ServiceStoreHandleKind::ExternalRoot ||
+      external->external_profile != "sdk-install" ||
+      !SuccessorReleasesPath(external->external_absolute_path, true) ||
+      !SuccessorSameRoles(external->roles, control->roles)) {
+    return SuccessorRefuse(env, operation);
+  }
+  return ReadServiceExternalObject(env, info);
+}
+
+napi_value SuccessorReadFileFacts(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "read_file_facts_no_follow";
+  napi_value args[2];
+  ServiceStoreHandle* control = nullptr;
+  std::string path;
+  if (!SuccessorGate(env, info, 2, args, operation, &control)) return nullptr;
+  if (!InventoryString(env, args[0], &path) || !SuccessorReleasesPath(path, false)) {
+    return SuccessorRefuse(env, operation);
+  }
+  return ReadFileFactsNoFollow(env, info);
+}
+
+napi_value SuccessorVerifyAcl(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "verify_exact_service_acl";
+  napi_value args[3];
+  ServiceStoreHandle* control = nullptr;
+  std::string path, profile;
+  InventoryRoles roles{};
+  if (!SuccessorGate(env, info, 3, args, operation, &control)) return nullptr;
+  if (!InventoryString(env, args[0], &path) || !SuccessorReleasesPath(path, false) ||
+      !InventoryRolesArg(env, args[1], &roles) || !SuccessorSameRoles(roles, control->roles) ||
+      !InventoryString(env, args[2], &profile) ||
+      (profile != "service-release-directory" && profile != "service-release-file" &&
+       profile != "service-release-executable")) {
+    return SuccessorRefuse(env, operation);
+  }
+  return VerifyExactServiceAclMethod(env, info);
+}
+
+napi_value SuccessorOpenLinuxScope(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "open_linux_service_scope";
+  napi_value args[3];
+  ServiceStoreHandle* control = nullptr;
+  std::string key;
+  InventoryRoles roles{};
+  if (!SuccessorGate(env, info, 3, args, operation, &control)) return nullptr;
+  if (!InventoryRolesArg(env, args[0], &roles) || !SuccessorSameRoles(roles, control->roles) ||
+      (!ServiceStoreNull(env, args[1]) &&
+       (!InventoryString(env, args[1], &key) || key != kSuccessorKey))) {
+    return SuccessorRefuse(env, operation);
+  }
+  return OpenLinuxServiceScope(env, info);
+}
+
+bool SuccessorScopeArg(napi_env env, napi_value value, ServiceStoreHandle* control,
+                       bool require_key, ServiceStoreHandle** scope) {
+  return ServiceStoreHandleArg(env, value, scope) &&
+      (*scope)->kind == ServiceStoreHandleKind::LinuxScope &&
+      SuccessorSameRoles((*scope)->roles, control->roles) &&
+      (require_key ? (*scope)->service_key == kSuccessorKey
+                   : ((*scope)->service_key.empty() || (*scope)->service_key == kSuccessorKey));
+}
+
+napi_value SuccessorReadLinuxObject(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "read_linux_service_object";
+  napi_value args[2];
+  ServiceStoreHandle *control = nullptr, *scope = nullptr;
+  if (!SuccessorGate(env, info, 2, args, operation, &control)) return nullptr;
+  if (!SuccessorScopeArg(env, args[0], control, false, &scope)) return SuccessorRefuse(env, operation);
+  return ReadLinuxServiceObject(env, info);
+}
+
+napi_value SuccessorPublishLinuxObject(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "publish_linux_service_object";
+  napi_value args[5];
+  ServiceStoreHandle *control = nullptr, *scope = nullptr, *lock = nullptr;
+  std::string kind;
+  if (!SuccessorGate(env, info, 5, args, operation, &control)) return nullptr;
+  if (!SuccessorScopeArg(env, args[0], control, true, &scope) ||
+      !InventoryString(env, args[1], &kind) ||
+      (kind != "daemon-dropin" && kind != "enablement-link") ||
+      !SuccessorHeldLockArg(env, args[4], &lock)) {
+    return SuccessorRefuse(env, operation);
+  }
+  return PublishLinuxServiceObject(env, info);
+}
+
+napi_value SuccessorRemoveLinuxObject(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "remove_linux_service_object";
+  napi_value args[4];
+  ServiceStoreHandle *control = nullptr, *scope = nullptr, *lock = nullptr;
+  std::string kind;
+  if (!SuccessorGate(env, info, 4, args, operation, &control)) return nullptr;
+  if (!SuccessorScopeArg(env, args[0], control, true, &scope) ||
+      !InventoryString(env, args[1], &kind) ||
+      (kind != "enablement-link" && kind != "daemon-dropin" && kind != "daemon-dropin-directory") ||
+      !SuccessorHeldLockArg(env, args[3], &lock)) {
+    return SuccessorRefuse(env, operation);
+  }
+  return RemoveLinuxServiceObject(env, info);
+}
+
+napi_value SuccessorReadBootId(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  ServiceStoreHandle* control = nullptr;
+  if (!SuccessorGate(env, info, 0, args, "read_boot_id", &control)) return nullptr;
+  return ReadBootId(env, info);
+}
+
+napi_value SuccessorReadProcessFacts(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  ServiceStoreHandle* control = nullptr;
+  if (!SuccessorGate(env, info, 1, args, "read_process_facts", &control)) return nullptr;
+  return ReadProcessFacts(env, info);
+}
+
+napi_value SuccessorReadCgroup(napi_env env, napi_callback_info info) {
+  constexpr const char* operation = "read_linux_service_cgroup";
+  napi_value args[1];
+  ServiceStoreHandle* control = nullptr;
+  std::string path;
+  if (!SuccessorGate(env, info, 1, args, operation, &control)) return nullptr;
+  if (!InventoryString(env, args[0], &path) ||
+      path != std::string("/sys/fs/cgroup/system.slice/gjc-remote-daemon@") + kSuccessorKey + ".service") {
+    return SuccessorRefuse(env, operation);
+  }
+  return ReadLinuxServiceCgroup(env, info);
+}
+#endif
+
 napi_value NativeControlContract(napi_env env, napi_callback_info) {
   const char* capabilities[] = {
 #ifdef GJC_SUCCESSOR_LOCKS
     "open_successor_control", "acquire_successor_lock", "close_service_handle",
+    "open_successor_artifact_root", "open_service_directory", "read_service_file",
+    "list_service_directory", "publish_service_file_atomic", "remove_service_object_exact",
+    "begin_service_artifact_write", "write_service_artifact_chunk", "finish_service_artifact_write",
+    "seal_service_directory", "publish_service_directory_no_replace", "open_service_external_root",
+    "read_service_external_object", "read_file_facts_no_follow", "verify_exact_service_acl",
+    "open_linux_service_scope", "read_linux_service_object", "publish_linux_service_object",
+    "remove_linux_service_object", "read_boot_id", "read_process_facts", "read_linux_service_cgroup",
 #else
     "open_verified_parent", "open_no_follow", "read_identity", "read_acl", "path_exists_no_follow",
     "set_exact_role_acl", "verify_exact_role_acl", "read_verified_bytes", "create_exclusive_temp", "flush_file", "flush_directory_or_volume",
@@ -23538,7 +23937,7 @@ napi_value NativeControlContract(napi_env env, napi_callback_info) {
   napi_create_uint32(env, 3, &value); napi_set_named_property(env, result, "contractRevision", value);
   napi_create_uint32(env, 8, &value); napi_set_named_property(env, result, "napi", value);
 #ifdef GJC_SUCCESSOR_LOCKS
-  ServiceSetUint32(env, result, "successorSessionVersion", 1);
+  ServiceSetUint32(env, result, "successorSessionVersion", 2);
 #endif
 #ifdef GJC_INSTALL_SESSION_V3
   ServiceSetUint32(env, result, "controllerSessionVersion", 3);
@@ -23565,6 +23964,28 @@ napi_value NativeControlContract(napi_env env, napi_callback_info) {
   signature("open_successor_control", {"roles", "expectedBinding"});
   signature("acquire_successor_lock", {"rootHandle", "scope", "serviceKey", "expectedPair"});
   signature("close_service_handle", {"handle"});
+  signature("open_successor_artifact_root", {"controlRootHandle", "rootKind"});
+  signature("open_service_directory", {"parentHandle", "name", "access", "expectedIdentity", "lockHandle"});
+  signature("read_service_file", {"parentHandle", "name", "maxBytes"});
+  signature("list_service_directory", {"directoryHandle", "maxEntries", "lockHandle"});
+  signature("publish_service_file_atomic", {"parentHandle", "name", "bytes", "expected", "lockHandle"});
+  signature("remove_service_object_exact", {"parentHandle", "name", "expected", "lockHandle"});
+  signature("begin_service_artifact_write", {"parentHandle", "name", "expectedSize", "expectedSha256", "artifactLockHandle"});
+  signature("write_service_artifact_chunk", {"writerHandle", "expectedOffset", "bytes"});
+  signature("finish_service_artifact_write", {"writerHandle", "finalProfile"});
+  signature("seal_service_directory", {"directoryHandle", "expectedIdentity", "artifactLockHandle"});
+  signature("publish_service_directory_no_replace", {"source", "destinationParent", "name", "expectedSourceIdentity", "artifactLockHandle"});
+  signature("open_service_external_root", {"absolutePath", "profile", "roles"});
+  signature("read_service_external_object", {"externalRootHandle", "relativePath", "mode", "maxBytes"});
+  signature("read_file_facts_no_follow", {"path", "maxBytes"});
+  signature("verify_exact_service_acl", {"path", "roles", "profile"});
+  signature("open_linux_service_scope", {"roles", "serviceKey", "access"});
+  signature("read_linux_service_object", {"scopeHandle", "objectKind"});
+  signature("publish_linux_service_object", {"scopeHandle", "objectKind", "bytes", "expected", "lockHandle"});
+  signature("remove_linux_service_object", {"scopeHandle", "objectKind", "expected", "lockHandle"});
+  signature("read_boot_id", {});
+  signature("read_process_facts", {"pid"});
+  signature("read_linux_service_cgroup", {"cgroupPath"});
 #else
   signature("open_verified_parent", {"path"}); signature("open_no_follow", {"path"});
   signature("read_identity", {"path"}); signature("read_acl", {"path"});
@@ -23696,6 +24117,28 @@ napi_value Init(napi_env env, napi_value exports) {
     {"open_successor_control", nullptr, OpenServiceRoot, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"acquire_successor_lock", nullptr, AcquireServiceLock, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"close_service_handle", nullptr, CloseServiceHandle, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"open_successor_artifact_root", nullptr, OpenSuccessorArtifactRoot, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"open_service_directory", nullptr, SuccessorOpenDirectory, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"read_service_file", nullptr, SuccessorReadFile, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"list_service_directory", nullptr, SuccessorListDirectory, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"publish_service_file_atomic", nullptr, SuccessorPublishFile, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"remove_service_object_exact", nullptr, SuccessorRemoveObject, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"begin_service_artifact_write", nullptr, SuccessorBeginArtifactWrite, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"write_service_artifact_chunk", nullptr, SuccessorWriteArtifactChunk, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"finish_service_artifact_write", nullptr, SuccessorFinishArtifactWrite, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"seal_service_directory", nullptr, SuccessorSealDirectory, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"publish_service_directory_no_replace", nullptr, SuccessorPublishDirectory, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"open_service_external_root", nullptr, SuccessorOpenExternalRoot, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"read_service_external_object", nullptr, SuccessorReadExternalObject, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"read_file_facts_no_follow", nullptr, SuccessorReadFileFacts, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"verify_exact_service_acl", nullptr, SuccessorVerifyAcl, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"open_linux_service_scope", nullptr, SuccessorOpenLinuxScope, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"read_linux_service_object", nullptr, SuccessorReadLinuxObject, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"publish_linux_service_object", nullptr, SuccessorPublishLinuxObject, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"remove_linux_service_object", nullptr, SuccessorRemoveLinuxObject, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"read_boot_id", nullptr, SuccessorReadBootId, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"read_process_facts", nullptr, SuccessorReadProcessFacts, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"read_linux_service_cgroup", nullptr, SuccessorReadCgroup, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"native_control_contract", nullptr, NativeControlContract, nullptr, nullptr, nullptr, napi_default, nullptr},
 #else
   napi_property_descriptor methods[] = {

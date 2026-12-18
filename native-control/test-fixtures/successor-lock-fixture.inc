@@ -56,6 +56,28 @@ napi_value FixtureControl(napi_env env, napi_callback_info) {
       !FixtureObject(history, roles, dir, &root->origin.history) ||
       !FixtureFile(floor, "store-registration.json", roles, "registration", &root->origin.registration) ||
       !FixtureFile(history, "registration-incarnation.json", roles, "incarnation", &root->origin.incarnation)) return nullptr;
+  // The remaining CONTROL namespaces and the per-key directories below them,
+  // so the restricted read/write surface has real objects to act on.
+  napi_value identities;
+  napi_create_object(env, &identities);
+  for (const std::string name : {"transaction", "manifest", "reference", "tombstone", "manual"}) {
+    if (mkdirat(root->object, name.c_str(), 0700)) return nullptr;
+    int directory = openat(root->object, name.c_str(), kFixtureDir);
+    if (!FixtureObject(directory, roles, dir, &root->directory_identities[name])) return nullptr;
+    if (name == "transaction" || name == "manifest") {
+      if (mkdirat(directory, kSuccessorKey, 0700)) return nullptr;
+      int keyed = openat(directory, kSuccessorKey, kFixtureDir);
+      ServiceStoreIdentity keyed_identity;
+      if (!FixtureObject(keyed, roles, dir, &keyed_identity) || close(keyed)) return nullptr;
+      napi_set_named_property(env, identities, (name + "/" + kSuccessorKey).c_str(),
+                              ServiceStoreIdentityValue(env, keyed_identity));
+    }
+    if (close(directory)) return nullptr;
+  }
+  for (const auto& [name, identity] : root->directory_identities) {
+    napi_set_named_property(env, identities, name.c_str(), ServiceStoreIdentityValue(env, identity));
+  }
+  napi_set_named_property(env, identities, "floor/history", ServiceStoreIdentityValue(env, root->origin.history));
   Sha256 registration, incarnation;
   registration.Update("registration");
   incarnation.Update("incarnation");
@@ -80,6 +102,7 @@ napi_value FixtureControl(napi_env env, napi_callback_info) {
   if (close(locks) || close(floor) || close(history)) return nullptr;
   napi_set_named_property(env, result, "handle", WrapServiceStoreHandle(env, root));
   ServiceSetString(env, result, "key", kSuccessorKey);
+  napi_set_named_property(env, result, "identities", identities);
   return result;
 }
 
