@@ -391,6 +391,27 @@ and the preprovisioned interactive identity must be equal. There is no SDK
 migration or nonrollbackable override in v1. Wire, native, runtime, role,
 entrypoint, and effective configuration contracts are exact.
 
+### Native build identity and signed update preflight
+
+An addon digest identifies a particular build, not the ABI. For a signed
+archive comparison, verify each application signature and independently
+verify each embedded native signature using the installed trust roots.
+Require the raw native manifest digest named by that application, the
+actual addon bytes named by that native manifest, and matching inventory
+and aliases. Keep the native manifest path, ABI and revision, N-API,
+package version, capabilities and signatures exact across builds. Neither
+matching hashes between versions nor a manually approved hash pair is a
+substitute for these checks. The proposed update must advance both semantic
+version and release sequence.
+
+`verify-update` checks both roles' archive contracts only. It cannot observe
+installed retained formats, assert activation or mint a transferable
+capability. The existing live predicate retains the identical-build
+restriction until the service can authenticate the current and candidate
+publications in the same protected session before mutation, repeat the
+checks on recovery, and restrict rollback to the exact retained predecessor
+without lowering the floor.
+
 ## Ownership and transaction proof
 
 Every mutation takes locks in the order `artifact -> shared-template ->

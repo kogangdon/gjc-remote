@@ -608,20 +608,24 @@ function assertContainsAll(values, required, message) {
   if ([...required].some((value) => !available.has(value))) fail(message);
 }
 
-export function assertReleaseTransitionCompatible({ current, candidate, predecessor, component, observedRetainedFormats, sdkExternalStateContractFingerprint = null }) {
+function compareContracts(current, candidate, predecessor) {
   validateApplicationDeploymentManifest(current);
   validateApplicationDeploymentManifest(candidate);
   validateApplicationDeploymentManifest(predecessor);
-  if (!FORMAT_DOMAINS[component]) fail("transition component");
-  if (!exact(observedRetainedFormats, FORMAT_DOMAINS[component])) fail("observed retained formats schema");
-  for (const domain of FORMAT_DOMAINS[component]) {
-    validateSortedUniqueStrings(observedRetainedFormats[domain], `${domain} observed formats`, (value) => FORMAT_ID.test(value), DEPLOYMENT_ENVELOPE_LIMITS.formatsPerDomain, true);
-  }
-  const stableFields = ["target", "runtimes", "nativeControl", "wireCapabilities"];
+  const stableFields = ["target", "runtimes", "wireCapabilities"];
   for (const field of stableFields) {
     const expected = canonicalJsonHash(current[field]);
     if (canonicalJsonHash(candidate[field]) !== expected || canonicalJsonHash(predecessor[field]) !== expected) fail(`transition ${field} contract`);
   }
+  // Each manifest binds its own build fingerprint. The ABI and manifest
+  // location, unlike that fingerprint, must be stable across builds.
+  for (const key of ["manifestPath", "contractVersion", "contractRevision"]) {
+    if (candidate.nativeControl[key] !== current.nativeControl[key] ||
+        predecessor.nativeControl[key] !== current.nativeControl[key]) fail("transition nativeControl contract");
+  }
+}
+
+function compareRole(current, candidate, predecessor, component, observedRetainedFormats) {
   if (candidate.entrypoints[component] !== current.entrypoints[component] || predecessor.entrypoints[component] !== current.entrypoints[component]) {
     fail("transition entrypoint contract");
   }
@@ -629,13 +633,36 @@ export function assertReleaseTransitionCompatible({ current, candidate, predeces
     const currentDomain = findDomain(current.compatibility, component, domain);
     const candidateDomain = findDomain(candidate.compatibility, component, domain);
     const predecessorDomain = findDomain(predecessor.compatibility, component, domain);
-    const observed = observedRetainedFormats[domain];
+    const observed = observedRetainedFormats === null ? [] : observedRetainedFormats[domain];
     assertContainsAll(candidateDomain.readableFormats, new Set([...observed, ...currentDomain.writableFormats]), `candidate cannot read ${domain}`);
     assertContainsAll(predecessorDomain.readableFormats, new Set([...observed, ...candidateDomain.writableFormats]), `predecessor cannot read ${domain}`);
   }
   const sdkValues = [current, candidate, predecessor].map((manifest) => manifest.compatibility.roles[component].sdkExternalStateContractFingerprint);
-  if (component === "daemon") sdkValues.push(sdkExternalStateContractFingerprint);
   if (sdkValues.some((value) => value !== sdkValues[0])) fail("SDK external-state contract mismatch");
+}
+
+// Offline comparison only. This does not verify signatures, installed slots,
+// retained data or a host SDK and never returns a service authorization.
+export function assertReleaseArchiveCompatibility(current, candidate) {
+  compareContracts(current, candidate, current);
+  for (const component of ["bot", "daemon"]) compareRole(current, candidate, current, component, null);
+}
+
+export function assertReleaseTransitionCompatible({ current, candidate, predecessor, component, observedRetainedFormats, sdkExternalStateContractFingerprint = null }) {
+  compareContracts(current, candidate, predecessor);
+  if (!FORMAT_DOMAINS[component]) fail("transition component");
+  if (!exact(observedRetainedFormats, FORMAT_DOMAINS[component])) fail("observed retained formats schema");
+  for (const domain of FORMAT_DOMAINS[component]) {
+    validateSortedUniqueStrings(observedRetainedFormats[domain], `${domain} observed formats`, (value) => FORMAT_ID.test(value), DEPLOYMENT_ENVELOPE_LIMITS.formatsPerDomain, true);
+  }
+  // A live host must still refuse a different image unless both publications
+  // have been authenticated under its own retained service locks.
+  if (current.nativeControl.manifestFingerprint !== candidate.nativeControl.manifestFingerprint ||
+      current.nativeControl.manifestFingerprint !== predecessor.nativeControl.manifestFingerprint) fail("transition nativeControl contract");
+  compareRole(current, candidate, predecessor, component, observedRetainedFormats);
+  if (component === "daemon" && current.compatibility.roles.daemon.sdkExternalStateContractFingerprint !== sdkExternalStateContractFingerprint) {
+    fail("SDK external-state contract mismatch");
+  }
   if (component === "bot" && sdkExternalStateContractFingerprint !== null) fail("bot SDK external-state contract");
   return candidate;
 }

@@ -762,6 +762,33 @@ Linux x64 addon requires `GLIBC_2.38`: Debian Bookworm could not load it;
 Debian Trixie/glibc 2.41 loaded it. Do not infer compatibility with every Linux
 distribution from the Ubuntu runner result.
 
+## Signed application update preflight
+
+Compare two local signed application bundles without changing a service:
+
+```sh
+node native-control/scripts/build-service-release.mjs verify-update \
+  --current /absolute/current --candidate /absolute/candidate \
+  --platform linux --architecture x64
+```
+
+Each directory must contain exactly the application deployment manifest,
+its `.sig` and the named archive. No key or fingerprint list is accepted.
+Both application signatures and both embedded native signatures must verify
+against the installed purpose-specific roots. Each addon must match **its
+own** signed metadata, inventory and package aliases. The native addon
+hashes may differ. The native ABI, package, N-API and capability contracts,
+target, runtime, wire, entrypoints, SDK closure and bidirectional format
+compatibility must still pass. Both SemVer and the release sequence must
+advance strictly.
+
+The `signed-service-update-preflight` receipt is an offline comparison,
+not proof of installed ownership, origin CI, actual native loading, Shawl,
+live retained data or permission to activate or roll back. A refusal
+returns exit 1 with `writes: 0`. Existing service commands keep their
+stricter admission until they can revalidate both physical publications
+under service locks.
+
 ## Unsigned application release tooling
 
 Repository-local `build:service-release` and `verify:service-release` npm scripts
@@ -773,7 +800,7 @@ Output must be a new directory outside the source tree.
 The rc.16 candidate uses `--release-sequence 16`, SDK 0.20.0, and the
 existing native and deployment trust roots. Build only from the reviewed
 final merge tagged `v0.4.0-rc.16`, not from the preparation branch.
-The general builder and verifier do not accept rc.15. The separate Linux
+The general unsigned builder and verifier do not accept rc.15. The separate Linux
 first-install path verifies only the original Linux x64 rc.15 application
 from `1c5c6d4ee81f3ca6261937180a778891f62301ce`, including the historical
 contract, archive and manifest pins. Its controller source is measured

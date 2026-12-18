@@ -15,13 +15,17 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual, types } from 'node:util';
+import semver from 'semver';
 import { create as createTar } from 'tar';
 import {
   DEPLOYMENT_ENVELOPE_LIMITS,
+  assertReleaseArchiveCompatibility,
   buildApplicationDeploymentManifest,
   buildBundleInventory,
   buildDeploymentCompatibility,
   bundleTreeFingerprint,
+  deploymentBootstrapAssetNames,
   validateApplicationDeploymentManifest,
   WINDOWS_SERVICE_BOOTSTRAP_EXTERNAL_BUN_CONFIG,
   WINDOWS_SERVICE_BOOTSTRAP_RUNTIME_POLICIES,
@@ -37,6 +41,7 @@ import {
   utf8Compare,
 } from '@gjc-remote/shared/strict-json';
 import { verifyPinnedNativeBuildManifest } from '../src/native-provenance.js';
+import { verifyPinnedDeploymentProvenance } from '../src/deployment-provenance.js';
 import { SERVICE_BOOTSTRAP_STATIC_CLOSURE } from '../src/service-bootstrap-policy.js';
 import {
   deriveSdkExternalStateContract,
@@ -87,6 +92,8 @@ const CODES = Object.freeze({
   output: 'SERVICE_RELEASE_OUTPUT_INVALID',
   archive: 'SERVICE_RELEASE_ARCHIVE_INVALID',
   candidate: 'SERVICE_RELEASE_CANDIDATE_INVALID',
+  signature: 'SERVICE_RELEASE_SIGNATURE_INVALID',
+  transition: 'SERVICE_RELEASE_TRANSITION_INVALID',
 });
 
 class ServiceReleaseError extends Error {
@@ -1375,7 +1382,7 @@ async function captureCandidateEvidence({ archivePath, manifest, inspection, con
   }
   if (addonBytes === 0 || addonHash.digest('hex') !== receipt.addonSha256 ||
       receipt.manifestFingerprint !== manifest.nativeControl.manifestFingerprint) fail(CODES.native);
-  return Object.freeze({ values });
+  return Object.freeze({ values, addonSha256: receipt.addonSha256 });
 }
 
 // Signed Windows service guard metadata: the static closure of the guard as
@@ -1492,14 +1499,17 @@ export async function verifyLinuxFirstInstallRelease(input) {
 // release. Bind the entire reconstructed contract (including the registry)
 // to the tagged snapshot; never select a contract from untrusted metadata.
 function firstInstallContract(current) {
-  const releaseVersion = '0.4.0-rc.15';
-  const snapshot = {
-    ...current, releaseVersion, releaseTag: `v${releaseVersion}`, releaseSequence: 15,
+  const snapshot = contractForVersion(current, '0.4.0-rc.15', 15);
+  if (canonicalJsonHash(snapshot) !== '92a4c05ec16e4019f5a75082885250ba5700d0b9d614d36347bd1f2cafe87261') fail(CODES.contract);
+  return snapshot;
+}
+
+function contractForVersion(current, releaseVersion, releaseSequence) {
+  return deepFreeze({
+    ...current, releaseVersion, releaseTag: `v${releaseVersion}`, releaseSequence,
     sourceWorkspaces: current.sourceWorkspaces.map(workspace => workspace.path === 'native-control'
       ? workspace : { ...workspace, packageVersion: releaseVersion }),
-  };
-  if (canonicalJsonHash(snapshot) !== '92a4c05ec16e4019f5a75082885250ba5700d0b9d614d36347bd1f2cafe87261') fail(CODES.contract);
-  return deepFreeze(snapshot);
+  });
 }
 
 async function verifyCandidate(input, firstInstall) {
@@ -1537,6 +1547,29 @@ async function verifyCandidate(input, firstInstall) {
     throw bounded(error, CODES.candidate);
   }
   if (firstInstall && !matchesLinuxFirstInstallRelease(manifest)) fail(CODES.candidate);
+  const expected = candidateAssetNames(contract, manifest.target.platform, manifest.target.architecture);
+  if (manifestEntry.name !== expected.manifest || manifest.archive.name !== expected.archive ||
+      !entries.some(entry => entry.name === expected.archive)) fail(CODES.candidate);
+  const { entryCount } = await verifyContents(candidateDirectory, manifest, contract, false);
+  const finalEntries = await readDirectoryBounded(candidateDirectory, 2, CODES.candidate);
+  if (finalEntries.length !== 2 || finalEntries.some(entry => !entry.isFile() || entry.isSymbolicLink() ||
+      ![manifestEntry.name, manifest.archive.name].includes(entry.name))) fail(CODES.candidate);
+  return deepFreeze({
+    schemaVersion: 1,
+    kind: 'unsigned-service-release-verification-receipt',
+    unsigned: true,
+    signatureGenerated: false,
+    manifestFingerprint: manifest.manifestFingerprint,
+    archiveSha256: manifest.archive.sha256,
+    treeFingerprint: manifest.inventory.treeFingerprint,
+    sdkExternalStateContractFingerprint: manifest.compatibility.roles.daemon.sdkExternalStateContractFingerprint,
+    platform: manifest.target.platform,
+    architecture: manifest.target.architecture,
+    entryCount,
+  });
+}
+
+async function verifyContents(candidateDirectory, manifest, contract, checkDeploymentKeys) {
   if (manifest.releaseVersion !== contract.releaseVersion || manifest.releaseId !== contract.releaseTag ||
       manifest.releaseSequence !== contract.releaseSequence ||
       manifest.source.repository !== contract.repository || !TARGETS.has(`${manifest.target.platform}:${manifest.target.architecture}`) ||
@@ -1547,8 +1580,7 @@ async function verifyCandidate(input, firstInstall) {
       manifest.nativeControl.contractRevision !== contract.nativeControl.contractRevision ||
       canonicalJsonHash(manifest.wireCapabilities) !== canonicalJsonHash(contract.wireCapabilities)) fail(CODES.candidate);
   const expected = candidateAssetNames(contract, manifest.target.platform, manifest.target.architecture);
-  if (manifestEntry.name !== expected.manifest || manifest.archive.name !== expected.archive ||
-      !entries.some((entry) => entry.name === expected.archive)) fail(CODES.candidate);
+  if (manifest.archive.name !== expected.archive) fail(CODES.candidate);
   const archivePath = join(candidateDirectory, expected.archive);
   const expectedCompat = expectedCompatibility(contract, manifest.compatibility.roles.daemon.sdkExternalStateContractFingerprint);
   if (canonicalJsonHash(expectedCompat) !== canonicalJsonHash(manifest.compatibility)) fail(CODES.candidate);
@@ -1557,6 +1589,16 @@ async function verifyCandidate(input, firstInstall) {
     inspection = await inspectApplicationArchive({ chunks: fileChunks(archivePath), manifest });
     verifyNativeAliases(inspection, manifest.target.platform);
     const evidence = await captureCandidateEvidence({ archivePath, manifest, inspection, contract });
+    if (checkDeploymentKeys) {
+      for (const file of [contract.nativeControl.applicationTrustPath, contract.nativeControl.shawlTrustPath]) {
+        const installed = fileURLToPath(new URL(`../../${file}`, import.meta.url));
+        const parse = bytes => parseStrictJsonBytes(bytes, { maxBytes: TRUST_LIMIT, maxDepth: 8, maxNodes: 512 },
+          { allowedValueControlCodes: new Set([10, 13]) });
+        if (!isDeepStrictEqual(parse(await readRegularBytes(installed, TRUST_LIMIT)), parse(evidence.values.get(file)))) {
+          fail(CODES.signature);
+        }
+      }
+    }
     const lockBytes = evidence.values.get('bun.lock');
     if (hashBytes(lockBytes) !== manifest.source.bunLockSha256) fail(CODES.lock);
     const lock = parseBunProductionLock(lockBytes);
@@ -1588,30 +1630,79 @@ async function verifyCandidate(input, firstInstall) {
     const rootPackage = parsePackage(evidence.values.get('package.json'), CODES.candidate);
     if (rootPackage.name !== 'gjc-remote' || rootPackage.version !== contract.releaseVersion ||
         JSON.stringify(rootPackage.workspaces) !== JSON.stringify(SOURCE_WORKSPACES)) fail(CODES.candidate);
-    const finalEntries = await readDirectoryBounded(
-      candidateDirectory,
-      2,
-      CODES.candidate,
-    );
-    if (finalEntries.length !== 2 || finalEntries.some((entry) =>
-      !entry.isFile() || entry.isSymbolicLink() ||
-      ![expected.manifest, expected.archive].includes(entry.name))) fail(CODES.candidate);
+    return { entryCount: inspection.entryCount, addonSha256: evidence.addonSha256 };
   } catch (error) {
     throw bounded(error, error instanceof ServiceReleaseError ? error.code : CODES.archive);
   }
-  return deepFreeze({
-    schemaVersion: 1,
-    kind: 'unsigned-service-release-verification-receipt',
-    unsigned: true,
-    signatureGenerated: false,
-    manifestFingerprint: manifest.manifestFingerprint,
-    archiveSha256: manifest.archive.sha256,
-    treeFingerprint: manifest.inventory.treeFingerprint,
-    sdkExternalStateContractFingerprint: manifest.compatibility.roles.daemon.sdkExternalStateContractFingerprint,
-    platform: manifest.target.platform,
-    architecture: manifest.target.architecture,
-    entryCount: inspection.entryCount,
-  });
+}
+
+async function signedUpdateInput(directory, platform, architecture, policy) {
+  const { applicationManifest, applicationSignature } = deploymentBootstrapAssetNames(platform, architecture);
+  async function snapshot() {
+    const root = await lstat(directory, { bigint: true });
+    if (!root.isDirectory() || await realpath(directory) !== directory) fail(CODES.candidate);
+    const entries = await readDirectoryBounded(directory, 3, CODES.candidate);
+    if (entries.length !== 3 || entries.some(entry => !entry.isFile() || entry.isSymbolicLink())) fail(CODES.candidate);
+    const files = new Map();
+    for (const { name } of entries) {
+      const st = await lstat(join(directory, name), { bigint: true });
+      if (!st.isFile() || st.nlink !== 1n) fail(CODES.candidate);
+      files.set(name, [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs]);
+    }
+    return { directory: [root.dev, root.ino, root.mtimeNs, root.ctimeNs], files };
+  }
+  const before = await snapshot();
+  if (!before.files.has(applicationManifest) || !before.files.has(applicationSignature)) fail(CODES.candidate);
+  let manifest;
+  try {
+    const manifestBytes = await readRegularBytes(join(directory, applicationManifest), DEPLOYMENT_ENVELOPE_LIMITS.manifestBytes);
+    const signatureBytes = await readRegularBytes(join(directory, applicationSignature), DEPLOYMENT_ENVELOPE_LIMITS.signatureBytes);
+    ({ manifest } = verifyPinnedDeploymentProvenance({
+      purpose: 'application', platform, architecture, manifestBytes, signatureBytes,
+    }));
+  } catch {
+    fail(CODES.signature);
+  }
+  if (!before.files.has(manifest.archive.name)) fail(CODES.candidate);
+  const { releaseVersion, releaseSequence, manifestFingerprint } = manifest;
+  if (semver.valid(releaseVersion) !== releaseVersion) fail(CODES.transition);
+  const contract = contractForVersion(policy, releaseVersion, releaseSequence);
+  const { addonSha256 } = await verifyContents(directory, manifest, contract, true);
+  const recheck = async () => {
+    if (!isDeepStrictEqual(before, await snapshot())) fail(CODES.candidate);
+  };
+  await recheck();
+  return { manifest, recheck, receipt: { releaseVersion, releaseSequence, manifestFingerprint,
+    nativeManifestFingerprint: manifest.nativeControl.manifestFingerprint, addonSha256 } };
+}
+
+// Read-only comparison of independently signed application archives. It
+// neither reads the installed service nor grants authority to change it.
+export async function verifySignedServiceUpdate(input) {
+  const keys = ['currentDirectory', 'candidateDirectory', 'platform', 'architecture'];
+  if (types.isProxy(input) || !exact(input, keys) || Reflect.ownKeys(input).length !== keys.length ||
+      keys.some(key => !Object.hasOwn(Object.getOwnPropertyDescriptor(input, key), 'value'))) fail(CODES.input);
+  const { currentDirectory, candidateDirectory, platform, architecture } = input;
+  if (!exactAbsolutePath(currentDirectory) || !exactAbsolutePath(candidateDirectory) ||
+      typeof platform !== 'string' || typeof architecture !== 'string' ||
+      !TARGETS.has(`${platform}:${architecture}`)) fail(CODES.input);
+  const policy = await loadServiceReleaseContract();
+  try {
+    const current = await signedUpdateInput(currentDirectory, platform, architecture, policy);
+    const candidate = await signedUpdateInput(candidateDirectory, platform, architecture, policy);
+    if (candidate.manifest.releaseSequence <= current.manifest.releaseSequence ||
+        !semver.gt(candidate.manifest.releaseVersion, current.manifest.releaseVersion)) fail(CODES.transition);
+    try {
+      assertReleaseArchiveCompatibility(current.manifest, candidate.manifest);
+    } catch {
+      fail(CODES.transition);
+    }
+    await current.recheck();
+    return deepFreeze({ schemaVersion: 1, kind: 'signed-service-update-preflight', platform, architecture,
+      current: current.receipt, candidate: candidate.receipt, writes: 0 });
+  } catch (error) {
+    throw bounded(error, CODES.candidate);
+  }
 }
 
 export async function buildUnsignedServiceRelease(input) {
@@ -1836,7 +1927,8 @@ function parseCli(argv) {
   const command = argv[0];
   const expected = command === 'build'
     ? ['--source', '--output', '--platform', '--architecture', '--release-sequence', '--signing-key-id', '--native-addon', '--native-manifest', '--native-signature']
-    : command === 'verify' ? ['--candidate'] : null;
+    : command === 'verify-update' ? ['--current', '--candidate', '--platform', '--architecture']
+      : command === 'verify' ? ['--candidate'] : null;
   if (!expected || argv.length !== 1 + expected.length * 2) fail(CODES.input);
   const values = new Map();
   for (let index = 1; index < argv.length; index += 2) {
@@ -1846,6 +1938,10 @@ function parseCli(argv) {
     values.set(flag, value);
   }
   if (values.size !== expected.length) fail(CODES.input);
+  if (command === 'verify-update') return { command, input: {
+    currentDirectory: values.get('--current'), candidateDirectory: values.get('--candidate'),
+    platform: values.get('--platform'), architecture: values.get('--architecture'),
+  } };
   if (command === 'verify') return { command, input: { candidateDirectory: values.get('--candidate') } };
   const sequenceText = values.get('--release-sequence');
   if (!/^[1-9][0-9]*$/.test(sequenceText)) fail(CODES.input);
@@ -1867,6 +1963,7 @@ function parseCli(argv) {
 
 export async function runServiceReleaseCli(argv = process.argv.slice(2)) {
   const parsed = parseCli(argv);
+  if (parsed.command === 'verify-update') return verifySignedServiceUpdate(parsed.input);
   return parsed.command === 'build'
     ? buildUnsignedServiceRelease(parsed.input)
     : verifyUnsignedServiceRelease(parsed.input);
@@ -1889,7 +1986,7 @@ if (isMain) {
     const refusal = bounded(error, CODES.output);
     process.stderr.write(`${JSON.stringify({
       schemaVersion: 1,
-      kind: 'unsigned-service-release-refusal',
+      kind: process.argv[2] === 'verify-update' ? 'signed-service-update-refusal' : 'unsigned-service-release-refusal',
       code: refusal.code,
       writes: 0,
     })}\n`);
