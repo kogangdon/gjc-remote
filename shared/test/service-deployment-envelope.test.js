@@ -11,6 +11,7 @@ import {
   applicationDeploymentManifestFingerprint,
   assertFirstServiceInstallCompatible,
   assertFirstServiceInstallSdkContentCompatible,
+  assertReleaseArchiveCompatibility,
   assertReleaseTransitionCompatible,
   buildApplicationDeploymentManifest,
   buildBundleInventory,
@@ -411,6 +412,33 @@ test("deployment source and bootstrap schemas reject caller URLs and platform-in
     applicationSignaturePath: String.raw`C:\retained\app.sig`,
     applicationArchivePath: String.raw`C:\retained\app.tar.gz`,
   }, { platform: "win32", architecture: "x64" }));
+});
+
+test("archive comparison separates native build identity from the host transition authority", () => {
+  const current = applicationManifest().manifest;
+  const next = structuredClone(applicationManifest({ version: "1.2.4", sequence: 8 }).manifest);
+  assert.doesNotThrow(() => assertReleaseArchiveCompatibility(current, next));
+  next.nativeControl.manifestFingerprint = hex("a");
+  assert.throws(() => assertReleaseArchiveCompatibility(current, next), /fingerprint/);
+  next.manifestFingerprint = applicationDeploymentManifestFingerprint(next);
+  assert.doesNotThrow(() => assertReleaseArchiveCompatibility(current, next));
+  assert.throws(() => assertReleaseTransitionCompatible({
+    current, candidate: next, predecessor: current, component: "bot",
+    observedRetainedFormats: { "bot-mapping-reader": [] },
+  }), /transition nativeControl contract/);
+  for (const change of [{ contractRevision: 4 }, { contractVersion: 6 }, { manifestPath: "native-control/other.json" }]) {
+    const altered = structuredClone(next);
+    Object.assign(altered.nativeControl, change);
+    altered.manifestFingerprint = applicationDeploymentManifestFingerprint(altered);
+    assert.throws(() => assertReleaseArchiveCompatibility(current, altered), /native-control contract/);
+  }
+  const alteredSdk = applicationManifest({ deploymentCompatibility: compatibility({ sdkFingerprint: hex("7") }) }).manifest;
+  assert.throws(() => assertReleaseArchiveCompatibility(current, alteredSdk), /SDK external-state contract mismatch/);
+  const incompatible = applicationManifest({ deploymentCompatibility: compatibility({
+    mappingReadable: ["mapping-v1", "mapping-v2"], mappingWritable: ["mapping-v2"],
+  }) }).manifest;
+  assert.throws(() => assertReleaseArchiveCompatibility(current, incompatible), /predecessor cannot read/);
+  assert.throws(() => assertReleaseArchiveCompatibility(incompatible, current), /candidate cannot read/);
 });
 
 test("release transition checks complete observed format sets and opaque SDK equality in both directions", () => {

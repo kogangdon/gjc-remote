@@ -20,9 +20,10 @@ import { dirname, join, sep } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { create as createTar } from 'tar';
 import { DEPLOYMENT_FORMAT_REGISTRY } from '@gjc-remote/shared/deployment-format-registry';
 import { canonicalJsonBytes, parseCanonicalJsonBytes } from '@gjc-remote/shared/strict-json';
-import { applicationDeploymentManifestFingerprint } from '@gjc-remote/shared/deployment-envelope';
+import { applicationDeploymentManifestFingerprint, buildBundleInventory } from '@gjc-remote/shared/deployment-envelope';
 import { capabilities, capabilitySignatures, contractRevision } from '../src/capabilities.js';
 import { consumeApplicationArchive, inspectApplicationArchive } from '../src/service-archive.js';
 import { parseBunProductionLock as parseSharedBunProductionLock } from '../src/service-production-closure.js';
@@ -770,6 +771,7 @@ test('release contract is closed and Bun JSONC parsing rejects every error and d
         'parseBunProductionLock',
         'runServiceReleaseCli',
         'verifyLinuxFirstInstallRelease',
+        'verifySignedServiceUpdate',
         'verifyUnsignedServiceRelease',
         'windowsServiceBootstrapMetadata',
       ],
@@ -2359,6 +2361,197 @@ test('candidate verification recomputes SDK-reachable closure after non-root byt
       }),
       'SERVICE_RELEASE_SDK_INVALID',
     );
+  } finally {
+    fixture.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function corruptSignature(bytes) {
+  const envelope = JSON.parse(bytes);
+  const signature = Buffer.from(envelope.signature, 'base64');
+  signature[0] ^= 1;
+  return canonicalJsonBytes({ ...envelope, signature: signature.toString('base64') });
+}
+
+async function readReleasePayload(directory, manifest) {
+  const archive = join(directory, manifest.archive.name);
+  const inspection = await inspectApplicationArchive({ chunks: fileChunks(archive), manifest });
+  const payload = [];
+  await consumeApplicationArchive({
+    chunks: fileChunks(archive), manifest, inspection,
+    async onFile({ path, executablePolicy }, chunks) {
+      const parts = [];
+      for await (const bytes of chunks) parts.push(Buffer.from(bytes));
+      if (path !== manifest.inventory.path) payload.push({ path, executablePolicy, bytes: Buffer.concat(parts) });
+    },
+  });
+  return payload;
+}
+
+// The producer remains pinned to rc.16. Repackage only the modeled archive,
+// including the materialized workspace aliases, without changing the SDK.
+async function signedUpdateBundle(root, installation, base, payload, {
+  releaseVersion = '0.4.0-rc.17', releaseSequence = 17, deploymentKeys, ...nativeOptions
+} = {}) {
+  const staging = mkdtempSync(join(root, 'repack-'));
+  const directory = join(staging, 'bundle');
+  const cwd = join(staging, 'payload');
+  const addonBytes = Buffer.from('replacement signed native addon fixture\n');
+  const native = createNativeInputs(staging, installation, packageModels().native, { addonBytes, ...nativeOptions });
+  const replacements = new Map([
+    ['native_control.node', readFileSync(native.nativeAddonPath)],
+    ['native-control.manifest.json', readFileSync(native.nativeManifestPath)],
+    ['native-control.manifest.json.sig', readFileSync(native.nativeSignaturePath)],
+  ]);
+  const modes = new Map([[base.inventory.path, 0o644]]);
+  const payloadEntries = payload.map(({ path, executablePolicy, bytes }) => {
+    if (path === 'bun.lock' || path === 'package.json' || path.endsWith('/package.json')) {
+      bytes = Buffer.from(bytes.toString().replaceAll(`"${base.releaseVersion}"`, `"${releaseVersion}"`));
+    }
+    const nativePath = path.split('node_modules/@gjc-remote/').at(-1);
+    if (nativePath.startsWith('native-control/build/Release/')) {
+      bytes = replacements.get(nativePath.slice('native-control/build/Release/'.length)) ?? bytes;
+    }
+    if (deploymentKeys && nativePath === `native-control/deployment-keys/${deploymentKeys.purpose}-trusted.json`) {
+      bytes = deploymentKeys.bytes;
+    }
+    modes.set(path, executablePolicy === 'required' ? 0o755 : 0o644);
+    write(join(cwd, path), bytes, modes.get(path));
+    return { path, executablePolicy, size: bytes.length, sha256: sha256(bytes) };
+  });
+  const inventory = buildBundleInventory({ payloadEntries }, { platform: base.target.platform });
+  const inventoryBytes = canonicalJsonBytes(inventory);
+  write(join(cwd, base.inventory.path), inventoryBytes);
+  const manifest = structuredClone(base);
+  manifest.releaseVersion = releaseVersion;
+  manifest.releaseSequence = releaseSequence;
+  manifest.releaseId = `v${releaseVersion}`;
+  manifest.source.tag = manifest.releaseId;
+  manifest.source.bunLockSha256 = sha256(readFileSync(join(cwd, 'bun.lock')));
+  manifest.nativeControl.manifestFingerprint = sha256(readFileSync(native.nativeManifestPath));
+  if (manifest.target.platform === 'win32') {
+    manifest.windowsServiceBootstrap = installation.releaseBuilder.windowsServiceBootstrapMetadata(inventory.payloadEntries);
+  }
+  Object.assign(manifest.inventory, {
+    byteLength: inventoryBytes.length, sha256: sha256(inventoryBytes),
+    unpackedPayloadBytes: inventory.unpackedPayloadBytes, treeFingerprint: inventory.treeFingerprint,
+  });
+  manifest.archive.name = base.archive.name.replace(base.releaseVersion, releaseVersion);
+  mkdirSync(directory);
+  const file = join(directory, manifest.archive.name);
+  await createTar({
+    cwd, file, gzip: { portable: true, level: 6 }, portable: true, noMtime: true, strict: true,
+    onWriteEntry(entry) {
+      entry.stat.mode = (entry.stat.mode & ~0o7777) | modes.get(entry.path);
+    },
+  }, [base.inventory.path, ...inventory.payloadEntries.map(({ path }) => path)]);
+  const archive = readFileSync(file);
+  manifest.archive.byteLength = archive.length;
+  manifest.archive.sha256 = sha256(archive);
+  manifest.manifestFingerprint = null;
+  manifest.manifestFingerprint = applicationDeploymentManifestFingerprint(manifest);
+  const signed = installation.signManifest(manifest);
+  write(join(directory, MANIFEST_NAME), signed.manifestBytes);
+  write(join(directory, `${MANIFEST_NAME}.sig`), signed.signatureBytes);
+  return { directory, manifest, addonBytes };
+}
+
+test('signed update preflight verifies both bundles and permits a strictly newer release with a changed addon', async (t) => {
+  const root = await realpath(mkdtempSync(join(tmpdir(), 'gjc-release-update-')));
+  const fixture = await createFixture(t);
+  try {
+    const { installation } = fixture;
+    const builder = installation.releaseBuilder;
+    const source = createSourceRepository(root, installation);
+    const native = createNativeInputs(root, installation, source.models.native);
+    const input = await inputFor(root, source.source, native);
+    await builder.buildUnsignedServiceRelease(input);
+    const { outputDirectory: currentDirectory, platform, architecture } = input;
+    const base = parseCanonicalJsonBytes(readFileSync(join(currentDirectory, MANIFEST_NAME)));
+    const payload = await readReleasePayload(currentDirectory, base);
+    write(join(currentDirectory, `${MANIFEST_NAME}.sig`), installation.signManifest(base).signatureBytes);
+    const bundle = (options) => signedUpdateBundle(root, installation, base, payload, options);
+    const candidate = await bundle();
+    const candidateDirectory = candidate.directory;
+    const update = { currentDirectory, candidateDirectory, platform, architecture };
+    const cli = ['verify-update', '--current', currentDirectory, '--candidate', candidateDirectory,
+      '--platform', platform, '--architecture', architecture];
+    const summary = (manifest, addon) => ({
+      releaseVersion: manifest.releaseVersion, releaseSequence: manifest.releaseSequence,
+      manifestFingerprint: manifest.manifestFingerprint,
+      nativeManifestFingerprint: manifest.nativeControl.manifestFingerprint, addonSha256: sha256(addon),
+    });
+    const expected = {
+      schemaVersion: 1, kind: 'signed-service-update-preflight', platform, architecture,
+      current: summary(base, readFileSync(native.nativeAddonPath)),
+      candidate: summary(candidate.manifest, candidate.addonBytes), writes: 0,
+    };
+    assert.notEqual(expected.current.addonSha256, expected.candidate.addonSha256);
+    assert.notEqual(expected.current.nativeManifestFingerprint, expected.candidate.nativeManifestFingerprint);
+    assert.deepEqual(await builder.verifySignedServiceUpdate(update), expected);
+    assert.deepEqual(await builder.runServiceReleaseCli(cli), expected);
+    const executable = fileURLToPath(installation.releaseBuilderUrl);
+    const run = spawnSync(process.execPath, [executable, ...cli], { encoding: 'utf8', timeout: 30_000 });
+    assert.ifError(run.error);
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stderr, '');
+    assert.deepEqual(JSON.parse(run.stdout), expected);
+    await refuses(builder.verifySignedServiceUpdate({ ...update, trust: {} }), 'SERVICE_RELEASE_INPUT_INVALID');
+    await refuses(builder.verifySignedServiceUpdate({ ...update, get currentDirectory() {
+      assert.fail('untrusted accessor');
+    } }), 'SERVICE_RELEASE_INPUT_INVALID');
+    for (const extra of [['--current', candidateDirectory], ['--trust', root], ['--first-install']]) {
+      await refuses(builder.runServiceReleaseCli([...cli, ...extra]), 'SERVICE_RELEASE_INPUT_INVALID');
+    }
+    for (const options of [
+      { releaseVersion: base.releaseVersion }, { releaseVersion: '0.4.0-rc.9' },
+      { releaseSequence: RELEASE_SEQUENCE }, { releaseSequence: RELEASE_SEQUENCE - 1 },
+    ]) {
+      const { directory } = await bundle(options);
+      await refuses(builder.verifySignedServiceUpdate({ ...update, candidateDirectory: directory }),
+        'SERVICE_RELEASE_TRANSITION_INVALID');
+    }
+    for (const options of [
+      { mutateSignature: corruptSignature }, { writtenAddonBytes: Buffer.from('wrong addon\n') },
+    ]) {
+      const { directory } = await bundle(options);
+      await refuses(builder.verifySignedServiceUpdate({ ...update, candidateDirectory: directory }),
+        'SERVICE_RELEASE_NATIVE_INVALID');
+    }
+    for (const directory of [currentDirectory, candidateDirectory]) {
+      const path = join(directory, `${MANIFEST_NAME}.sig`);
+      const signature = readFileSync(path);
+      write(path, corruptSignature(signature));
+      await refuses(builder.verifySignedServiceUpdate(update), 'SERVICE_RELEASE_SIGNATURE_INVALID');
+      write(path, signature);
+    }
+    const foreign = await createPinnedDeploymentInstallation({ keyIds: [candidate.manifest.signingKeyId] });
+    try {
+      for (const [purpose, bytes] of [['application', foreign.bundledApplicationTrustBytes], ['shawl', foreign.bundledShawlTrustBytes]]) {
+        const { directory } = await bundle({ deploymentKeys: { purpose, bytes } });
+        await refuses(builder.verifySignedServiceUpdate({ ...update, candidateDirectory: directory }),
+          'SERVICE_RELEASE_SIGNATURE_INVALID');
+      }
+      const signaturePath = join(candidateDirectory, `${MANIFEST_NAME}.sig`);
+      const signature = readFileSync(signaturePath);
+      write(signaturePath, foreign.signManifest(candidate.manifest).signatureBytes);
+      const rejected = spawnSync(process.execPath, [executable, ...cli], { encoding: 'utf8', timeout: 30_000 });
+      assert.ifError(rejected.error);
+      assert.equal(rejected.status, 1);
+      assert.equal(rejected.stdout, '');
+      assert.deepEqual(JSON.parse(rejected.stderr), {
+        schemaVersion: 1, kind: 'signed-service-update-refusal', code: 'SERVICE_RELEASE_SIGNATURE_INVALID', writes: 0,
+      });
+      write(signaturePath, signature);
+    } finally {
+      foreign.dispose();
+    }
+    write(join(candidateDirectory, 'extra'), 'unexpected\n');
+    await refuses(builder.verifySignedServiceUpdate(update), 'SERVICE_RELEASE_CANDIDATE_INVALID');
+    rmSync(join(candidateDirectory, 'extra'));
+    rmSync(join(candidateDirectory, `${MANIFEST_NAME}.sig`));
+    await refuses(builder.verifyUnsignedServiceRelease({ candidateDirectory }), 'SERVICE_RELEASE_CANDIDATE_INVALID');
   } finally {
     fixture.dispose();
     rmSync(root, { recursive: true, force: true });
