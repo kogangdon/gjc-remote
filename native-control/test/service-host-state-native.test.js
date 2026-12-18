@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { closeSync, openSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,7 +24,21 @@ async function build(t, source) {
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   return (input, args = []) => {
-    const run = spawnSync(executable, args, { cwd, input, timeout: 30000 });
+    // Extra arguments are rejected before stdin is read. Preload the valid
+    // request so a fast exit cannot race the parent's pipe write (EPIPE).
+    let fd;
+    let run;
+    try {
+      if (args.length) {
+        const path = join(cwd, 'request.json');
+        writeFileSync(path, input, { mode: 0o600 });
+        fd = openSync(path, 'r');
+      }
+      const io = fd === undefined ? { input } : { stdio: [fd, 'pipe', 'pipe'] };
+      run = spawnSync(executable, args, { cwd, ...io, timeout: 30000 });
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
     assert.ifError(run.error);
     assert.equal(run.signal, null, run.stderr.toString());
     assert.equal(run.stderr.toString(), '');
