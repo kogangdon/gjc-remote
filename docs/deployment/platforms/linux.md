@@ -469,6 +469,18 @@ the accepted connection and the planned transaction. Only a normal close
 within 35 seconds, followed by one observer acknowledgement at least 30
 seconds after the close the registry saw, opens the next arm.
 
+The stop must name the registry-side socket of the accepted connection.
+Startup observation ends 60 seconds after the arm and the first-install
+operation ID is not available to a later controller, so that controller
+asks the transition channel to `identify` the current epoch. It returns
+only that socket identity, only after the application PONG and only while
+the epoch is armed and no stop has been announced. It neither changes
+state nor reopens observation, and it counts against the request budget.
+The answer is input to the following stop only. It is not startup or
+health evidence, and it is the registry's own value handed back: a real
+controller must compare it with what the daemon-side collector sees
+before announcing the stop.
+
 Two kinds of failure are kept apart:
 
 | Event | Result |

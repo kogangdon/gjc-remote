@@ -499,7 +499,7 @@ function parseContract(bytes) {
           gitExecutableBlobs: 'required',
           packageBins: 'required',
           nativeAddon: 'required',
-          otherMaterializedFiles: 'producer-filesystem-mode',
+          otherMaterializedFiles: { linux: 'producer-filesystem-mode', win32: 'forbidden' },
           windowsProducerToLinuxTarget: 'refused-before-writes-or-network',
         }) ||
       JSON.stringify(contract.producer.installArguments) !== JSON.stringify([
@@ -771,7 +771,15 @@ function packageBinTargets(packageJson) {
   return targets;
 }
 
-async function walkPackageFiles({ materialRoot, realRoot, outputPrefix, ownerKey, packageJson }, addSpec) {
+// Windows targets never read the producer filesystem mode: only package bins
+// are executable. Linux targets keep the producer mode as authority.
+function packageFileExecutablePolicy({ platform, isPackageBin, mode }) {
+  if (isPackageBin) return 'required';
+  if (platform === 'win32') return 'forbidden';
+  return (mode & 0o111) !== 0 ? 'required' : 'forbidden';
+}
+
+async function walkPackageFiles({ materialRoot, realRoot, outputPrefix, ownerKey, packageJson, platform }, addSpec) {
   const bins = packageBinTargets(packageJson);
   const discovery = { nodes: 0 };
   const walk = async (physicalDirectory, relativeDirectory, ancestors) => {
@@ -817,7 +825,9 @@ async function walkPackageFiles({ materialRoot, realRoot, outputPrefix, ownerKey
           path: output,
           source: physical,
           size: fileStat.size,
-          executablePolicy: bins.has(local) || (fileStat.mode & 0o111) !== 0 ? 'required' : 'forbidden',
+          executablePolicy: packageFileExecutablePolicy({
+            platform, isPackageBin: bins.has(local), mode: fileStat.mode,
+          }),
           ownerKey,
           packageRelativePath: local,
         });
@@ -895,6 +905,7 @@ async function buildProductionClosure({ materialRoot, lock, contract, platform, 
         outputPrefix: node.root,
         ownerKey: node.key,
         packageJson: node.packageJson,
+        platform,
       }, addSpec);
     }
   }
@@ -1499,7 +1510,21 @@ export async function verifyLinuxFirstInstallRelease(input) {
 // release. Bind the entire reconstructed contract (including the registry)
 // to the tagged snapshot; never select a contract from untrusted metadata.
 function firstInstallContract(current) {
-  const snapshot = contractForVersion(current, '0.4.0-rc.15', 15);
+  const rc15 = contractForVersion(current, '0.4.0-rc.15', 15);
+  // rc.15 predates per-target executable authority; restore its signed form.
+  const snapshot = deepFreeze({
+    ...rc15,
+    producer: {
+      ...rc15.producer,
+      executableModeAuthority: {
+        gitExecutableBlobs: 'required',
+        packageBins: 'required',
+        nativeAddon: 'required',
+        otherMaterializedFiles: 'producer-filesystem-mode',
+        windowsProducerToLinuxTarget: 'refused-before-writes-or-network',
+      },
+    },
+  });
   if (canonicalJsonHash(snapshot) !== '92a4c05ec16e4019f5a75082885250ba5700d0b9d614d36347bd1f2cafe87261') fail(CODES.contract);
   return snapshot;
 }

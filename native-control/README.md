@@ -920,8 +920,26 @@ and HOME, fixed npm registry, and ignored scripts. Complete selected workspace
 and dependency files, resolved dependency edges, native aliases, and SDK source
 contracts are checked again from the unsigned archive. Windows producers refuse
 Linux targets because their filesystem metadata cannot preserve POSIX executable
-policy. Archive modes are projected from inventory policy rather than inferred
-again while packing.
+policy. Executable-mode authority is per target. Git executable blobs, package
+bins and the native addon are required on every target. For the remaining
+non-workspace package files a Linux target takes the policy from the producer
+filesystem mode, while a win32 target ignores the mode and forbids them, so the
+executable policy of a win32 bundle no longer depends on the producing OS.
+Whether a whole win32 bundle is reproduced byte for byte across producers has
+not been measured. Archive modes are projected from inventory policy rather than
+inferred again while packing.
+
+The signed rc.16 win32 bundle predates this rule. It was cross-produced on Linux
+and records 54 required files, 28 of them non-bin package files that only
+carried an executable bit; the signed rc.15 win32 bundle records exactly the
+26 that this rule yields. Their SDK external-state contract
+fingerprints therefore differ. The bundle is kept as published and its production
+contract is the file at tag `v0.4.0-rc.16`. Do not install rc.16 on Windows: a
+Windows host on rc.15 cannot update to it, and a Windows host installed from it
+cannot update to a later bundle built with this rule. The Windows path is rc.15
+directly to the next signed release. Applying this rule to the signed rc.16 win32
+inventory offline reproduces the rc.15 fingerprint; a real rebuilt bundle has not
+been checked yet.
 
 Modeled Bun-process tests demonstrate builder behavior, not real registry/SRI
 materialization. The separately invoked `test-fixtures/service-release-real-bun.mjs`
