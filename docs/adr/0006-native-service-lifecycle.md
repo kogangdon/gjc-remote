@@ -200,10 +200,25 @@ check never selects a less restrictive profile.
 The first-install approval does not confer management authority. The
 administrator must provision a fresh non-production guest and delegate
 exclusive writes to one reviewed controller for one logical transaction.
-A separate read-only observer must survive the controller and retain the
-original boot, manager, physical object, process, cgroup and connection
-evidence from before G1. No new ambient issuer, caller-supplied authority,
-or adoption of a previously observed installation is permitted.
+A separate read-only sampling process, started before G1, must survive
+every controller. It appends to one hash-chained record: the manager
+projection of the fixed unit and the manager's `LogLevel`, a cursor-chained
+excerpt of the PID 1 journal for that unit, `/proc` identity of the main
+process, whether the unit's control-group directory exists, the boot ID
+and the physical facts of the unit objects. It holds no pidfd, cgroup
+event descriptor or bus subscription, and it proves nothing about the time
+between two samples. This process is also the registry's observer: it
+receives the stop announcement, sends the retirement acknowledgement and
+appends both exchanges, with the registry's answers, to the same chain. Its
+account and privileges are fixed before G1. Connection evidence comes from
+the registry, not from this process. No new ambient issuer,
+caller-supplied authority, or adoption of a previously observed
+installation is permitted.
+
+This is a lower assurance profile than the G001 exact-stop observation,
+which subscribed to manager events and held the original pidfd. Its
+records are not G001 evidence and the G001 verifier must keep refusing
+them. They need their own profile and offline verifier.
 
 `scripts/linux-successor-journal.mjs` checks canonical evidence **offline**.
 It has no CLI selector and does not change the V1 or V3 reader. An external
@@ -249,9 +264,11 @@ The projection is the logical record acknowledged by the journal, not an
 observation of the reference file. Both agree only while no
 reference-changing step is in flight. Once that step's action entry is the
 head, or its observed entry is the single pending entry, the file may
-already hold the next record. A later reader must derive both candidates
-for that one step from the pending commitment and must not loosen the
-byte comparison. The public reference validator rejects the schema 4
+already hold the next record. A reader in this profile does not resolve
+that case: it refuses. Deriving both candidates for that one step from the
+pending commitment is a requirement for a future store reader, which is
+not implemented, and such a reader must not loosen the byte comparison.
+The public reference validator rejects the schema 4
 record on purpose. Where a real store keeps it, and how sibling reference
 inventory and status read it, is undecided and unimplemented. A matching
 projection is neither a store receipt nor evidence that a file was read.
@@ -269,11 +286,65 @@ Unlink enablement, suppress **O**, reload, stop O and prove quiescence
 before publishing the separate suppressed **C** drop-in. Keep raw file
 CAS and the full manager projection distinct. A systemd control-group stop
 may send SIGCONT and eventually SIGKILL in addition to SIGTERM. Forced exit
-is failure; never send controller signals as a fallback. Require the original
-process and sockets gone in 35 seconds from the first dispatch, then 30
-seconds without restart with gaps at most one second. A new trial needs
+is failure; never send controller signals as a fallback. A new trial needs
 its own peer epoch, registration and PONG within 60 seconds. Observe restart
 arming and enablement separately before rotating the retained metadata.
+
+In this order the unit has no reference left when it stops, and systemd
+unloads it. Measured on systemd 255.4 with a stand-in unit: immediately
+after a clean stop `InvocationID` is empty and `ExecMainPID`,
+`ExecMainCode`, `ExecMainStatus` and every timestamp are zero, exactly as
+for a unit that never ran. A start and clean stop between two such samples
+leaves both samples identical. Properties therefore cannot decide the stop
+outcome or the absence of a restart. The PID 1 journal can:
+
+| Question | Primary evidence | Rule |
+| --- | --- | --- |
+| Did the stop end normally? | PID 1 records for the original `INVOCATION_ID` | The stopping, `Deactivated successfully.` and stopped (`JOB_RESULT=done`) records exist and no record of that unit has `PRIORITY` 4 or below, that is warning or more severe |
+| Was the exit forced or late? | The same excerpt and the retained failed unit | `Result` other than `success`, a `timed out. Killing.` or `Killing process` record, or a main exit `killed/9` is failure. The 35 second bound equals the unit's `TimeoutStopSec`, after which the manager kills |
+| Was there a restart? | PID 1 records from the stopped record to the end of the quiet interval | No starting, started, failed or restart-scheduled record for the unit, and the set of `INVOCATION_ID` values over the run equals one per expected epoch |
+
+Records are selected by the trusted field `_PID=1`. The excerpt counts
+only with one boot ID and the same sequence-domain and sequence-number
+check as the first-install journal read. A unit-filtered excerpt has gaps
+in its sequence numbers by nature, so completeness is judged on the
+unfiltered range between two consecutive cursors: that range must be
+contiguous and contain no journal loss or suppression notice. Every sample
+records the manager `LogLevel`, which must be `info`, and the unit's
+`LogLevelMax`, which must be the default. Property, `/proc` and
+control-group samples are secondary: they show that the process, its
+control-group directory and the invocation were absent at each sample.
+After the unit is unloaded its `ControlGroup` property is always empty and
+shows nothing. The earlier requirement that the sockets be gone is met by
+the registry's normal close and the absence of the process. While the unit
+is still loaded,
+unchanged `InvocationID`, `ExecMainPID` and start timestamp between samples
+do show that it was not started again. `NRestarts` alone shows nothing,
+because a manual start resets it.
+
+Measure 35 seconds from the registry's stop announcement to the first
+sample without the process, then 30 seconds in which the excerpt has no
+start record. The one-second rule covers one interval per stop: from the
+last sample that still shows the process to the end of the quiet interval,
+every sample is at most one second after the previous one. Outside that
+interval a looser bound applies, which the sampled-evidence profile must
+fix together with the cursor rule above. The dispatch tick in the
+observer's acknowledgement is the registry's announcement tick, the exit
+tick is the first absent sample, and the evidence digest is the chain head.
+
+This profile cannot show:
+
+- that the original process was held and seen to exit. It shows only that
+  its PID and start time were absent at a sample;
+- the exit time more precisely than the gap between two samples, unless
+  the profile also uses the monotonic timestamp of the PID 1 records;
+- that the daemon handled SIGTERM. With manager `LogLevel` at `info` and
+  the unit unloaded, a daemon killed by the default action of SIGTERM
+  leaves the same properties and journal records as a clean exit. Only the
+  registry's normal close frame distinguishes the two;
+- a signal sent to a process other than the main one by another local
+  process. That is excluded only by the guest having no other local
+  principal.
 
 For uninstall, C is absent and the final service proof has generation zero.
 The tombstone and empty references keep the positive transaction generation.
@@ -285,11 +356,71 @@ reads of the retained proof for metadata settlement. No service replay,
 new acquisition, garbage collection or external-data deletion is admitted.
 
 Consume the one-shot decision before preparing. Failure before preparation
-does not authorize another attempt. After preparation, a new controller
-requires explicit same-transaction recovery, disruption acceptance and
-fresh checks of both the head and any pending entry. Require prior writer
-and child retirement, the same live observer and boot, a fence before and
-after every action, and unambiguous durable effects. Otherwise refuse.
+does not authorize another attempt.
+
+After preparation this profile supports recovery at two points of an
+update transaction only, and only as a planned hand-over:
+
+| Point | Published head, with no pending entry | First step on re-entry |
+| --- | --- | --- |
+| R1 | `publish-release` observed | `commit-floor`, after both publications are verified again in full |
+| R2 | `stop-old` observed | `prove-quiescence`, performed in full by the new controller |
+
+At R1 the active floor reservation of this transaction is the expected
+state, not a pending effect. Everything else is refused: any pending
+entry, an intent or action entry as the head, and every interruption of a
+rollback or uninstall. Such a refusal is decided in a read-only step that
+precedes the recovery session, the classifier and the manual-cleanup
+record, and writes nothing to CONTROL. This is an exception to the general
+rule below that false recovery is not read-only. Between R1 and its
+recovery the new release has no provisional reference yet. That is safe
+only because this profile admits no garbage collection.
+
+The stop point is named in the administrator's one-shot delegation as one
+of `none`, `R1` or `R2`, and the digest of that delegation is the plan's
+authorization commitment. It is never a request field, command-line
+argument or environment variable, exists only in the private successor
+controller, applies to update only, and takes effect at exactly one place:
+after the observed entry is appended, the head is replaced and made
+durable and no pending entry remains, before the next intent. Normal and
+resumed execution run the same step loop from a different index. A
+controller that stops there releases its locks in reverse order, reports
+a pending result with a non-zero exit, and never reports success.
+
+Recovery is accepted only at the point the original delegation named. A
+run whose delegation named `none` and which happens to end at one of the
+two heads is refused like any other interruption. Recovery needs a new
+one-shot delegation, which carries both the resumption of that transaction
+and the acceptance of the service disruption that follows, and which names
+`none` as its own stop point: a recovery is not handed over again. The
+plan's authorization commitment stays that of the original delegation,
+because every entry of a transaction carries the same plan. The digest of
+the recovery delegation is committed by the hand-over record in the
+sampling chain. Recovery takes every value it needs from the journal and
+that chain, never from the previous controller's memory. For R2 these
+include the registry's stop commitment and announcement tick, which is why
+the sampling process records its registry exchanges.
+
+Each controller runs as its own transient service unit. Re-entry requires
+the same boot and the same sampling process (PID and start time) with an
+unbroken chain, the retirement of the previous controller and the new
+controller's exclusive locks. A controller that stopped at a hand-over
+point exited non-zero, so its unit is `failed`, or already unloaded if it
+was collected; neither state is refused. Its retirement is shown by the
+PID 1 records of that unit in the chain, the absence of its PID and start
+time and the absence of its control-group directory, not by unit
+properties.
+
+A fence is one sample and one cursor read. In a resumed run a fence is
+required at every step boundary, between an observed entry and the next
+intent, and equally before `prepared` and before `committed`. The observed
+entry's physical evidence includes the chain head. Otherwise refuse.
+
+A planned hand-over is not crash recovery. This profile neither implements
+nor demonstrates recovery after controller loss, power loss or reboot, nor
+fault injection at transaction boundaries, and the general recovery matrix
+and controller-loss rules below remain unimplemented for it.
+
 These are requirements for future host integration. Logical consistency
 does not demonstrate signature verification, physical observations or
 authorization, and cannot activate a writer or advance a service journal.
@@ -449,6 +580,12 @@ stop/retrial/activation selector cannot use the later-looking phase as an
 exception. Original admitted phase and branch order remain authoritative,
 not a fresh tail advanced by classification. This does not introduce new
 platform classifier outcomes or establish concrete post-removal reachability.
+
+The isolated Linux successor profile is the exception stated in its own
+section. There both refusals, of an unsupported head and of a request
+without disruption acceptance, are decided before the classifier and the
+manual-cleanup record and write nothing. The manual-cleanup handling
+described above does not apply to that profile.
 
 Permission denial and the local returned-result checks (shape, classifier
 names, original phase, not-in-trial, or missing transaction) report actual
