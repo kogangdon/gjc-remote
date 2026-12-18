@@ -553,6 +553,66 @@ test('each deadline is enforced by the registry clock on its own', controlled, a
     const second = await started(f, 2, update, one.retirementCommitment);
     assert.equal(second.evidence.socketGeneration, 2);
   });
+  await t.test('the socket to stop is identified after the window, without the installer or its evidence', async (s) => {
+    const f = await fixture(s);
+    const [, rollback] = f.transactions;
+    const first = await installed(f);
+    await f.advance(LINUX_INSTALL_WITNESS_LIMITS.windowMs + 1000);
+    // A later controller has neither the first-install operation ID nor a
+    // startup observation. It learns only the registry-side socket identity.
+    const identified = await f.transition.request('identify', { trial: 1 });
+    assert.deepEqual(Object.keys(identified).sort(), ['socket', 'socketGeneration', 'trial']);
+    assert.deepEqual(identified, { trial: 1, socketGeneration: 1, socket: first.evidence.peer.socket });
+    // Read-only and repeatable with a fresh challenge. It does not reopen observation.
+    assert.deepEqual(await f.transition.request('identify', { trial: 1 }), identified);
+    await assert.rejects(f.g1.request('observe', first.operationId), g1Refusal);
+    // The same sealed request is not answered twice.
+    const sealed = f.transition.seal('identify', { trial: 1 });
+    assert.deepEqual(await f.transition.send(sealed), identified);
+    await assert.rejects(f.transition.send(sealed), refusal);
+    for (const [client, fields] of [[f.transition, { trial: 2 }], [f.transition, { trial: 0 }],
+      [f.transition, { trial: 1, transaction: update }], [f.observer, { trial: 1 }],
+      [f.client('transition', f.keys.ipcKey), { trial: 1 }], [f.client('transition', f.keys.observerKey), { trial: 1 }]]) {
+      await assert.rejects(client.request('identify', fields), refusal);
+    }
+    const expected = await f.transition.request('stop-expect', { trial: 1, transaction: update, socket: identified.socket, ordinal: 4 });
+    // Nothing is identified once the stop is announced, or before the next epoch has answered.
+    await assert.rejects(f.transition.request('identify', { trial: 1 }), refusal);
+    await closeNormally(first.process.socket);
+    await f.advance(31_000);
+    const { retirementCommitment } = await f.observer.request('retired', retirementFields(1, update, expected));
+    await assert.rejects(f.transition.request('identify', { trial: 1 }), refusal);
+    await f.transition.request('arm', { trial: 2, transaction: update, retirementCommitment });
+    await assert.rejects(f.transition.request('identify', { trial: 2 }), refusal);
+    const silent = f.daemon({ answer: false });
+    await silent.ready;
+    await until(() => f.transition.request('observe', { trial: 2, transaction: update }), (value) => value.state === 'registered');
+    await assert.rejects(f.transition.request('identify', { trial: 2 }), refusal);
+    silent.answer();
+    const next = await until(() => f.transition.request('observe', { trial: 2, transaction: update }), (value) => value.state === 'pong');
+    const again = await f.transition.request('identify', { trial: 2 });
+    assert.deepEqual(again, { trial: 2, socketGeneration: 2, socket: next.peer.socket });
+    assert.notEqual(again.socket.inode, identified.socket.inode);
+    // After this epoch's window the identity is still returned while its
+    // startup observation, at the same moment, is refused.
+    await f.advance(LINUX_INSTALL_WITNESS_LIMITS.windowMs + 1000);
+    assert.deepEqual(await f.transition.request('identify', { trial: 2 }), again);
+    await assert.rejects(f.transition.request('observe', { trial: 2, transaction: update }), refusal);
+    // The retired epoch's identity cannot stop the new one; the current one can.
+    await assert.rejects(f.transition.request('stop-expect', { trial: 2, transaction: rollback, socket: identified.socket, ordinal: 4 }), refusal);
+    assert.match((await f.transition.request('stop-expect', { trial: 2, transaction: rollback, socket: again.socket, ordinal: 4 })).stopCommitment, /^[0-9a-f]{64}$/);
+  });
+  await t.test('a latched registry identifies nothing, although the accepted connection is still open', async (s) => {
+    const f = await fixture(s);
+    const first = await installed(f);
+    assert.equal((await f.transition.request('identify', { trial: 1 })).trial, 1);
+    // A duplicate connection latches the registry and leaves the accepted
+    // one open, so only the latch itself can refuse the request.
+    await f.daemon().ready.catch(() => {});
+    await delay(100);
+    assert.equal(first.process.socket.readyState, WebSocket.OPEN);
+    await assert.rejects(f.transition.request('identify', { trial: 1 }), refusal);
+  });
   await t.test('a PONG after the startup window fails the epoch at the PONG itself', async (s) => {
     const f = await fixture(s);
     const operationId = randomBytes(32).toString('hex');
