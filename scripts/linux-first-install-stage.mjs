@@ -20,16 +20,8 @@ import { inspectPinnedVendorRoutes, pinnedVendorPackagePath, provePinnedWsPeerAb
 import { firstInstallCopySha256 } from './linux-first-install-copy.mjs';
 import { renderFirstInstallNetworkTemplate } from '../native-control/src/service-linux-first-install-scope.js';
 
-export const FIRST_INSTALL_FIXED = Object.freeze({
-  guest: 'gjc-issue240-first-install', generationPath: '/opt/gjc-first-install/g003-first-install-v1',
-  platform: 'linux', architecture: 'x64', version: '0.4.0-rc.15', sequence: 15,
-  nodeVersion: '26.12.1',
-  applicationFingerprint: '7fcce1e7e07fcd4e06ff2ba74c6cec3990d10431ea65692575f9bdfb4b499b2e',
-  archiveSha256: '6c4fd377c178a2c474e2196fb6bfe827739dbbe0a383f336441e9678562bed7d',
-  manifestName: 'gjc-remote-service-linux-x64.manifest.json',
-  signatureName: 'gjc-remote-service-linux-x64.manifest.json.sig',
-  archiveName: 'gjc-remote-service-0.4.0-rc.15-linux-x64.tar.gz',
-});
+import { FIRST_INSTALL_FIXED } from './linux-first-install-snapshot.mjs';
+export { FIRST_INSTALL_FIXED };
 const jsonLimits = { maxBytes: 16 * 1024 * 1024, maxDepth: 32, maxNodes: 500000 };
 const sourceRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const generated = 'native-control/src/service-controller-private-inventory.generated.js';

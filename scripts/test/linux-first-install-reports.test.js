@@ -19,6 +19,7 @@ import { canonicalServiceReceipt } from '../../native-control/src/service-cli.js
 import { exactStopRunningManager } from '../../native-control/scripts/linux-first-install-exact-stop-evidence.mjs';
 import { FIRST_INSTALL_FIXED } from '../linux-first-install-stage.mjs';
 import { statusPins } from '../prepare-linux-v3-status.mjs';
+import { exerciseSuccessorJournal } from '../test-fixtures/linux-successor-journal.mjs';
 
 // Controlled OFFLINE JOIN tests. Only candidate inspection is a data-only double;
 // real public/shared/exact-stop validators and bounded filesystem reads execute.
@@ -126,7 +127,7 @@ function floorHistory(roles, base = 700) {
 
 async function fixture(t, { networkProfile = 'systemd-private', daemonPid = 42001, mutatePeer, mutateStartup,
   legacyJournal = false, legacyApplication = false, intentOverrides, applicationOverrides, spliceHistory = false,
-  reserveTransaction = 0, commitTransaction = 1, illegalPhase } = {}) {
+  reserveTransaction = 0, commitTransaction = 1, illegalPhase, createEnablementDirectory = false } = {}) {
   const privateNetwork = networkProfile === 'systemd-private';
   const root = await realpath(await mkdtemp(join(tmpdir(), 'gjc-first-install-reports-'))); await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -207,7 +208,9 @@ async function fixture(t, { networkProfile = 'systemd-private', daemonPid = 4200
     ['trial-start-intent', 'intent'], ['trial-start-intent', 'action'], ['trial-start-observed', 'observed'],
     ...(illegalPhase ? [[illegalPhase, 'observed']] : []),
     ['starting', 'intent'], ['startup-observed', 'observed'],
-    ...actions('activation-observed'), ['committed', 'observed'],
+    ...actions('activation-observed'),
+    ...(createEnablementDirectory ? ['intent', 'action', 'observed'].map(step => ['activation-observed', step]) : []),
+    ['committed', 'observed'],
   ]) {
     const publicationEvidence = phase === 'publication-intent' ? { ...publication, ...intentOverrides } : phase === 'publication-observed' ? publication : null;
     journal.push(buildServiceTransaction({ ...(legacyJournal ? {} : { ...packageProof, publicationEvidence }),
@@ -396,6 +399,13 @@ async function fixture(t, { networkProfile = 'systemd-private', daemonPid = 4200
     },
   };
   await value.save(); return value;
+}
+
+for (const createEnablementDirectory of [false, true]) {
+  test(`successor journal requires a complete ${createEnablementDirectory ? 38 : 35}-entry installation`, async t => {
+    const f = await fixture(t, { createEnablementDirectory });
+    exerciseSuccessorJournal(f.documents['protected-running.json'].before, f.candidate);
+  });
 }
 
 test('V3 status binds the final journal head and two distinct manager projections', async t => {

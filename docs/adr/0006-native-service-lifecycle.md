@@ -195,6 +195,82 @@ namespace path. Both verify the actual peer and daemon namespace identities,
 the loopback socket pair and fresh application heartbeat. A failed isolation
 check never selects a less restrictive profile.
 
+### Linux x64 daemon successor evidence (isolated qualification only)
+
+The first-install approval does not confer management authority. The
+administrator must provision a fresh non-production guest and delegate
+exclusive writes to one reviewed controller for one logical transaction.
+A separate read-only observer must survive the controller and retain the
+original boot, manager, physical object, process, cgroup and connection
+evidence from before G1. No new ambient issuer, caller-supplied authority,
+or adoption of a previously observed installation is permitted.
+
+`scripts/linux-successor-journal.mjs` checks canonical evidence **offline**.
+It has no CLI selector and does not change the V1 or V3 reader. An external
+anchor digest binds the G1 snapshot, installation identity, machine, boot,
+collector and original physical evidence commitment. Require the complete
+35- or 38-entry V3 install, registration, floor history r0–2, settlement,
+original application and template bindings. Preserve this prefix in the
+same journal. The only successor paths are:
+
+| Generation | Operation | Current / previous after commit | Committed floor |
+| --- | --- | --- | --- |
+| G1 | Install A | A / none | 15 |
+| G2 | Update to B | B / A | 16 |
+| G3 | Roll back to the exact retained A | A / B | 16 |
+| G4 | Uninstall | none / none | 16 |
+| G2 alternative | Uninstall directly after G1 | none / none | 15 |
+
+Successor records use the private `linux-daemon-successor-v1` profile.
+The new generation and nonce identify the service operation; a publication
+retains its original binding when its service slot changes. Link O to the
+preceding committed F. Each transaction binds a different authorization
+commitment, its entire plan, its anchor and the preceding entry digest.
+Begin with `prepared`, then one ordered intent/action/observed triple per
+step. `committed` is distinct from the last observed step. One unpublished
+entry may follow a verified head, including the first prepared or last
+committed entry. Validate it separately; never count it as published.
+The external head and pending commitments must describe those exact bytes.
+Do not repair a head based on this comparison alone.
+
+For a first update there is no published B to inspect. Under the existing
+locks, authenticate all of installed A, the retained offline B, its signed
+inventory, compatibility and destination absence. Only then may a future
+management implementation prepare, reserve, acquire and publish B.
+Reopen and verify both publications in that same session before allowing
+service effects. Protect B in a provisional reference. Rollback instead
+reopens the exact previous publication without reservation or reacquisition.
+Use each build's own trusted signatures, not a manual digest-pair list.
+
+Unlink enablement, suppress **O**, reload, stop O and prove quiescence
+before publishing the separate suppressed **C** drop-in. Keep raw file
+CAS and the full manager projection distinct. A systemd control-group stop
+may send SIGCONT and eventually SIGKILL in addition to SIGTERM. Forced exit
+is failure; never send controller signals as a fallback. Require the original
+process and sockets gone in 35 seconds from the first dispatch, then 30
+seconds without restart with gaps at most one second. A new trial needs
+its own peer epoch, registration and PONG within 60 seconds. Observe restart
+arming and enablement separately before rotating the retained metadata.
+
+For uninstall, C is absent and the final service proof has generation zero.
+The tombstone and empty references keep the positive transaction generation.
+After the tombstone, remove only the owned instance, reload, and prove
+absence even if the shared template sentinel remains. Remove startup,
+previous (G4 only) and current records by CAS before releasing references.
+Afterward only the exact pending anchor and original tombstone can scope
+reads of the retained proof for metadata settlement. No service replay,
+new acquisition, garbage collection or external-data deletion is admitted.
+
+Consume the one-shot decision before preparing. Failure before preparation
+does not authorize another attempt. After preparation, a new controller
+requires explicit same-transaction recovery, disruption acceptance and
+fresh checks of both the head and any pending entry. Require prior writer
+and child retirement, the same live observer and boot, a fence before and
+after every action, and unambiguous durable effects. Otherwise refuse.
+These are requirements for future host integration. Logical consistency
+does not demonstrate signature verification, physical observations or
+authorization, and cannot activate a writer or advance a service journal.
+
 This ADR approves the contract. The repository now contains source-level
 lifecycle CLI/entrypoint, orchestration, protected-store, acquisition, and
 Linux/Windows fake-driver implementations with contract tests. Those artifacts
