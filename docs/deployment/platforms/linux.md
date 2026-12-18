@@ -431,6 +431,24 @@ Require empty tree and retired socket within 35 seconds, then at least
 30 seconds without restart before the stopped lookup. Never select a
 replacement or retry an uncertain signal.
 
+**Successor diagnostics (not a service operation).** For the isolated
+Linux x64 qualification, the administrator retains the signed rc.15 and
+rc.16 application bundles under `/opt/gjc-successor/sources/1` and
+`/opt/gjc-successor/sources/2`, respectively. Each protected directory
+contains only the application manifest, its signature and the archive.
+The private reader verifies the files through retained descriptors and
+checks both archive passes, native aliases and SDK metadata. Each addon
+is checked against its own signed build, not the other version's hash.
+
+The separate publication reader compares two complete SDK tree listings
+against the independently retained original listing. It checks the stricter
+release ACL on the root and every descendant during both scans and reads
+all file bodies between them, including `bundle-files.json`. Its ten-minute
+per-call ceiling cannot extend an enclosing operation's deadline. These
+observations are not an installation receipt, a lock, or proof of an
+uninterrupted mount or process lifetime. Neither reader authorizes
+`update`, `rollback`, `recover` or `uninstall`.
+
 **Historical V2 experiment only.** Do not reuse or relabel `dwait` copies,
 approvals or reports for V3. The `dwait` test uses separate **running-only and stopped-only** status
 copies, not the installer or a generic Linux status configuration.
