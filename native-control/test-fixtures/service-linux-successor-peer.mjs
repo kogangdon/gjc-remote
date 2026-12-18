@@ -385,6 +385,21 @@ async function start(input) {
       if (trial < 2 || f.trial !== trial || !sameTransaction(f.transaction, trial - 2)) refused();
       return { ...await snapshot(trial), trial };
     }
+    if (body.operation === 'identify') {
+      // A stop is announced long after the startup window, when no observe can
+      // return the registry-side socket identity any more, and the
+      // first-install operation ID never leaves its installer. This read-only
+      // request returns only that identity for the accepted connection of the
+      // current epoch. It carries no startup evidence and extends no window.
+      const f = exact(body, ['schemaVersion', 'operation', 'scope', 'trial', 'challenge']);
+      if (!usable(f.trial) || record === null || record.pongAtNs === null) refused();
+      const original = record;
+      const { socket } = await capture(currentSocket());
+      // currentSocket() again: a connection that began closing during the
+      // capture is not identified, as in the startup snapshot.
+      if (!usable(f.trial) || record !== original || socket === null || currentSocket() === null) refused();
+      return { trial, socketGeneration: trial, socket };
+    }
     const f = exact(body, ['schemaVersion', 'operation', 'scope', 'trial', 'transaction', 'socket', 'ordinal', 'challenge']);
     if (f.operation !== 'stop-expect' || !usable(f.trial) || record === null || record.pongAtNs === null ||
         !sameTransaction(f.transaction, trial - 1) || !Number.isSafeInteger(f.ordinal) || f.ordinal < 1) refused();
