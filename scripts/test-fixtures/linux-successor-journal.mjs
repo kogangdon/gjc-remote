@@ -5,7 +5,10 @@ import {
   buildServiceManifest, buildServiceOldProof, buildServiceResourceProof, buildServiceTombstone, buildServiceStartupProof,
   validateLinuxPackageJournalPrefix, validateServiceTransaction, validateServiceReferenceRecord,
 } from '../../shared/service-lifecycle-envelope.js';
-import { checkLinuxSuccessorReferences, inspectLinuxSuccessorJournal, projectLinuxSuccessorReferences } from '../linux-successor-journal.mjs';
+import {
+  appendLinuxSuccessorEntry, checkLinuxSuccessorReferences, headLinuxSuccessorEntry, inspectLinuxSuccessorJournal,
+  nextLinuxSuccessorStep, planLinuxSuccessorTransaction, projectLinuxSuccessorReferences,
+} from '../linux-successor-journal.mjs';
 
 const encode = value => canonicalJsonBytes(value, { maxBytes: 16 << 20, maxNodes: 500000, maxDepth: 48 });
 const fingerprint = value => hash(value, { maxBytes: 16 << 20, maxNodes: 500000, maxDepth: 48 });
@@ -329,6 +332,88 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
     const { transactionFingerprint, ...body } = entries[0];
     const extra = { ...body, previousJournalFingerprint: entries.at(-1).transactionFingerprint };
     assert.throws(() => inspect([...entries, { ...extra, transactionFingerprint: hash(extra) }]), invalid);
+
+    // Generation. Drive the generator with only what the history cannot know
+    // and compare every entry and head it proposes with the hand-built history
+    // above, byte for byte. The generator never publishes: this loop plays the
+    // store by accepting the pending entry together with its head.
+    const built = [];
+    const parts = () => input(built);
+    assert.equal(nextLinuxSuccessorStep(...parts()), null);
+    for (const [index, row] of entries.entries()) {
+      const before = parts();
+      let document;
+      if (row.ordinal === 0) {
+        const release = row.operation === 'update';
+        const request = { operation: row.operation, transactionId: row.transactionId, transactionNonce: row.transactionNonce,
+          authorityFingerprint: row.plan.authorityFingerprint,
+          candidate: release ? { applicationManifestFingerprint: row.plan.candidate.applicationManifestFingerprint,
+            releaseTreeFingerprint: row.plan.candidate.releaseTreeFingerprint,
+            compatibilityFingerprint: row.plan.candidate.compatibilityFingerprint } : null,
+          suppressedCandidate: release ? row.plan.suppressedCandidate : null, afterResource: release ? row.plan.afterResource : null };
+        // A transaction cannot be appended, only planned, and a plan cannot be opened twice.
+        assert.throws(() => appendLinuxSuccessorEntry(...before, {}), invalid);
+        for (const change of [{ operation: row.operation === 'uninstall' ? 'update' : 'uninstall' }, { authorityFingerprint: 'x' },
+          { transactionNonce: 'short' }, { extra: true },
+          ...(release ? [{ afterResource: null }, { candidate: null }, { suppressedCandidate: row.plan.afterResource }]
+            : [{ afterResource: hash('supplied') }, { candidate: row.plan.candidate }]),
+          ...(index > 0 ? [{ transactionId: entries[0].transactionId }, { transactionNonce: entries[0].transactionNonce },
+            { authorityFingerprint: entries[0].plan.authorityFingerprint }] : [])]) {
+          assert.throws(() => planLinuxSuccessorTransaction(...before, { ...request, ...change }), invalid);
+        }
+        document = planLinuxSuccessorTransaction(...before, request);
+      } else {
+        const step = nextLinuxSuccessorStep(...before);
+        assert.deepEqual([step.action, step.substep, step.ordinal, step.transactionId, step.serviceGeneration],
+          [row.action, row.substep, row.ordinal, row.transactionId, row.serviceGeneration]);
+        const supplied = row.substep === 'observed' && row.action !== 'committed' && step.expected === null;
+        if (row.substep === 'observed' && row.action !== 'committed' && !supplied) assert.deepEqual(step.expected, row.evidence);
+        // Evidence is taken from the caller only where the history does not fix it, and nowhere else.
+        assert.throws(() => appendLinuxSuccessorEntry(...before, supplied ? {} : { evidence: row.evidence }), invalid);
+        assert.throws(() => planLinuxSuccessorTransaction(...before, { operation: row.operation, transactionId: 'another',
+          transactionNonce: 'f'.repeat(32), authorityFingerprint: hash('another'), candidate: null,
+          suppressedCandidate: null, afterResource: null }), invalid);
+        document = appendLinuxSuccessorEntry(...before, supplied ? { evidence: row.evidence } : {});
+      }
+      const proposed = JSON.parse(document).entries;
+      assert.equal(proposed.length, built.length + 1);
+      assert.deepEqual(proposed.at(-1), row);
+      assert.deepEqual(document, input([...built, row], 1)[0]);
+      // The proposal is pending. It has no head yet and cannot be extended.
+      const pendingParts = input([...built, row], 1);
+      assert.equal(inspectLinuxSuccessorJournal(...pendingParts).pending, true);
+      assert.throws(() => nextLinuxSuccessorStep(...pendingParts), invalid);
+      assert.throws(() => appendLinuxSuccessorEntry(...pendingParts, {}), invalid);
+      if (row.action === 'committed' && index + 1 < entries.length) {
+        // Even where the next transaction would be legal, it is not planned on top of an unpublished entry.
+        const following = entries[index + 1];
+        const release = following.operation === 'update';
+        assert.throws(() => planLinuxSuccessorTransaction(...pendingParts, { operation: following.operation,
+          transactionId: following.transactionId, transactionNonce: following.transactionNonce,
+          authorityFingerprint: following.plan.authorityFingerprint,
+          candidate: release ? { applicationManifestFingerprint: following.plan.candidate.applicationManifestFingerprint,
+            releaseTreeFingerprint: following.plan.candidate.releaseTreeFingerprint,
+            compatibilityFingerprint: following.plan.candidate.compatibilityFingerprint } : null,
+          suppressedCandidate: release ? following.plan.suppressedCandidate : null,
+          afterResource: release ? following.plan.afterResource : null }), invalid);
+      }
+      assert.throws(() => headLinuxSuccessorEntry(...before), invalid);
+      const head = headLinuxSuccessorEntry(...pendingParts);
+      built.push(row);
+      assert.deepEqual(head, encode(JSON.parse(parts()[0]).head));
+    }
+    assert.equal(nextLinuxSuccessorStep(...parts()), null);
+    assert.equal(inspectLinuxSuccessorJournal(...parts()).removed, true);
+    // Nothing can be planned once the service is removed.
+    assert.throws(() => planLinuxSuccessorTransaction(...parts(), { operation: 'uninstall', transactionId: 'late',
+      transactionNonce: 'e'.repeat(32), authorityFingerprint: hash('late'), candidate: null, suppressedCandidate: null,
+      afterResource: null }), invalid);
+    // The generator does not accept a head or commitment that the checker refuses.
+    for (const changes of [{ headFingerprint: hash('wrong') }, { anchorFingerprint: hash('wrong') }]) {
+      const wrong = input(entries.slice(0, 4), 0, changes);
+      assert.throws(() => nextLinuxSuccessorStep(...wrong), invalid);
+      assert.throws(() => appendLinuxSuccessorEntry(...wrong, {}), invalid);
+    }
   }
   const reboot = structuredClone(anchor);
   reboot.boot = reboot.snapshot.bootId = 'abcd1234-0000-0000-0000-0123456789ab';
