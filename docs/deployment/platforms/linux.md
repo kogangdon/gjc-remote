@@ -54,7 +54,9 @@ Controller death does not stop a running trial and is not a watchdog. Automatic
 activation remains suppressed; same-boot recovery may continue only from the
 exact persisted boundary and current epoch. Otherwise stop the exact lineage,
 prove quiescence, and retrial. Reboot while suppressed leaves the service
-stopped and requires a fresh trial.
+stopped and requires a fresh trial. The isolated successor profile below is
+narrower: it resumes an update at two planned hand-over points only and
+refuses everything else.
 
 The daemon's shared template is immutable and release-independent; each
 instance is pinned by its proof-owned drop-in and derived `HOST_ID` service
@@ -424,6 +426,10 @@ Neither copy is a generic service reader. Do not modify the original
 installation or activate a stock slot.
 
 Require original-process exit evidence independently of the stopped CLI.
+The following applies to the G001 stop only, where the unit stayed enabled
+and was signalled through its pidfd. After a successor stop the unit is
+unloaded and retains none of these values, so do not cite this as the
+successor projection.
 After a separately authorized single pidfd SIGTERM, every stopped sample
 must retain the original InvocationID and ExecMainPID, with MainPID 0,
 UID `[not set]`, empty ControlGroup, inactive/dead and successful exit.
@@ -491,21 +497,27 @@ Two kinds of failure are kept apart:
 | No normal close within 35 seconds of the announced stop | Registry fails for good |
 | Frame above 16 KiB, or a failed send, on the accepted connection | Registry fails for good |
 | Malformed, binary or repeated REGISTER frame on the accepted connection | Registry fails for good. The real registry also closes such a connection, so the tests show the outcome but not this check on its own |
-| Observer reports a forced exit or a sampling gap above one second for that stop | Registry fails for good; a later favourable report is refused |
+| Observer reports a forced exit, or a gap above one second between samples from the last sample with the process to the end of the quiet interval, for that stop | Registry fails for good; a later favourable report is refused |
 | Observer reports an exit later than 35 seconds after a dispatch that lies between the announced stop and the observed close | Registry fails for good; a later favourable report is refused |
 | Wrong key, scope, transaction or order, replayed challenge, fourth arm | That request is refused; state is unchanged |
 | Late callback or frame of a retired epoch | Ignored |
 
 The fixture does not load code, open the store, call systemd or send
-signals. The observer's dispatch, exit, quiet and sample-gap ticks are
-its own statements, in `CLOCK_MONOTONIC` nanoseconds of this boot as read
-by `process.hrtime.bigint()`. The registry checks only that the dispatch
-lies between the announced stop and the close it saw, and that the quiet
-interval has passed on its own clock. It cannot see a SIGKILL that follows
-a normal close frame, and the daemon also closes normally from its
-fatal-error path, so the observer's `forced` report is the only channel
-for that fact. The acknowledgement is authenticated input, not process or
-manager evidence; the independent observer must retain that separately.
+signals. All ticks are `CLOCK_MONOTONIC` nanoseconds of this boot as read
+by `process.hrtime.bigint()`. In the sampled-evidence profile of ADR 0006
+the dispatch tick is the registry's own stop announcement tick handed
+back, the exit tick is the first sample without the process, the quiet
+tick is the last sample of the unbroken interval and the evidence digest
+is the head of the sampling chain. The registry checks only that the
+dispatch lies between the announced stop and the close it saw, and that
+the quiet interval has passed on its own clock. It cannot see a SIGKILL
+that follows a normal close frame, and the daemon also closes normally
+from its fatal-error path, so the observer's `forced` report is the only
+channel for that fact. The observer derives it from the manager's journal
+records and the retained failed unit. It cannot tell a daemon killed by the
+default action of SIGTERM from a clean exit; only the normal close frame
+does. The acknowledgement is authenticated input, not process or manager
+evidence; the sampling process retains the chain it commits to.
 
 The heartbeat (250 ms, 2 second timeout) applies for the whole run, and any
 other local process that connects once to the loopback listener ends it.
