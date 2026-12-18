@@ -233,6 +233,29 @@ committed entry. Validate it separately; never count it as published.
 The external head and pending commitments must describe those exact bytes.
 Do not repair a head based on this comparison alone.
 
+The same replay projects the reference record that the published head
+implies, as canonical bytes. Until the first observed reference change it
+is the original G1 record, byte for byte. Afterwards it is a private
+schema 4 record bound to the profile, anchor and service. Each slot carries
+its service generation, transaction ID and nonce together with the
+complete application and shared-template bindings. A keeps its original
+schema 3 binding under a new slot after rollback, and B keeps the schema 1
+binding observed at publication. Empty references after removal carry the
+removing transaction's positive generation. An unpublished entry never
+changes the projection. Every slot keeps the shared-template binding of
+the G1 record, because the journal has no step that replaces the template.
+
+The projection is the logical record acknowledged by the journal, not an
+observation of the reference file. Both agree only while no
+reference-changing step is in flight. Once that step's action entry is the
+head, or its observed entry is the single pending entry, the file may
+already hold the next record. A later reader must derive both candidates
+for that one step from the pending commitment and must not loosen the
+byte comparison. The public reference validator rejects the schema 4
+record on purpose. Where a real store keeps it, and how sibling reference
+inventory and status read it, is undecided and unimplemented. A matching
+projection is neither a store receipt nor evidence that a file was read.
+
 For a first update there is no published B to inspect. Under the existing
 locks, authenticate all of installed A, the retained offline B, its signed
 inventory, compatibility and destination absence. Only then may a future

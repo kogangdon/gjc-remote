@@ -449,6 +449,56 @@ observations are not an installation receipt, a lock, or proof of an
 uninterrupted mount or process lifetime. Neither reader authorizes
 `update`, `rollback`, `recover` or `uninstall`.
 
+**Successor registry fixture (test only).** The first-install peer admits
+one connection and fails on its first close. It stays unchanged.
+`native-control/test-fixtures/service-linux-successor-peer.mjs` is a
+separate fixture for the isolated `gjc-issue240-successor` guest. One
+registry started before G1 admits at most three daemon connections on the
+same listener. The successor transactions are fixed at start. G1 uses
+the unchanged first-install request and response with its own key. Later
+steps use two further keys, one for the transition channel and one for the
+observer channel. All three differ from each other and from `HOST_TOKEN`.
+Every successor-channel request is bound to the machine, boot, service key
+and this registry invocation. The guest name is a fixed label of the
+fixture, not a value it can verify.
+
+Each epoch runs REGISTER, confirmed REGISTER_OK, a confirmed application
+PING and the application PONG. The connection, the registration and the
+PONG must all fall within 60 seconds of the arm. A stop is announced for
+the accepted connection and the planned transaction. Only a normal close
+within 35 seconds, followed by one observer acknowledgement at least 30
+seconds after the close the registry saw, opens the next arm.
+
+Two kinds of failure are kept apart:
+
+| Event | Result |
+| --- | --- |
+| Unannounced close, non-normal close code, socket error | Registry fails for good |
+| Duplicate connection, or one before an arm or after the window | Registry fails for good |
+| Window passes without the application PONG | Registry fails for good |
+| No normal close within 35 seconds of the announced stop | Registry fails for good |
+| Frame above 16 KiB, or a failed send, on the accepted connection | Registry fails for good |
+| Malformed, binary or repeated REGISTER frame on the accepted connection | Registry fails for good. The real registry also closes such a connection, so the tests show the outcome but not this check on its own |
+| Observer reports a forced exit or a sampling gap above one second for that stop | Registry fails for good; a later favourable report is refused |
+| Observer reports an exit later than 35 seconds after a dispatch that lies between the announced stop and the observed close | Registry fails for good; a later favourable report is refused |
+| Wrong key, scope, transaction or order, replayed challenge, fourth arm | That request is refused; state is unchanged |
+| Late callback or frame of a retired epoch | Ignored |
+
+The fixture does not load code, open the store, call systemd or send
+signals. The observer's dispatch, exit, quiet and sample-gap ticks are
+its own statements, in `CLOCK_MONOTONIC` nanoseconds of this boot as read
+by `process.hrtime.bigint()`. The registry checks only that the dispatch
+lies between the announced stop and the close it saw, and that the quiet
+interval has passed on its own clock. It cannot see a SIGKILL that follows
+a normal close frame, and the daemon also closes normally from its
+fatal-error path, so the observer's `forced` report is the only channel
+for that fact. The acknowledgement is authenticated input, not process or
+manager evidence; the independent observer must retain that separately.
+
+The heartbeat (250 ms, 2 second timeout) applies for the whole run, and any
+other local process that connects once to the loopback listener ends it.
+Both fail closed. The guest must have no other local principal.
+
 **Historical V2 experiment only.** Do not reuse or relabel `dwait` copies,
 approvals or reports for V3. The `dwait` test uses separate **running-only and stopped-only** status
 copies, not the installer or a generic Linux status configuration.
