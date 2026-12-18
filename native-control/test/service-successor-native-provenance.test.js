@@ -10,13 +10,62 @@ import {
   successorNativeSignaturePreimage, verifySuccessorNativeBuildManifest as verify,
 } from '../src/service-successor-native-provenance.js';
 
+// Written out independently of the module so a drifted contract cannot validate itself.
 const contract = {
-  contractVersion: 5, contractRevision: 3, napi: 8, successorSessionVersion: 1,
-  capabilities: ['open_successor_control', 'acquire_successor_lock', 'close_service_handle'],
+  contractVersion: 5, contractRevision: 3, napi: 8, successorSessionVersion: 2,
+  capabilities: [
+    'open_successor_control',
+    'acquire_successor_lock',
+    'close_service_handle',
+    'open_successor_artifact_root',
+    'open_service_directory',
+    'read_service_file',
+    'list_service_directory',
+    'publish_service_file_atomic',
+    'remove_service_object_exact',
+    'begin_service_artifact_write',
+    'write_service_artifact_chunk',
+    'finish_service_artifact_write',
+    'seal_service_directory',
+    'publish_service_directory_no_replace',
+    'open_service_external_root',
+    'read_service_external_object',
+    'read_file_facts_no_follow',
+    'verify_exact_service_acl',
+    'open_linux_service_scope',
+    'read_linux_service_object',
+    'publish_linux_service_object',
+    'remove_linux_service_object',
+    'read_boot_id',
+    'read_process_facts',
+    'read_linux_service_cgroup',
+  ],
   capabilitySignatures: {
     open_successor_control: ['roles', 'expectedBinding'],
     acquire_successor_lock: ['rootHandle', 'scope', 'serviceKey', 'expectedPair'],
     close_service_handle: ['handle'],
+    open_successor_artifact_root: ['controlRootHandle', 'rootKind'],
+    open_service_directory: ['parentHandle', 'name', 'access', 'expectedIdentity', 'lockHandle'],
+    read_service_file: ['parentHandle', 'name', 'maxBytes'],
+    list_service_directory: ['directoryHandle', 'maxEntries', 'lockHandle'],
+    publish_service_file_atomic: ['parentHandle', 'name', 'bytes', 'expected', 'lockHandle'],
+    remove_service_object_exact: ['parentHandle', 'name', 'expected', 'lockHandle'],
+    begin_service_artifact_write: ['parentHandle', 'name', 'expectedSize', 'expectedSha256', 'artifactLockHandle'],
+    write_service_artifact_chunk: ['writerHandle', 'expectedOffset', 'bytes'],
+    finish_service_artifact_write: ['writerHandle', 'finalProfile'],
+    seal_service_directory: ['directoryHandle', 'expectedIdentity', 'artifactLockHandle'],
+    publish_service_directory_no_replace: ['source', 'destinationParent', 'name', 'expectedSourceIdentity', 'artifactLockHandle'],
+    open_service_external_root: ['absolutePath', 'profile', 'roles'],
+    read_service_external_object: ['externalRootHandle', 'relativePath', 'mode', 'maxBytes'],
+    read_file_facts_no_follow: ['path', 'maxBytes'],
+    verify_exact_service_acl: ['path', 'roles', 'profile'],
+    open_linux_service_scope: ['roles', 'serviceKey', 'access'],
+    read_linux_service_object: ['scopeHandle', 'objectKind'],
+    publish_linux_service_object: ['scopeHandle', 'objectKind', 'bytes', 'expected', 'lockHandle'],
+    remove_linux_service_object: ['scopeHandle', 'objectKind', 'expected', 'lockHandle'],
+    read_boot_id: [],
+    read_process_facts: ['pid'],
+    read_linux_service_cgroup: ['cgroupPath'],
   },
 };
 const purpose = 'gjc.successor.controller-native/v1';
@@ -107,7 +156,7 @@ test('exact signed manifest, native 2.1.0 package, canonical envelopes and obser
   const input = candidate();
   for (const patch of [{ ...controllerNativeContract }, { addon: 'native_control.node' }, { arch: 'arm64' },
     { platform: 'win32' }, { version: '2.0.0' }, { sourceTreeSha256: hash('different') }, { sha256: hash('wrong payload') },
-    { capabilities: [...contract.capabilities].reverse() }, { successorSessionVersion: 2 }, { extra: true }]) {
+    { capabilities: [...contract.capabilities].reverse() }, { successorSessionVersion: 1 }, { extra: true }]) {
     assert.throws(() => verify(candidate({ m: { ...manifest, ...patch } })), invalid);
   }
   for (const patch of [{ name: 'other' }, { version: '2.0.0' }, { nativeControlContract: contract }]) {
@@ -133,7 +182,7 @@ function addon(report = structuredClone(contract), order = names) {
   return raw;
 }
 
-test('raw exports are precisely four ordered, non-enumerable, distinct synchronous functions', () => {
+test('raw exports are precisely the 26 ordered, non-enumerable, distinct synchronous functions', () => {
   assertSuccessorNativeExports(addon());
   for (const name of names) {
     const missing = addon();
@@ -147,7 +196,10 @@ test('raw exports are precisely four ordered, non-enumerable, distinct synchrono
   const alias = addon();
   alias.open_successor_control = alias.acquire_successor_lock;
   for (const raw of [alias, addon(contract, [...names].reverse()), new Proxy(addon(), {}),
-    Object.defineProperty(addon(), Symbol(), { value: true }), Object.assign(addon(), { begin_install_v3() {} })]) {
+    Object.defineProperty(addon(), Symbol(), { value: true }), Object.assign(addon(), { begin_install_v3() {} }),
+    ...['terminate_linux_service_cgroup', 'open_service_root', 'acquire_service_lock', 'set_exact_service_acl',
+      'open_service_artifact_reader', 'read_service_artifact_chunk', 'open_service_artifact_source',
+      'enumerate_process_tree'].map((name) => Object.assign(addon(), { [name]() {} }))]) {
     assert.throws(() => assertSuccessorNativeExports(raw), invalid);
   }
 });
@@ -170,10 +222,22 @@ test('live reports reject generic and controller contracts, hidden properties, r
     Object.defineProperty(structuredClone(contract), 'contractVersion', { get() { accessed = true; return 5; } }),
     { ...contract, capabilities: [...contract.capabilities].reverse() },
     { ...contract, capabilities: Object.defineProperty([...contract.capabilities], Symbol(), { value: 0 }) },
-    { ...contract, capabilities: new Array(3) },
+    { ...contract, capabilities: new Array(contract.capabilities.length) },
     { ...contract, capabilitySignatures: { ...contract.capabilitySignatures, open_successor_control: ['expectedBinding', 'roles'] } },
     { ...contract, capabilitySignatures: Object.create(contract.capabilitySignatures) }]) {
     assert.throws(() => assertSuccessorNativeExports(addon(report)), invalid);
   }
   assert.equal(accessed, false);
+});
+
+test('contract tracks every export, rejects a dropped capability, a changed signature and the previous session version', () => {
+  assert.equal(successorNativeContract.capabilities.length, 25);
+  assert.equal(Object.keys(successorNativeContract.capabilitySignatures).length, 25);
+  const dropped = { ...contract, capabilities: contract.capabilities.slice(0, -1) };
+  assert.throws(() => assertSuccessorNativeExports(addon(dropped)), invalid);
+  assert.throws(() => assertSuccessorNativeExports(addon({ ...contract, successorSessionVersion: 1 })), invalid);
+  const { read_boot_id: _omitted, ...rest } = contract.capabilitySignatures;
+  assert.throws(() => assertSuccessorNativeExports(addon({ ...contract, capabilitySignatures: rest })), invalid);
+  assert.throws(() => assertSuccessorNativeExports(addon({ ...contract,
+    capabilitySignatures: { ...contract.capabilitySignatures, read_boot_id: ['unexpected'] } })), invalid);
 });
