@@ -3,6 +3,9 @@
 #if defined(GJC_INSTALL_SESSION_V3) && (!defined(__linux__) || !defined(__x86_64__) || GJC_INSTALL_SESSION_V3 != 1)
 #error GJC_INSTALL_SESSION_V3 requires Linux x64
 #endif
+#if defined(GJC_SUCCESSOR_LOCKS) && (!defined(__linux__) || !defined(__x86_64__) || defined(GJC_INSTALL_SESSION_V3) || GJC_SUCCESSOR_LOCKS != 1)
+#error GJC_SUCCESSOR_LOCKS requires a separate Linux x64 build
+#endif
 
 #include <cerrno>
 #include <cstdlib>
@@ -59,6 +62,9 @@
 #include <pwd.h>
 #ifdef __linux__
 #include <sys/syscall.h>
+#ifdef GJC_SUCCESSOR_LOCKS
+#include <sys/sysmacros.h>
+#endif
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <linux/if_alg.h>
@@ -67,6 +73,18 @@
 #endif
 
 namespace {
+
+#ifdef GJC_SUCCESSOR_LOCKS
+// This image is used by one isolated controller, never as the general addon.
+// Even temporary probe descriptors belong to its operation. Once retirement
+// is uncertain the process can only drain handles; never retry close(2).
+thread_local bool successor_retirement_uncertain = false;
+int close(int fd) {
+  const int result = ::close(fd);
+  if (result != 0) successor_retirement_uncertain = true;
+  return result;
+}
+#endif
 
 void Throw(napi_env env, const char* code, const char* message, const char* operation = nullptr) {
   napi_value error, text, value;
@@ -5457,6 +5475,14 @@ napi_value PublishInventoryObjectAtomic(napi_env env, napi_callback_info info) {
 
 void ServiceError(napi_env env, const char* code, const char* operation,
                   uint32_t writes = 0, bool ambiguous = false) {
+#ifdef GJC_SUCCESSOR_LOCKS
+  if (std::strcmp(operation, "acquire_service_lock") == 0) operation = "acquire_successor_lock";
+  if (std::strcmp(operation, "open_service_root") == 0) operation = "open_successor_control";
+  if (successor_retirement_uncertain) {
+    code = "SERVICE_MANUAL_CLEANUP";
+    ambiguous = true;
+  }
+#endif
   napi_value error, text, value;
   const std::string message = std::string(operation) + " failed";
   napi_create_string_utf8(env, message.c_str(), NAPI_AUTO_LENGTH, &text);
@@ -10671,7 +10697,18 @@ bool ServiceStoreRolesFingerprint(const InventoryRoles& roles,
 struct InstallSession;
 #endif
 
+#ifdef GJC_SUCCESSOR_LOCKS
+struct SuccessorOrigin {
+  std::string binding, registration_sha256, incarnation_sha256;
+  ServiceStoreIdentity witness, registration, incarnation, history;
+};
+#endif
+
 struct ServiceStoreHandle {
+#ifdef GJC_SUCCESSOR_LOCKS
+  SuccessorOrigin origin;
+  napi_ref weak_self = nullptr;
+#endif
   napi_env env = nullptr;
   ServiceStoreHandleKind kind = ServiceStoreHandleKind::Directory;
   ServiceStoreAccess access = ServiceStoreAccess::Read;
@@ -10744,7 +10781,11 @@ struct ServiceStoreHandle {
 };
 
 const napi_type_tag kServiceStoreHandleTypeTag = {
+#ifdef GJC_SUCCESSOR_LOCKS
+  0x32ae1d62f29147f8ULL, 0xba8572e909e55b74ULL,
+#else
   0x5365727669636553ULL, 0x746f7265486e6434ULL,
+#endif
 };
 thread_local std::vector<ServiceStoreHandle*> gServiceStoreLocks;
 #ifdef __linux__
@@ -10786,7 +10827,7 @@ void ReleaseServiceStoreReferences(ServiceStoreHandle* handle) {
   }
 }
 
-#ifdef GJC_INSTALL_SESSION_V3
+#if defined(GJC_INSTALL_SESSION_V3) || defined(GJC_SUCCESSOR_LOCKS)
 // Device equality alone does not reject a bind mount.
 bool InstallSameMount(int parent, int child, const char* name = nullptr) {
   struct statx base{}, held{}, named{};
@@ -10798,7 +10839,9 @@ bool InstallSameMount(int parent, int child, const char* name = nullptr) {
                  (named.stx_mask & STATX_MNT_ID) && named.stx_mnt_id == base.stx_mnt_id));
 }
 
+#ifdef GJC_INSTALL_SESSION_V3
 void InstallHandleRetired(ServiceStoreHandle* handle, bool released);
+#endif
 #endif
 
 bool CloseServiceStoreNative(ServiceStoreHandle* handle,
@@ -10851,6 +10894,14 @@ bool CloseServiceStoreNative(ServiceStoreHandle* handle,
   }
 #endif
   handle->closed = true;
+#ifdef GJC_SUCCESSOR_LOCKS
+  if (!released) successor_retirement_uncertain = true;
+  if (handle->weak_self) {
+    if (napi_delete_reference(handle->env, handle->weak_self) != napi_ok)
+      successor_retirement_uncertain = true;
+    handle->weak_self = nullptr;
+  }
+#endif
 #ifdef GJC_INSTALL_SESSION_V3
   InstallHandleRetired(handle, released);
   if (handle->service_lock_weak) {
@@ -10879,6 +10930,9 @@ bool ServiceStoreHandleArg(napi_env env, napi_value value,
     return false;
   }
   *handle = static_cast<ServiceStoreHandle*>(raw);
+#ifdef GJC_SUCCESSOR_LOCKS
+  if ((*handle)->env != env) return false;
+#endif
   return !require_open || ServiceStoreNativeHandleOpen(*handle);
 }
 
@@ -11951,6 +12005,20 @@ bool ServiceStoreReadBytes(
     if (count <= 0) return false;
     offset += static_cast<size_t>(count);
   }
+#ifdef GJC_SUCCESSOR_LOCKS
+  char extra;
+  struct stat after{};
+  if (!S_ISREG(metadata.st_mode) || metadata.st_nlink != 1 ||
+      read(handle, &extra, 1) != 0 || fstat(handle, &after) != 0 ||
+      metadata.st_dev != after.st_dev || metadata.st_ino != after.st_ino ||
+      metadata.st_uid != after.st_uid || metadata.st_gid != after.st_gid ||
+      metadata.st_mode != after.st_mode || after.st_nlink != 1 ||
+      metadata.st_size != after.st_size ||
+      metadata.st_mtim.tv_sec != after.st_mtim.tv_sec ||
+      metadata.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
+      metadata.st_ctim.tv_sec != after.st_ctim.tv_sec ||
+      metadata.st_ctim.tv_nsec != after.st_ctim.tv_nsec) return false;
+#endif
 #endif
   return true;
 }
@@ -12085,7 +12153,21 @@ bool ServiceStoreOpenRelativeFile(
   return *result != INVALID_HANDLE_VALUE;
 #else
   *result = openat(parent, name.c_str(),
-      (write ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW);
+      (write ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW
+#ifdef GJC_SUCCESSOR_LOCKS
+      | O_NONBLOCK
+#endif
+  );
+#ifdef GJC_SUCCESSOR_LOCKS
+  if (*result >= 0) {
+    struct stat st{};
+    if (fstat(*result, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+      close(*result);
+      *result = -1;
+      errno = EINVAL;
+    }
+  }
+#endif
   return *result >= 0;
 #endif
 }
@@ -13767,10 +13849,18 @@ bool CaptureServiceStoreObjectPath(
 bool CaptureServiceStoreRootPath(ServiceStoreHandle* root,
                                  std::string* path);
 
+#ifdef GJC_SUCCESSOR_LOCKS
+bool RevalidateServiceStoreHandle(ServiceStoreHandle* handle);
+#include "service-successor-locks-linux.inc"
+#endif
+
 bool RevalidateServiceStoreRoot(ServiceStoreHandle* root) {
   if (!ServiceStoreNativeHandleOpen(root) ||
       root->kind != ServiceStoreHandleKind::Root ||
       root->root != root) return false;
+#ifdef GJC_SUCCESSOR_LOCKS
+  if (!CheckSuccessorOrigin(root)) return false;
+#endif
 #ifdef __linux__
   if (ServiceOptRoot(root->root_kind) &&
       root->access == ServiceStoreAccess::Write &&
@@ -13923,7 +14013,11 @@ bool RevalidateServiceStoreRoot(ServiceStoreHandle* root) {
   }
   ServiceStoreIdentity witness_identity;
   std::vector<uint8_t> witness_bytes;
-  const bool witness_valid = CaptureServiceStoreIdentity(
+  const bool witness_valid =
+#ifdef GJC_SUCCESSOR_LOCKS
+      SuccessorNamedObject(root->binding_parent, root->witness_name.c_str(), witness, false) &&
+#endif
+      CaptureServiceStoreIdentity(
           witness, root->roles, ServiceWitnessProfile(root->root_kind),
           &witness_identity) &&
       SameServiceStoreIdentity(
@@ -13933,7 +14027,7 @@ bool RevalidateServiceStoreRoot(ServiceStoreHandle* root) {
           root->witness_bytes;
 #ifdef _WIN32
   CloseHandle(witness);
-#elif defined(GJC_INSTALL_SESSION_V3)
+#elif defined(GJC_INSTALL_SESSION_V3) || defined(GJC_SUCCESSOR_LOCKS)
   if (close(witness) != 0) return false;
 #else
   close(witness);
@@ -13968,6 +14062,9 @@ bool RevalidateServiceStoreHandle(ServiceStoreHandle* handle) {
     return RevalidateServiceStoreRoot(handle);
   }
   if (!handle->root) return false;
+#ifdef GJC_SUCCESSOR_LOCKS
+  if (handle->kind == ServiceStoreHandleKind::Lock && !SuccessorOwnsLock(handle)) return false;
+#endif
 #ifdef __linux__
   // Directory recursion reaches this exact root once, before validating
   // each held and named directory on unwind. Locks still prove their own root.
@@ -14029,14 +14126,18 @@ bool RevalidateServiceStoreHandle(ServiceStoreHandle* handle) {
   }
   ServiceStoreIdentity named_identity;
   std::vector<uint8_t> empty;
-  const bool named_valid = CaptureServiceStoreIdentity(
+  const bool named_valid =
+#ifdef GJC_SUCCESSOR_LOCKS
+      SuccessorNamedObject(handle->binding_parent, handle->name.c_str(), handle->object, false) &&
+#endif
+      CaptureServiceStoreIdentity(
           named, handle->roles, ServiceAclProfile::ControlFile,
           &named_identity) &&
       SameServiceStoreIdentity(named_identity, handle->identity) &&
       ServiceStoreReadBytes(named, 0, &empty);
 #ifdef _WIN32
   CloseHandle(named);
-#elif defined(GJC_INSTALL_SESSION_V3)
+#elif defined(GJC_INSTALL_SESSION_V3) || defined(GJC_SUCCESSOR_LOCKS)
   if (close(named) != 0) return false;
 #else
   close(named);
@@ -14053,7 +14154,11 @@ bool RevalidateServiceStoreHandle(ServiceStoreHandle* handle) {
           false, &witness)) return false;
   ServiceStoreIdentity witness_identity;
   std::vector<uint8_t> bytes;
-  const bool witness_valid = CaptureServiceStoreIdentity(
+  const bool witness_valid =
+#ifdef GJC_SUCCESSOR_LOCKS
+      SuccessorNamedObject(handle->root->object, handle->witness_name.c_str(), witness, false) &&
+#endif
+      CaptureServiceStoreIdentity(
           witness, handle->roles, ServiceAclProfile::ControlFile,
           &witness_identity) &&
       SameServiceStoreIdentity(
@@ -14063,7 +14168,7 @@ bool RevalidateServiceStoreHandle(ServiceStoreHandle* handle) {
           handle->witness_bytes;
 #ifdef _WIN32
   CloseHandle(witness);
-#elif defined(GJC_INSTALL_SESSION_V3)
+#elif defined(GJC_INSTALL_SESSION_V3) || defined(GJC_SUCCESSOR_LOCKS)
   if (close(witness) != 0) return false;
 #else
   close(witness);
@@ -14142,6 +14247,16 @@ napi_value OpenServiceRoot(napi_env env, napi_callback_info info) {
   ServiceStoreAccess access;
   bool create = false;
   std::string parent_path, name, witness_name;
+#ifdef GJC_SUCCESSOR_LOCKS
+  SuccessorOrigin origin;
+  root_kind = "control";
+  access = ServiceStoreAccess::Write;
+  if (!InventoryArgs(env, info, 2, args) || !InventoryRolesArg(env, args[0], &roles) ||
+      !SuccessorActor(roles) || !SuccessorOriginArg(env, args[1], &origin)) {
+    ServiceError(env, "SERVICE_INVALID", "open_successor_control");
+    return nullptr;
+  }
+#else
   if (!InventoryArgs(env, info, 3, args) ||
       !InventoryString(env, args[0], &root_kind) ||
       (root_kind != "control" && root_kind != "staging" &&
@@ -14153,6 +14268,7 @@ napi_value OpenServiceRoot(napi_env env, napi_callback_info info) {
     ServiceError(env, "SERVICE_INVALID", "open_service_root");
     return nullptr;
   }
+#endif
 #ifndef _WIN32
   if (root_kind == "shawl") {
     ServiceError(env, "SERVICE_UNSUPPORTED", "open_service_root");
@@ -14192,9 +14308,14 @@ napi_value OpenServiceRoot(napi_env env, napi_callback_info info) {
     return nullptr;
   }
   if (base_state == ServiceContainerState::Absent) {
+#ifdef GJC_SUCCESSOR_LOCKS
+    ServiceError(env, "SERVICE_STALE", "open_successor_control");
+    return nullptr;
+#else
     napi_value absent;
     napi_get_null(env, &absent);
     return absent;
+#endif
   }
   if (base_state != ServiceContainerState::Ready) {
     const bool ambiguous =
@@ -14355,9 +14476,14 @@ napi_value OpenServiceRoot(napi_env env, napi_callback_info info) {
 #else
       close(parent);
 #endif
+#ifdef GJC_SUCCESSOR_LOCKS
+      ServiceError(env, "SERVICE_STALE", "open_successor_control");
+      return nullptr;
+#else
       napi_value absent;
       napi_get_null(env, &absent);
       return absent;
+#endif
     }
 #ifdef _WIN32
     std::wstring nonce_wide;
@@ -14678,6 +14804,9 @@ napi_value OpenServiceRoot(napi_env env, napi_callback_info info) {
   handle->root_nonce = root_nonce;
   handle->roles_fingerprint = roles_fingerprint;
   handle->binding_fingerprint = binding_fingerprint;
+#ifdef GJC_SUCCESSOR_LOCKS
+  handle->origin = std::move(origin);
+#endif
   handle->roles = roles;
   handle->profile = ServiceStoreRootProfile(root_kind);
   handle->identity = root_identity;
@@ -14700,7 +14829,11 @@ napi_value OpenServiceRoot(napi_env env, napi_callback_info info) {
         "open_service_root", writes, writes != 0);
     return nullptr;
   }
-  if (!RevalidateServiceStoreRoot(handle)) {
+  if (!RevalidateServiceStoreRoot(handle)
+#ifdef GJC_SUCCESSOR_LOCKS
+      || successor_retirement_uncertain
+#endif
+  ) {
     CloseServiceStoreNative(handle);
     ServiceError(env, "SERVICE_MANUAL_CLEANUP",
                  "open_service_root", writes, true);
@@ -14812,17 +14945,34 @@ napi_value AcquireServiceLock(napi_env env, napi_callback_info info) {
   ServiceStoreHandle* root = nullptr;
   std::string scope, service_key, mode;
   napi_valuetype service_key_type;
+#ifdef GJC_SUCCESSOR_LOCKS
+  const char* expected_keys[] = {"lock", "witness"};
+  napi_value expected_fields[2];
+  ServiceStoreIdentity expected_lock, expected_witness;
+  mode = "exclusive";
+#endif
   if (!InventoryArgs(env, info, 4, args) ||
       !ServiceStoreHandleArg(env, args[0], &root) ||
       root->kind != ServiceStoreHandleKind::Root ||
       root->root_kind != "control" ||
       !InventoryString(env, args[1], &scope) ||
       napi_typeof(env, args[2], &service_key_type) != napi_ok ||
+#ifdef GJC_SUCCESSOR_LOCKS
+      !InventoryOrdinaryDataObject(env, args[3], expected_keys, 2, expected_fields) ||
+      !ServiceStoreIdentityArg(env, expected_fields[0], &expected_lock) ||
+      !ServiceStoreIdentityArg(env, expected_fields[1], &expected_witness) ||
+      expected_lock.profile != ServiceAclProfile::ControlFile ||
+      expected_witness.profile != ServiceAclProfile::ControlFile ||
+#else
       !InventoryString(env, args[3], &mode) ||
+#endif
       (service_key_type != napi_null &&
        !InventoryString(env, args[2], &service_key)) ||
-      (mode != "exclusive" && mode != "shared-existing") ||
-      !RevalidateServiceStoreRoot(root)) {
+      (mode != "exclusive" && mode != "shared-existing")
+#ifndef GJC_SUCCESSOR_LOCKS
+      || !RevalidateServiceStoreRoot(root)
+#endif
+  ) {
     ServiceError(env, "SERVICE_INVALID", "acquire_service_lock");
     return nullptr;
   }
@@ -14830,12 +14980,24 @@ napi_value AcquireServiceLock(napi_env env, napi_callback_info info) {
   int rank = 0;
   if (!ServiceLockNames(
           scope, service_key, &name, &witness_name, &rank) ||
+#ifdef GJC_SUCCESSOR_LOCKS
+      (rank == 3 ? service_key != kSuccessorKey : service_key_type != napi_null) ||
+      gServiceStoreLocks.size() != static_cast<size_t>(rank - 1) ||
+#endif
       !ServiceLockOrderAllowed(root, rank, service_key) ||
       (mode == "exclusive" &&
        root->access != ServiceStoreAccess::Write)) {
     ServiceError(env, "SERVICE_INVALID", "acquire_service_lock");
     return nullptr;
   }
+#ifdef GJC_SUCCESSOR_LOCKS
+  if (root->poisoned || !RevalidateServiceStoreRoot(root) ||
+      !SuccessorLockPrefix(env, root, rank) || successor_retirement_uncertain) {
+    root->poisoned = true;
+    ServiceError(env, "SERVICE_MANUAL_CLEANUP", "acquire_successor_lock", 0, true);
+    return nullptr;
+  }
+#endif
   const auto locks_entry = root->directory_identities.find("locks");
   if (locks_entry == root->directory_identities.end()) {
     ServiceError(env, "SERVICE_MANUAL_CLEANUP",
@@ -14914,6 +15076,12 @@ napi_value AcquireServiceLock(napi_env env, napi_callback_info info) {
                    "acquire_service_lock", 0, true);
       return nullptr;
     }
+#ifdef GJC_SUCCESSOR_LOCKS
+    const bool clean = close(locks) == 0;
+    ServiceError(env, clean ? "SERVICE_STALE" : "SERVICE_MANUAL_CLEANUP",
+                 "acquire_successor_lock", 0, !clean);
+    return nullptr;
+#else
     if (mode == "shared-existing") {
 #ifdef _WIN32
       CloseHandle(locks);
@@ -14980,6 +15148,7 @@ napi_value AcquireServiceLock(napi_env env, napi_callback_info info) {
     close(witness);
     witness = -1;
 #endif
+#endif
   } else {
     std::vector<uint8_t> empty;
     std::vector<uint8_t> bytes;
@@ -14992,7 +15161,15 @@ napi_value AcquireServiceLock(napi_env env, napi_callback_info info) {
             &witness_identity) &&
         ServiceStoreReadBytes(witness, 64 * 1024, &bytes);
     witness_bytes.assign(bytes.begin(), bytes.end());
-    if (!exact || witness_bytes != ServiceLockWitnessContent(
+    if (!exact ||
+#ifdef GJC_SUCCESSOR_LOCKS
+        !SameServiceStoreIdentity(lock_identity, expected_lock) ||
+        !SameServiceStoreIdentity(witness_identity, expected_witness) ||
+        !SuccessorNamedObject(root->object, "locks", locks, true) ||
+        !SuccessorNamedObject(locks, name.c_str(), lock_file, false) ||
+        !SuccessorNamedObject(root->object, witness_name.c_str(), witness, false) ||
+#endif
+        witness_bytes != ServiceLockWitnessContent(
             root, scope, service_key, lock_identity)) {
 #ifdef _WIN32
       CloseHandle(witness);
@@ -15010,6 +15187,13 @@ napi_value AcquireServiceLock(napi_env env, napi_callback_info info) {
 #ifdef _WIN32
     CloseHandle(witness);
     witness = INVALID_HANDLE_VALUE;
+#elif defined(GJC_SUCCESSOR_LOCKS)
+    if (close(witness) != 0) {
+      close(lock_file);
+      close(locks);
+      ServiceError(env, "SERVICE_MANUAL_CLEANUP", "acquire_successor_lock", 0, true);
+      return nullptr;
+    }
 #else
     close(witness);
     witness = -1;
@@ -15055,7 +15239,11 @@ napi_value AcquireServiceLock(napi_env env, napi_callback_info info) {
     CloseHandle(lock_file);
     CloseHandle(locks);
 #else
+#ifdef GJC_SUCCESSOR_LOCKS
+    if (flock(lock_file, LOCK_UN) != 0) successor_retirement_uncertain = true;
+#else
     flock(lock_file, LOCK_UN);
+#endif
     close(lock_file);
     close(locks);
 #endif
@@ -15105,12 +15293,23 @@ napi_value AcquireServiceLock(napi_env env, napi_callback_info info) {
                  "acquire_service_lock", writes);
     return nullptr;
   }
-  if (!RevalidateServiceStoreHandle(handle)) {
+  if (!RevalidateServiceStoreHandle(handle)
+#ifdef GJC_SUCCESSOR_LOCKS
+      || !SuccessorLockPrefix(env, root, rank) || successor_retirement_uncertain
+#endif
+  ) {
     CloseServiceStoreNative(handle);
     ServiceError(env, "SERVICE_MANUAL_CLEANUP",
                  "acquire_service_lock", writes, true);
     return nullptr;
   }
+#ifdef GJC_SUCCESSOR_LOCKS
+  if (!PinSuccessorLock(env, handle, wrapped)) {
+    CloseServiceStoreNative(handle);
+    ServiceError(env, "SERVICE_MANUAL_CLEANUP", "acquire_successor_lock", 0, true);
+    return nullptr;
+  }
+#endif
 #ifdef GJC_INSTALL_SESSION_V3
   if (scope == "service-key" && mode == "exclusive" &&
       napi_create_reference(env, wrapped, 0, &handle->service_lock_weak) != napi_ok) {
@@ -15139,18 +15338,24 @@ bool CloseWin32LogObserverValue(napi_env env, napi_value value);
 napi_value CloseServiceHandle(napi_env env, napi_callback_info info) {
   napi_value args[1];
   ServiceStoreHandle* handle = nullptr;
+#ifndef GJC_SUCCESSOR_LOCKS
   if (InventoryArgs(env, info, 1, args) &&
       CloseWin32LogObserverValue(env, args[0])) {
     napi_value result;
     napi_get_undefined(env, &result);
     return result;
   }
+#endif
   if (!InventoryArgs(env, info, 1, args) ||
       !ServiceStoreHandleArg(env, args[0], &handle, false)) {
     ServiceError(env, "SERVICE_INVALID", "close_service_handle");
     return nullptr;
   }
   if (handle->closed) {
+#ifdef GJC_SUCCESSOR_LOCKS
+    ServiceError(env, "SERVICE_INVALID", "close_service_handle");
+    return nullptr;
+#endif
     napi_value result;
     napi_get_undefined(env, &result);
     return result;
@@ -15172,7 +15377,20 @@ napi_value CloseServiceHandle(napi_env env, napi_callback_info info) {
     ServiceError(env, "SERVICE_PENDING", "close_service_handle");
     return nullptr;
   }
-  if (!CloseServiceStoreNative(handle)) {
+#ifdef GJC_SUCCESSOR_LOCKS
+  // Retirement is still mandatory when the lock or actor is no longer valid.
+  const bool lost = handle->kind == ServiceStoreHandleKind::Lock && !SuccessorOwnsLock(handle);
+  if (lost) handle->root->poisoned = true;
+#endif
+  if (!CloseServiceStoreNative(handle)
+#ifdef GJC_SUCCESSOR_LOCKS
+      || lost || successor_retirement_uncertain
+#endif
+  ) {
+#ifdef GJC_SUCCESSOR_LOCKS
+    ServiceError(env, "SERVICE_MANUAL_CLEANUP", "close_service_handle", 0, true);
+    return nullptr;
+#endif
 #ifdef GJC_INSTALL_SESSION_V3
     if (session || InstallCandidateDirectory(handle)) {
       ServiceError(env, "SERVICE_MANUAL_CLEANUP", "close_service_handle", 0, true);
@@ -23251,6 +23469,9 @@ napi_value EnumerateWorkspaceProcessHolders(napi_env env, napi_callback_info inf
 }
 napi_value NativeControlContract(napi_env env, napi_callback_info) {
   const char* capabilities[] = {
+#ifdef GJC_SUCCESSOR_LOCKS
+    "open_successor_control", "acquire_successor_lock", "close_service_handle",
+#else
     "open_verified_parent", "open_no_follow", "read_identity", "read_acl", "path_exists_no_follow",
     "set_exact_role_acl", "verify_exact_role_acl", "read_verified_bytes", "create_exclusive_temp", "flush_file", "flush_directory_or_volume",
     "replace_existing_atomic", "create_absent_exclusive", "ensure_control_directory",
@@ -23309,12 +23530,16 @@ napi_value NativeControlContract(napi_env env, napi_callback_info) {
     "publish_install_v3",
     "close_install_v3",
 #endif
+#endif
   };
   napi_value result, value, array, signatures;
   napi_create_object(env, &result);
   napi_create_uint32(env, 5, &value); napi_set_named_property(env, result, "contractVersion", value);
   napi_create_uint32(env, 3, &value); napi_set_named_property(env, result, "contractRevision", value);
   napi_create_uint32(env, 8, &value); napi_set_named_property(env, result, "napi", value);
+#ifdef GJC_SUCCESSOR_LOCKS
+  ServiceSetUint32(env, result, "successorSessionVersion", 1);
+#endif
 #ifdef GJC_INSTALL_SESSION_V3
   ServiceSetUint32(env, result, "controllerSessionVersion", 3);
   ServiceSetString(env, result, "controllerDurability", "syncfs-v2");
@@ -23336,6 +23561,11 @@ napi_value NativeControlContract(napi_env env, napi_callback_info) {
     }
     napi_set_named_property(env, signatures, name, values);
   };
+#ifdef GJC_SUCCESSOR_LOCKS
+  signature("open_successor_control", {"roles", "expectedBinding"});
+  signature("acquire_successor_lock", {"rootHandle", "scope", "serviceKey", "expectedPair"});
+  signature("close_service_handle", {"handle"});
+#else
   signature("open_verified_parent", {"path"}); signature("open_no_follow", {"path"});
   signature("read_identity", {"path"}); signature("read_acl", {"path"});
   signature("path_exists_no_follow", {"path"});
@@ -23429,6 +23659,7 @@ napi_value NativeControlContract(napi_env env, napi_callback_info) {
   signature("publish_install_v3", {"session", "destinationHandle", "intentBinding"});
   signature("close_install_v3", {"session"});
 #endif
+#endif
   napi_set_named_property(env, result, "capabilitySignatures", signatures);
   return result;
 }
@@ -23460,6 +23691,13 @@ napi_value Init(napi_env env, napi_value exports) {
     napi_throw_error(env, "ERR_NATIVE_CONTROL_INIT", "unable to capture inventory validation intrinsics");
     return nullptr;
   }
+#ifdef GJC_SUCCESSOR_LOCKS
+  napi_property_descriptor methods[] = {
+    {"open_successor_control", nullptr, OpenServiceRoot, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"acquire_successor_lock", nullptr, AcquireServiceLock, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"close_service_handle", nullptr, CloseServiceHandle, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"native_control_contract", nullptr, NativeControlContract, nullptr, nullptr, nullptr, napi_default, nullptr},
+#else
   napi_property_descriptor methods[] = {
     {"open_verified_parent", nullptr, OpenVerifiedParent, nullptr, nullptr, nullptr, napi_default, nullptr}, {"open_no_follow", nullptr, OpenNoFollowMethod, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"read_identity", nullptr, ReadIdentity, nullptr, nullptr, nullptr, napi_default, nullptr}, {"read_acl", nullptr, ReadAcl, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -23547,6 +23785,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"seal_install_v3", nullptr, SealInstallV3, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"publish_install_v3", nullptr, PublishInstallV3, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"close_install_v3", nullptr, CloseInstallV3, nullptr, nullptr, nullptr, napi_default, nullptr},
+#endif
 #endif
   };
   napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods);

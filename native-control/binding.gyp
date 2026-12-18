@@ -39,6 +39,15 @@
           "cflags_cc": [ "-std=c++17", "-fexceptions" ],
           "defines": [ "NAPI_VERSION=8", "GJC_INSTALL_SESSION_V3=1" ],
           "libraries": [ "-lacl" ]
+        },
+        {
+          "target_name": "native_successor_controller",
+          "sources": [ "src/addon.cc" ],
+          "cflags_cc!": [ "-fno-exceptions" ],
+          "cflags_cc": [ "-std=c++17", "-fexceptions", "-fstack-protector-strong" ],
+          "ldflags": [ "-Wl,-z,relro,-z,now" ],
+          "defines": [ "NAPI_VERSION=8", "GJC_SUCCESSOR_LOCKS=1" ],
+          "libraries": [ "-lacl" ]
         }
       ]
     }],

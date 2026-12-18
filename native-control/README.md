@@ -319,6 +319,27 @@ writer leaves its identifiable partial in staging; it never implies completion.
 Shared artifact-fact validation has the separate 2 GiB bound; metadata-fact
 validation and the nine record primitives still stop at 16 MiB.
 
+**Private Linux x64 successor lock controller.** The separately built
+`native_successor_controller.node` is not an application addon or the
+first-install controller. Its complete surface is `native_control_contract`,
+`open_successor_control(roles, expectedBinding)`,
+`acquire_successor_lock(rootHandle, scope, serviceKey, expectedPair)` and
+`close_service_handle(handle)`. There is no create, repair or writer API.
+The separate Ed25519 integrity verifier requires independent source-tree,
+policy and signing-key pins. A verifier result is not authority to load
+the image or change a service.
+
+The isolated administrator must retain the original CONTROL binding,
+root witness, history directory, registration and incarnation identities
+and both registration record digests. For each existing lock retain both
+the lock and its witness identities. Never derive the expected values from
+the names being checked at recovery. Acquire only the artifact, shared
+template and exact daemon service-key locks, in that order, on one root.
+The first two take a null key. Release in reverse order. The controller
+requires Linux `/proc/self/fdinfo` lock evidence. Missing or changed
+objects are not adopted, recreated or repaired. On uncertain retirement
+drain the remaining handles and discard the controller process.
+
 **Private Linux x64 first-install controller.** Only the pinned offline
 daemon install with no predecessor, generation 1, uses `linux-package-v3`
 and schema 3 package transactions and application bindings. Require exactly
