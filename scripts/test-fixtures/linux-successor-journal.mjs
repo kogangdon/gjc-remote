@@ -218,8 +218,18 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
     journalInput(anchor, origin, entries, pending, changes, originData);
   const inspect = (...args) => inspectLinuxSuccessorJournal(...input(...args));
   const exercised = new Set();
+  const documents = {};
   for (const direct of [false, true]) {
     const entries = history(anchor, direct);
+    // Prefixes as [document, retained] bytes. A published prefix has no pending entry.
+    const cut = (operation, action, extra = 0, pending = 0, substep = 'observed') => input(entries.slice(0, extra + 1 + entries.findIndex(row =>
+      row.operation === operation && row.action === action && row.substep === substep)), pending);
+    documents[direct ? 'direct' : 'full'] = input(entries);
+    if (!direct) Object.assign(documents, { update: cut('update', 'committed'), rollback: cut('rollback', 'committed'),
+      r1: cut('update', 'publish-release'), r1next: cut('update', 'commit-floor'), r2: cut('update', 'stop-old'),
+      r2next: cut('update', 'stop-old', 1), r2action: cut('update', 'stop-old', 0, 0, 'action'), r1action: cut('update', 'publish-release', 0, 0, 'action'), r1pending: cut('update', 'publish-release', 1, 1),
+      r2pending: cut('update', 'stop-old', 1, 1),
+      pending: cut('update', 'committed', 1, 1) });
     const first = snapshot.records.references.value;
     let priorBytes = encode(first);
     const publication = entries.find(row => row.action === 'publish-release' && row.substep === 'observed')?.evidence;
@@ -539,4 +549,5 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
     change(changed.snapshot);
     assert.throws(() => inspect([], 0, { anchorFingerprint: fingerprint(changed) }, changed), invalid);
   }
+  return Object.freeze(documents);
 }

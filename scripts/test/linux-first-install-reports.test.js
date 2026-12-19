@@ -15,6 +15,7 @@ import { FIRST_INSTALL_FIXED } from '../linux-first-install-stage.mjs';
 import { statusPins } from '../prepare-linux-v3-status.mjs';
 import { exerciseSuccessorJournal, successorJournalFloorInput } from '../test-fixtures/linux-successor-journal.mjs';
 import { firstInstallReportFixture, floorHistory } from '../../native-control/test-fixtures/successor-floor.mjs';
+import { exerciseSuccessorEvidence } from '../test-fixtures/linux-successor-evidence.mjs';
 
 // Controlled OFFLINE JOIN tests. Only candidate inspection is a data-only double;
 // real public/shared/exact-stop validators and bounded filesystem reads execute.
@@ -70,7 +71,7 @@ for (const createEnablementDirectory of [false, true]) {
     const commit = successorJournalFloorInput(f.documents['protected-running.json'].before, f.candidate, 'commit');
     assert.ok(Buffer.isBuffer(reserve.documentBytes) && Buffer.isBuffer(reserve.retainedBytes));
     assert.ok(Buffer.isBuffer(commit.documentBytes) && Buffer.isBuffer(commit.retainedBytes));
-    exerciseSuccessorJournal(f.documents['protected-running.json'].before, f.candidate);
+    exerciseSuccessorEvidence(exerciseSuccessorJournal(f.documents['protected-running.json'].before, f.candidate));
   });
 }
 
