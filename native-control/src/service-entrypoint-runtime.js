@@ -328,7 +328,10 @@ function plainSynchronousFunction(value) {
 
 // Independent successor-only composition. The slot is bound to one operation
 // and one canonical request; any other request treats it as null so its
-// one-shot authority cannot be consumed by a different command.
+// one-shot authority cannot be consumed by a different command. The selector
+// runs before that comparison, so it must consume nothing. Once acquire has
+// been called, only a strict null is a clean denial: anything else that is not
+// a well-formed facade may follow a consumed authority and is ambiguous.
 function acquireLinuxSuccessorInstallationInternal(slot, operation, request) {
   if (!SUCCESSOR_OPERATIONS.includes(operation) || !plainSynchronousFunction(slot)) return null;
   let adapter;
@@ -341,9 +344,9 @@ function acquireLinuxSuccessorInstallationInternal(slot, operation, request) {
   const fields = plainDataFields(adapter, ['binding', 'acquire']);
   if (fields === null || !Object.isFrozen(adapter) || !plainSynchronousFunction(fields.acquire)) return null;
   const binding = plainDataFields(fields.binding, ['operation', 'requestSha256']);
-  if (binding === null || !Object.isFrozen(fields.binding) || typeof binding.requestSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(binding.requestSha256) ||
-      binding.operation !== operation) return null;
+  if (binding === null || !Object.isFrozen(fields.binding) || binding.operation !== operation) return null;
   try {
+    // Lower-case hex from the digest itself: any other value, of any type, differs.
     const digest = createHash('sha256').update(canonicalJsonBytes(request, REQUEST_LIMITS)).digest('hex');
     if (digest !== binding.requestSha256) return null;
   } catch { return null; }
@@ -362,8 +365,14 @@ function acquireLinuxSuccessorInstallationInternal(slot, operation, request) {
       ambiguous: !known || field('ambiguous') !== false,
     });
   }
+  if (facade === null) return null;
   const method = plainDataFields(facade, [operation]);
-  if (method === null || typeof method[operation] !== 'function' || types.isProxy(method[operation])) return null;
+  if (method === null || !Object.isFrozen(facade) || typeof method[operation] !== 'function' ||
+      types.isProxy(method[operation])) {
+    throw Object.assign(new Error('successor acquisition returned no facade'), {
+      code: 'SERVICE_IO_FAILED', writes: 0, ambiguous: true,
+    });
+  }
   return facade;
 }
 

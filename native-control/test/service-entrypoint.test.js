@@ -1590,8 +1590,8 @@ test('first-install static adapter denial and shape failures cannot acquire nati
 });
 
 // Successor slot checks call the internal function with an injected slot. The
-// root-only lifecycleFactory route (uid 0, systemd, /opt) cannot run in the
-// non-root build guest, so that branch is not exercised end to end here.
+// last test below also runs the lifecycleFactory branch end to end in a child
+// process with a modeled UID 0. No real root, systemd or /opt is involved.
 const successorRequest = {
   ...request, target: { component: 'daemon' },
   expected: { serviceGeneration: 1, resourceProof: 'a'.repeat(64), currentManifestFingerprint: 'b'.repeat(64) },
@@ -1696,31 +1696,44 @@ test('malformed successor slot shapes are a null slot and never call acquire', (
   assert.deepEqual(calls, []);
 });
 
-test('null and malformed successor facades are a clean denial', () => {
+test('a null successor facade is a clean denial; any other malformed return after acquire is ambiguous', () => {
+  const empty = successorSlot({ facade: () => null });
+  assert.equal(runSuccessor(empty.slot), null);
+  assert.deepEqual(empty.calls, [0]);
   const method = () => {};
+  // acquire has run and may have consumed a one-shot authority: none of these
+  // may be reported as the clean, unconfigured refusal.
   const facades = {
-    null: null,
     undefined: undefined,
+    promise: Promise.resolve(Object.freeze({ uninstall: method })),
     function: method,
-    array: [method],
-    empty: {},
-    'wrong method name': { update: method },
-    'extra property': { uninstall: method, other: method },
-    'non-function method': { uninstall: 1 },
-    accessor: withAccessor({}, 'uninstall', method),
-    'non-enumerable': Object.defineProperty({}, 'uninstall', { value: method }),
-    'proxy facade': new Proxy({ uninstall: method }, {}),
-    'proxy method': { uninstall: new Proxy(method, {}) },
-    'null prototype': Object.assign(Object.create(null), { uninstall: method }),
-    'symbol key': { [Symbol('uninstall')]: method },
+    array: Object.freeze([method]),
+    empty: Object.freeze({}),
+    'wrong method name': Object.freeze({ update: method }),
+    'extra property': Object.freeze({ uninstall: method, other: method }),
+    'non-function method': Object.freeze({ uninstall: 1 }),
+    accessor: Object.freeze(withAccessor({}, 'uninstall', method)),
+    'non-enumerable': Object.freeze(Object.defineProperty({}, 'uninstall', { value: method })),
+    'proxy facade': new Proxy(Object.freeze({ uninstall: method }), {}),
+    'proxy method': Object.freeze({ uninstall: new Proxy(method, {}) }),
+    'null prototype': Object.freeze(Object.assign(Object.create(null), { uninstall: method })),
+    'symbol key': Object.freeze({ [Symbol('uninstall')]: method }),
+    'not frozen': { uninstall: method },
   };
   for (const [name, facade] of Object.entries(facades)) {
     const { slot, calls } = successorSlot({ facade: () => facade });
-    assert.equal(runSuccessor(slot), null, name);
+    assert.throws(() => runSuccessor(slot), (error) => error.code === 'SERVICE_IO_FAILED' && error.writes === 0 &&
+      error.ambiguous === true, name);
     assert.deepEqual(calls, [0], name);
   }
-  const mutable = { uninstall() {} };
-  assert.equal(runSuccessor(successorSlot({ facade: () => mutable }).slot), mutable);
+});
+
+test('successor acquire is called on the adapter itself', () => {
+  let receiver;
+  const facade = successorFacade();
+  const adapter = Object.freeze({ binding: successorBinding(), acquire() { receiver = this; return facade; } });
+  assert.equal(runSuccessor(() => adapter), facade);
+  assert.equal(receiver, adapter);
 });
 
 test('a throwing successor slot is an ambiguous unwritten SERVICE_IO_FAILED', () => {
@@ -1771,7 +1784,8 @@ test('successor acquisition follows operation, request binding, root identity, d
         globalThis.successorAcquisitions += 1;
         globalThis.successorArgumentCounts.push(arguments.length);
         if (globalThis.successorNullFacade) return null;
-        return Object.freeze({ uninstall(received) {
+        if (globalThis.successorBadFacade) return {};
+        return Object.freeze({ [globalThis.successorBinding.operation](received) {
           globalThis.successorRuns += 1;
           globalThis.successorReceived = received;
           throw Object.assign(new Error('successor facade refusal only'), { code: 'SERVICE_ACCESS_DENIED', writes: 0, ambiguous: false });
@@ -1782,6 +1796,20 @@ test('successor acquisition follows operation, request binding, root identity, d
   const daemon = { ...request, target: FIRST_INSTALL_TARGET, expected: existingExpected, acceptServiceDisruption: true };
   const sha = (value) => createHash('sha256').update(canonicalJsonBytes(value, REQUEST_LIMITS)).digest('hex');
   const bound = (value, operation = 'uninstall') => ({ operation, requestSha256: sha(value) });
+  // One valid daemon request per successor operation, from the requests the stock refusals use.
+  const others = deniedRequests.filter(([operation, fields]) => ['update', 'rollback', 'recover'].includes(operation) &&
+    fields.acceptServiceDisruption !== false).map(([operation, fields]) => {
+    const value = { ...request, target: FIRST_INSTALL_TARGET, ...fields };
+    return { name: `matching daemon ${operation}`, argv: [operation], value, binding: bound(value, operation),
+      selections: 1, acquisitions: 1, runs: 1, code: 'SERVICE_ACCESS_DENIED' };
+  });
+  assert.deepEqual(others.map((item) => item.argv[0]), ['update', 'rollback', 'recover']);
+  // The same daemon uninstall, valid for a win32 target, with a slot bound to exactly it:
+  // only the target platform keeps the selector from being called.
+  const windows = { ...daemon, roles: {
+    management: { kind: 'sid', value: 'S-1-5-21-1-2-3-1000' }, bot: { kind: 'sid', value: 'S-1-5-21-1-2-3-1001' },
+    recovery: { kind: 'sid', value: 'S-1-5-21-1-2-3-1002' }, daemon: { kind: 'sid', value: 'S-1-5-21-1-2-3-1003' },
+    system: { kind: 'sid', value: 'S-1-5-18' } } };
   installationChild(root, `
     import assert from 'node:assert/strict';
     import { PassThrough, Writable } from 'node:stream';
@@ -1799,7 +1827,9 @@ test('successor acquisition follows operation, request binding, root identity, d
     const matching = ${JSON.stringify(bound(daemon))};
     const cases = [
       { name: 'matching daemon uninstall', selections: 1, acquisitions: 1, runs: 1, code: 'SERVICE_ACCESS_DENIED' },
+      ...${JSON.stringify(others)},
       { name: 'null facade is a clean denial', nullFacade: true, selections: 1, acquisitions: 1, code: 'SERVICE_UNSUPPORTED' },
+      { name: 'malformed facade after acquire', badFacade: true, selections: 1, acquisitions: 1, code: 'SERVICE_IO_FAILED', ambiguous: true },
       { name: 'throwing slot', throwSelect: true, selections: 1, code: 'SERVICE_IO_FAILED', ambiguous: true },
       { name: 'binding for another operation', binding: ${JSON.stringify(bound(daemon, 'rollback'))}, selections: 1, code: 'SERVICE_UNSUPPORTED' },
       { name: 'binding for another request', binding: ${JSON.stringify(bound({ ...daemon, acceptServiceDisruption: false }))}, selections: 1, code: 'SERVICE_UNSUPPORTED' },
@@ -1815,6 +1845,8 @@ test('successor acquisition follows operation, request binding, root identity, d
       } } }, code: 'SERVICE_STALE' },
       { name: 'arm64 tuple', options: { architecture: 'arm64' }, code: 'SERVICE_UNSUPPORTED' },
       { name: 'win32 tuple', options: { platform: 'win32' }, value: {}, code: 'SERVICE_INVALID' },
+      { name: 'valid win32 target', options: { platform: 'win32' }, win32: true,
+        value: ${JSON.stringify(windows)}, binding: ${JSON.stringify(bound(windows))} },
       { name: 'malformed request', value: {}, code: 'SERVICE_INVALID' },
     ];
     for (const item of cases) {
@@ -1822,12 +1854,12 @@ test('successor acquisition follows operation, request binding, root identity, d
       euid = item.euid ?? 0;
       Object.assign(globalThis, { successorSelections: 0, successorAcquisitions: 0, successorRuns: 0, successorArgumentCounts: [],
         successorBinding: item.binding ?? matching, successorThrowSelect: item.throwSelect === true,
-        successorNullFacade: item.nullFacade === true, successorReceived: undefined });
+        successorNullFacade: item.nullFacade === true, successorBadFacade: item.badFacade === true, successorReceived: undefined });
       const stdin = new PassThrough({ autoDestroy: false });
       stdin.end(canonicalJsonBytes(item.value ?? daemon));
       const chunks = [];
       const stdout = new Writable({ write(bytes, _encoding, callback) { chunks.push(Buffer.from(bytes)); callback(); } });
-      const options = { argv: ['uninstall'], platform: 'linux', architecture: 'x64', ...item.options, stdin, stdout };
+      const options = { argv: item.argv ?? ['uninstall'], platform: 'linux', architecture: 'x64', ...item.options, stdin, stdout };
       if (item.options?.input !== undefined) options.stdin = new Proxy({}, { get() { assert.fail('supplied bytes must not inspect stdin'); } });
       const result = await runServiceEntrypoint(options);
       const gated = rootRoute ? 1 : 0;
@@ -1835,14 +1867,17 @@ test('successor acquisition follows operation, request binding, root identity, d
       assert.equal(globalThis.successorAcquisitions, (item.acquisitions ?? 0) * gated, item.name);
       assert.deepEqual(globalThis.successorArgumentCounts, item.acquisitions && gated ? [0] : [], item.name);
       assert.equal(globalThis.successorRuns, (item.runs ?? 0) * gated, item.name);
-      if (gated || !item.selections) {
+      if (item.win32) {
+        // Whatever the win32 host answers, the slot was not consulted (the counters above).
+        assert.notEqual(result.receipt.code, 'SERVICE_ACCESS_DENIED', item.name);
+      } else if (gated || !item.selections) {
         assert.equal(result.receipt.code, item.code, item.name);
         assert.equal(result.receipt.ambiguous, item.ambiguous === true, item.name);
         assert.equal(result.receipt.writes, 0, item.name);
         assert.equal(Buffer.concat(chunks).toString(), canonicalJson(result.receipt) + '\\n', item.name);
         assert.equal(Buffer.concat(chunks).includes(Buffer.from('/never/publish')), false, item.name);
       }
-      if (item.runs && gated) assert.deepEqual(globalThis.successorReceived, daemon, item.name);
+      if (item.runs && gated) assert.deepEqual(globalThis.successorReceived, item.value ?? daemon, item.name);
       stdin.destroy();
     }
     assert.equal(injectedCalls, 1, 'the injected lifecycle is invoked only once');
