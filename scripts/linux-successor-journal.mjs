@@ -4,7 +4,8 @@
 import { types } from 'node:util';
 import { canonicalJsonBytes, canonicalJsonHash, isHex64, parseCanonicalJsonBytes } from '../shared/strict-json.js';
 import {
-  LINUX_PACKAGE_PROFILE, SERVICE_LIFECYCLE_LIMITS, buildServiceJournalHead, buildServiceOldProof, buildServiceTombstone,
+  LINUX_PACKAGE_PROFILE, SERVICE_LIFECYCLE_LIMITS, buildServiceCandidateProof, buildServiceFinalProof,
+  buildServiceJournalHead, buildServiceOldProof, buildServiceTombstone,
   validateServiceArtifactBinding, validateServiceCandidateProof, validateServiceFinalProof,
   buildServiceManifest, buildServiceResourceProof, serviceKeyForTarget, validateServiceJournalHead, validateServiceStartupProof,
 } from '../shared/service-lifecycle-envelope.js';
@@ -64,9 +65,30 @@ function headFor(entry, sequence) {
   return buildServiceJournalHead({ ...baseline, serviceKey, serviceGeneration, sequence, transactionId,
     transactionNonce, transactionFingerprint, previousJournalFingerprint });
 }
+// The plan fields that the history alone determines. A generator derives a plan
+// from these and the checker compares a supplied plan with the same values.
+function derived(state) {
+  const { finalFingerprint, ...previous } = state.last.final;
+  return { generation: state.last.serviceGeneration + 1, old: buildServiceOldProof(previous, 'linux'), finalFingerprint,
+    beforeResource: state.resource, suppressedOld: state.trial };
+}
+// The service records a release transaction publishes, from its plan and the
+// current manifest. Shared by the checker and by the plan generator.
+function successorRecords(state, tx) {
+  const { serviceKey, operation, serviceGeneration, transactionId, transactionNonce, plan } = tx;
+  const applicationManifestFingerprint = plan.candidate.applicationManifestFingerprint;
+  const { configuration, configurationFingerprint, roles, rolesFingerprint, platformState } = state.manifest;
+  const shared = { ...baseline, serviceKey, serviceGeneration, applicationManifestFingerprint,
+    shawlManifestFingerprint: null, rolesFingerprint, configurationFingerprint, platformState };
+  const resource = buildServiceResourceProof({ ...shared, operation, transactionId, transactionNonce,
+    predecessorResourceProof: plan.old.resourceProof, platformResourceFingerprint: plan.afterResource });
+  const manifest = buildServiceManifest({ ...shared, configuration, roles,
+    predecessorManifestFingerprint: plan.old.manifestFingerprint, resourceProof: resource.resourceProof });
+  return { resource, manifest };
+}
 function start(tx, state) {
-  const { last, first } = state;
-  const generation = last.serviceGeneration + 1;
+  const { first } = state;
+  const generation = state.last.serviceGeneration + 1;
   const direct = generation === 2 && tx.operation === 'uninstall';
   const expected = direct ? 'uninstall' : ['update', 'rollback', 'uninstall'][generation - 2];
   check(!state.removed && expected !== undefined && tx.operation === expected && tx.serviceGeneration === generation);
@@ -78,9 +100,9 @@ function start(tx, state) {
   exact(tx.plan, ['old', 'candidate', 'final', 'beforeResource', 'suppressedOld', 'suppressedCandidate',
     'afterResource', 'authorityFingerprint']);
   const plan = tx.plan;
-  const { finalFingerprint, ...previous } = last.final;
-  check(hash(plan.old) === hash(buildServiceOldProof(previous, 'linux')) && plan.old.oldFingerprint === finalFingerprint);
-  check(plan.beforeResource === state.resource && plan.suppressedOld === state.trial);
+  const base = derived(state);
+  check(hash(plan.old) === hash(base.old) && plan.old.oldFingerprint === base.finalFingerprint);
+  check(plan.beforeResource === base.beforeResource && plan.suppressedOld === base.suppressedOld);
   check(isHex64(plan.authorityFingerprint) && !state.approvals.has(plan.authorityFingerprint));
   state.approvals.add(plan.authorityFingerprint);
   validateServiceCandidateProof(plan.candidate, 'linux');
@@ -103,15 +125,9 @@ function start(tx, state) {
         plan.suppressedCandidate === first.transition.platformResourceFingerprint);
       check(hash(state.refs.previous) === hash(slot(first, state.original)));
     }
-    const { serviceKey, operation, serviceGeneration, transactionId, transactionNonce } = tx;
-    const applicationManifestFingerprint = plan.candidate.applicationManifestFingerprint;
-    const { configuration, configurationFingerprint, roles, rolesFingerprint, platformState } = state.manifest;
-    const shared = { ...baseline, serviceKey, serviceGeneration, applicationManifestFingerprint,
-      shawlManifestFingerprint: null, rolesFingerprint, configurationFingerprint, platformState };
-    state.nextResource = buildServiceResourceProof({ ...shared, operation, transactionId, transactionNonce,
-      predecessorResourceProof: plan.old.resourceProof, platformResourceFingerprint: plan.afterResource });
-    state.nextManifest = buildServiceManifest({ ...shared, configuration, roles,
-      predecessorManifestFingerprint: plan.old.manifestFingerprint, resourceProof: state.nextResource.resourceProof });
+    const records = successorRecords(state, tx);
+    state.nextResource = records.resource;
+    state.nextManifest = records.manifest;
     check(plan.final.resourceProof === state.nextResource.resourceProof &&
       plan.final.manifestFingerprint === state.nextManifest.manifestFingerprint);
   }
@@ -263,8 +279,12 @@ function advance(entry, state) {
   }
 }
 
-// Both arguments are canonical bytes. The second is the independent retained
-// commitment, not an optional caller override or a request to repair the head.
+// Both arguments are canonical bytes. For every exported checker the second is
+// the independent retained commitment, not an optional caller override or a
+// request to repair the head. The generators below replay a proposal a second
+// time against that same commitment with only the pending digest replaced by
+// the entry they just produced; that second replay checks the proposal and is
+// no evidence about the commitment.
 function replay(documentBytes, retainedBytes) {
   try {
     const retained = parse(retainedBytes);
@@ -312,10 +332,10 @@ function replay(documentBytes, retainedBytes) {
       removed: state.removed, pending: pending !== null, committed: state.transaction === undefined || state.transaction === null });
     // Do not let an unacknowledged publication, promotion or removal change
     // the projected reference bytes. Still validate the complete pending entry
-    // before either value leaves this function.
+    // before anything leaves this function.
     const projected = projectReferences(state, references, firstReferences);
     if (entries.length !== published) advance(entries[published], state);
-    return { result, references: projected };
+    return { result, references: projected, state, anchor, head, entries, pending: pending !== null };
   } catch {
     throw new Error('LINUX_SUCCESSOR_JOURNAL_INVALID');
   }
@@ -355,8 +375,9 @@ function projectReferences(state, g1Record, firstReferences) {
 // published head. It is not an observation of the reference file. Both agree
 // only while no reference-changing step is in flight: once that step's action
 // entry is the head, or its observed entry is the single pending one, the file
-// may already hold the next record. A later reader must derive both candidates
-// for that one step from the pending commitment. Never loosen this comparison.
+// may already hold the next record. A reader in this profile refuses that
+// case. Deriving both candidates from the pending commitment is a requirement
+// for a future store reader, which must not loosen this comparison.
 export function projectLinuxSuccessorReferences(documentBytes, retainedBytes) {
   return replay(documentBytes, retainedBytes).references;
 }
@@ -373,4 +394,224 @@ export function checkLinuxSuccessorReferences(documentBytes, retainedBytes, cand
 function exactDocument(value) {
   exact(value, ['anchor','head','entries']);
   return value;
+}
+
+// --- Generation. Pure functions over the same canonical bytes. They decide
+// nothing the checker does not already decide: a document returned by plan or
+// append has been replayed by the checker above with its new entry. Two values
+// leave this module without a replay of their own. A head is built by the
+// function the checker itself uses to verify a head, from an entry that was
+// replayed as pending. The expected evidence of the next step restates the
+// checker's rule for that step; the checker compares the observation itself
+// when the observed entry is appended. These functions perform no effect, hold
+// no authority, and a generated entry is only a proposal until a store has
+// published it and an independent head commitment covers it.
+
+// A generator fails closed with the one module error. A reference error is a
+// defect of this file, never a refusal, and must not be reported as one.
+function refused(error) {
+  if (error instanceof ReferenceError) throw error;
+  throw new Error('LINUX_SUCCESSOR_JOURNAL_INVALID');
+}
+
+// Evidence that the history alone determines for the step whose observed entry
+// comes next. Null where the evidence is a separate physical observation or a
+// record the caller must supply.
+function determined(state, action) {
+  const { plan } = state.transaction;
+  const { refs } = state;
+  switch (action) {
+    case 'reserve': return hash({ previousFloor: state.initialFloor,
+      transaction: state.transaction.transactionFingerprint, candidate: plan.candidate.candidateFingerprint, sequence: 16 });
+    case 'commit-floor': return hash({ reservation: state.reservation, binding: state.publication.bindingFingerprint, sequence: 16 });
+    case 'verify-publications': return hash({ current: refs.current.bindingFingerprint,
+      candidate: state.publication.bindingFingerprint, transaction: state.transaction.transactionFingerprint });
+    case 'protect-provisional': return state.publication.bindingFingerprint;
+    case 'promote-references': return hash({ current: slot(state.transaction, state.publication), previous: refs.current, provisional: null });
+    case 'publish-tombstone': return buildServiceTombstone({ ...baseline, serviceKey: state.transaction.serviceKey,
+      serviceGeneration: state.transaction.serviceGeneration, transactionId: state.transaction.transactionId,
+      transactionFingerprint: state.intent, resourceProof: plan.old.resourceProof,
+      currentManifestFingerprint: plan.old.manifestFingerprint, applicationSequenceFloor: state.floor, shawlSequenceFloor: null });
+    case 'release-references': return state.tombstone;
+    case 'remove-startup': return state.startup.startupProof;
+    case 'remove-previous-manifest': return state.previous.manifestFingerprint;
+    case 'remove-previous-resource': return state.previous.resourceProof;
+    case 'remove-current-manifest': case 'retain-old-manifest': return plan.old.manifestFingerprint;
+    case 'remove-current-resource': case 'retain-old-resource': return plan.old.resourceProof;
+    case 'publish-current-resource': return state.nextResource;
+    case 'publish-current-manifest': return state.nextManifest;
+    case 'suppress-old': return plan.suppressedOld;
+    case 'publish-trial': return plan.suppressedCandidate;
+    case 'reload-enabled': return plan.afterResource;
+    default: return null;
+  }
+}
+
+// The entry that must come next, or null when no transaction is open. Refuses
+// a document that already has an unpublished entry.
+function position(replayed) {
+  check(!replayed.pending);
+  const { state } = replayed;
+  if (!state.transaction) return null;
+  const index = state.ordinal - 1;
+  const { operation, serviceGeneration, transactionId, transactionNonce } = state.transaction;
+  const identity = { operation, serviceGeneration, transactionId, transactionNonce, ordinal: state.ordinal };
+  if (index === state.actions.length * 3) return { ...identity, action: 'committed', substep: 'observed', expected: null };
+  const action = state.actions[Math.floor(index / 3)];
+  const substep = phases[index % 3];
+  return { ...identity, action, substep, expected: substep === 'observed' ? determined(state, action) : null };
+}
+
+export function nextLinuxSuccessorStep(documentBytes, retainedBytes) {
+  try {
+    const step = position(replay(documentBytes, retainedBytes));
+    return step === null ? null : Object.freeze(structuredClone(step));
+  } catch (error) {
+    refused(error);
+  }
+}
+
+// The first entry of the next transaction, with its complete plan. The caller
+// names the operation and supplies the transaction ID and nonce, the
+// authorization commitment and, for an update, the new release and its two
+// manager-resource digests. The checker bounds every one of them: the
+// operation by the generation, the release's compatibility digest by G1. A
+// rollback takes its release from G1; an uninstall has none. Returns the new
+// document bytes with that prepared entry pending.
+export function planLinuxSuccessorTransaction(documentBytes, retainedBytes, input) {
+  try {
+    const replayed = replay(documentBytes, retainedBytes);
+    const { state } = replayed;
+    // An unpublished entry, an open transaction or a removed service is not
+    // refused here: the prepared entry proposed below fails the checker's own
+    // replay in each of those cases.
+    exact(input, ['operation', 'transactionId', 'transactionNonce', 'authorityFingerprint', 'candidate',
+      'suppressedCandidate', 'afterResource']);
+    const { operation, transactionId, transactionNonce, authorityFingerprint } = input;
+    const base = derived(state);
+    const { first } = state;
+    const identity = { serviceKey: first.serviceKey, serviceGeneration: base.generation, operation, transactionId, transactionNonce };
+    const fixed = { old: base.old, beforeResource: base.beforeResource, suppressedOld: base.suppressedOld, authorityFingerprint };
+    let plan;
+    if (operation === 'uninstall') {
+      check(input.candidate === null && input.suppressedCandidate === null && input.afterResource === null);
+      plan = { ...fixed, suppressedCandidate: null, afterResource: null,
+        candidate: buildServiceCandidateProof({ disposition: 'none', applicationManifestFingerprint: null,
+          shawlManifestFingerprint: null, releaseSequence: 0, releaseTreeFingerprint: null, compatibilityFingerprint: null }, 'linux'),
+        final: buildServiceFinalProof({ disposition: 'absent', manifestFingerprint: null, resourceProof: null,
+          applicationManifestFingerprint: null, shawlManifestFingerprint: null, serviceGeneration: 0,
+          activation: 'disabled-not-startable' }, 'linux') };
+    } else {
+      let candidate, suppressedCandidate, afterResource;
+      if (operation === 'rollback') {
+        check(input.candidate === null && input.suppressedCandidate === null && input.afterResource === null);
+        candidate = first.candidate;
+        suppressedCandidate = first.transition.platformResourceFingerprint;
+        afterResource = first.transition.expectedAfterResourceFingerprint;
+      } else {
+        // An update. Any other operation name fails the checker's replay below.
+        // The release has exactly these fields: none is inherited from G1.
+        exact(input.candidate, ['applicationManifestFingerprint', 'releaseTreeFingerprint', 'compatibilityFingerprint']);
+        const { candidateFingerprint: ignored, ...g1 } = first.candidate;
+        candidate = buildServiceCandidateProof({ ...g1, ...input.candidate, releaseSequence: 16 }, 'linux');
+        ({ suppressedCandidate, afterResource } = input);
+      }
+      const draft = { ...fixed, candidate, suppressedCandidate, afterResource };
+      const records = successorRecords(state, { ...identity, plan: draft });
+      const { finalFingerprint: unused, ...g1Final } = first.final;
+      plan = { ...draft, final: buildServiceFinalProof({ ...g1Final, serviceGeneration: base.generation,
+        manifestFingerprint: records.manifest.manifestFingerprint, resourceProof: records.resource.resourceProof,
+        applicationManifestFingerprint: candidate.applicationManifestFingerprint }, 'linux') };
+    }
+    return propose(replayed, parse(retainedBytes), { serviceGeneration: identity.serviceGeneration, operation,
+      transactionId, transactionNonce, plan, ordinal: 0, action: 'prepared', substep: 'none', evidence: null });
+  } catch (error) {
+    refused(error);
+  }
+}
+
+// Build one entry, append it as the single unpublished entry and let the
+// checker replay the result. Nothing is returned unless that replay accepts it.
+// The commitment for that replay is the caller's own, already verified by the
+// first replay, with only the pending digest set to the new entry.
+function propose(replayed, retained, fields) {
+  const { state, anchor, head, entries } = replayed;
+  const after = predict(state, fields);
+  const body = { schemaVersion: 4, kind: 'service-lifecycle-transaction', profile, serviceKey: state.first.serviceKey,
+    serviceGeneration: fields.serviceGeneration, operation: fields.operation, transactionId: fields.transactionId,
+    transactionNonce: fields.transactionNonce, anchorFingerprint: retained.anchorFingerprint, plan: fields.plan,
+    ordinal: fields.ordinal, action: fields.action, substep: fields.substep, evidence: fields.evidence,
+    floor: after.floor, references: after.references, tombstoneFingerprint: after.tombstone,
+    previousJournalFingerprint: state.tail.transactionFingerprint };
+  const entry = { ...body, transactionFingerprint: hash(body) };
+  const document = canonicalJsonBytes({ anchor, head, entries: [...entries, entry] }, limits);
+  const commitment = canonicalJsonBytes({ ...retained, pendingFingerprint: entry.transactionFingerprint }, limits);
+  replay(document, commitment);
+  return document;
+}
+
+// Append the next entry of the open transaction as the single unpublished
+// entry. The input is {evidence} for every observed step and {} for an intent,
+// an action and the final committed entry. Evidence is what the caller
+// observed, also where the history fixes its value: nothing is filled in
+// here, so the checker's replay compares the observation itself and an entry
+// never records an observation that was not made. Returns the new document
+// bytes. No head is produced.
+export function appendLinuxSuccessorEntry(documentBytes, retainedBytes, input) {
+  try {
+    const replayed = replay(documentBytes, retainedBytes);
+    const step = position(replayed);
+    // A transaction is opened only by planLinuxSuccessorTransaction.
+    check(step !== null);
+    const { expected: unused, ...identity } = step;
+    let evidence = null;
+    if (step.substep === 'observed' && step.action !== 'committed') {
+      exact(input, ['evidence']);
+      ({ evidence } = input);
+    } else {
+      exact(input, []);
+    }
+    return propose(replayed, parse(retainedBytes), { ...identity, plan: replayed.state.transaction.plan, evidence });
+  } catch (error) {
+    refused(error);
+  }
+}
+
+// An entry records the floor, references and tombstone that hold once its own
+// step is applied. Only five observed steps change them. The checker derives
+// the same values independently when the finished entry is replayed, so a
+// wrong prediction here can only make a proposal fail.
+function predict(state, fields) {
+  const references = structuredClone(state.refs);
+  let { floor, tombstone } = state;
+  if (fields.substep === 'observed') {
+    switch (fields.action) {
+      case 'commit-floor': floor = 16; break;
+      case 'protect-provisional': references.provisional = slot(fields, state.publication); break;
+      case 'promote-references':
+        references.previous = references.current;
+        references.current = slot(fields, state.publication);
+        references.provisional = null;
+        break;
+      case 'publish-tombstone': tombstone = fields.evidence.tombstoneFingerprint; break;
+      case 'release-references': references.current = null; references.previous = null; break;
+      default: break;
+    }
+  }
+  return { floor, references, tombstone };
+}
+
+// The head that publishes the single pending entry of a document. A store
+// publishes the entry first and this head second, in the same controller run
+// that proposed the entry. The function cannot tell who left a pending entry:
+// a recovering controller must refuse a document with a pending entry and must
+// never complete it through this function.
+export function headLinuxSuccessorEntry(documentBytes, retainedBytes) {
+  try {
+    const replayed = replay(documentBytes, retainedBytes);
+    check(replayed.pending);
+    return canonicalJsonBytes(headFor(replayed.entries.at(-1), replayed.head.sequence + 1), limits);
+  } catch (error) {
+    refused(error);
+  }
 }
