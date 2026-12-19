@@ -162,6 +162,9 @@ function makeWorld() {
     return result;
   }
   const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+  const FLOOR_HISTORY = new RegExp(`^application-linux-x64-r[0-9]{16}-(bootstrap|(reserve|commit|abandon)-[0-9a-f]{64}-${KEY})$`);
+  const issued = new Set();
+  const issuedName = (name) => { if (!issued.has(name)) throw Object.assign(new Error('NOT_ISSUED'), { writes: 0 }); };
   world.session = {
     readRecord(name) {
       world.log.push({ op: 'readRecord', name });
@@ -170,16 +173,19 @@ function makeWorld() {
     },
     listFloorHistory() {
       world.log.push({ op: 'listFloorHistory' });
-      const list = [...world.dirs].map(([name, dir]) => ({ name, identity: structuredClone(dir.identity) }));
+      const list = [...world.dirs].map(([name, dir]) => { issued.add(name); return { name, identity: structuredClone(dir.identity) }; });
       return read('listFloorHistory', [], list);
     },
     readFloorHistory(name, file) {
       world.log.push({ op: 'readFloorHistory', name, file });
+      issuedName(name);
       const entry = world.dirs.get(name)?.files.get(file);
       return read('readFloorHistory', [name, file], entry ? clone(entry) : { present: false });
     },
     createFloorHistory(name) {
       return mutate('createFloorHistory', { name }, () => {
+        if (!FLOOR_HISTORY.test(name)) throw Object.assign(new Error('NAME'), { writes: 0 });
+        issued.add(name);
         if (world.dirs.has(name)) throw Object.assign(new Error('EXISTS'), { writes: 0 });
         world.addDirectory(name);
         return { writes: 1 };
@@ -197,6 +203,7 @@ function makeWorld() {
     },
     publishFloorHistory(name, file, bytes) {
       return mutate('publishFloorHistory', { name, file, bytes: Buffer.from(bytes) }, () => {
+        issuedName(name);
         const dir = world.dirs.get(name);
         if (!dir || dir.files.has(file)) throw Object.assign(new Error('CREATE'), { writes: 0 });
         return { facts: structuredClone(world.putFile(dir, file, bytes).facts), writes: 1 };
@@ -820,4 +827,168 @@ test('floor bytes, history bytes and file facts that are inconsistent with each 
     buffers(patch)(world);
     assertNoWrites(world, () => reserveLinuxSuccessorFloor(reserveInput(world)));
   }
+});
+
+// --- isolated corruptions: each violates exactly one relation and every record stays valid -------
+
+const NEWEST_PATCHES = [
+  ['state names another intent', { state: (state) => { state.intentFingerprint = sha('other intent'); } }],
+  ['intent names another previous floor', { intent: (intent) => {
+    intent.previousFloorFingerprint = sha('pf');
+    intent.intendedWitness = buildServiceFloorWitness({ ...intent.intendedWitness, currentFloorFingerprint: sha('pf'), witnessFingerprint: null });
+  } }],
+  ['intent names another previous floor record digest', { intent: (intent) => {
+    intent.previousFloorRecordSha256 = sha('pfr');
+    intent.previousFloorFileFacts = { ...intent.previousFloorFileFacts, sha256: sha('pfr') };
+  } }],
+  ['intent names another previous witness record digest', { intent: (intent) => {
+    intent.previousWitnessRecordSha256 = sha('pwr');
+    intent.previousWitnessFileFacts = { ...intent.previousWitnessFileFacts, sha256: sha('pwr') };
+  } }],
+  ['intent names other previous floor file facts', { intent: (intent) => { intent.previousFloorFileFacts = { ...intent.previousFloorFileFacts, inode: '9998' }; } }],
+  ['intent names other previous witness file facts', { intent: (intent) => { intent.previousWitnessFileFacts = { ...intent.previousWitnessFileFacts, inode: '9997' }; } }],
+];
+
+function newestDirectory(world) { return world.dirs.get([...world.dirs.keys()].sort().at(-1)); }
+function rewriteState(world, patch) {
+  const dir = newestDirectory(world);
+  const state = JSON.parse(dir.files.get('state.json').bytes);
+  patch(state);
+  world.putFile(dir, 'state.json', bytesOf(buildServiceFloorHistoryState({ ...state, stateFingerprint: null })));
+}
+
+for (const [label, start, run] of FLOWS) {
+  for (const [name, patch] of NEWEST_PATCHES) {
+    test(`${label}: ${name}, with every record still valid, is refused before any write`, () => {
+      const world = start();
+      world.reset();
+      const dir = newestDirectory(world);
+      let intent = JSON.parse(dir.files.get('intent.json').bytes);
+      patch.intent?.(intent);
+      intent = buildServiceFloorHistoryIntent({ ...intent, intentFingerprint: null });
+      world.putFile(dir, 'intent.json', bytesOf(intent));
+      rewriteState(world, (state) => { state.intentFingerprint = intent.intentFingerprint; patch.state?.(state); });
+      assertNoWrites(world, () => run(world));
+    });
+  }
+  test(`${label}: a live floor that is not the floor the newest intent recorded is refused`, () => {
+    const world = start();
+    world.reset();
+    const floor = buildServiceSequenceFloor({ ...liveFloor(world), committedPublicationFingerprint: sha('other publication'), floorFingerprint: null });
+    const entry = world.put('floor', bytesOf(floor));
+    rewriteState(world, (state) => Object.assign(state, { floorFileFacts: entry.facts, floorFingerprint: floor.floorFingerprint,
+      floorRecordSha256: entry.facts.sha256 }));
+    assertNoWrites(world, () => run(world));
+  });
+  test(`${label}: a live witness that is not the witness the newest intent recorded is refused`, () => {
+    const world = start();
+    world.reset();
+    const witness = buildServiceFloorWitness({ ...liveWitness(world), rootBindingFingerprint: sha('other root'), witnessFingerprint: null });
+    const entry = world.put('floor-witness', bytesOf(witness));
+    rewriteState(world, (state) => Object.assign(state, { witnessFileFacts: entry.facts, witnessFingerprint: witness.witnessFingerprint,
+      witnessRecordSha256: entry.facts.sha256 }));
+    assertNoWrites(world, () => run(world));
+  });
+  test(`${label}: a live floor with the right fingerprint is not enough: its facts must be the recorded facts`, () => {
+    const world = start();
+    world.reset();
+    rewriteState(world, (state) => { state.floorFileFacts = { ...state.floorFileFacts, inode: '9996' }; });
+    assertNoWrites(world, () => run(world));
+  });
+  test(`${label}: a live witness with the right fingerprint is not enough: its facts must be the recorded facts`, () => {
+    const world = start();
+    world.reset();
+    rewriteState(world, (state) => { state.witnessFileFacts = { ...state.witnessFileFacts, inode: '9995' }; });
+    assertNoWrites(world, () => run(world));
+  });
+}
+
+test('a transaction nonce or id that only stringifies to a valid value is refused', () => {
+  const world = installed();
+  const disguise = (text) => ({ toString: () => text });
+  for (const transaction of [{ ...UPDATE_RESERVE, transactionNonce: disguise('2'.repeat(32)) }, { ...UPDATE_RESERVE, transactionId: disguise('tx-update') }]) {
+    world.reset();
+    refused(() => reserveLinuxSuccessorFloor(reserveInput(world, { transaction })), { writes: 0, ambiguous: false });
+    assert.equal(world.log.length, 0);
+  }
+});
+
+function quiet(head) {
+  return { highestReservedSequence: head.floor.highestReservedSequence, highestReservedManifestFingerprint: head.floor.highestReservedManifestFingerprint,
+    committedSequence: head.floor.committedSequence, committedManifestFingerprint: head.floor.committedManifestFingerprint,
+    committedPublicationFingerprint: head.floor.committedPublicationFingerprint, committedTransactionId: head.floor.committedTransactionId,
+    committedTransactionNonce: head.floor.committedTransactionNonce, committedTransactionFingerprint: head.floor.committedTransactionFingerprint,
+    activeReservation: null };
+}
+
+test('reserve refuses a complete extra revision whose floor is otherwise acceptable', () => {
+  const world = installed();
+  world.install('abandon', UPDATE_RESERVE, quiet);
+  world.reset();
+  assertNoWrites(world, () => reserveLinuxSuccessorFloor(reserveInput(world)));
+});
+
+test('commit refuses a complete extra revision that repeats the reservation', () => {
+  const world = reserved();
+  world.install('reserve', UPDATE_COMMIT, (head) => reserveFields(head, UPDATE_COMMIT, 16, MANIFEST_B));
+  world.reset();
+  assertNoWrites(world, () => commitLinuxSuccessorFloor(commitInput(world)));
+});
+
+test('a history directory the session reports with another owner or the identity of an old one is refused', () => {
+  for (const make of [
+    (world, dir) => { dir.identity = { ...dir.identity, owner: 'uid:1001' }; },
+    (world, dir) => { dir.identity = structuredClone(world.dirs.get(nameOf(0)).identity); },
+  ]) {
+    for (const [start, run, name] of [
+      [() => installed(), (world) => reserveLinuxSuccessorFloor(reserveInput(world)), nameOf(3, 'reserve', UPDATE_RESERVE)],
+      [() => reserved(), (world) => commitLinuxSuccessorFloor(commitInput(world)), nameOf(4, 'commit', UPDATE_COMMIT)],
+    ]) {
+      const world = start();
+      world.reset();
+      world.afterMutation = (index) => { if (index === 1) make(world, world.dirs.get(name)); };
+      refused(() => run(world), { writes: 1, ambiguous: true });
+      assert.equal(world.mutations, 1);
+    }
+  }
+});
+
+test('a publish answer with an extra key is refused and ambiguous', () => {
+  for (const method of ['publishFloorHistory', 'publishRecord']) {
+    const world = installed();
+    world.reset();
+    const original = world.session[method];
+    world.session[method] = (...args) => ({ ...original(...args), extra: 1 });
+    refused(() => reserveLinuxSuccessorFloor(reserveInput(world)), { writes: method === 'publishFloorHistory' ? 1 : 2, ambiguous: true });
+  }
+});
+
+test('the fake enforces the session name rules: only listed or created names are readable or writable', () => {
+  const world = installed();
+  assert.throws(() => world.session.readFloorHistory(nameOf(2, 'commit', G1_COMMIT), 'state.json'), /NOT_ISSUED/);
+  assert.throws(() => world.session.createFloorHistory('not-a-history-name'), /NAME/);
+  world.session.listFloorHistory();
+  assert.equal(world.session.readFloorHistory(nameOf(2, 'commit', G1_COMMIT), 'state.json').present, true);
+});
+
+function customInstalled(reserveSequence, commitPatch) {
+  const world = makeWorld();
+  world.bootstrap();
+  world.install('reserve', G1_RESERVE, (head) => reserveFields(head, G1_RESERVE, reserveSequence, MANIFEST_A));
+  world.install('commit', G1_COMMIT, (head) => ({ ...commitFields(head, G1_COMMIT, BINDING_A), ...commitPatch }));
+  return world;
+}
+
+test('reserve checks the committed sequence and the high-water mark independently', () => {
+  for (const world of [customInstalled(15, { committedSequence: 14 }), customInstalled(16, { committedSequence: 15 })]) {
+    world.reset();
+    assertNoWrites(world, () => reserveLinuxSuccessorFloor(reserveInput(world)));
+  }
+});
+
+test('commit checks the committed sequence of the floor it extends', () => {
+  const world = customInstalled(15, { committedSequence: 14 });
+  world.install('reserve', UPDATE_RESERVE, (head) => reserveFields(head, UPDATE_RESERVE, 16, MANIFEST_B));
+  world.reset();
+  assertNoWrites(world, () => commitLinuxSuccessorFloor(commitInput(world)));
 });

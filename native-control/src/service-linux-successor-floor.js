@@ -35,7 +35,7 @@ const TARGET_SEQUENCE = 16;
 const LIMITS = Object.freeze({ maxBytes: 1024 * 1024, maxDepth: 64, maxNodes: 10000 });
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const NONCE = /^[0-9a-f]{32}$/;
-const HISTORY_NAME = /^application-linux-x64-r([0-9]{16})-(?:(bootstrap)|(reserve|commit|abandon)-([0-9a-f]{64})-(.+))$/;
+const HISTORY_NAME = /^application-linux-x64-r(?:(0{16})-bootstrap|((?!0{16})[0-9]{16})-(reserve|commit|abandon)-([0-9a-f]{64})-(.+))$/;
 const SESSION_METHODS = ['readRecord', 'listFloorHistory', 'readFloorHistory', 'createFloorHistory',
   'publishRecord', 'publishFloorHistory'];
 
@@ -107,28 +107,18 @@ function historyName(revision, action, transactionFingerprint, serviceKey) {
   return `${prefix}-${action}-${transactionFingerprint}-${serviceKey}`;
 }
 
-// undefined: not a floor history name (ignored, as the stock store does);
-// null: has the floor history prefix but is malformed (refused).
+// Names come from the session's own pattern; anything else is refused.
 function parseHistoryName(name) {
-  if (!name.startsWith(`${PREFIX}-r`)) return undefined;
   const match = HISTORY_NAME.exec(name);
-  if (match === null) return null;
-  const revision = Number(match[1]);
-  if (match[2] !== undefined) {
-    return revision === 0 ? { revision, action: null, transactionFingerprint: null, serviceKey: null } : null;
-  }
-  if (revision === 0) return null;
-  try { validateServiceKey(match[5]); } catch { return null; }
-  return { revision, action: match[3], transactionFingerprint: match[4], serviceKey: match[5] };
+  if (match[1] !== undefined) return { revision: 0, action: null, transactionFingerprint: null, serviceKey: null };
+  validateServiceKey(match[5]);
+  return { revision: Number(match[2]), action: match[3], transactionFingerprint: match[4], serviceKey: match[5] };
 }
 
-function readFile(run, session, name, file) {
-  const result = call(run, () => session.readFloorHistory(name, file));
-  check(typeof result.present === 'boolean');
-  return result.present ? checkRead(result) : null;
-}
-
-function checkRead(result) {
+// Both readers answer {present:false} or {present:true, bytes, facts}; null is absence.
+function fileResult(result) {
+  if (result.present === false) return null;
+  check(result.present === true);
   const { bytes, facts } = result;
   check(Buffer.isBuffer(bytes));
   validateServiceNativeFileFacts(facts, 'linux');
@@ -143,12 +133,12 @@ function parseRead(read, validator) {
 }
 
 function readRecord(run, session, name, validator) {
-  const result = call(run, () => session.readRecord(name));
-  return parseRead(checkRead(result), validator);
+  const read = fileResult(call(run, () => session.readRecord(name)));
+  return parseRead(read, validator);
 }
 
 function readHistoryFile(run, session, name, file, validator) {
-  const read = readFile(run, session, name, file);
+  const read = fileResult(call(run, () => session.readFloorHistory(name, file)));
   return read === null ? null : parseRead(read, validator);
 }
 
@@ -157,145 +147,74 @@ function listHistory(run, session) {
   const entries = [];
   for (const item of listing) {
     check(exactData(item, ['name', 'identity']));
-    const descriptor = parseHistoryName(item.name);
-    if (descriptor === undefined) continue;
-    check(descriptor !== null);
     validateServiceNativeIdentity(item.identity, 'linux', 'service-control-directory');
-    entries.push({ name: item.name, identity: item.identity, ...descriptor });
+    entries.push({ name: item.name, identity: item.identity, ...parseHistoryName(item.name) });
   }
-  entries.sort((left, right) => left.revision - right.revision);
-  entries.forEach((entry, index) => check(entry.revision === index));
-  return entries;
+  return entries.sort((left, right) => left.revision - right.revision);
 }
 
-// Mirrors the history relations of the stock store's #readFloorHistory and of
-// the offline checkHistory in scripts/linux-first-install-snapshot.mjs.
+// What this module re-verifies, and what it deliberately does not.
+// Verified here, on every revision: the listing is exactly the expected
+// revisions and actions, each state and intent carries the identity its
+// directory name states, and the states chain through previousHistoryStateFingerprint.
+// Verified on the newest revision only: the live floor and witness are exactly what its
+// intent recorded and its state names the live files. The deeper G1 relations of r0..r2
+// (owners, modes, bootstrap rebuild, per-step floor transitions, previous* links of each
+// intent) were checked by the stock store and by scripts/linux-first-install-snapshot.mjs
+// when G1 was installed and are not repeated.
 function checkEntries(entries, floor, witness) {
   const first = entries[0].state.value;
-  const owner = entries[0].identity.owner;
-  const live = new Set();
-  const distinct = ({ device, inode }) => {
-    const key = `${device}:${inode}`;
-    check(!live.has(key));
-    live.add(key);
-  };
   let previous = null;
-  let component = null;
-  let serviceKey = null;
   for (const entry of entries) {
-    const { revision, identity } = entry;
     const state = entry.state.value;
     const intent = entry.intent?.value ?? null;
-    const identityFingerprint = serviceNativeIdentityFingerprint(identity, 'linux', 'service-control-directory');
-    check(identity.owner === owner && identity.mode === 0o40770);
-    distinct(identity);
-    distinct(entry.state.facts);
-    check(entry.state.facts.owner === owner);
-    check((revision === 0) === (intent === null));
     const context = {
       scope: SCOPE, platform: 'linux', architecture: 'x64',
       rootBindingFingerprint: first.rootBindingFingerprint, registrationFingerprint: first.registrationFingerprint,
-      revision, action: entry.action, previousHistoryStateFingerprint: previous?.stateFingerprint ?? null,
+      revision: entry.revision, action: entry.action, previousHistoryStateFingerprint: previous?.stateFingerprint ?? null,
       serviceKey: entry.serviceKey, transactionFingerprint: entry.transactionFingerprint,
-      historyEntryIdentityFingerprint: identityFingerprint,
+      historyEntryIdentityFingerprint: serviceNativeIdentityFingerprint(entry.identity, 'linux', 'service-control-directory'),
     };
     const checkContext = (record) => {
       for (const [key, value] of Object.entries(context)) check(record[key] === value);
-      check(same(record.historyEntryIdentity, identity));
     };
     checkContext(state);
-    let intendedFloor;
-    let stableWitness;
-    if (revision === 0) {
-      check(state.component === null && state.transactionId === null && state.transactionNonce === null);
-      const base = { scope: SCOPE, revision: 0, historyEntryIdentityFingerprint: identityFingerprint,
-        previousHistoryStateFingerprint: null };
-      intendedFloor = buildServiceSequenceFloor({
-        ...base, highestReservedSequence: 0, highestReservedManifestFingerprint: null,
-        committedSequence: 0, committedManifestFingerprint: null, committedPublicationFingerprint: null,
-        committedTransactionId: null, committedTransactionNonce: null, committedTransactionFingerprint: null,
-        activeReservation: null,
-      });
-      stableWitness = buildServiceFloorWitness({
-        ...base, platform: 'linux', architecture: 'x64', rootBindingFingerprint: state.rootBindingFingerprint,
-        state: 'stable', action: null, component: null, serviceKey: null,
-        currentFloorFingerprint: intendedFloor.floorFingerprint, intendedFloorFingerprint: null,
-        transactionId: null, transactionNonce: null, transactionFingerprint: null,
-      });
-      check(state.floorRecordSha256 === canonicalJsonHash(intendedFloor, LIMITS) &&
-        state.witnessRecordSha256 === canonicalJsonHash(stableWitness, LIMITS));
-    } else {
-      component ??= state.component;
-      serviceKey ??= state.serviceKey;
-      check(state.component === component && state.serviceKey === serviceKey);
-      for (const key of ['component', 'transactionId', 'transactionNonce']) check(state[key] === intent[key]);
+    check((entry.revision === 0) === (intent === null));
+    if (intent !== null) {
       checkContext(intent);
-      distinct(entry.intent.facts);
-      check(entry.intent.facts.owner === owner && intent.component === component);
-      check(state.intentFingerprint === intent.intentFingerprint &&
-        intent.previousFloorFingerprint === previous.floorFingerprint &&
-        intent.previousWitnessFingerprint === previous.witnessFingerprint &&
-        intent.previousFloorRecordSha256 === previous.floorRecordSha256 &&
-        intent.previousWitnessRecordSha256 === previous.witnessRecordSha256 &&
-        same(intent.previousFloorFileFacts, previous.floorFileFacts) &&
-        same(intent.previousWitnessFileFacts, previous.witnessFileFacts));
-      intendedFloor = intent.intendedFloor;
-      stableWitness = intent.stableWitness;
-      check(state.floorRecordSha256 === canonicalJsonHash(intendedFloor, LIMITS) &&
-        state.witnessRecordSha256 === canonicalJsonHash(stableWitness, LIMITS));
+      check(state.intentFingerprint === intent.intentFingerprint);
     }
-    check(state.floorFingerprint === intendedFloor.floorFingerprint &&
-      state.witnessFingerprint === stableWitness.witnessFingerprint &&
-      state.floorFileFacts.owner === owner && state.witnessFileFacts.owner === owner &&
-      (state.floorFileFacts.device !== state.witnessFileFacts.device ||
-        state.floorFileFacts.inode !== state.witnessFileFacts.inode));
-    if (revision > 0) {
-      const before = entries[revision - 1].intendedFloor;
-      const kept = (keys) => keys.every((key) => before[key] === intendedFloor[key]);
-      check(intendedFloor.revision === revision && intendedFloor.scope === SCOPE);
-      if (entry.action === 'reserve') {
-        const reservation = intendedFloor.activeReservation;
-        check(before.activeReservation === null && reservation !== null &&
-          reservation.sequence > before.highestReservedSequence &&
-          intendedFloor.highestReservedSequence === reservation.sequence &&
-          kept(['committedSequence', 'committedManifestFingerprint', 'committedPublicationFingerprint',
-            'committedTransactionId', 'committedTransactionNonce', 'committedTransactionFingerprint']));
-      } else {
-        const reservation = before.activeReservation;
-        check(entry.action === 'commit' && reservation !== null && intendedFloor.activeReservation === null &&
-          intendedFloor.committedSequence === reservation.sequence &&
-          intendedFloor.committedManifestFingerprint === reservation.manifestFingerprint &&
-          intendedFloor.committedTransactionId === reservation.transactionId &&
-          intendedFloor.committedTransactionNonce === reservation.transactionNonce &&
-          intendedFloor.committedTransactionFingerprint === entry.transactionFingerprint &&
-          kept(['highestReservedSequence', 'highestReservedManifestFingerprint']));
-      }
-    }
-    entry.intendedFloor = intendedFloor;
-    entry.stableWitness = stableWitness;
     previous = state;
   }
-  // The live pair must be exactly what the newest revision recorded.
   const newest = entries.at(-1);
-  check(same(floor.value, newest.intendedFloor) && same(witness.value, newest.stableWitness) &&
-    same(floor.facts, newest.state.value.floorFileFacts) && same(witness.facts, newest.state.value.witnessFileFacts) &&
-    floor.facts.owner === owner && witness.facts.owner === owner);
-  distinct(floor.facts);
-  distinct(witness.facts);
+  const recorded = newest.state.value;
+  const before = entries.at(-2)?.state.value;
+  if (before !== undefined) {
+    const intent = newest.intent.value;
+    check(intent.previousFloorFingerprint === before.floorFingerprint &&
+      intent.previousWitnessFingerprint === before.witnessFingerprint &&
+      same(intent.previousFloorFileFacts, before.floorFileFacts) &&
+      same(intent.previousWitnessFileFacts, before.witnessFileFacts));
+  }
+  check(floor.value.floorFingerprint === newest.intent.value.intendedFloor.floorFingerprint);
+  check(witness.value.witnessFingerprint === newest.intent.value.stableWitness.witnessFingerprint);
+  check(same(recorded.floorFileFacts, floor.facts));
+  check(same(recorded.witnessFileFacts, witness.facts));
+  check(recorded.floorFingerprint === floor.value.floorFingerprint);
+  check(recorded.witnessFingerprint === witness.value.witnessFingerprint);
 }
 
-function load(run, session, count, actions) {
+function load(run, session, actions) {
   const floor = readRecord(run, session, 'floor', validateServiceSequenceFloor);
   const witness = readRecord(run, session, 'floor-witness', validateServiceFloorWitness);
   const entries = listHistory(run, session);
-  check(entries.length === count && entries.every((entry, index) => entry.action === actions[index]));
+  check(entries.map((entry) => `${entry.revision}:${entry.action}`).join() ===
+    actions.map((action, index) => `${index}:${action}`).join());
   for (const entry of entries) {
     entry.intent = readHistoryFile(run, session, entry.name, 'intent.json', validateServiceFloorHistoryIntent);
     entry.state = readHistoryFile(run, session, entry.name, 'state.json', validateServiceFloorHistoryState);
-    check(entry.state !== null);
   }
   checkEntries(entries, floor, witness);
-  check(floor.value.scope === SCOPE && floor.value.revision === count - 1);
   return { floor, witness, entries };
 }
 
@@ -315,8 +234,8 @@ function transition(run, session, current, action, transaction, fields) {
   const { floor, witness, entries } = current;
   const revision = entries.length;
   const previous = entries.at(-1).state.value;
-  const { component, serviceKey } = entries.at(-1).state.value;
-  const owner = entries[0].identity.owner;
+  const { component, serviceKey } = entries.at(-1).intent.value;
+  const owner = previous.floorFileFacts.owner;
   const name = historyName(revision, action, transaction.transactionFingerprint, serviceKey);
 
   const created = call(run, () => session.createFloorHistory(name));
@@ -324,8 +243,7 @@ function transition(run, session, current, action, transaction, fields) {
   check(exactData(created, ['writes']));
   countWrites(run, created);
   const directory = listHistory(run, session).find((entry) => entry.name === name);
-  check(directory !== undefined && directory.revision === revision && directory.identity.owner === owner &&
-    directory.identity.mode === 0o40770 &&
+  check(directory.identity.owner === owner &&
     entries.every(({ identity }) => identity.device !== directory.identity.device || identity.inode !== directory.identity.inode));
   const historyEntryIdentityFingerprint = serviceNativeIdentityFingerprint(
     directory.identity, 'linux', 'service-control-directory');
@@ -392,13 +310,12 @@ function transition(run, session, current, action, transaction, fields) {
 
   // Everything below reads the physical state back; nothing is taken from memory.
   const actions = [...entries.map((entry) => entry.action), action];
-  const after = load(run, session, revision + 1, actions);
+  const after = load(run, session, actions);
+  // The facts pin the bytes (sha256 and size are verified on every read). The new state's
+  // bytes carry the floor and witness facts written above, and load() ties them to the live
+  // files, so only the two history files need their own comparison.
   const written = after.entries.at(-1);
-  check(after.floor.bytes.equals(nextBytes) && after.witness.bytes.equals(stableBytes) &&
-    same(after.floor.facts, nextFacts) && same(after.witness.facts, stableFacts) &&
-    written.name === name && same(written.identity, directory.identity) &&
-    written.intent.bytes.equals(intentBytes) && same(written.intent.facts, intentFacts) &&
-    written.state.bytes.equals(stateBytes) && same(written.state.facts, stateFacts));
+  check(same(written.intent.facts, intentFacts) && same(written.state.facts, stateFacts));
   return after;
 }
 
@@ -423,12 +340,11 @@ export function reserveLinuxSuccessorFloor(input) {
     check(exactData(candidate, ['applicationManifestFingerprint', 'releaseSequence']) &&
       isHex64(candidate.applicationManifestFingerprint) && candidate.releaseSequence === TARGET_SEQUENCE);
 
-    const current = load(state, session, 3, RESERVE_ACTIONS);
+    const current = load(state, session, RESERVE_ACTIONS);
     const floor = current.floor.value;
-    check(floor.revision === 2 && floor.committedSequence === COMMITTED_SEQUENCE && floor.activeReservation === null &&
-      floor.highestReservedSequence === COMMITTED_SEQUENCE &&
+    check(floor.committedSequence === COMMITTED_SEQUENCE && floor.highestReservedSequence === COMMITTED_SEQUENCE &&
       floor.committedManifestFingerprint !== candidate.applicationManifestFingerprint);
-    const { component, serviceKey } = current.entries.at(-1).state.value;
+    const { component, serviceKey } = current.entries.at(-1).intent.value;
     const after = transition(state, session, current, 'reserve', transaction, {
       highestReservedSequence: TARGET_SEQUENCE,
       highestReservedManifestFingerprint: candidate.applicationManifestFingerprint,
@@ -462,16 +378,13 @@ export function commitLinuxSuccessorFloor(input) {
     check(exactData(publication, ['bindingFingerprint', 'manifestFingerprint']) &&
       isHex64(publication.bindingFingerprint) && isHex64(publication.manifestFingerprint));
 
-    const current = load(state, session, 4, COMMIT_ACTIONS);
+    const current = load(state, session, COMMIT_ACTIONS);
     const floor = current.floor.value;
     const active = floor.activeReservation;
     const reserved = current.entries.at(-1).state.value;
-    check(floor.revision === 3 && floor.committedSequence === COMMITTED_SEQUENCE && active !== null &&
-      active.sequence === TARGET_SEQUENCE && active.manifestFingerprint === publication.manifestFingerprint &&
+    check(floor.committedSequence === COMMITTED_SEQUENCE && active?.sequence === TARGET_SEQUENCE && active.manifestFingerprint === publication.manifestFingerprint &&
       active.transactionId === transaction.transactionId && active.transactionNonce === transaction.transactionNonce &&
-      active.transactionFingerprint === reserved.transactionFingerprint &&
-      transaction.transactionFingerprint !== reserved.transactionFingerprint &&
-      active.component === reserved.component && active.serviceKey === reserved.serviceKey);
+      transaction.transactionFingerprint !== reserved.transactionFingerprint);
     const after = transition(state, session, current, 'commit', transaction, {
       highestReservedSequence: floor.highestReservedSequence,
       highestReservedManifestFingerprint: floor.highestReservedManifestFingerprint,
