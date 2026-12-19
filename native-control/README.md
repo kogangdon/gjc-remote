@@ -342,7 +342,7 @@ refusal writes nothing. Allowed targets are only the one successor key's
 transaction, manifest, tombstone and manual directories, the reference,
 floor and floor history files named by the contract, existing release
 roots read-only, and this transaction's `<key>-<nonce>-application`
-staging scratch. Create-only and compare-and-set operands must match the
+staging scratch, whose directories may nest to the scratch, `candidate` and 64 release-tree levels (`kSuccessorPlaceDepth`, tied to the sealed-closure depth limit). Create-only and compare-and-set operands must match the
 file kind, a directory cannot be removed, and a release is published only
 by a no-replace rename into a 64-hex name. Systemd access is limited to the
 `daemon-dropin` and `enablement-link` objects of that key, and a cgroup

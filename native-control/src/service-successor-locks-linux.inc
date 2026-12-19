@@ -3,6 +3,11 @@
 constexpr char kSuccessorKey[] =
     "gjc-first-install-daemon-16ea138cc41a90c78d3a0fbea270c0df7b512cbdfcb441879ec7cca455022134";
 
+// Directory names below a staging or releases root: the scratch, candidate and a
+// release tree of up to kServiceSealedDepthLimit (64) levels. addon.cc ties this to
+// that limit with a static_assert; the successor rules must never be tighter.
+constexpr size_t kSuccessorPlaceDepth = 66;
+
 bool SuccessorActor(const InventoryRoles& roles) {
   if (successor_retirement_uncertain || getuid() != 0 || geteuid() != 0 || getgid() != 0 || getegid() != 0 ||
       roles.system != 0 || roles.management != 1000 || roles.bot != 999 ||
@@ -142,6 +147,7 @@ bool SuccessorLockPrefix(napi_env env, ServiceStoreHandle* root, int rank) {
 // that order, all exclusive, on one CONTROL root, each still owned in the
 // kernel's flock table. Rejections made through this gate write nothing.
 bool SuccessorAllLocksHeld(napi_env env, ServiceStoreHandle** root_out) {
+  // The latch is also refused first by SuccessorActor inside SuccessorLockPrefix below.
   if (successor_retirement_uncertain || gServiceStoreLocks.size() != 3) return false;
   auto* first = gServiceStoreLocks[0];
   auto* root = first ? first->root : nullptr;
@@ -151,9 +157,11 @@ bool SuccessorAllLocksHeld(napi_env env, ServiceStoreHandle** root_out) {
   static const char* const scopes[] = {"artifact", "shared-template", "service-key"};
   for (size_t index = 0; index < 3; ++index) {
     auto* held = gServiceStoreLocks[index];
+    // Kernel ownership is also refused first by RevalidateServiceStoreHandle(prior) in SuccessorLockPrefix.
     if (!held || held->kind != ServiceStoreHandleKind::Lock || held->root != root ||
         held->scope != scopes[index] || !SuccessorOwnsLock(held)) return false;
   }
+  // Also refused at acquisition: AcquireServiceLock requires rank 3 to carry kSuccessorKey.
   if (gServiceStoreLocks[2]->service_key != kSuccessorKey) return false;
   *root_out = root;
   return true;
@@ -185,7 +193,9 @@ bool SuccessorPlaceOf(ServiceStoreHandle* handle, ServiceStoreHandle* control,
   std::vector<std::string> reversed;
   ServiceStoreHandle* cursor = handle;
   while (cursor && cursor->kind == ServiceStoreHandleKind::Directory) {
-    if (reversed.size() >= 16) return false;
+    // Unreachable bound: SuccessorDirectoryOpenAllowed never admits a directory deeper than
+    // kSuccessorPlaceDepth names, so no chain is longer than that.
+    if (reversed.size() >= kSuccessorPlaceDepth) return false;
     reversed.push_back(cursor->name);
     cursor = cursor->parent;
   }
@@ -201,6 +211,8 @@ bool SuccessorPlaceOf(ServiceStoreHandle* handle, ServiceStoreHandle* control,
   return true;
 }
 
+// Redundant with ServiceStoreHandleArg (open handle) and ServiceLockAuthorizes (kind Lock, lock_held)
+// in every shared body: the only open Lock handles are the three in gServiceStoreLocks.
 bool SuccessorHeldLockArg(napi_env env, napi_value value, ServiceStoreHandle** lock) {
   return ServiceStoreHandleArg(env, value, lock) &&
       std::find(gServiceStoreLocks.begin(), gServiceStoreLocks.end(), *lock) !=
@@ -255,8 +267,8 @@ bool SuccessorDirectoryOpenAllowed(const SuccessorPlace& place, const std::strin
     }
     return path.size() == 2 && path[0] == "floor" && path[1] == "history";
   }
-  if (place.root->root_kind == "releases") return !create && !write && path.size() < 12;
-  if (place.root->root_kind != "staging" || path.size() >= 12) return false;
+  if (place.root->root_kind == "releases") return !create && !write && path.size() < kSuccessorPlaceDepth;
+  if (place.root->root_kind != "staging" || path.size() >= kSuccessorPlaceDepth) return false;
   return path.empty() ? SuccessorScratchName(name) : SuccessorScratchName(path[0]);
 }
 
