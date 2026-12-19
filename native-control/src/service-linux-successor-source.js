@@ -220,13 +220,31 @@ async function inspect(generation, signal, objects) {
   checkNativeCopies(first.files);
   checkPackages(captured, version);
   await inspectLinuxCandidate(result, captured);
-  await checkListing();
-  await unchanged(objects);
-  return result;
+  const recheck = async () => {
+    await checkListing();
+    await unchanged(objects);
+  };
+  await recheck();
+  return { result, manifest, file, recheck };
 }
 
-export async function inspectLinuxSuccessorSource(generation, signal) {
-  if (arguments.length > 2 || (generation !== 1 && generation !== 2)) throw refusal();
+function classify(error) {
+  return ['DEPLOYMENT_FILE_CLOSE_UNCONFIRMED', 'NATIVE_PROVENANCE_TRUST_UNAVAILABLE', 'SERVICE_IO_FAILED']
+    .includes(error?.code) ? refusal('SERVICE_IO_FAILED') : refusal();
+}
+
+// Close in reverse order, each object exactly once, even after a failed close.
+async function closeObjects(objects) {
+  let failure;
+  while (objects.length > 0) {
+    const { handle } = objects.pop();
+    try { await handle.close(); } catch { failure = refusal('SERVICE_IO_FAILED'); }
+  }
+  return failure;
+}
+
+function start(generation, signal, count) {
+  if (count > 2 || (generation !== 1 && generation !== 2)) throw refusal();
   // Brand-check without consulting caller-supplied accessors or abort reasons.
   if (signal !== undefined) {
     try { aborted.call(signal); } catch { throw refusal(); }
@@ -234,21 +252,113 @@ export async function inspectLinuxSuccessorSource(generation, signal) {
   checkSignal(signal);
   if (process.platform !== 'linux' || process.arch !== 'x64' || !constants.O_NOFOLLOW ||
       !constants.O_DIRECTORY || !constants.O_NONBLOCK) throw refusal();
-  const objects = [];
-  let result;
-  let failure;
+}
+
+async function verified(generation, signal, objects) {
   try {
-    result = await inspect(generation, signal, objects);
+    return { state: await inspect(generation, signal, objects) };
   } catch (error) {
-    failure = ['DEPLOYMENT_FILE_CLOSE_UNCONFIRMED', 'NATIVE_PROVENANCE_TRUST_UNAVAILABLE', 'SERVICE_IO_FAILED']
-      .includes(error?.code) ? refusal('SERVICE_IO_FAILED') : refusal();
-  } finally {
-    for (const { handle } of objects.reverse()) {
-      try { await handle.close(); } catch { failure = refusal('SERVICE_IO_FAILED'); }
-    }
+    return { failure: classify(error) };
   }
+}
+
+export async function inspectLinuxSuccessorSource(generation, signal) {
+  start(generation, signal, arguments.length);
+  const objects = [];
+  const { state, failure: inspected } = await verified(generation, signal, objects);
+  const failure = await closeObjects(objects) ?? inspected;
   if (failure?.ambiguous) throw failure;
   checkSignal(signal);
   if (failure) throw failure;
-  return result;
+  return state.result;
+}
+
+// Read the archive again and hand every file to onFile, checking each body and
+// the whole archive against the signed inventory and manifest.
+async function deliver({ result, manifest, file, recheck }, signal, onFile) {
+  const { inspection } = result;
+  const whole = createHash('sha256');
+  let total = 0;
+  async function* archiveChunks() {
+    for await (const part of chunks(file, signal)) {
+      whole.update(part);
+      total += part.length;
+      yield part;
+    }
+  }
+  const archive = await openLinuxFirstInstallArchive({ manifest, chunks: archiveChunks() });
+  try {
+    if (!isDeepStrictEqual(archive.inspection, inspection)) throw refusal();
+    let index = 0;
+    await archive.consume(async (record, parts) => {
+      checkSignal(signal);
+      const entry = inspection.files[index++];
+      if (entry?.path !== record.path || entry.size !== record.size) throw refusal();
+      const hash = createHash('sha256');
+      let seen = 0;
+      await onFile(entry, (async function* () {
+        for await (const part of parts) {
+          checkSignal(signal);
+          if (seen + part.length > entry.size) throw refusal();
+          hash.update(part);
+          seen += part.length;
+          yield part;
+        }
+      })());
+      if (seen !== entry.size || hash.digest('hex') !== entry.sha256) throw refusal();
+    });
+    if (index !== inspection.files.length) throw refusal();
+  } finally {
+    try { await archive.close(); } catch { throw refusal('SERVICE_IO_FAILED'); }
+  }
+  if (total !== manifest.archive.byteLength || whole.digest('hex') !== manifest.archive.sha256) throw refusal();
+  checkSignal(signal);
+  await recheck();
+}
+
+// Same verification as inspectLinuxSuccessorSource, but the retained objects stay
+// open until close() so the caller can copy the release out of the signed bundle.
+export async function openLinuxSuccessorSource(generation, signal) {
+  start(generation, signal, arguments.length);
+  const objects = [];
+  const { state, failure: inspected } = await verified(generation, signal, objects);
+  let failure = inspected;
+  if (!failure) {
+    try { checkSignal(signal); } catch (error) { failure = error; }
+  }
+  if (failure) {
+    failure = await closeObjects(objects) ?? failure;
+    if (failure.ambiguous) throw failure;
+    checkSignal(signal);
+    throw failure;
+  }
+  // open -> consuming -> consumed | failed; close ends every state.
+  let phase = 'open';
+  return Object.freeze({
+    candidate: state.result,
+    async consume(onFile) {
+      if (phase !== 'open') throw refusal();
+      phase = 'consuming';
+      if (typeof onFile !== 'function') {
+        phase = 'failed';
+        throw refusal();
+      }
+      try {
+        await deliver(state, signal, onFile);
+        phase = 'consumed';
+      } catch (error) {
+        phase = 'failed';
+        const failed = classify(error);
+        if (failed.ambiguous) throw failed;
+        checkSignal(signal);
+        throw failed;
+      }
+    },
+    async close() {
+      if (phase === 'closed' || phase === 'consuming') throw refusal();
+      phase = 'closed';
+      const closing = await closeObjects(objects);
+      if (closing) throw closing;
+    },
+  });
 }
