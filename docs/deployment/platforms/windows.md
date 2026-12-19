@@ -254,7 +254,7 @@ disposable-host evidence remain unclaimed.
 
 The Shawl contract uses absolute Node/Bun paths, a protected log directory, `--kill-process-tree`, restart on non-zero exit (`--restart-if-not 0`, not `--restart`), and a restart delay. Its stop bounds are 20 seconds for the daemon and 30 seconds for the bot. The daemon's `GJC_SHUTDOWN_TIMEOUT_MS` must remain below its supervisor stop timeout.
 
-To prepare the three retained Shawl inputs, run `native-control/scripts/build-shawl-deployment-manifest.mjs` on the retained upstream archive together with the digest you expect for it and the `shawl.exe --version` output captured in an isolated guest. It writes the unsigned manifest and `gjc-remote-shawl-win32-x64.exe`, never executes or signs anything, and records `authenticode: "unsigned"` only from an empty PE certificate table. Signing and verification use the commands in `native-control/deployment-keys/README.md`.
+To prepare two of the three retained Shawl inputs (the manifest and the executable; the third is the signature), run `native-control/scripts/build-shawl-deployment-manifest.mjs` on the retained upstream archive together with the digest you expect for it and the `shawl.exe --version` output captured in an isolated guest. It records computed digests and operator statements, writes the unsigned manifest and `gjc-remote-shawl-win32-x64.exe`, never executes or signs anything, and records `authenticode: "unsigned"` only from an empty PE certificate table. Signing and verification use the commands in `native-control/deployment-keys/README.md`.
 
 Do not use NSSM: it is discarded and no NSSM implementation, script, or test exists in this repository.
 

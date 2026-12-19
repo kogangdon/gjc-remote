@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import {
   closeSync, constants, fsyncSync, fstatSync, lstatSync, openSync, readSync, realpathSync, unlinkSync, writeSync,
 } from 'node:fs';
-import { basename, isAbsolute, join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32, inflateRawSync } from 'node:zlib';
 import {
@@ -11,6 +11,7 @@ import {
   deploymentBootstrapAssetNames,
   SHAWL_UPSTREAM,
   shawlDeploymentManifestFingerprint,
+  validateReleaseSelector,
   validateShawlDeploymentManifest,
 } from '@gjc-remote/shared/deployment-envelope';
 import { assertStrictText, canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
@@ -26,24 +27,24 @@ const PATH_MAX_BYTES = 4096;
 const ZIP_FILE_MAX_BYTES = 64 * 1024 * 1024;
 const VERSION_OUTPUT_FILE_MAX_BYTES = 1024;
 const VERSION_OUTPUT_MAX_BYTES = 256;
-const ZIP_MAX_ENTRIES = 8;
-const ZIP_MAX_EXTRA_BYTES = 1024;
-const ZIP_MAX_NAME_BYTES = 128;
-const ZIP_ENTRY_MAX_BYTES = DEPLOYMENT_ENVELOPE_LIMITS.archiveBytes;
+// The pinned archive holds one file of about 3 MiB. A bound far below the
+// manifest's 1 GiB executable limit keeps a hostile archive from costing memory.
+const ZIP_ENTRY_MAX_BYTES = 64 * 1024 * 1024;
 const MANIFEST_LIMITS = Object.freeze({ maxBytes: DEPLOYMENT_ENVELOPE_LIMITS.manifestBytes, maxDepth: 32, maxNodes: 100_000 });
 const RECEIPT_LIMITS = Object.freeze({ maxBytes: 64 * 1024, maxDepth: 8, maxNodes: 2000 });
 const NAMES = deploymentBootstrapAssetNames('win32', 'x64');
 const EXECUTABLE_NAME = 'shawl.exe';
 const ASSET_NAME = `shawl-${SHAWL_UPSTREAM.tag}-win64.zip`;
 const SHA256 = /^[0-9a-f]{64}$/;
+// Restated from shared/deployment-envelope.js (KEY_ID, not exported): the pattern a manifest's signingKeyId must match.
+const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const POSITIVE_INTEGER = /^[1-9][0-9]{0,15}$/;
 
-// The pinned upstream archive is expected to contain only shawl.exe. That is an
-// assumption this tool could not verify without downloading the archive, so any
-// other entry is tolerated only as a regular file whose name is not an
-// executable or script type; every entry name, size and CRC is reported in the
-// receipt and the operator reviews it. Other entries are never extracted.
-const EXECUTABLE_NAME_SUFFIX = /\.(?:exe|dll|com|bat|cmd|scr|msi|msp|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|sys|cpl|lnk|jar|hta|pif|reg)$/i;
+// The pinned upstream archive contains exactly one entry, shawl.exe, deflated,
+// with a data descriptor and no extra field (measured on asset 410957225).
+// Exactly that shape is accepted. One entry with no extra field leaves no
+// second name for another extractor to prefer, which a block-list of extra
+// field IDs or of executable-looking names could not guarantee.
 
 export class ShawlManifestError extends Error {
   constructor(code, writes = 0) {
@@ -71,31 +72,9 @@ const ENCRYPTION_FLAGS = 0x0001 | 0x0040 | 0x2000;
 const ALLOWED_FLAGS = 0x0002 | 0x0004 | 0x0008 | 0x0800;
 const DATA_DESCRIPTOR_FLAG = 0x0008;
 
-function need(bytes, offset, length) {
-  if (!Number.isSafeInteger(offset) || offset < 0 || offset + length > bytes.length) fail('SHAWL_ZIP_INVALID');
-}
-
-function checkExtra(extra) {
-  let offset = 0;
-  while (offset < extra.length) {
-    if (offset + 4 > extra.length) fail('SHAWL_ZIP_INVALID');
-    const id = extra.readUInt16LE(offset);
-    const size = extra.readUInt16LE(offset + 2);
-    if (offset + 4 + size > extra.length) fail('SHAWL_ZIP_INVALID');
-    if (id === 0x0001) fail('SHAWL_ZIP_ZIP64');
-    offset += 4 + size;
-  }
-}
-
-function checkEntryName(name) {
-  if (name.length === 0 || name.length > ZIP_MAX_NAME_BYTES) fail('SHAWL_ZIP_ENTRY_NAME');
-  // One closed charset excludes path separators, drive letters, NUL, controls,
-  // non-ASCII and a leading dot (the first character must be alphanumeric or _).
-  if (!/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(name) || name.endsWith('.')) fail('SHAWL_ZIP_ENTRY_NAME');
-}
-
+// Reads past the end of the buffer throw a RangeError, which readShawlZip maps
+// to SHAWL_ZIP_INVALID, so no separate bounds check precedes them.
 function parseCentralEntry(bytes, offset) {
-  need(bytes, offset, CENTRAL_BYTES);
   if (bytes.readUInt32LE(offset) !== CENTRAL_SIGNATURE) fail('SHAWL_ZIP_INVALID');
   const entry = {
     madeBy: bytes.readUInt16LE(offset + 4),
@@ -117,24 +96,26 @@ function parseCentralEntry(bytes, offset) {
   if (entry.flags & ENCRYPTION_FLAGS) fail('SHAWL_ZIP_ENCRYPTED');
   if (entry.flags & ~ALLOWED_FLAGS) fail('SHAWL_ZIP_METHOD');
   if (entry.method !== 0 && entry.method !== 8) fail('SHAWL_ZIP_METHOD');
-  if (entry.extraLength > ZIP_MAX_EXTRA_BYTES || entry.commentLength !== 0) fail('SHAWL_ZIP_INVALID');
-  const total = CENTRAL_BYTES + entry.nameLength + entry.extraLength;
-  need(bytes, offset, total);
-  entry.nameBytes = bytes.subarray(offset + CENTRAL_BYTES, offset + CENTRAL_BYTES + entry.nameLength);
-  checkExtra(bytes.subarray(offset + CENTRAL_BYTES + entry.nameLength, offset + total));
+  // A stored entry has no end marker of its own, so a data descriptor after it
+  // is where two readers can disagree about the data's extent.
+  if (entry.method === 0 && (entry.flags & DATA_DESCRIPTOR_FLAG) !== 0) fail('SHAWL_ZIP_METHOD');
+  // No extra field at all: it is the only place a second name (Info-ZIP
+  // Unicode Path) or ZIP64 sizes could be declared.
+  if (entry.extraLength !== 0 || entry.commentLength !== 0) fail('SHAWL_ZIP_INVALID');
+  const total = CENTRAL_BYTES + entry.nameLength;
+  entry.nameBytes = bytes.subarray(offset + CENTRAL_BYTES, offset + total);
   entry.name = entry.nameBytes.toString('latin1');
-  checkEntryName(entry.name);
+  if (entry.name !== EXECUTABLE_NAME) fail('SHAWL_ZIP_ENTRY_UNEXPECTED');
   entry.next = offset + total;
   return entry;
 }
 
 function checkRegularFile(entry) {
-  const host = entry.madeBy >>> 8;
-  if (host === 3) {
+  // The DOS directory bit is meaningful whatever host wrote the archive.
+  if ((entry.externalAttributes & 0x10) !== 0) fail('SHAWL_ZIP_ENTRY_TYPE');
+  if (entry.madeBy >>> 8 === 3) {
     const type = (entry.externalAttributes >>> 16) & 0o170000;
     if (type !== 0 && type !== 0o100000) fail('SHAWL_ZIP_ENTRY_TYPE');
-  } else if (host === 0 && (entry.externalAttributes & 0x10) !== 0) {
-    fail('SHAWL_ZIP_ENTRY_TYPE');
   }
 }
 
@@ -142,7 +123,6 @@ function checkRegularFile(entry) {
 // entry's bytes (header, data and optional descriptor) end.
 function verifyLocalEntry(bytes, entry) {
   const offset = entry.localOffset;
-  need(bytes, offset, LOCAL_BYTES);
   if (bytes.readUInt32LE(offset) !== LOCAL_SIGNATURE) fail('SHAWL_ZIP_INVALID');
   const flags = bytes.readUInt16LE(offset + 6);
   const method = bytes.readUInt16LE(offset + 8);
@@ -152,25 +132,20 @@ function verifyLocalEntry(bytes, entry) {
   const nameLength = bytes.readUInt16LE(offset + 26);
   const extraLength = bytes.readUInt16LE(offset + 28);
   if (flags !== entry.flags || method !== entry.method) fail('SHAWL_ZIP_INVALID');
-  if (extraLength > ZIP_MAX_EXTRA_BYTES) fail('SHAWL_ZIP_INVALID');
-  need(bytes, offset, LOCAL_BYTES + nameLength + extraLength);
+  if (extraLength !== 0) fail('SHAWL_ZIP_INVALID');
   const nameStart = offset + LOCAL_BYTES;
   if (!bytes.subarray(nameStart, nameStart + nameLength).equals(entry.nameBytes)) {
     fail('SHAWL_ZIP_INVALID');
   }
-  checkExtra(bytes.subarray(nameStart + nameLength, nameStart + nameLength + extraLength));
   const descriptor = (flags & DATA_DESCRIPTOR_FLAG) !== 0;
   const agrees = (local, central) => local === central || (descriptor && local === 0);
   if (!agrees(crc, entry.crc) || !agrees(compressedLength, entry.compressedLength) || !agrees(byteLength, entry.byteLength)) {
     fail('SHAWL_ZIP_INVALID');
   }
-  entry.dataStart = nameStart + nameLength + extraLength;
+  entry.dataStart = nameStart + nameLength;
   let end = entry.dataStart + entry.compressedLength;
-  need(bytes, entry.dataStart, entry.compressedLength);
   if (descriptor) {
-    need(bytes, end, 12);
     if (bytes.readUInt32LE(end) === DESCRIPTOR_SIGNATURE) end += 4;
-    need(bytes, end, 12);
     if (bytes.readUInt32LE(end) !== entry.crc || bytes.readUInt32LE(end + 4) !== entry.compressedLength ||
         bytes.readUInt32LE(end + 8) !== entry.byteLength) fail('SHAWL_ZIP_INVALID');
     end += 12;
@@ -187,9 +162,10 @@ function extractEntry(bytes, entry) {
   } else {
     let result;
     try {
+      // The declared size, already bounded, is also the memory bound of the inflation.
       result = inflateRawSync(stored, { info: true, maxOutputLength: Math.max(entry.byteLength, 1) });
-    } catch {
-      fail('SHAWL_ZIP_INVALID');
+    } catch (error) {
+      fail(error?.code === 'ERR_BUFFER_TOO_LARGE' ? 'SHAWL_ZIP_ENTRY_LIMIT' : 'SHAWL_ZIP_INVALID');
     }
     if (result.engine.bytesWritten !== entry.compressedLength || result.buffer.length !== entry.byteLength) fail('SHAWL_ZIP_INVALID');
     data = result.buffer;
@@ -199,9 +175,7 @@ function extractEntry(bytes, entry) {
 }
 
 export function readShawlZip(bytes) {
-  if (!Buffer.isBuffer(bytes)) fail('SHAWL_ZIP_INVALID');
   try {
-    if (bytes.length < EOCD_BYTES) fail('SHAWL_ZIP_INVALID');
     const end = bytes.length - EOCD_BYTES;
     if (end >= 20 && bytes.readUInt32LE(end - 20) === ZIP64_LOCATOR_SIGNATURE) fail('SHAWL_ZIP_ZIP64');
     if (bytes.readUInt32LE(end) !== EOCD_SIGNATURE) fail('SHAWL_ZIP_INVALID');
@@ -217,45 +191,20 @@ export function readShawlZip(bytes) {
     }
     if (disk !== 0 || directoryDisk !== 0 || countHere !== count) fail('SHAWL_ZIP_MULTIDISK');
     if (commentLength !== 0) fail('SHAWL_ZIP_INVALID');
-    if (count > ZIP_MAX_ENTRIES) fail('SHAWL_ZIP_ENTRY_LIMIT');
+    if (count === 0) fail('SHAWL_ZIP_EXECUTABLE_MISSING');
+    if (count !== 1) fail('SHAWL_ZIP_ENTRY_LIMIT');
     if (directoryOffset + directoryBytes !== end) fail('SHAWL_ZIP_INVALID');
 
-    const entries = [];
-    const seen = new Set();
-    let position = directoryOffset;
-    let total = 0;
-    for (let index = 0; index < count; index += 1) {
-      const entry = parseCentralEntry(bytes, position);
-      position = entry.next;
-      const identity = entry.name.toLowerCase();
-      if (seen.has(identity)) fail('SHAWL_ZIP_ENTRY_NAME');
-      seen.add(identity);
-      total += entry.byteLength;
-      if (total > ZIP_ENTRY_MAX_BYTES) fail('SHAWL_ZIP_ENTRY_LIMIT');
-      entries.push(entry);
-    }
-    if (position !== end) fail('SHAWL_ZIP_INVALID');
-
-    // The local entries must tile [0, directoryOffset) exactly: no leading,
-    // interior or trailing bytes outside an entry the central directory names.
-    let cursor = 0;
-    for (const entry of [...entries].sort((left, right) => left.localOffset - right.localOffset)) {
-      if (entry.localOffset !== cursor) fail('SHAWL_ZIP_INVALID');
-      cursor = verifyLocalEntry(bytes, entry);
-    }
-    if (cursor !== directoryOffset) fail('SHAWL_ZIP_INVALID');
-
-    let executable = null;
-    for (const entry of entries) {
-      checkRegularFile(entry);
-      if (entry.name !== EXECUTABLE_NAME && EXECUTABLE_NAME_SUFFIX.test(entry.name)) fail('SHAWL_ZIP_ENTRY_UNEXPECTED');
-      const data = extractEntry(bytes, entry);
-      if (entry.name === EXECUTABLE_NAME) executable = data;
-    }
-    if (executable === null) fail('SHAWL_ZIP_EXECUTABLE_MISSING');
+    const entry = parseCentralEntry(bytes, directoryOffset);
+    if (entry.next !== end) fail('SHAWL_ZIP_INVALID');
+    if (entry.byteLength > ZIP_ENTRY_MAX_BYTES) fail('SHAWL_ZIP_ENTRY_LIMIT');
+    // The one local entry must fill [0, directoryOffset) exactly: no leading
+    // or trailing bytes outside the entry the central directory names.
+    if (entry.localOffset !== 0 || verifyLocalEntry(bytes, entry) !== directoryOffset) fail('SHAWL_ZIP_INVALID');
+    checkRegularFile(entry);
     return {
-      entries: entries.map((entry) => ({ name: entry.name, byteLength: entry.byteLength, crc32: entry.crc.toString(16).padStart(8, '0') })),
-      executable: Buffer.from(executable),
+      entries: [{ name: entry.name, byteLength: entry.byteLength, crc32: entry.crc.toString(16).padStart(8, '0') }],
+      executable: Buffer.from(extractEntry(bytes, entry)),
     };
   } catch (error) {
     if (error instanceof ShawlManifestError) throw error;
@@ -280,7 +229,7 @@ export function inspectShawlPe(image) {
   const optionalSize = image.readUInt16LE(peOffset + 20);
   const optional = peOffset + 24;
   if (machine !== IMAGE_FILE_MACHINE_AMD64) fail('SHAWL_PE_INVALID');
-  if (optional + 112 > image.length || optionalSize < 112 || optional + optionalSize > image.length) fail('SHAWL_PE_INVALID');
+  if (optional + 112 > image.length) fail('SHAWL_PE_INVALID');
   if (image.readUInt16LE(optional) !== PE32_PLUS_MAGIC) fail('SHAWL_PE_INVALID');
   const directoryCount = image.readUInt32LE(optional + 108);
   if (directoryCount <= SECURITY_DIRECTORY_INDEX || directoryCount > 16 || optionalSize < 112 + directoryCount * 8) fail('SHAWL_PE_INVALID');
@@ -372,6 +321,8 @@ export function buildShawlManifestFiles(input) {
     },
     versionOutput,
     versionOutputSource: 'operator-supplied',
+    // Everything the operator stated and this tool could not derive from the archive.
+    operatorSupplied: { zipSha256, assetId, versionOutput, signingKeyId: keyId, releaseSequence, projectTag },
     manifestFingerprint: shawlDeploymentManifestFingerprint(manifest),
     outputs: { manifest: NAMES.shawlManifest, executable: NAMES.shawlExecutable },
     executed: false,
@@ -388,8 +339,8 @@ export function buildShawlManifestFiles(input) {
 
 // ---------------------------------------------------------------- file access
 
-function safeText(value, maximum = PATH_MAX_BYTES) {
-  if (typeof value !== 'string' || value.length === 0 || Buffer.byteLength(value, 'utf8') > maximum ||
+function safeText(value) {
+  if (typeof value !== 'string' || Buffer.byteLength(value, 'utf8') > PATH_MAX_BYTES ||
       /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(value) || /[\uD800-\uDFFF]/u.test(value)) {
     fail('SHAWL_ARGUMENTS_INVALID');
   }
@@ -398,7 +349,7 @@ function safeText(value, maximum = PATH_MAX_BYTES) {
 
 function absolutePath(value) {
   value = safeText(value);
-  if (!isAbsolute(value) || resolve(value) !== value) fail('SHAWL_ARGUMENTS_INVALID');
+  if (resolve(value) !== value) fail('SHAWL_ARGUMENTS_INVALID');
   return value;
 }
 
@@ -407,15 +358,26 @@ function positiveInteger(value) {
   return Number(value);
 }
 
+function parseKeyId(value) {
+  if (typeof value !== 'string' || !KEY_ID.test(value)) fail('SHAWL_ARGUMENTS_INVALID');
+  return value;
+}
+
+function parseProjectTag(value) {
+  try {
+    return validateReleaseSelector(value);
+  } catch {
+    return fail('SHAWL_ARGUMENTS_INVALID');
+  }
+}
+
 export function parseArguments(args) {
   if (args.length !== FLAGS.length * 2) fail('SHAWL_ARGUMENTS_INVALID');
   const options = new Map();
   for (let index = 0; index < args.length; index += 2) {
     const flag = args[index];
     const value = args[index + 1];
-    if (!FLAGS.includes(flag) || options.has(flag) || typeof value !== 'string' || value.length === 0 || value.startsWith('--')) {
-      fail('SHAWL_ARGUMENTS_INVALID');
-    }
+    if (typeof value !== 'string') fail('SHAWL_ARGUMENTS_INVALID');
     options.set(flag, value);
   }
   const zipSha256 = options.get('--zip-sha256');
@@ -425,9 +387,9 @@ export function parseArguments(args) {
     zipSha256,
     assetId: positiveInteger(options.get('--asset-id')),
     versionOutput: absolutePath(options.get('--version-output')),
-    keyId: safeText(options.get('--key-id'), DEPLOYMENT_ENVELOPE_LIMITS.keyIdBytes),
+    keyId: parseKeyId(options.get('--key-id')),
     releaseSequence: positiveInteger(options.get('--release-sequence')),
-    projectTag: safeText(options.get('--project-tag'), DEPLOYMENT_ENVELOPE_LIMITS.selectorBytes),
+    projectTag: parseProjectTag(options.get('--project-tag')),
     outputDirectory: absolutePath(options.get('--output-directory')),
   };
 }
@@ -436,11 +398,11 @@ export function readBoundedFile(path, maximum) {
   let fd;
   try {
     const named = lstatSync(path, { bigint: true });
-    if (!named.isFile() || named.size > BigInt(maximum)) fail('SHAWL_FILE_INVALID');
+    if (!named.isFile()) fail('SHAWL_FILE_INVALID');
     const flags = process.platform === 'win32' ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW;
     fd = openSync(path, flags);
     const before = fstatSync(fd, { bigint: true });
-    if (!before.isFile() || before.dev !== named.dev || before.ino !== named.ino || before.size > BigInt(maximum)) {
+    if (before.size > BigInt(maximum)) {
       fail('SHAWL_FILE_INVALID');
     }
     const bytes = Buffer.alloc(Number(before.size) + 1);
@@ -452,8 +414,9 @@ export function readBoundedFile(path, maximum) {
     }
     const after = fstatSync(fd, { bigint: true });
     const finalNamed = lstatSync(path, { bigint: true });
-    if (BigInt(length) !== before.size ||
-        [after, finalNamed].some((stat) => !stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino ||
+    // The buffer holds one byte more than the file: a file that grew is also seen
+    // as a different size in the stat taken after the read.
+    if ([after, finalNamed].some((stat) => !stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino ||
           stat.size !== before.size || stat.mtimeNs !== before.mtimeNs || stat.ctimeNs !== before.ctimeNs)) {
       fail('SHAWL_FILE_INVALID');
     }
@@ -479,9 +442,9 @@ export function writeExclusiveOutputs(directory, files, io = DEFAULT_IO) {
   for (const path of paths) {
     try {
       lstatSync(path);
-    } catch (error) {
-      if (error.code === 'ENOENT') continue;
-      fail('SHAWL_OUTPUT_INVALID');
+    } catch {
+      // Absent, or not inspectable: the exclusive open below refuses in the second case.
+      continue;
     }
     fail('SHAWL_OUTPUT_EXISTS');
   }
@@ -517,6 +480,14 @@ export function verifyWrittenOutputs(paths, files) {
   }
 }
 
+// The two steps the CLI always takes together: create both files, then read
+// both back and compare them with what was intended.
+export function writeVerifiedOutputs(directory, files, io = DEFAULT_IO) {
+  const paths = writeExclusiveOutputs(directory, files, io);
+  verifyWrittenOutputs(paths, files);
+  return paths;
+}
+
 export function run(args) {
   const options = parseArguments(args);
   const zipBytes = readBoundedFile(options.zip, ZIP_FILE_MAX_BYTES);
@@ -531,13 +502,11 @@ export function run(args) {
     releaseSequence: options.releaseSequence,
     projectTag: options.projectTag,
   });
-  validateShawlDeploymentManifest(built.manifest);
   const files = [
     { name: NAMES.shawlExecutable, bytes: built.executableBytes },
     { name: NAMES.shawlManifest, bytes: built.manifestBytes },
   ];
-  const paths = writeExclusiveOutputs(options.outputDirectory, files);
-  verifyWrittenOutputs(paths, files);
+  writeVerifiedOutputs(options.outputDirectory, files);
   return Buffer.concat([canonicalJsonBytes(built.receipt, RECEIPT_LIMITS), Buffer.from('\n')]);
 }
 

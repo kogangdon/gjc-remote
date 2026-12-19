@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  closeSync as closeSyncReal, constants, existsSync, fsyncSync as fsyncSyncReal, mkdirSync, mkdtempSync, openSync as openSyncReal,
+  readdirSync, readFileSync, rmSync, unlinkSync as unlinkSyncReal, writeFileSync, writeSync as writeSyncReal,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +25,7 @@ import {
   readShawlZip,
   verifyWrittenOutputs,
   writeExclusiveOutputs,
+  writeVerifiedOutputs,
 } from '../scripts/build-shawl-deployment-manifest.mjs';
 
 // Windows-side and synthetic: archives and PE images are built in this file, no
@@ -83,19 +87,20 @@ function makeZip(entries, { prefix = Buffer.alloc(0), gap = Buffer.alloc(0), eoc
     local.writeUInt16LE(20, 4);
     local.writeUInt16LE(flags, 6);
     local.writeUInt16LE(method, 8);
-    local.writeUInt32LE(descriptor ? 0 : crc, 14);
-    local.writeUInt32LE(descriptor ? 0 : csize, 18);
-    local.writeUInt32LE(descriptor ? 0 : usize, 22);
+    local.writeUInt32LE(entry.localCrc ?? (descriptor ? 0 : crc), 14);
+    local.writeUInt32LE(entry.localCompressed ?? (descriptor ? 0 : csize), 18);
+    local.writeUInt32LE(entry.localSize ?? (descriptor ? 0 : usize), 22);
     local.writeUInt16LE(name.length, 26);
     local.writeUInt16LE(localExtra.length, 28);
-    const tail = descriptor
-      ? Buffer.from(Buffer.concat([Buffer.alloc(16)]).fill(0))
-      : Buffer.alloc(0);
+    // The optional descriptor signature is written unless the entry says otherwise.
+    const signature = entry.descriptorSignature !== false;
+    const tail = Buffer.alloc(descriptor ? (signature ? 16 : 12) : 0);
     if (descriptor) {
-      tail.writeUInt32LE(0x08074b50, 0);
-      tail.writeUInt32LE(entry.descriptorCrc ?? crc, 4);
-      tail.writeUInt32LE(entry.descriptorCompressed ?? csize, 8);
-      tail.writeUInt32LE(entry.descriptorSize ?? usize, 12);
+      let at = 0;
+      if (signature) { tail.writeUInt32LE(0x08074b50, 0); at = 4; }
+      tail.writeUInt32LE(entry.descriptorCrc ?? crc, at);
+      tail.writeUInt32LE(entry.descriptorCompressed ?? csize, at + 4);
+      tail.writeUInt32LE(entry.descriptorSize ?? usize, at + 8);
     }
     meta.push({ entry, localOffset: offset, name, flags, method, crc, csize, usize });
     const record = Buffer.concat([local, name, localExtra, body, tail]);
@@ -214,7 +219,7 @@ function cliRefusal(result, code, writes = 0) {
 
 for (const [label, method] of [['stored', 0], ['deflated', 8]]) {
   test(`${label} archive yields a manifest equal to the inputs and computed digests`, () => {
-    const zip = accepted([exe({ method }), { name: 'README.txt', data: Buffer.from('notes'), method }]);
+    const zip = accepted([exe({ method })]);
     const built = buildShawlManifestFiles(inputs(zip));
     validateShawlDeploymentManifest(built.manifest);
     assert.deepEqual(built.manifest, {
@@ -250,7 +255,7 @@ for (const [label, method] of [['stored', 0], ['deflated', 8]]) {
 test('CLI writes exactly the two outputs, prints the full receipt, and the signed manifest passes the verifier', () => {
   const { root, out } = workspace();
   try {
-    const zip = accepted([exe({ method: 8 }), { name: 'README.txt', data: Buffer.from('notes') }]);
+    const zip = accepted([exe({ method: 8, flags: 8 })]);
     const digest = stage(root, zip);
     const run = runCli(cliArgs(root, out, { '--zip-sha256': digest }));
     assert.equal(run.status, 0, run.stderr);
@@ -271,12 +276,19 @@ test('CLI writes exactly the two outputs, prints the full receipt, and the signe
       assetId: 410957225,
       entries: [
         { name: 'shawl.exe', byteLength: pe.length, crc32: (crc32(pe) >>> 0).toString(16).padStart(8, '0') },
-        { name: 'README.txt', byteLength: 5, crc32: (crc32(Buffer.from('notes')) >>> 0).toString(16).padStart(8, '0') },
       ],
       executable: { name: 'shawl.exe', byteLength: pe.length, sha256: sha256(pe) },
       pe: { machine: '0x8664', certificateTable: { address: 0, size: 0 }, authenticode: 'unsigned' },
       versionOutput: VERSION_TEXT,
       versionOutputSource: 'operator-supplied',
+      operatorSupplied: {
+        zipSha256: digest,
+        assetId: 410957225,
+        versionOutput: VERSION_TEXT,
+        signingKeyId: 'shawl-test',
+        releaseSequence: 7,
+        projectTag: 'v0.3.1',
+      },
       manifestFingerprint: manifest.manifestFingerprint,
       outputs: { manifest: MANIFEST_NAME, executable: EXECUTABLE_NAME },
       executed: false,
@@ -357,59 +369,162 @@ test('archive and version files are read with a fixed bound and must be regular 
   }
 });
 
-// ------------------------------------------------------------ item 2: ZIP container
+// ------------------------------------------------------------ ZIP container
 
-test('ZIP reader accepts a data descriptor whose sizes agree and lists every entry', () => {
-  const zip = accepted([exe({ method: 8, flags: 8 }), { name: 'LICENSE', data: Buffer.from('mit') }]);
-  const result = readShawlZip(zip);
-  assert.deepEqual(result.entries.map((entry) => entry.name), ['shawl.exe', 'LICENSE']);
+const MIB = 1024 * 1024;
+const REAL_SHAPE = { method: 8, flags: 8, madeBy: 0x032d, attributes: 0x81b60020 };
+const unixAttributes = (mode) => ((mode << 16) >>> 0);
+
+function unicodePathExtra(name) {
+  const bytes = Buffer.from(name, 'latin1');
+  const field = Buffer.alloc(9 + bytes.length);
+  field.writeUInt16LE(0x7075, 0);
+  field.writeUInt16LE(5 + bytes.length, 2);
+  field[4] = 1;
+  field.writeUInt32LE(crc32(Buffer.from('shawl.exe')) >>> 0, 5);
+  bytes.copy(field, 9);
+  return field;
+}
+
+function zip64Extra() {
+  const field = Buffer.alloc(20);
+  field.writeUInt16LE(0x0001, 0);
+  field.writeUInt16LE(16, 2);
+  return field;
+}
+
+test('ZIP reader accepts the shape of the real upstream archive and reports its one entry', () => {
+  const result = readShawlZip(accepted([exe(REAL_SHAPE)]));
+  assert.deepEqual(result.entries, [{ name: 'shawl.exe', byteLength: pe.length, crc32: (crc32(pe) >>> 0).toString(16).padStart(8, '0') }]);
   assert.deepEqual(result.executable, pe);
+  assert.deepEqual(readShawlZip(accepted([exe()])).executable, pe);
+  assert.deepEqual(readShawlZip(accepted([exe({ method: 8 })])).executable, pe);
 });
 
-test('ZIP refuses a data descriptor whose sizes or CRC disagree with the central directory', () => {
-  zipRefusal(accepted([exe({ flags: 8, descriptorSize: pe.length + 1 })]), 'SHAWL_ZIP_INVALID');
-  zipRefusal(accepted([exe({ flags: 8, descriptorCompressed: pe.length - 1 })]), 'SHAWL_ZIP_INVALID');
-  zipRefusal(accepted([exe({ flags: 8, descriptorCrc: 1 })]), 'SHAWL_ZIP_INVALID');
+test('ZIP requires exactly one entry', () => {
+  zipRefusal(accepted([]), 'SHAWL_ZIP_EXECUTABLE_MISSING');
+  zipRefusal(accepted([exe(), { name: 'LICENSE', data: Buffer.from('a') }]), 'SHAWL_ZIP_ENTRY_LIMIT');
+  zipRefusal(accepted([{ name: 'LICENSE', data: Buffer.from('a') }, exe()]), 'SHAWL_ZIP_ENTRY_LIMIT');
+  zipRefusal(accepted([exe(), exe()]), 'SHAWL_ZIP_ENTRY_LIMIT');
+  zipRefusal(accepted([exe(REAL_SHAPE), exe(REAL_SHAPE)]), 'SHAWL_ZIP_ENTRY_LIMIT');
 });
 
-test('ZIP refuses ZIP64 in every place it can be declared', () => {
-  const zip64Extra = Buffer.from([1, 0, 0, 0]);
-  zipRefusal(accepted([exe({ extra: zip64Extra })]), 'SHAWL_ZIP_ZIP64');
-  zipRefusal(accepted([exe({ usize: 0xFFFFFFFF })]), 'SHAWL_ZIP_ZIP64');
+test('ZIP requires the entry name to be exactly shawl.exe', () => {
+  for (const name of ['Shawl.exe', 'SHAWL.EXE', 'shawl.exe.txt', 'xshawl.exe', 'shawl.exe ', 'shawl.exe\0', 'dir/shawl.exe', 'dir\\shawl.exe', '/shawl.exe', 'shawl.exe/', '', 'LICENSE']) {
+    zipRefusal(accepted([{ name, data: pe }]), 'SHAWL_ZIP_ENTRY_UNEXPECTED');
+  }
+});
+
+test('ZIP refuses a name that differs between the central directory and the local header', () => {
+  const made = makeZip([exe()]);
+  const bytes = Buffer.from(made.bytes);
+  bytes[made.meta[0].localOffset + 30] = 0x58;
+  zipRefusal(bytes, 'SHAWL_ZIP_INVALID');
+});
+
+test('ZIP accepts no extra field in either header', () => {
+  const unicodePath = unicodePathExtra('evil.dll');
+  for (const [label, option] of [
+    ['central unicode path', { extra: unicodePath }],
+    ['local unicode path', { localExtra: unicodePath }],
+    ['central and local unicode path', { extra: unicodePath, localExtra: unicodePath }],
+    ['central zip64', { extra: zip64Extra() }],
+    ['local zip64', { localExtra: zip64Extra() }],
+    ['central and local zip64', { extra: zip64Extra(), localExtra: zip64Extra() }],
+    ['central padding', { extra: Buffer.alloc(4) }],
+    ['local padding', { localExtra: Buffer.alloc(4) }],
+  ]) {
+    assert.throws(() => readShawlZip(accepted([exe(option)])), (error) => error.code === 'SHAWL_ZIP_INVALID', label);
+    assert.throws(() => readShawlZip(accepted([exe({ ...REAL_SHAPE, ...option })])), (error) => error.code === 'SHAWL_ZIP_INVALID', `${label} (real shape)`);
+  }
+});
+
+test('ZIP refuses a stored entry with a data descriptor and accepts a deflated one, with or without the signature', () => {
+  zipRefusal(accepted([exe({ flags: 8 })]), 'SHAWL_ZIP_METHOD');
+  zipRefusal(accepted([exe({ flags: 8, descriptorSignature: false })]), 'SHAWL_ZIP_METHOD');
+  for (const descriptorSignature of [true, false]) {
+    const result = readShawlZip(accepted([exe({ method: 8, flags: 8, descriptorSignature })]));
+    assert.deepEqual(result.executable, pe);
+  }
+});
+
+test('ZIP with a data descriptor: local header values are zero or the central values', () => {
+  const crc = crc32(pe) >>> 0;
+  const compressed = deflateRawSync(pe).length;
+  const deflated = { method: 8, flags: 8 };
+  assert.deepEqual(readShawlZip(accepted([exe({ ...deflated, localCrc: crc, localCompressed: compressed, localSize: pe.length })])).executable, pe);
+  zipRefusal(accepted([exe({ ...deflated, localCrc: crc ^ 1 })]), 'SHAWL_ZIP_INVALID');
+  zipRefusal(accepted([exe({ ...deflated, localCompressed: compressed + 1 })]), 'SHAWL_ZIP_INVALID');
+  zipRefusal(accepted([exe({ ...deflated, localSize: pe.length + 1 })]), 'SHAWL_ZIP_INVALID');
+});
+
+test('ZIP with a data descriptor: descriptor values must equal the central directory', () => {
+  const deflated = { method: 8, flags: 8 };
+  for (const descriptorSignature of [true, false]) {
+    zipRefusal(accepted([exe({ ...deflated, descriptorSignature, descriptorCrc: (crc32(pe) ^ 1) >>> 0 })]), 'SHAWL_ZIP_INVALID');
+    zipRefusal(accepted([exe({ ...deflated, descriptorSignature, descriptorCompressed: deflateRawSync(pe).length - 1 })]), 'SHAWL_ZIP_INVALID');
+    zipRefusal(accepted([exe({ ...deflated, descriptorSignature, descriptorSize: pe.length + 1 })]), 'SHAWL_ZIP_INVALID');
+  }
+});
+
+test('ZIP: only the allowed general purpose flag bits are accepted', () => {
+  for (const flags of [0x0002, 0x0004, 0x0800, 0x0806]) {
+    assert.deepEqual(readShawlZip(accepted([exe({ method: 8, flags })])).executable, pe, `flags 0x${flags.toString(16)}`);
+  }
+  for (const flags of [0x0001, 0x0040, 0x2000, 0x2041]) {
+    zipRefusal(accepted([exe({ method: 8, flags })]), 'SHAWL_ZIP_ENCRYPTED');
+  }
+  for (const flags of [0x0010, 0x0020, 0x0100, 0x1000, 0x4000, 0x8000]) {
+    zipRefusal(accepted([exe({ method: 8, flags })]), 'SHAWL_ZIP_METHOD');
+  }
+});
+
+test('ZIP accepts only the stored and deflate methods', () => {
+  for (const method of [1, 6, 9, 12, 14, 93, 95, 98]) {
+    zipRefusal(accepted([exe({ method })]), 'SHAWL_ZIP_METHOD');
+  }
+});
+
+test('ZIP refuses the DOS directory bit whatever host wrote the entry, and Unix modes that are not regular files', () => {
+  for (const host of [0, 3, 10]) {
+    const madeBy = (host << 8) | 0x1e;
+    const unix = host === 3 ? unixAttributes(0o100644) : 0;
+    assert.deepEqual(readShawlZip(accepted([exe({ madeBy, attributes: (unix | 0x20) >>> 0 })])).executable, pe, `host ${host} archive bit`);
+    zipRefusal(accepted([exe({ madeBy, attributes: (unix | 0x10) >>> 0 })]), 'SHAWL_ZIP_ENTRY_TYPE');
+  }
+  assert.deepEqual(readShawlZip(accepted([exe({ madeBy: 0x031e, attributes: unixAttributes(0o100755) })])).executable, pe);
+  assert.deepEqual(readShawlZip(accepted([exe({ madeBy: 0x031e, attributes: 0x20 })])).executable, pe);
+  for (const mode of [0o120777, 0o040755, 0o060644, 0o020644, 0o010644, 0o140644]) {
+    zipRefusal(accepted([exe({ madeBy: 0x031e, attributes: unixAttributes(mode) })]), 'SHAWL_ZIP_ENTRY_TYPE');
+  }
+  // The Unix mode is only read when the Unix host byte says it is one.
+  assert.deepEqual(readShawlZip(accepted([exe({ madeBy: 0x001e, attributes: unixAttributes(0o120777) })])).executable, pe);
+});
+
+test('ZIP refuses ZIP64 markers in the end record, the central entry and a locator', () => {
   zipRefusal(accepted([exe()], { eocd: { count: 0xFFFF, countHere: 0xFFFF } }), 'SHAWL_ZIP_ZIP64');
+  zipRefusal(accepted([exe()], { eocd: { count: 0xFFFF } }), 'SHAWL_ZIP_ZIP64');
+  zipRefusal(accepted([exe()], { eocd: { countHere: 0xFFFF } }), 'SHAWL_ZIP_ZIP64');
+  zipRefusal(accepted([exe()], { eocd: { directoryBytes: 0xFFFFFFFF } }), 'SHAWL_ZIP_ZIP64');
+  zipRefusal(accepted([exe()], { eocd: { directoryOffset: 0xFFFFFFFF } }), 'SHAWL_ZIP_ZIP64');
+  zipRefusal(accepted([exe({ usize: 0xFFFFFFFF })]), 'SHAWL_ZIP_ZIP64');
+  zipRefusal(accepted([exe({ csize: 0xFFFFFFFF })]), 'SHAWL_ZIP_ZIP64');
+  zipRefusal(accepted([exe({ disk: 0xFFFF })]), 'SHAWL_ZIP_ZIP64');
+  const made = makeZip([exe()]);
+  const offset = Buffer.from(made.bytes);
+  offset.writeUInt32LE(0xFFFFFFFF, made.directoryOffset + 42);
+  zipRefusal(offset, 'SHAWL_ZIP_ZIP64');
   const plain = accepted();
   const locator = Buffer.alloc(20);
   locator.writeUInt32LE(0x07064b50, 0);
   zipRefusal(Buffer.concat([plain.subarray(0, plain.length - 22), locator, plain.subarray(plain.length - 22)]), 'SHAWL_ZIP_ZIP64');
 });
 
-test('ZIP refuses encryption, multi-disk archives and unsupported methods', () => {
-  zipRefusal(accepted([exe({ flags: 1 })]), 'SHAWL_ZIP_ENCRYPTED');
-  zipRefusal(accepted([exe({ flags: 0x40 })]), 'SHAWL_ZIP_ENCRYPTED');
+test('ZIP refuses multi-disk archives', () => {
   zipRefusal(accepted([exe({ disk: 1 })]), 'SHAWL_ZIP_MULTIDISK');
   zipRefusal(accepted([exe()], { eocd: { disk: 1 } }), 'SHAWL_ZIP_MULTIDISK');
   zipRefusal(accepted([exe()], { eocd: { directoryDisk: 1 } }), 'SHAWL_ZIP_MULTIDISK');
   zipRefusal(accepted([exe()], { eocd: { countHere: 2 } }), 'SHAWL_ZIP_MULTIDISK');
-  zipRefusal(accepted([exe({ method: 9 })].map((entry) => ({ ...entry, method: 9 }))), 'SHAWL_ZIP_METHOD');
-  zipRefusal(accepted([exe({ flags: 0x10 })]), 'SHAWL_ZIP_METHOD');
-});
-
-test('ZIP refuses duplicate entry names, including case variants', () => {
-  zipRefusal(accepted([exe(), { name: 'LICENSE', data: Buffer.from('a') }, { name: 'LICENSE', data: Buffer.from('a') }]), 'SHAWL_ZIP_ENTRY_NAME');
-  zipRefusal(accepted([exe(), { name: 'LICENSE', data: Buffer.from('a') }, { name: 'license', data: Buffer.from('a') }]), 'SHAWL_ZIP_ENTRY_NAME');
-  zipRefusal(accepted([exe(), exe()]), 'SHAWL_ZIP_ENTRY_NAME');
-});
-
-test('ZIP refuses names with a separator, drive letter, NUL, leading dot or other unsafe form', () => {
-  for (const name of ['dir/file.txt', 'dir\\file.txt', 'dir/', 'C:evil.txt', 'a\0b.txt', '.hidden', '..', 'sp ace.txt', 'trail.', 'caf\u00e9.txt', 'a'.repeat(129)]) {
-    zipRefusal(accepted([exe(), { name, data: Buffer.from('x') }]), 'SHAWL_ZIP_ENTRY_NAME');
-  }
-});
-
-test('ZIP refuses more entries than the fixed limit', () => {
-  const many = [exe(), ...Array.from({ length: 8 }, (_, index) => ({ name: `file${index}.txt`, data: Buffer.from('x') }))];
-  zipRefusal(accepted(many), 'SHAWL_ZIP_ENTRY_LIMIT');
-  assert.equal(readShawlZip(accepted(many.slice(0, 8))).entries.length, 8);
 });
 
 test('ZIP refuses a central directory that disagrees with a local header', () => {
@@ -424,7 +539,6 @@ test('ZIP refuses a central directory that disagrees with a local header', () =>
   zipRefusal(patch(14, (b, o) => b.writeUInt32LE(1, o)), 'SHAWL_ZIP_INVALID');
   zipRefusal(patch(18, (b, o) => b.writeUInt32LE(pe.length + 1, o)), 'SHAWL_ZIP_INVALID');
   zipRefusal(patch(22, (b, o) => b.writeUInt32LE(pe.length + 1, o)), 'SHAWL_ZIP_INVALID');
-  zipRefusal(patch(30, (b, o) => { b[o] = 0x58; }), 'SHAWL_ZIP_INVALID');
   zipRefusal(patch(0, (b, o) => b.writeUInt32LE(0, o)), 'SHAWL_ZIP_INVALID');
 });
 
@@ -435,20 +549,56 @@ test('ZIP refuses bytes the end record does not account for', () => {
   zipRefusal(accepted([exe()], { gap: Buffer.from('GAP!') }), 'SHAWL_ZIP_INVALID');
   zipRefusal(accepted([exe()], { eocd: { comment: 1 } }), 'SHAWL_ZIP_INVALID');
   zipRefusal(accepted([exe()], { eocd: { directoryBytes: 1 } }), 'SHAWL_ZIP_INVALID');
+  zipRefusal(accepted([exe()], { eocd: { directoryOffset: 0 } }), 'SHAWL_ZIP_INVALID');
   zipRefusal(plain.subarray(0, plain.length - 1), 'SHAWL_ZIP_INVALID');
+  zipRefusal(plain.subarray(0, plain.length - 22), 'SHAWL_ZIP_INVALID');
+  zipRefusal(Buffer.alloc(10), 'SHAWL_ZIP_INVALID');
+  zipRefusal(Buffer.alloc(40), 'SHAWL_ZIP_INVALID');
   const made = makeZip([exe()]);
   const inside = Buffer.concat([made.bytes.subarray(0, made.bytes.length - 22), Buffer.from('JUNK'), made.bytes.subarray(made.bytes.length - 22)]);
   inside.writeUInt32LE(made.directoryLength + 4, inside.length - 22 + 12);
   zipRefusal(inside, 'SHAWL_ZIP_INVALID');
-  zipRefusal(Buffer.alloc(10), 'SHAWL_ZIP_INVALID');
   zipRefusal(accepted([exe({ method: 8, junk: Buffer.from('JUNK') })]), 'SHAWL_ZIP_INVALID');
-  zipRefusal(accepted([exe(), { name: 'LICENSE', data: Buffer.from('a'), comment: 3 }]), 'SHAWL_ZIP_INVALID');
+  zipRefusal(accepted([exe({ comment: 3 })]), 'SHAWL_ZIP_INVALID');
 });
 
-test('ZIP refuses oversized extra fields in the central directory and in a local header', () => {
-  const extra = Buffer.alloc(1028);
-  zipRefusal(accepted([exe({ extra })]), 'SHAWL_ZIP_INVALID');
-  zipRefusal(accepted([exe({ localExtra: extra })]), 'SHAWL_ZIP_INVALID');
+test('ZIP refuses a central entry without its signature, a local zero without a descriptor, and input that is not a Buffer', () => {
+  const made = makeZip([exe()]);
+  const unsigned = Buffer.from(made.bytes);
+  unsigned.writeUInt32LE(0, made.directoryOffset);
+  zipRefusal(unsigned, 'SHAWL_ZIP_INVALID');
+  // Zero in a local header means "see the descriptor" only when the descriptor flag is set.
+  zipRefusal(accepted([exe({ localCrc: 0 })]), 'SHAWL_ZIP_INVALID');
+  zipRefusal(accepted([exe({ localCompressed: 0 })]), 'SHAWL_ZIP_INVALID');
+  zipRefusal(accepted([exe({ localSize: 0 })]), 'SHAWL_ZIP_INVALID');
+  zipRefusal(new Uint8Array(made.bytes), 'SHAWL_ZIP_INVALID');
+  zipRefusal(made.bytes.toString('latin1'), 'SHAWL_ZIP_INVALID');
+});
+
+test('ZIP refuses data or descriptor extents that run past the end of the archive', () => {
+  zipRefusal(accepted([exe({ csize: 0x7FFFFFFF })]), 'SHAWL_ZIP_INVALID');
+  zipRefusal(accepted([exe({ method: 8, flags: 8, csize: 0x7FFFFFFF })]), 'SHAWL_ZIP_INVALID');
+  // A central entry that claims more name bytes than the archive holds.
+  const made = makeZip([exe()]);
+  const longName = Buffer.from(made.bytes);
+  longName.writeUInt16LE(0xFFFF, made.directoryOffset + 28);
+  zipRefusal(longName, 'SHAWL_ZIP_ENTRY_UNEXPECTED');
+  // A local header that claims more name bytes than the archive holds.
+  const localName = Buffer.from(made.bytes);
+  localName.writeUInt16LE(0xFFFF, 26);
+  zipRefusal(localName, 'SHAWL_ZIP_INVALID');
+  // Every proper prefix of a valid archive is refused.
+  for (let length = 0; length < made.bytes.length; length += 97) zipRefusal(made.bytes.subarray(0, length), 'SHAWL_ZIP_INVALID');
+});
+
+test('ZIP refuses an extra field length declared in either header even when no bytes follow', () => {
+  const made = makeZip([exe()]);
+  const central = Buffer.from(made.bytes);
+  central.writeUInt16LE(4, made.directoryOffset + 30);
+  zipRefusal(central, 'SHAWL_ZIP_INVALID');
+  const local = Buffer.from(made.bytes);
+  local.writeUInt16LE(4, made.meta[0].localOffset + 28);
+  zipRefusal(local, 'SHAWL_ZIP_INVALID');
 });
 
 test('ZIP refuses a CRC-32 mismatch for stored and deflated entries', () => {
@@ -456,23 +606,27 @@ test('ZIP refuses a CRC-32 mismatch for stored and deflated entries', () => {
   zipRefusal(accepted([exe({ method: 8, crc: (crc32(pe) ^ 1) >>> 0 })]), 'SHAWL_ZIP_CRC_MISMATCH');
 });
 
-test('ZIP refuses declared sizes the data does not have and sizes above the executable limit', () => {
-  zipRefusal(accepted([exe({ method: 8, usize: pe.length - 1 })]), 'SHAWL_ZIP_INVALID');
+test('ZIP refuses declared sizes the data does not have', () => {
   zipRefusal(accepted([exe({ method: 8, usize: pe.length + 1 })]), 'SHAWL_ZIP_INVALID');
   zipRefusal(accepted([exe({ usize: pe.length + 1 })]), 'SHAWL_ZIP_INVALID');
-  zipRefusal(accepted([exe({ method: 8, usize: 1024 * 1024 * 1024 + 1 })]), 'SHAWL_ZIP_ENTRY_LIMIT');
-  zipRefusal(accepted([exe(), { name: 'LICENSE', data: Buffer.from('a'), usize: 1024 * 1024 * 1024 }, ]), 'SHAWL_ZIP_ENTRY_LIMIT');
+  zipRefusal(accepted([exe({ csize: pe.length - 1 })]), 'SHAWL_ZIP_INVALID');
+  zipRefusal(accepted([exe({ method: 8, csize: deflateRawSync(pe).length - 1 })]), 'SHAWL_ZIP_INVALID');
 });
 
-test('ZIP requires exactly one shawl.exe and treats other entries as non-executable regular files', () => {
-  zipRefusal(accepted([{ name: 'LICENSE', data: Buffer.from('a') }]), 'SHAWL_ZIP_EXECUTABLE_MISSING');
-  zipRefusal(accepted([{ name: 'Shawl.exe', data: pe }]), 'SHAWL_ZIP_ENTRY_UNEXPECTED');
-  zipRefusal(accepted([exe(), { name: 'other.exe', data: pe }]), 'SHAWL_ZIP_ENTRY_UNEXPECTED');
-  zipRefusal(accepted([exe(), { name: 'helper.DLL', data: Buffer.from('x') }]), 'SHAWL_ZIP_ENTRY_UNEXPECTED');
-  zipRefusal(accepted([exe(), { name: 'run.ps1', data: Buffer.from('x') }]), 'SHAWL_ZIP_ENTRY_UNEXPECTED');
-  zipRefusal(accepted([exe(), { name: 'link', data: Buffer.from('x'), attributes: ((0o120777 << 16) >>> 0) }]), 'SHAWL_ZIP_ENTRY_TYPE');
-  zipRefusal(accepted([exe(), { name: 'folder', data: Buffer.from(''), madeBy: 0x0000, attributes: 0x10 }]), 'SHAWL_ZIP_ENTRY_TYPE');
-  assert.equal(readShawlZip(accepted([exe(), { name: 'README.md', data: Buffer.from('x') }])).entries.length, 2);
+test('ZIP bounds the declared size at 64 MiB', () => {
+  const exact = Buffer.alloc(64 * MIB);
+  assert.equal(readShawlZip(accepted([{ name: 'shawl.exe', data: exact, method: 8 }])).executable.length, 64 * MIB);
+  zipRefusal(accepted([exe({ method: 8, usize: 64 * MIB + 1 })]), 'SHAWL_ZIP_ENTRY_LIMIT');
+  zipRefusal(accepted([exe({ usize: 64 * MIB + 1 })]), 'SHAWL_ZIP_ENTRY_LIMIT');
+  zipRefusal(accepted([exe({ method: 8, usize: 1024 * MIB + 1 })]), 'SHAWL_ZIP_ENTRY_LIMIT');
+});
+
+test('ZIP refuses a deflate stream that inflates to more than its declared size', () => {
+  // The declared size is smaller than the data really has, in the central
+  // header and, when present, in the descriptor.
+  zipRefusal(accepted([exe({ method: 8, usize: pe.length - 1 })]), 'SHAWL_ZIP_ENTRY_LIMIT');
+  zipRefusal(accepted([exe({ method: 8, flags: 8, usize: pe.length - 1 })]), 'SHAWL_ZIP_ENTRY_LIMIT');
+  zipRefusal(accepted([exe({ method: 8, flags: 8, usize: 1 })]), 'SHAWL_ZIP_ENTRY_LIMIT');
 });
 
 // ------------------------------------------------------------ item 3: PE
@@ -509,6 +663,21 @@ test('PE check refuses wrong signatures, machine, optional-header magic and malf
     makePe({ certAddress: 0, certSize: 0 }).subarray(0, 0x80 + 20),
   ];
   for (const image of bad) refuses(() => inspectShawlPe(image), 'SHAWL_PE_INVALID');
+});
+
+test('PE check refuses a PE header placed inside the DOS header area', () => {
+  const image = makePe();
+  const headerBytes = 24 + (112 + 16 * 8) + 40;
+  const place = (offset) => {
+    const moved = Buffer.alloc(image.length, 0x90);
+    moved.write('MZ', 0, 'latin1');
+    moved.fill(0, 2, 0x40);
+    image.copy(moved, offset, 0x80, 0x80 + headerBytes);
+    moved.writeUInt32LE(offset, 0x3c);
+    return moved;
+  };
+  refuses(() => inspectShawlPe(place(0x20)), 'SHAWL_PE_INVALID');
+  assert.equal(inspectShawlPe(place(0x40)).authenticode, 'unsigned');
 });
 
 test('a signed or non-x64 executable inside the archive refuses the build', () => {
@@ -600,7 +769,22 @@ test('refusals before the first write leave the output directory empty', () => {
   }
 });
 
-test('manifest assembly refuses facts the manifest validator rejects', () => {
+test('manifest assembly refuses malformed operator values before looking at the archive', () => {
+  const zip = accepted();
+  for (const over of [
+    { zipSha256: sha256(zip).toUpperCase() },
+    { zipSha256: 'a'.repeat(63) },
+    { zipSha256: undefined },
+    { assetId: 0 },
+    { assetId: 1.5 },
+    { assetId: '410957225' },
+    { releaseSequence: 0 },
+    { releaseSequence: -1 },
+    { releaseSequence: Number.MAX_SAFE_INTEGER + 1 },
+  ]) refuses(() => buildShawlManifestFiles(inputs(zip, over)), 'SHAWL_ARGUMENTS_INVALID');
+});
+
+test('manifest assembly refuses values the manifest validator rejects', () => {
   const zip = accepted();
   refuses(() => buildShawlManifestFiles(inputs(zip, { keyId: 'bad key!' })), 'SHAWL_MANIFEST_INVALID');
   refuses(() => buildShawlManifestFiles(inputs(zip, { projectTag: 'bad tag' })), 'SHAWL_MANIFEST_INVALID');
@@ -622,6 +806,47 @@ test('a failing second write removes the first output and reports a partial fail
     const stuck = { ...io, unlinkSync: () => { throw new Error('locked'); } };
     refuses(() => writeExclusiveOutputs(out, files, stuck), 'SHAWL_OUTPUT_PARTIAL', 1);
     assert.deepEqual(readdirSync(out), [EXECUTABLE_NAME]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('outputs are written in full when the file system accepts only part of each write, then synced and closed', () => {
+  const { root, out } = workspace();
+  try {
+    const files = [{ name: EXECUTABLE_NAME, bytes: Buffer.from('exe-bytes') }, { name: MANIFEST_NAME, bytes: Buffer.from('manifest') }];
+    const events = [];
+    const io = {
+      openSync: openSyncReal,
+      writeSync: (fd, bytes, offset, length) => { events.push('write'); return writeSyncReal(fd, bytes, offset, Math.min(length, 2)); },
+      fsyncSync: (fd) => { events.push('fsync'); return fsyncSyncReal(fd); },
+      closeSync: (fd) => { events.push('close'); return closeSyncReal(fd); },
+      unlinkSync: unlinkSyncReal,
+    };
+    const paths = writeVerifiedOutputs(out, files, io);
+    assert.deepEqual(readFileSync(paths[0]), files[0].bytes);
+    assert.deepEqual(readFileSync(paths[1]), files[1].bytes);
+    const perFile = (bytes) => [...Array(Math.ceil(bytes / 2)).fill('write'), 'fsync', 'close'];
+    assert.deepEqual(events, [...perFile(9), ...perFile(8)]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a failing write closes the descriptor it opened and removes the file', () => {
+  const { root, out } = workspace();
+  try {
+    const closed = [];
+    const io = {
+      openSync: openSyncReal,
+      writeSync: () => { throw new Error('disk full'); },
+      fsyncSync: fsyncSyncReal,
+      closeSync: (fd) => { closed.push(fd); return closeSyncReal(fd); },
+      unlinkSync: unlinkSyncReal,
+    };
+    refuses(() => writeExclusiveOutputs(out, [{ name: EXECUTABLE_NAME, bytes: Buffer.from('a') }, { name: MANIFEST_NAME, bytes: Buffer.from('b') }], io), 'SHAWL_OUTPUT_FAILED', 0);
+    assert.equal(closed.length, 1);
+    assert.deepEqual(readdirSync(out), []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -667,6 +892,141 @@ test('written outputs are re-read and compared with what was intended', () => {
   }
 });
 
+test('writeVerifiedOutputs creates both files and returns their paths when the bytes read back are the intended ones', () => {
+  const { root, out } = workspace();
+  try {
+    const files = [{ name: EXECUTABLE_NAME, bytes: Buffer.from('exe-bytes') }, { name: MANIFEST_NAME, bytes: Buffer.from('manifest') }];
+    const paths = writeVerifiedOutputs(out, files);
+    assert.deepEqual(paths, [join(out, EXECUTABLE_NAME), join(out, MANIFEST_NAME)]);
+    assert.deepEqual(readFileSync(paths[0]), files[0].bytes);
+    assert.deepEqual(readFileSync(paths[1]), files[1].bytes);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('writeVerifiedOutputs refuses when a write reports success but stored different or fewer bytes', () => {
+  const files = [{ name: EXECUTABLE_NAME, bytes: Buffer.from('exe-bytes') }, { name: MANIFEST_NAME, bytes: Buffer.from('manifest') }];
+  const lying = {
+    different: (fd, bytes, offset, length) => {
+      const altered = Buffer.from(bytes);
+      altered[offset] ^= 0xff;
+      writeSyncReal(fd, altered, offset, length);
+      return length;
+    },
+    fewer: (fd, bytes, offset, length) => {
+      writeSyncReal(fd, bytes, offset, length - 1);
+      return length;
+    },
+  };
+  for (const [label, lie] of Object.entries(lying)) {
+    for (const lieOnCall of [1, 2]) {
+      const { root, out } = workspace();
+      try {
+        let calls = 0;
+        const io = {
+          openSync: openSyncReal,
+          writeSync: (...args) => { calls += 1; return calls === lieOnCall ? lie(...args) : writeSyncReal(...args); },
+          fsyncSync: fsyncSyncReal, closeSync: closeSyncReal, unlinkSync: unlinkSyncReal,
+        };
+        refuses(() => writeVerifiedOutputs(out, files, io), 'SHAWL_OUTPUT_MISMATCH', 2);
+        assert.equal(calls, 2, `${label} ${lieOnCall}`);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  }
+});
+
+// The CLI is run with a preload that replaces fs functions before the tool is
+// loaded, so run() itself can be shown to read back what it wrote and to
+// notice an input file that changes while it is read.
+function runCliWithPreload(root, source, args) {
+  const preload = join(root, 'preload.cjs');
+  writeFileSync(preload, source);
+  return spawnSync(process.execPath, ['--require', preload, script, ...args], { encoding: 'utf8', windowsHide: true });
+}
+
+test('CLI refuses and reports two writes when the file system stores fewer bytes than a write reported', () => {
+  const { root, out } = workspace();
+  try {
+    const digest = stage(root, accepted());
+    // The executable is the only buffer starting with "MZ"; the manifest is JSON.
+    const result = runCliWithPreload(root, [
+      "const fs = require('node:fs');",
+      'const real = fs.writeSync;',
+      'fs.writeSync = (fd, buffer, offset, length, position) => {',
+      '  if (Buffer.isBuffer(buffer) && buffer[offset] === 0x4d && buffer[offset + 1] === 0x5a) {',
+      '    real(fd, buffer, offset, length - 1, position);',
+      '    return length;',
+      '  }',
+      '  return real(fd, buffer, offset, length, position);',
+      '};',
+    ].join('\n'), cliArgs(root, out, { '--zip-sha256': digest }));
+    cliRefusal(result, 'SHAWL_OUTPUT_MISMATCH', 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CLI refuses an input file that is replaced by another file while it is being read', () => {
+  const { root, out } = workspace();
+  try {
+    const digest = stage(root, accepted());
+    const result = runCliWithPreload(root, [
+      "const fs = require('node:fs');",
+      `const zip = ${JSON.stringify(join(root, ZIP_NAME))};`,
+      'const realOpen = fs.openSync;',
+      'const realRead = fs.readSync;',
+      'let zipFd = -1;',
+      'let replaced = false;',
+      'fs.openSync = (...args) => { const fd = realOpen(...args); if (args[0] === zip) zipFd = fd; return fd; };',
+      'fs.readSync = (...args) => {',
+      '  const count = realRead(...args);',
+      '  if (!replaced && args[0] === zipFd && count > 0) {',
+      '    replaced = true;',
+      '    const same = fs.readFileSync(zip);',
+      '    fs.renameSync(zip, zip + ".old");',
+      '    fs.writeFileSync(zip, same);',
+      '  }',
+      '  return count;',
+      '};',
+    ].join('\n'), cliArgs(root, out, { '--zip-sha256': digest }));
+    cliRefusal(result, 'SHAWL_FILE_INVALID');
+    assert.deepEqual(readdirSync(out), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CLI refuses an input file that changes while it is being read', () => {
+  const { root, out } = workspace();
+  try {
+    const digest = stage(root, accepted());
+    const result = runCliWithPreload(root, [
+      "const fs = require('node:fs');",
+      `const zip = ${JSON.stringify(join(root, ZIP_NAME))};`,
+      'const realOpen = fs.openSync;',
+      'const realRead = fs.readSync;',
+      'let zipFd = -1;',
+      'let grown = false;',
+      'fs.openSync = (...args) => { const fd = realOpen(...args); if (args[0] === zip) zipFd = fd; return fd; };',
+      'fs.readSync = (...args) => {',
+      '  const count = realRead(...args);',
+      '  if (!grown && args[0] === zipFd && count > 0) {',
+      '    grown = true;',
+      "    fs.appendFileSync(zip, 'x');",
+      '  }',
+      '  return count;',
+      '};',
+    ].join('\n'), cliArgs(root, out, { '--zip-sha256': digest }));
+    cliRefusal(result, 'SHAWL_FILE_INVALID');
+    assert.deepEqual(readdirSync(out), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // ------------------------------------------------------------ arguments
 
 test('arguments: every flag exactly once, absolute paths, strict digest and integers', () => {
@@ -674,8 +1034,22 @@ test('arguments: every flag exactly once, absolute paths, strict digest and inte
   try {
     const good = cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64) });
     assert.equal(parseArguments(good).assetId, 410957225);
+    for (const keyId of ['shawl-offline-2026-09-r1', 'K', 'a.b_c-d', 'k'.repeat(128)]) {
+      assert.equal(parseArguments(cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--key-id': keyId })).keyId, keyId);
+    }
+    for (const projectTag of ['v0.3.1', 'v0.3.1-rc.17', 'T', 'v'.repeat(128)]) {
+      assert.equal(parseArguments(cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--project-tag': projectTag })).projectTag, projectTag);
+    }
     const without = (flag) => good.filter((value, index) => !(value === flag || good[index - 1] === flag));
     const bad = [
+      cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--key-id': 'bad key!' }),
+      cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--key-id': '-leading-dash' }),
+      cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--key-id': '.leading-dot' }),
+      cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--key-id': 'k\u00e9y' }),
+      cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--project-tag': 'bad tag' }),
+      cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--project-tag': '.v1' }),
+      cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--project-tag': 'v'.repeat(129) }),
+      cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--project-tag': 'a/b' }),
       without('--project-tag'),
       [...good, '--zip', join(root, 'x.zip')],
       good.slice(0, -2),
@@ -699,17 +1073,35 @@ test('arguments: every flag exactly once, absolute paths, strict digest and inte
       cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--project-tag': '--tag' }),
       cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--asset-id': '9999999999999999' }),
     ];
+    // Position-for-position replacements that keep the argument count.
+    const replaceValue = (flag, value) => good.map((entry, index) => (good[index - 1] === flag ? value : entry));
+    bad.push(
+      replaceValue('--asset-id', ''),
+      replaceValue('--zip', ''),
+      replaceValue('--output-directory', ''),
+      replaceValue('--key-id', ''),
+      replaceValue('--project-tag', ''),
+      replaceValue('--zip', '--zip'),
+      replaceValue('--release-sequence', ''),
+      replaceValue('--asset-id', 410957225),
+      replaceValue('--release-sequence', 7),
+      replaceValue('--zip', 'a\u0000b'),
+      replaceValue('--zip', `${join(root, 'a')}\u2028`),
+      replaceValue('--zip', `${join(root, 'a')}\u0085`),
+      replaceValue('--zip', `${join(root, 'a')}\ud800`),
+      replaceValue('--zip', join(root, 'x'.repeat(4100))),
+      good.map((entry, index) => (entry === '--asset-id' ? '--zip' : entry)),
+      good.map((entry) => (entry === '--asset-id' ? '--assetid' : entry)),
+      good.map((entry, index) => (index % 2 === 0 ? entry : (index === 1 ? 7 : entry))),
+    );
     for (const args of bad) refuses(() => parseArguments(args), 'SHAWL_ARGUMENTS_INVALID');
-    const cli = runCli(bad[0]);
+    const cli = runCli(without('--project-tag'));
     cliRefusal(cli, 'SHAWL_ARGUMENTS_INVALID');
     assert.equal(cli.stderr.includes(root), false);
+    // An invalid key id or tag is refused before the archive is even opened.
+    cliRefusal(runCli(cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--key-id': 'bad key!' })), 'SHAWL_ARGUMENTS_INVALID');
+    cliRefusal(runCli(cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--project-tag': 'bad tag' })), 'SHAWL_ARGUMENTS_INVALID');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
-
-// ------------------------------------------------------------ test-only io handles
-
-import {
-  closeSync as closeSyncReal, fsyncSync as fsyncSyncReal, openSync as openSyncReal, unlinkSync as unlinkSyncReal, writeSync as writeSyncReal,
-} from 'node:fs';
