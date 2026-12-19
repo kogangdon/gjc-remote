@@ -1,0 +1,823 @@
+// Guest-runnable: the floor module only talks to a session object, so every test
+// here drives it against an in-memory fake of the CONTROL session members it
+// calls (readRecord, listFloorHistory, readFloorHistory, createFloorHistory,
+// publishRecord, publishFloorHistory). Nothing here needs root, systemd,
+// /opt/gjc-remote or /var/lib/gjc-remote, and the native lock controller itself
+// is not exercised: that is the session's job and is not verified by this file.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { test } from 'node:test';
+import { canonicalJsonBytes, canonicalJsonHash } from '@gjc-remote/shared/strict-json';
+import {
+  buildServiceFloorHistoryIntent,
+  buildServiceFloorHistoryState,
+  buildServiceFloorWitness,
+  buildServiceSequenceFloor,
+  serviceNativeIdentityFingerprint,
+} from '@gjc-remote/shared/service-lifecycle-envelope';
+import { commitLinuxSuccessorFloor, reserveLinuxSuccessorFloor } from '../src/service-linux-successor-floor.js';
+
+const sha = (value) => createHash('sha256').update(value).digest('hex');
+const bytesOf = (value) => canonicalJsonBytes(value);
+const jsonHash = (value) => canonicalJsonHash(value);
+const SEC = '1'.repeat(64);
+const SCOPE = 'application:linux:x64';
+const KEY = 'gjc-first-install-daemon-16ea138cc41a90c78d3a0fbea270c0df7b512cbdfcb441879ec7cca455022134';
+const ROOT = sha('root binding');
+const REGISTRATION = sha('registration');
+const MANIFEST_A = sha('manifest A');
+const MANIFEST_B = sha('manifest B');
+const BINDING_A = sha('binding A');
+const BINDING_B = sha('binding B');
+const G1_RESERVE = { transactionId: 'tx-first', transactionNonce: '1'.repeat(32), transactionFingerprint: sha('g1 prepared') };
+const G1_COMMIT = { ...G1_RESERVE, transactionFingerprint: sha('g1 sequence-reserved') };
+const UPDATE_RESERVE = { transactionId: 'tx-update', transactionNonce: '2'.repeat(32), transactionFingerprint: sha('update prepared') };
+const UPDATE_COMMIT = { ...UPDATE_RESERVE, transactionFingerprint: sha('update commit-floor intent') };
+const CANDIDATE = { applicationManifestFingerprint: MANIFEST_B, releaseSequence: 16 };
+const PUBLICATION = { bindingFingerprint: BINDING_B, manifestFingerprint: MANIFEST_B };
+const pad = (revision) => String(revision).padStart(16, '0');
+const nameOf = (revision, action, tx) =>
+  `application-linux-x64-r${pad(revision)}-${action ? `${action}-${tx.transactionFingerprint}-${KEY}` : 'bootstrap'}`;
+
+// --- stock record formulas, transcribed from service-store.js #applyFloor ------------------------
+
+function revisionRecords({ previous, action, tx, fields, identity }) {
+  const revision = previous.state.revision + 1;
+  const historyEntryIdentityFingerprint = serviceNativeIdentityFingerprint(identity, 'linux', 'service-control-directory');
+  const edge = { scope: SCOPE, revision, historyEntryIdentityFingerprint,
+    previousHistoryStateFingerprint: previous.state.stateFingerprint };
+  const floor = buildServiceSequenceFloor({ ...edge, ...fields });
+  const witnessBase = { ...edge, platform: 'linux', architecture: 'x64', rootBindingFingerprint: ROOT };
+  const transaction = { component: 'daemon', serviceKey: KEY, transactionId: tx.transactionId,
+    transactionNonce: tx.transactionNonce, transactionFingerprint: tx.transactionFingerprint };
+  const intendedWitness = buildServiceFloorWitness({ ...witnessBase, state: 'intent', action, ...transaction,
+    currentFloorFingerprint: previous.floor.floorFingerprint, intendedFloorFingerprint: floor.floorFingerprint });
+  const stableWitness = buildServiceFloorWitness({ ...witnessBase, state: 'stable', action: null, component: null,
+    serviceKey: null, transactionId: null, transactionNonce: null, transactionFingerprint: null,
+    currentFloorFingerprint: floor.floorFingerprint, intendedFloorFingerprint: null });
+  const context = { scope: SCOPE, platform: 'linux', architecture: 'x64', rootBindingFingerprint: ROOT,
+    registrationFingerprint: REGISTRATION, revision, action, ...transaction, historyEntryIdentity: identity,
+    historyEntryIdentityFingerprint, previousHistoryStateFingerprint: previous.state.stateFingerprint };
+  const intent = buildServiceFloorHistoryIntent({ ...context,
+    previousFloorFingerprint: previous.floor.floorFingerprint, previousWitnessFingerprint: previous.witness.witnessFingerprint,
+    previousFloorRecordSha256: jsonHash(previous.floor), previousWitnessRecordSha256: jsonHash(previous.witness),
+    previousFloorFileFacts: previous.floorFacts, previousWitnessFileFacts: previous.witnessFacts,
+    intendedFloor: floor, intendedWitness, stableWitness });
+  const stateFor = (floorFacts, witnessFacts) => buildServiceFloorHistoryState({ ...context,
+    intentFingerprint: intent.intentFingerprint, floorFingerprint: floor.floorFingerprint,
+    witnessFingerprint: stableWitness.witnessFingerprint, floorRecordSha256: jsonHash(floor),
+    witnessRecordSha256: jsonHash(stableWitness), floorFileFacts: floorFacts, witnessFileFacts: witnessFacts });
+  return { floor, intendedWitness, stableWitness, intent, stateFor };
+}
+
+function reserveFields(head, tx, sequence, manifest) {
+  const floor = head.floor;
+  return { highestReservedSequence: sequence, highestReservedManifestFingerprint: manifest,
+    committedSequence: floor.committedSequence, committedManifestFingerprint: floor.committedManifestFingerprint,
+    committedPublicationFingerprint: floor.committedPublicationFingerprint, committedTransactionId: floor.committedTransactionId,
+    committedTransactionNonce: floor.committedTransactionNonce, committedTransactionFingerprint: floor.committedTransactionFingerprint,
+    activeReservation: { component: 'daemon', serviceKey: KEY, transactionId: tx.transactionId,
+      transactionNonce: tx.transactionNonce, transactionFingerprint: tx.transactionFingerprint, sequence, manifestFingerprint: manifest } };
+}
+
+function commitFields(head, tx, binding) {
+  const active = head.floor.activeReservation;
+  return { highestReservedSequence: head.floor.highestReservedSequence,
+    highestReservedManifestFingerprint: head.floor.highestReservedManifestFingerprint,
+    committedSequence: active.sequence, committedManifestFingerprint: active.manifestFingerprint,
+    committedPublicationFingerprint: binding, committedTransactionId: tx.transactionId,
+    committedTransactionNonce: tx.transactionNonce, committedTransactionFingerprint: tx.transactionFingerprint,
+    activeReservation: null };
+}
+
+// --- in-memory CONTROL session ------------------------------------------------------------------
+
+function makeWorld() {
+  let counter = 100;
+  const world = { files: new Map(), dirs: new Map(), log: [], mutations: 0, fault: null, lie: null, beforeMutation: null, head: null };
+  world.facts = (bytes, owner = 'uid:1000') => ({ kind: 'linux-file-v1', device: '1', inode: String(counter++),
+    size: bytes.length, sha256: sha(bytes), mode: 0o100660, owner, securitySha256: SEC });
+  world.identity = () => ({ profile: 'service-control-directory', kind: 'linux-service-object-v1', device: '1',
+    inode: String(counter++), mode: 0o40770, owner: 'uid:1000', securitySha256: SEC });
+  world.put = (name, bytes) => { const entry = { bytes: Buffer.from(bytes), facts: world.facts(bytes) }; world.files.set(name, entry); return entry; };
+  world.putFile = (dir, file, bytes) => { const entry = { bytes: Buffer.from(bytes), facts: world.facts(bytes) }; dir.files.set(file, entry); return entry; };
+  world.addDirectory = (name) => { const dir = { identity: world.identity(), files: new Map() }; world.dirs.set(name, dir); return dir; };
+
+  world.bootstrap = () => {
+    const identity = world.identity();
+    const dir = { identity, files: new Map() };
+    world.dirs.set(nameOf(0), dir);
+    const idFp = serviceNativeIdentityFingerprint(identity, 'linux', 'service-control-directory');
+    const base = { scope: SCOPE, revision: 0, historyEntryIdentityFingerprint: idFp, previousHistoryStateFingerprint: null };
+    const floor = buildServiceSequenceFloor({ ...base, highestReservedSequence: 0, highestReservedManifestFingerprint: null,
+      committedSequence: 0, committedManifestFingerprint: null, committedPublicationFingerprint: null,
+      committedTransactionId: null, committedTransactionNonce: null, committedTransactionFingerprint: null, activeReservation: null });
+    const witness = buildServiceFloorWitness({ ...base, platform: 'linux', architecture: 'x64', rootBindingFingerprint: ROOT,
+      state: 'stable', action: null, component: null, serviceKey: null, currentFloorFingerprint: floor.floorFingerprint,
+      intendedFloorFingerprint: null, transactionId: null, transactionNonce: null, transactionFingerprint: null });
+    const floorEntry = world.put('floor', bytesOf(floor));
+    const witnessEntry = world.put('floor-witness', bytesOf(witness));
+    const state = buildServiceFloorHistoryState({ scope: SCOPE, platform: 'linux', architecture: 'x64', rootBindingFingerprint: ROOT,
+      registrationFingerprint: REGISTRATION, revision: 0, action: null, component: null, serviceKey: null, transactionId: null,
+      transactionNonce: null, transactionFingerprint: null, historyEntryIdentity: identity, historyEntryIdentityFingerprint: idFp,
+      previousHistoryStateFingerprint: null, intentFingerprint: null, floorFingerprint: floor.floorFingerprint,
+      witnessFingerprint: witness.witnessFingerprint, floorRecordSha256: jsonHash(floor), witnessRecordSha256: jsonHash(witness),
+      floorFileFacts: floorEntry.facts, witnessFileFacts: witnessEntry.facts });
+    world.putFile(dir, 'state.json', bytesOf(state));
+    world.head = { state, floor, witness, floorFacts: floorEntry.facts, witnessFacts: witnessEntry.facts };
+  };
+
+  // Installs one revision the way the stock store leaves it.
+  world.install = (action, tx, fieldsFor) => {
+    const previous = world.head;
+    const name = nameOf(previous.state.revision + 1, action, tx);
+    const dir = world.addDirectory(name);
+    const records = revisionRecords({ previous, action, tx, fields: fieldsFor(previous), identity: dir.identity });
+    world.putFile(dir, 'intent.json', bytesOf(records.intent));
+    const witnessEntry = world.put('floor-witness', bytesOf(records.stableWitness));
+    const floorEntry = world.put('floor', bytesOf(records.floor));
+    const state = records.stateFor(floorEntry.facts, witnessEntry.facts);
+    world.putFile(dir, 'state.json', bytesOf(state));
+    world.head = { state, floor: records.floor, witness: records.stableWitness, floorFacts: floorEntry.facts, witnessFacts: witnessEntry.facts };
+    return name;
+  };
+
+  const clone = (entry) => ({ present: true, bytes: Buffer.from(entry.bytes), facts: structuredClone(entry.facts) });
+  const read = (op, args, result) => {
+    let final = world.pre ? world.pre(op, args, result, world.mutations) : result;
+    if (world.lie && world.mutations >= 6) final = world.lie(op, args, final);
+    return final;
+  };
+  function mutate(op, detail, apply) {
+    world.mutations += 1;
+    world.log.push({ op, ...detail, mutation: true });
+    world.beforeMutation?.(world.mutations);
+    const fault = world.fault;
+    if (fault?.at === world.mutations) {
+      if (fault.performed) apply();
+      throw Object.assign(new Error('SESSION_FAULT'), { writes: fault.performed ? 1 : 0, ambiguous: fault.ambiguous ?? false });
+    }
+    const result = apply();
+    world.afterMutation?.(world.mutations);
+    return result;
+  }
+  const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+  world.session = {
+    readRecord(name) {
+      world.log.push({ op: 'readRecord', name });
+      const entry = world.files.get(name);
+      return read('readRecord', [name], entry ? clone(entry) : { present: false });
+    },
+    listFloorHistory() {
+      world.log.push({ op: 'listFloorHistory' });
+      const list = [...world.dirs].map(([name, dir]) => ({ name, identity: structuredClone(dir.identity) }));
+      return read('listFloorHistory', [], list);
+    },
+    readFloorHistory(name, file) {
+      world.log.push({ op: 'readFloorHistory', name, file });
+      const entry = world.dirs.get(name)?.files.get(file);
+      return read('readFloorHistory', [name, file], entry ? clone(entry) : { present: false });
+    },
+    createFloorHistory(name) {
+      return mutate('createFloorHistory', { name }, () => {
+        if (world.dirs.has(name)) throw Object.assign(new Error('EXISTS'), { writes: 0 });
+        world.addDirectory(name);
+        return { writes: 1 };
+      });
+    },
+    publishRecord(name, bytes, expected) {
+      return mutate('publishRecord', { name, bytes: Buffer.from(bytes), expected,
+        current: world.files.has(name) ? clone(world.files.get(name)) : null }, () => {
+        const current = world.files.get(name);
+        if (!current || !expected || !current.bytes.equals(expected.bytes) || !same(current.facts, expected.facts)) {
+          throw Object.assign(new Error('CAS'), { writes: 0 });
+        }
+        return { facts: structuredClone(world.put(name, bytes).facts), writes: 1 };
+      });
+    },
+    publishFloorHistory(name, file, bytes) {
+      return mutate('publishFloorHistory', { name, file, bytes: Buffer.from(bytes) }, () => {
+        const dir = world.dirs.get(name);
+        if (!dir || dir.files.has(file)) throw Object.assign(new Error('CREATE'), { writes: 0 });
+        return { facts: structuredClone(world.putFile(dir, file, bytes).facts), writes: 1 };
+      });
+    },
+  };
+  world.reset = () => { world.log.length = 0; world.mutations = 0; };
+  return world;
+}
+
+// A first install as the stock store leaves it: r0 bootstrap, r1 reserve, r2 commit.
+function installed({ sequence = 15 } = {}) {
+  const world = makeWorld();
+  world.bootstrap();
+  world.install('reserve', G1_RESERVE, (head) => reserveFields(head, G1_RESERVE, sequence, MANIFEST_A));
+  world.install('commit', G1_COMMIT, (head) => commitFields(head, G1_COMMIT, BINDING_A));
+  return world;
+}
+
+function reserved(overrides = {}) {
+  const world = installed();
+  world.install('reserve', UPDATE_RESERVE, (head) => reserveFields(head, UPDATE_RESERVE, 16, MANIFEST_B));
+  Object.assign(world, overrides);
+  return world;
+}
+
+const reserveInput = (world, extra = {}) => ({ session: world.session, transaction: UPDATE_RESERVE, candidate: CANDIDATE, ...extra });
+const commitInput = (world, extra = {}) => ({ session: world.session, transaction: UPDATE_COMMIT, publication: PUBLICATION, ...extra });
+
+// --- offline relations of scripts/linux-first-install-snapshot.mjs checkHistory (lines 88-190) -----------------
+// Mirrored by hand because checkHistory is not exported: control file facts (owner, mode, size, digest),
+// directory name suffix, per-record context, intent<->previous state links, floor/witness digests and
+// facts, previous-state chaining, and live floor/witness equal to the newest state.
+function assertSnapshotRelations(world, actions) {
+  const names = [...world.dirs.keys()].sort();
+  assert.equal(names.length, actions.length);
+  const live = new Set();
+  const distinct = ({ device, inode }) => { assert.ok(!live.has(`${device}:${inode}`)); live.add(`${device}:${inode}`); };
+  const controlFile = (facts, value) => {
+    const bytes = bytesOf(value);
+    assert.equal(facts.owner, 'uid:1000');
+    assert.equal(facts.mode, 0o100660);
+    assert.equal(facts.size, bytes.length);
+    assert.equal(facts.sha256, sha(bytes));
+  };
+  let previous = null;
+  names.forEach((name, revision) => {
+    const dir = world.dirs.get(name);
+    const action = actions[revision];
+    const state = JSON.parse(dir.files.get('state.json').bytes);
+    controlFile(dir.files.get('state.json').facts, state);
+    assert.equal(name, `application-linux-x64-r${pad(revision)}-${action ? `${action}-${state.transactionFingerprint}-${state.serviceKey}` : 'bootstrap'}`);
+    assert.equal(dir.identity.owner, 'uid:1000');
+    assert.equal(dir.identity.mode, 0o40770);
+    distinct(dir.identity);
+    distinct(dir.files.get('state.json').facts);
+    assert.deepEqual(state.historyEntryIdentity, dir.identity);
+    assert.equal(state.revision, revision);
+    assert.equal(state.action, action);
+    assert.equal(state.previousHistoryStateFingerprint, previous?.stateFingerprint ?? null);
+    let floor;
+    let witness;
+    if (action === null) {
+      assert.equal(dir.files.size, 1);
+      floor = JSON.parse(world.files.get('floor').bytes); // only checked below for the newest revision
+      floor = null;
+    } else {
+      const intent = JSON.parse(dir.files.get('intent.json').bytes);
+      controlFile(dir.files.get('intent.json').facts, intent);
+      distinct(dir.files.get('intent.json').facts);
+      assert.deepEqual(intent.historyEntryIdentity, dir.identity);
+      for (const key of ['revision', 'action', 'transactionId', 'transactionNonce', 'transactionFingerprint', 'serviceKey',
+        'previousHistoryStateFingerprint']) assert.equal(intent[key], state[key]);
+      assert.equal(state.intentFingerprint, intent.intentFingerprint);
+      assert.equal(intent.previousFloorFingerprint, previous.floorFingerprint);
+      assert.equal(intent.previousWitnessFingerprint, previous.witnessFingerprint);
+      assert.equal(intent.previousFloorRecordSha256, previous.floorRecordSha256);
+      assert.equal(intent.previousWitnessRecordSha256, previous.witnessRecordSha256);
+      assert.deepEqual(intent.previousFloorFileFacts, previous.floorFileFacts);
+      assert.deepEqual(intent.previousWitnessFileFacts, previous.witnessFileFacts);
+      floor = intent.intendedFloor;
+      witness = intent.stableWitness;
+      assert.equal(state.floorFingerprint, floor.floorFingerprint);
+      assert.equal(state.witnessFingerprint, witness.witnessFingerprint);
+      controlFile(state.floorFileFacts, floor);
+      controlFile(state.witnessFileFacts, witness);
+      assert.ok(state.floorFileFacts.device !== state.witnessFileFacts.device || state.floorFileFacts.inode !== state.witnessFileFacts.inode);
+    }
+    if (revision === names.length - 1) {
+      const liveFloor = JSON.parse(world.files.get('floor').bytes);
+      const liveWitness = JSON.parse(world.files.get('floor-witness').bytes);
+      assert.equal(liveFloor.floorFingerprint, state.floorFingerprint);
+      assert.equal(liveWitness.witnessFingerprint, state.witnessFingerprint);
+      assert.deepEqual(state.floorFileFacts, world.files.get('floor').facts);
+      assert.deepEqual(state.witnessFileFacts, world.files.get('floor-witness').facts);
+      controlFile(world.files.get('floor').facts, liveFloor);
+      controlFile(world.files.get('floor-witness').facts, liveWitness);
+      if (floor) {
+        assert.deepEqual(liveFloor, floor);
+        assert.deepEqual(liveWitness, witness);
+      }
+      distinct(world.files.get('floor').facts);
+      distinct(world.files.get('floor-witness').facts);
+    }
+    previous = state;
+  });
+}
+
+const liveFloor = (world) => JSON.parse(world.files.get('floor').bytes);
+const liveWitness = (world) => JSON.parse(world.files.get('floor-witness').bytes);
+const MUTATION_ORDER = ['createFloorHistory', 'publishFloorHistory:intent.json', 'publishRecord:floor-witness',
+  'publishRecord:floor', 'publishRecord:floor-witness', 'publishFloorHistory:state.json'];
+const mutationsOf = (world) => world.log.filter((entry) => entry.mutation)
+  .map((entry) => entry.file ? `${entry.op}:${entry.file}` : entry.name && entry.op === 'publishRecord' ? `${entry.op}:${entry.name}` : entry.op);
+
+function refused(call, { writes, ambiguous }) {
+  assert.throws(call, (error) => {
+    assert.equal(error.code, 'SERVICE_LINUX_SUCCESSOR_FLOOR_REFUSED');
+    assert.equal(error.writes, writes);
+    assert.equal(error.ambiguous, ambiguous);
+    return true;
+  });
+}
+
+function assertNoWrites(world, call) {
+  refused(call, { writes: 0, ambiguous: false });
+  assert.equal(mutationsOf(world).length, 0, 'a refusal before any write performs no mutating session call');
+}
+
+// --- tests --------------------------------------------------------------------------------------
+
+test('the starting first-install state satisfies the offline snapshot history relations', () => {
+  assertSnapshotRelations(installed(), [null, 'reserve', 'commit']);
+  const world = installed();
+  assert.equal(liveFloor(world).committedSequence, 15);
+  assert.equal(liveFloor(world).activeReservation, null);
+  assert.equal(liveFloor(world).revision, 2);
+});
+
+test('reserve writes revision r3 in the stock order and keeps the committed sequence', () => {
+  const world = installed();
+  const before = liveFloor(world);
+  const priorFloor = world.files.get('floor');
+  const priorWitness = world.files.get('floor-witness');
+  const result = reserveLinuxSuccessorFloor(reserveInput(world));
+  const floor = liveFloor(world);
+  assert.equal(Object.isFrozen(result), true);
+  assert.deepEqual(Object.keys(result).sort(), ['floorFingerprint', 'previousFloorFingerprint', 'revision', 'writes']);
+  assert.equal(result.writes, 6);
+  assert.equal(result.revision, 3);
+  assert.equal(result.floorFingerprint, floor.floorFingerprint);
+  assert.equal(result.previousFloorFingerprint, before.floorFingerprint);
+  assert.equal(floor.committedSequence, 15);
+  assert.equal(floor.committedManifestFingerprint, MANIFEST_A);
+  assert.equal(floor.committedPublicationFingerprint, BINDING_A);
+  assert.equal(floor.highestReservedSequence, 16);
+  assert.equal(floor.highestReservedManifestFingerprint, MANIFEST_B);
+  assert.deepEqual(floor.activeReservation, { component: 'daemon', serviceKey: KEY, transactionId: 'tx-update',
+    transactionNonce: UPDATE_RESERVE.transactionNonce, transactionFingerprint: UPDATE_RESERVE.transactionFingerprint,
+    sequence: 16, manifestFingerprint: MANIFEST_B });
+  assert.equal(liveWitness(world).state, 'stable');
+  assert.deepEqual(mutationsOf(world), MUTATION_ORDER);
+  assert.ok([...world.dirs.keys()].includes(nameOf(3, 'reserve', UPDATE_RESERVE)));
+  assertSnapshotRelations(world, [null, 'reserve', 'commit', 'reserve']);
+
+  // Compare-and-set operands are exactly the bytes and facts just read or just written.
+  const [intentWitness, floorWrite, stableWitness] = world.log.filter((entry) => entry.op === 'publishRecord');
+  assert.ok(intentWitness.expected.bytes.equals(priorWitness.bytes));
+  assert.deepEqual(intentWitness.expected.facts, priorWitness.facts);
+  assert.ok(floorWrite.expected.bytes.equals(priorFloor.bytes));
+  assert.deepEqual(floorWrite.expected.facts, priorFloor.facts);
+  assert.ok(stableWitness.expected.bytes.equals(intentWitness.bytes));
+  assert.deepEqual(Object.keys(intentWitness.expected).sort(), ['bytes', 'facts']);
+  assert.equal(JSON.parse(intentWitness.bytes).state, 'intent');
+  assert.equal(JSON.parse(stableWitness.bytes).state, 'stable');
+  assert.equal(stableWitness.expected.facts.sha256, sha(intentWitness.bytes));
+});
+
+test('reserve reads before it writes and re-reads floor, witness and history after the last write', () => {
+  const world = installed();
+  reserveLinuxSuccessorFloor(reserveInput(world));
+  const ops = world.log.map((entry) => entry.op);
+  const first = ops.findIndex((op) => !['readRecord', 'listFloorHistory', 'readFloorHistory'].includes(op));
+  const last = ops.length - 1 - [...ops].reverse().findIndex((op) => !['readRecord', 'listFloorHistory', 'readFloorHistory'].includes(op));
+  assert.deepEqual(ops.slice(0, 2), ['readRecord', 'readRecord']);
+  assert.deepEqual(world.log.slice(0, 2).map((entry) => entry.name), ['floor', 'floor-witness']);
+  assert.equal(first, ops.indexOf('createFloorHistory'));
+  assert.equal(ops.slice(0, first).filter((op) => op === 'readFloorHistory').length, 6);
+  const tail = world.log.slice(last + 1);
+  assert.deepEqual(tail.slice(0, 2).map((entry) => entry.name), ['floor', 'floor-witness']);
+  assert.equal(tail.filter((entry) => entry.op === 'readFloorHistory').length, 8);
+  assert.ok(tail.some((entry) => entry.op === 'readFloorHistory' && entry.name === nameOf(3, 'reserve', UPDATE_RESERVE) && entry.file === 'state.json'));
+});
+
+test('reserve and commit write the stock records byte for byte', () => {
+  const world = installed();
+  const head = world.head;
+  const priorFloorFacts = world.files.get('floor').facts;
+  const priorWitnessFacts = world.files.get('floor-witness').facts;
+  reserveLinuxSuccessorFloor(reserveInput(world));
+  const name = nameOf(3, 'reserve', UPDATE_RESERVE);
+  const dir = world.dirs.get(name);
+  const expected = revisionRecords({ previous: head, action: 'reserve', tx: UPDATE_RESERVE,
+    fields: reserveFields(head, UPDATE_RESERVE, 16, MANIFEST_B), identity: dir.identity });
+  assert.deepEqual(expected.intent.previousFloorFileFacts, priorFloorFacts);
+  assert.deepEqual(expected.intent.previousWitnessFileFacts, priorWitnessFacts);
+  assert.ok(dir.files.get('intent.json').bytes.equals(bytesOf(expected.intent)));
+  assert.ok(world.files.get('floor').bytes.equals(bytesOf(expected.floor)));
+  assert.ok(world.files.get('floor-witness').bytes.equals(bytesOf(expected.stableWitness)));
+  assert.ok(world.log.filter((entry) => entry.op === 'publishRecord')[0].bytes.equals(bytesOf(expected.intendedWitness)));
+  const state = expected.stateFor(world.files.get('floor').facts, world.files.get('floor-witness').facts);
+  assert.ok(dir.files.get('state.json').bytes.equals(bytesOf(state)));
+
+  const afterReserve = { state, floor: expected.floor, witness: expected.stableWitness,
+    floorFacts: world.files.get('floor').facts, witnessFacts: world.files.get('floor-witness').facts };
+  commitLinuxSuccessorFloor(commitInput(world));
+  const commitName = nameOf(4, 'commit', UPDATE_COMMIT);
+  const commitDir = world.dirs.get(commitName);
+  const commitExpected = revisionRecords({ previous: afterReserve, action: 'commit', tx: UPDATE_COMMIT,
+    fields: commitFields(afterReserve, UPDATE_COMMIT, BINDING_B), identity: commitDir.identity });
+  assert.ok(commitDir.files.get('intent.json').bytes.equals(bytesOf(commitExpected.intent)));
+  assert.ok(world.files.get('floor').bytes.equals(bytesOf(commitExpected.floor)));
+  assert.ok(world.files.get('floor-witness').bytes.equals(bytesOf(commitExpected.stableWitness)));
+  const commitState = commitExpected.stateFor(world.files.get('floor').facts, world.files.get('floor-witness').facts);
+  assert.ok(commitDir.files.get('state.json').bytes.equals(bytesOf(commitState)));
+});
+
+test('commit writes revision r4 in the same order, commits sequence 16 and clears the reservation', () => {
+  const world = reserved();
+  const before = liveFloor(world);
+  const priorFloor = world.files.get('floor');
+  const result = commitLinuxSuccessorFloor(commitInput(world));
+  const floor = liveFloor(world);
+  assert.equal(Object.isFrozen(result), true);
+  assert.deepEqual(Object.keys(result).sort(), ['floorFingerprint', 'revision', 'writes']);
+  assert.equal(result.writes, 6);
+  assert.equal(result.revision, 4);
+  assert.equal(result.floorFingerprint, floor.floorFingerprint);
+  assert.notEqual(result.floorFingerprint, before.floorFingerprint);
+  assert.equal(floor.committedSequence, 16);
+  assert.equal(floor.committedManifestFingerprint, MANIFEST_B);
+  assert.equal(floor.committedPublicationFingerprint, BINDING_B);
+  assert.equal(floor.committedTransactionId, 'tx-update');
+  assert.equal(floor.committedTransactionFingerprint, UPDATE_COMMIT.transactionFingerprint);
+  assert.equal(floor.activeReservation, null);
+  assert.equal(floor.highestReservedSequence, 16);
+  assert.deepEqual(mutationsOf(world), MUTATION_ORDER);
+  assert.ok(world.dirs.has(nameOf(4, 'commit', UPDATE_COMMIT)));
+  assert.ok(world.log.filter((entry) => entry.op === 'publishRecord')[1].expected.bytes.equals(priorFloor.bytes));
+  assertSnapshotRelations(world, [null, 'reserve', 'commit', 'reserve', 'commit']);
+});
+
+// --- reserve refusals: zero writes ---------------------------------------------------------------
+
+test('reserve refuses every wrong starting state without a single write', async (t) => {
+  const cases = {
+    'already reserved by this update': () => reserved(),
+    'already committed at sequence 16': () => { const world = reserved(); world.install('commit', UPDATE_COMMIT, (head) => commitFields(head, UPDATE_COMMIT, BINDING_B)); return world; },
+    'first install committed at 16 instead of 15': () => installed({ sequence: 16 }),
+    'history r2 missing': () => { const world = installed(); world.dirs.delete(nameOf(2, 'commit', G1_COMMIT)); return world; },
+    'history r2 without state.json': () => { const world = installed(); world.dirs.get(nameOf(2, 'commit', G1_COMMIT)).files.delete('state.json'); return world; },
+    'history r1 without intent.json': () => { const world = installed(); world.dirs.get(nameOf(1, 'reserve', G1_RESERVE)).files.delete('intent.json'); return world; },
+    'history only r0 and r1 with the floor at r2': () => { const world = installed(); world.dirs.delete(nameOf(2, 'commit', G1_COMMIT)); return world; },
+    'extra empty history directory r3': () => { const world = installed(); world.addDirectory(nameOf(3, 'reserve', UPDATE_RESERVE)); return world; },
+    'history numbering gap': () => { const world = installed(); const dir = world.dirs.get(nameOf(2, 'commit', G1_COMMIT)); world.dirs.delete(nameOf(2, 'commit', G1_COMMIT)); world.dirs.set(nameOf(4, 'commit', G1_COMMIT), dir); return world; },
+    'malformed history name': () => { const world = installed(); world.addDirectory('application-linux-x64-r3-oops'); return world; },
+    'witness is an intent witness': () => { const world = installed(); const witness = liveWitness(world); const intent = buildServiceFloorWitness({ ...witness, state: 'intent', action: 'commit', component: 'daemon', serviceKey: KEY, transactionId: 'tx-first', transactionNonce: G1_COMMIT.transactionNonce, transactionFingerprint: G1_COMMIT.transactionFingerprint, intendedFloorFingerprint: sha('x'), witnessFingerprint: null }); world.put('floor-witness', bytesOf(intent)); return world; },
+    'witness does not match the floor': () => { const world = installed(); const witness = liveWitness(world); world.put('floor-witness', bytesOf(buildServiceFloorWitness({ ...witness, currentFloorFingerprint: sha('other floor'), witnessFingerprint: null }))); return world; },
+    'floor for another manifest': () => { const world = installed(); const floor = liveFloor(world); world.put('floor', bytesOf(buildServiceSequenceFloor({ ...floor, committedManifestFingerprint: sha('other'), highestReservedManifestFingerprint: sha('other'), floorFingerprint: null }))); return world; },
+    'floor rewritten with the same bytes but other file facts': () => { const world = installed(); world.put('floor', world.files.get('floor').bytes); return world; },
+    'floor at an older revision': () => { const world = installed(); const previous = world.head; world.put('floor', bytesOf(buildServiceSequenceFloor({ ...liveFloor(world), revision: 1, floorFingerprint: null }))); assert.ok(previous); return world; },
+    'floor file absent': () => { const world = installed(); world.files.delete('floor'); return world; },
+    'witness file absent': () => { const world = installed(); world.files.delete('floor-witness'); return world; },
+    'floor bytes not canonical': () => { const world = installed(); world.put('floor', Buffer.from(` ${world.files.get('floor').bytes}`)); return world; },
+  };
+  for (const [name, build] of Object.entries(cases)) {
+    await t.test(name, () => {
+      const world = build();
+      assertNoWrites(world, () => reserveLinuxSuccessorFloor(reserveInput(world)));
+    });
+  }
+});
+
+test('reserve refuses a candidate that is the manifest already committed', () => {
+  const world = installed();
+  assertNoWrites(world, () => reserveLinuxSuccessorFloor(reserveInput(world, { candidate: { ...CANDIDATE, applicationManifestFingerprint: MANIFEST_A } })));
+});
+
+test('reserve refuses malformed inputs without touching the session', async (t) => {
+  const world = installed();
+  const cases = {
+    'unknown input key': { extra: 1 },
+    'candidate extra key': { candidate: { ...CANDIDATE, extra: 1 } },
+    'candidate sequence 15': { candidate: { ...CANDIDATE, releaseSequence: 15 } },
+    'candidate sequence 17': { candidate: { ...CANDIDATE, releaseSequence: 17 } },
+    'candidate sequence as text': { candidate: { ...CANDIDATE, releaseSequence: '16' } },
+    'candidate manifest not a digest': { candidate: { ...CANDIDATE, applicationManifestFingerprint: 'abc' } },
+    'candidate with accessor': { candidate: Object.defineProperty({ releaseSequence: 16 }, 'applicationManifestFingerprint', { enumerable: true, get: () => MANIFEST_B }) },
+    'candidate with prototype': { candidate: Object.assign(Object.create({}), CANDIDATE) },
+    'candidate is a proxy': { candidate: new Proxy({ ...CANDIDATE }, {}) },
+    'transaction without nonce': { transaction: { transactionId: 'tx', transactionFingerprint: sha('t') } },
+    'transaction id unsafe': { transaction: { ...UPDATE_RESERVE, transactionId: '../x' } },
+    'transaction nonce short': { transaction: { ...UPDATE_RESERVE, transactionNonce: '12' } },
+    'transaction id is a number': { transaction: { ...UPDATE_RESERVE, transactionId: 5 } },
+    'transaction nonce is a number': { transaction: { ...UPDATE_RESERVE, transactionNonce: 12345678901234567890123456789012 } },
+    'session is a proxy': { session: new Proxy(world.session, {}) },
+    'transaction fingerprint not a digest': { transaction: { ...UPDATE_RESERVE, transactionFingerprint: 'x' } },
+    'transaction extra key': { transaction: { ...UPDATE_RESERVE, extra: 1 } },
+    'session missing a member': { session: { ...world.session, publishFloorHistory: undefined } },
+    'session absent': { session: null },
+  };
+  for (const [name, patch] of Object.entries(cases)) {
+    await t.test(name, () => {
+      world.reset();
+      refused(() => reserveLinuxSuccessorFloor({ ...reserveInput(world), ...patch }), { writes: 0, ambiguous: false });
+      assert.equal(world.log.length, 0);
+    });
+  }
+  refused(() => reserveLinuxSuccessorFloor(null), { writes: 0, ambiguous: false });
+  refused(() => reserveLinuxSuccessorFloor([]), { writes: 0, ambiguous: false });
+});
+
+// --- commit refusals: zero writes ----------------------------------------------------------------
+
+test('commit refuses a missing, foreign or mismatching reservation without a single write', async (t) => {
+  const foreign = { transactionId: 'tx-other', transactionNonce: '3'.repeat(32), transactionFingerprint: sha('other prepared') };
+  const cases = {
+    'no reservation': { world: () => installed() },
+    'already committed': { world: () => { const world = reserved(); world.install('commit', UPDATE_COMMIT, (head) => commitFields(head, UPDATE_COMMIT, BINDING_B)); return world; } },
+    'reservation of another transaction id': { world: () => { const world = installed(); world.install('reserve', foreign, (head) => reserveFields(head, foreign, 16, MANIFEST_B)); return world; } },
+    'reservation of another nonce': { world: () => { const other = { ...UPDATE_RESERVE, transactionNonce: '3'.repeat(32) }; const world = installed(); world.install('reserve', other, (head) => reserveFields(head, other, 16, MANIFEST_B)); return world; } },
+    'reservation of another candidate manifest': { world: () => { const world = installed(); world.install('reserve', UPDATE_RESERVE, (head) => reserveFields(head, UPDATE_RESERVE, 16, sha('manifest C'))); return world; } },
+    'reservation for sequence 17': { world: () => { const world = installed(); world.install('reserve', UPDATE_RESERVE, (head) => reserveFields(head, UPDATE_RESERVE, 17, MANIFEST_B)); return world; } },
+    'first install committed at 16, update reserved 17': { world: () => { const world = installed({ sequence: 16 }); world.install('reserve', UPDATE_RESERVE, (head) => reserveFields(head, UPDATE_RESERVE, 17, MANIFEST_B)); return world; }, publication: PUBLICATION },
+    'transaction fingerprint of the reservation reused': { world: () => reserved(), transaction: UPDATE_RESERVE },
+    'transaction id differs from the reservation': { world: () => reserved(), transaction: { ...UPDATE_COMMIT, transactionId: 'tx-other' } },
+    'transaction nonce differs from the reservation': { world: () => reserved(), transaction: { ...UPDATE_COMMIT, transactionNonce: '3'.repeat(32) } },
+    'publication of another manifest': { world: () => reserved(), publication: { ...PUBLICATION, manifestFingerprint: sha('manifest C') } },
+    'history r3 without state.json': { world: () => { const world = reserved(); world.dirs.get(nameOf(3, 'reserve', UPDATE_RESERVE)).files.delete('state.json'); return world; } },
+    'history r3 missing while the floor claims revision 3': { world: () => { const world = reserved(); world.dirs.delete(nameOf(3, 'reserve', UPDATE_RESERVE)); return world; } },
+    'extra history directory r4': { world: () => { const world = reserved(); world.addDirectory(nameOf(4, 'commit', UPDATE_COMMIT)); return world; } },
+    'witness does not match the floor': { world: () => { const world = reserved(); const witness = liveWitness(world); world.put('floor-witness', bytesOf(buildServiceFloorWitness({ ...witness, currentFloorFingerprint: sha('other floor'), witnessFingerprint: null }))); return world; } },
+    'floor was replaced after r3': { world: () => { const world = reserved(); world.put('floor', world.files.get('floor').bytes); return world; } },
+    'history r1 reserve rewritten to another transaction chain': { world: () => { const world = reserved(); world.dirs.get(nameOf(1, 'reserve', G1_RESERVE)).files.delete('intent.json'); return world; } },
+  };
+  for (const [name, spec] of Object.entries(cases)) {
+    await t.test(name, () => {
+      const world = spec.world();
+      world.reset();
+      const input = commitInput(world, { ...(spec.transaction ? { transaction: spec.transaction } : {}), ...(spec.publication ? { publication: spec.publication } : {}) });
+      assertNoWrites(world, () => commitLinuxSuccessorFloor(input));
+    });
+  }
+});
+
+test('commit refuses malformed inputs without touching the session', async (t) => {
+  const world = reserved();
+  const cases = {
+    'unknown input key': { extra: 1 },
+    'publication extra key': { publication: { ...PUBLICATION, extra: 1 } },
+    'publication binding not a digest': { publication: { ...PUBLICATION, bindingFingerprint: 'x' } },
+    'publication manifest not a digest': { publication: { ...PUBLICATION, manifestFingerprint: 'x' } },
+    'publication missing': { publication: undefined },
+    'transaction nonce short': { transaction: { ...UPDATE_COMMIT, transactionNonce: '12' } },
+    'session missing a member': { session: { ...world.session, publishRecord: undefined } },
+  };
+  for (const [name, patch] of Object.entries(cases)) {
+    await t.test(name, () => {
+      world.reset();
+      refused(() => commitLinuxSuccessorFloor({ ...commitInput(world), ...patch }), { writes: 0, ambiguous: false });
+      assert.equal(world.log.length, 0);
+    });
+  }
+});
+
+// --- failure injection at every write position ---------------------------------------------------
+
+for (const [label, run, start] of [
+  ['reserve', (world) => reserveLinuxSuccessorFloor(reserveInput(world)), () => installed()],
+  ['commit', (world) => commitLinuxSuccessorFloor(commitInput(world)), () => reserved()],
+]) {
+  for (let position = 1; position <= 6; position += 1) {
+    for (const performed of [false, true]) {
+      test(`${label}: failure ${performed ? 'after performing' : 'instead of'} write ${position} stops at once`, () => {
+        const world = start();
+        world.reset();
+        world.fault = { at: position, performed };
+        const writes = position - 1 + (performed ? 1 : 0);
+        refused(() => run(world), { writes, ambiguous: writes > 0 });
+        assert.equal(world.log.length > 0 && world.log.at(-1).mutation, true, 'the failing call is the last call made');
+        assert.equal(world.mutations, position, 'no mutating call after the failing one');
+        assert.deepEqual(mutationsOf(world), MUTATION_ORDER.slice(0, position));
+        const last = world.log.at(-1);
+        assert.equal(world.log.filter((entry) => entry === last).length, 1);
+      });
+    }
+  }
+  test(`${label}: a failure the session itself reports as ambiguous stays ambiguous before any performed write`, () => {
+    const world = start();
+    world.reset();
+    world.fault = { at: 1, performed: false, ambiguous: true };
+    refused(() => run(world), { writes: 0, ambiguous: true });
+    assert.equal(world.mutations, 1);
+  });
+  test(`${label}: a write whose result is not a positive write count is refused and ambiguous`, () => {
+    for (const writes of [0, 2.5, '1', undefined]) {
+      const world = start();
+      world.reset();
+      const publish = world.session.createFloorHistory;
+      world.session.createFloorHistory = (name) => { publish(name); return { writes }; };
+      refused(() => run(world), { writes: 0, ambiguous: true });
+      assert.equal(world.mutations, 1);
+    }
+  });
+  test(`${label}: a concurrent change of the floor between read and write fails the compare-and-set and nothing is retried`, () => {
+    const world = start();
+    world.reset();
+    world.beforeMutation = (index) => { if (index === 1) world.put('floor', world.files.get('floor').bytes); };
+    refused(() => run(world), { writes: 3, ambiguous: true });
+    assert.deepEqual(mutationsOf(world), MUTATION_ORDER.slice(0, 4));
+  });
+  test(`${label}: a concurrent change of the witness between read and write fails the compare-and-set`, () => {
+    const world = start();
+    world.reset();
+    world.beforeMutation = (index) => { if (index === 1) world.put('floor-witness', world.files.get('floor-witness').bytes); };
+    refused(() => run(world), { writes: 2, ambiguous: true });
+    assert.deepEqual(mutationsOf(world), MUTATION_ORDER.slice(0, 3));
+  });
+  test(`${label}: a history directory that already exists is not reused`, () => {
+    const world = start();
+    const action = label === 'reserve' ? nameOf(3, 'reserve', UPDATE_RESERVE) : nameOf(4, 'commit', UPDATE_COMMIT);
+    // The directory appears after the read phase: a second writer won the create-new.
+    world.reset();
+    world.beforeMutation = (index) => { if (index === 1) world.dirs.set(action, world.dirs.get(action) ?? { identity: world.identity(), files: new Map() }); };
+    const create = world.session.createFloorHistory;
+    world.session.createFloorHistory = (name) => { world.dirs.set(name, { identity: world.identity(), files: new Map() }); return create(name); };
+    refused(() => run(world), { writes: 0, ambiguous: false });
+    assert.equal(world.mutations, 1);
+  });
+}
+
+// --- final re-read disagreement ------------------------------------------------------------------
+
+test('a final re-read that disagrees with what was written is refused with all six writes reported', async (t) => {
+  const stale = (name, hook) => ({ name, hook });
+  const cases = [
+    stale('floor bytes differ', (op, args, result) => op === 'readRecord' && args[0] === 'floor'
+      ? { ...result, bytes: Buffer.from(bytesOf(buildServiceSequenceFloor({ ...JSON.parse(result.bytes), committedSequence: 15, floorFingerprint: null, previousHistoryStateFingerprint: sha('p') }))) } : result),
+    stale('floor facts differ', (op, args, result) => op === 'readRecord' && args[0] === 'floor' ? { ...result, facts: { ...result.facts, inode: '9999' } } : result),
+    stale('witness is back to the intent', (op, args, result) => op === 'readRecord' && args[0] === 'floor-witness'
+      ? { ...result, bytes: Buffer.from(bytesOf({ ...JSON.parse(result.bytes), state: 'intent' })) } : result),
+    stale('witness facts differ', (op, args, result) => op === 'readRecord' && args[0] === 'floor-witness' ? { ...result, facts: { ...result.facts, inode: '9999' } } : result),
+    stale('new state.json missing', (op, args, result) => op === 'readFloorHistory' && args[1] === 'state.json' && /-r000000000000000[34]-/.test(args[0]) ? { present: false } : result),
+    stale('new intent.json missing', (op, args, result) => op === 'readFloorHistory' && args[1] === 'intent.json' && /-r000000000000000[34]-/.test(args[0]) ? { present: false } : result),
+    stale('new state.json facts differ', (op, args, result) => op === 'readFloorHistory' && args[1] === 'state.json' && /-r000000000000000[34]-/.test(args[0]) ? { ...result, facts: { ...result.facts, inode: '9999' } } : result),
+    stale('new directory identity differs', (op, args, result) => op === 'listFloorHistory' ? result.map((entry) => /-r000000000000000[34]-/.test(entry.name) ? { ...entry, identity: { ...entry.identity, inode: '9999' } } : entry) : result),
+    stale('an extra history directory appears', (op, args, result) => op === 'listFloorHistory' ? [...result, { name: nameOf(9, 'commit', UPDATE_COMMIT), identity: result[0].identity }] : result),
+    stale('the new directory vanished', (op, args, result) => op === 'listFloorHistory' ? result.filter((entry) => !/-r000000000000000[34]-/.test(entry.name)) : result),
+  ];
+  for (const [label, run, start] of [
+    ['reserve', (world) => reserveLinuxSuccessorFloor(reserveInput(world)), () => installed()],
+    ['commit', (world) => commitLinuxSuccessorFloor(commitInput(world)), () => reserved()],
+  ]) {
+    for (const { name, hook } of cases) {
+      await t.test(`${label}: ${name}`, () => {
+        const world = start();
+        world.reset();
+        world.lie = hook;
+        refused(() => run(world), { writes: 6, ambiguous: true });
+        assert.equal(world.mutations, 6);
+      });
+    }
+  }
+});
+
+test('reserve then commit is the whole update floor sequence and history stays r0..r4', () => {
+  const world = installed();
+  const reserve = reserveLinuxSuccessorFloor(reserveInput(world));
+  const commit = commitLinuxSuccessorFloor(commitInput(world));
+  assert.equal(world.mutations, 12);
+  assert.equal(reserve.revision + 1, commit.revision);
+  assert.equal(liveFloor(world).previousHistoryStateFingerprint, JSON.parse(world.dirs.get(nameOf(3, 'reserve', UPDATE_RESERVE)).files.get('state.json').bytes).stateFingerprint);
+  assertSnapshotRelations(world, [null, 'reserve', 'commit', 'reserve', 'commit']);
+  // A second commit finds r0..r4 and refuses.
+  world.reset();
+  assertNoWrites(world, () => commitLinuxSuccessorFloor(commitInput(world)));
+});
+
+// --- read-phase tampering ------------------------------------------------------------------------
+// The fake answers every read through `world.pre` while no write has happened, so each case changes
+// one thing the module must notice before it performs its first write.
+
+const FLOWS = [
+  ['reserve', () => installed(), (world) => reserveLinuxSuccessorFloor(reserveInput(world))],
+  ['commit', () => reserved(), (world) => commitLinuxSuccessorFloor(commitInput(world))],
+];
+
+function rewriteNewest(world, { intent, state }) {
+  const dir = world.dirs.get([...world.dirs.keys()].sort().at(-1));
+  let intentRecord = JSON.parse(dir.files.get('intent.json').bytes);
+  const stateRecord = JSON.parse(dir.files.get('state.json').bytes);
+  if (intent) {
+    intent(intentRecord);
+    intentRecord = buildServiceFloorHistoryIntent({ ...intentRecord, intentFingerprint: null });
+    world.putFile(dir, 'intent.json', bytesOf(intentRecord));
+  }
+  stateRecord.intentFingerprint = intentRecord.intentFingerprint;
+  if (state) state(stateRecord);
+  world.putFile(dir, 'state.json', bytesOf(buildServiceFloorHistoryState({ ...stateRecord, stateFingerprint: null })));
+}
+
+for (const [label, start, run] of FLOWS) {
+  const refuse = (name, tamper) => test(`${label}: ${name}`, () => {
+    const world = start();
+    world.reset();
+    tamper(world);
+    assertNoWrites(world, () => run(world));
+  });
+  const read = (name, hook) => refuse(name, (world) => { world.pre = (op, args, result, writes) => (writes === 0 ? hook(op, args, result) : result); });
+  const fileRead = (name, patch) => read(name, (op, args, result) => (op === 'readRecord' && args[0] === 'floor' ? patch(result) : result));
+  const historyRead = (name, patch) => read(name, (op, args, result) => (op === 'readFloorHistory' && args[1] === 'state.json' ? patch(result, args) : result));
+
+  fileRead('floor bytes are a string', (result) => ({ ...result, bytes: String(result.bytes) }));
+  fileRead('floor bytes are empty', (result) => ({ ...result, bytes: Buffer.alloc(0) }));
+  fileRead('floor size fact is wrong', (result) => ({ ...result, facts: { ...result.facts, size: result.facts.size + 1 } }));
+  fileRead('floor digest fact is wrong', (result) => ({ ...result, facts: { ...result.facts, sha256: sha('x') } }));
+  fileRead('floor read result is null', () => null);
+  historyRead('history read result is null', () => null);
+  historyRead('history present is not a boolean', (result) => ({ ...result, present: 1 }));
+  read('listing is not an array', (op, args, result) => (op === 'listFloorHistory' ? { length: 3 } : result));
+  read('listing item has an extra key', (op, args, result) => (op === 'listFloorHistory' ? result.map((item) => ({ ...item, extra: 1 })) : result));
+  read('listing repeats a revision', (op, args, result) => (op === 'listFloorHistory' ? [...result, result.at(-1)] : result));
+  read('listing identity is not a control directory', (op, args, result) => (op === 'listFloorHistory'
+    ? result.map((item, index) => (index === 0 ? { ...item, identity: { ...item.identity, mode: 0o40755 } } : item)) : result));
+  read('listing identity owner differs on one entry', (op, args, result) => (op === 'listFloorHistory'
+    ? result.map((item, index) => (index === 1 ? { ...item, identity: { ...item.identity, owner: 'uid:1001' } } : item)) : result));
+  read('two history directories share an identity', (op, args, result) => (op === 'listFloorHistory'
+    ? result.map((item, index) => (index === 1 ? { ...item, identity: result[0].identity } : item)) : result));
+  refuse('the bootstrap revision carries an intent', (world) => {
+    world.dirs.get(nameOf(0)).files.set('intent.json', world.dirs.get(nameOf(1, 'reserve', G1_RESERVE)).files.get('intent.json'));
+  });
+  refuse('the newest state is for another root binding', (world) => rewriteNewest(world, { state: (state) => { state.rootBindingFingerprint = sha('other root'); } }));
+  refuse('the newest state is for another registration', (world) => rewriteNewest(world, { state: (state) => { state.registrationFingerprint = sha('other registration'); } }));
+  refuse('the newest state names another floor', (world) => rewriteNewest(world, { state: (state) => { state.floorFingerprint = sha('other floor'); } }));
+  refuse('the newest state names another witness', (world) => rewriteNewest(world, { state: (state) => { state.witnessFingerprint = sha('other witness'); } }));
+  refuse('the newest intent names another previous witness', (world) => rewriteNewest(world, { intent: (intent) => { intent.previousWitnessFingerprint = sha('other'); } }));
+  refuse('the floor and witness facts of the newest state share one file', (world) => rewriteNewest(world, { state: (state) => {
+    state.witnessFileFacts = { ...state.floorFileFacts, sha256: state.witnessFileFacts.sha256 };
+  } }));
+  refuse('the live witness is not the newest stable witness', (world) => {
+    const witness = liveWitness(world);
+    world.put('floor-witness', bytesOf(buildServiceFloorWitness({ ...witness, rootBindingFingerprint: sha('other root'), witnessFingerprint: null })));
+  });
+}
+
+test('commit refuses a reservation whose recorded component or service key differs from the history', () => {
+  for (const [field, value] of [['serviceKey', `gjc-other-daemon-${sha('k')}`]]) {
+    const world = reserved();
+    const floor = liveFloor(world);
+    world.put('floor', bytesOf(buildServiceSequenceFloor({ ...floor, activeReservation: { ...floor.activeReservation, [field]: value }, floorFingerprint: null })));
+    world.reset();
+    assertNoWrites(world, () => commitLinuxSuccessorFloor(commitInput(world)));
+  }
+});
+
+test('reserve refuses a floor whose revision or committed sequence is not the first-install floor', () => {
+  for (const patch of [{ committedSequence: 14, committedManifestFingerprint: MANIFEST_A, highestReservedSequence: 15 }, { revision: 3 }]) {
+    const world = installed();
+    world.put('floor', bytesOf(buildServiceSequenceFloor({ ...liveFloor(world), ...patch, floorFingerprint: null })));
+    world.reset();
+    assertNoWrites(world, () => reserveLinuxSuccessorFloor(reserveInput(world)));
+  }
+});
+
+test('a mutating result with a malformed shape is refused and ambiguous, stopping at that call', () => {
+  const world = installed();
+  world.reset();
+  const create = world.session.createFloorHistory;
+  world.session.createFloorHistory = (name) => { create(name); return { writes: 1, extra: 1 }; };
+  refused(() => reserveLinuxSuccessorFloor(reserveInput(world)), { writes: 0, ambiguous: true });
+  assert.equal(world.mutations, 1);
+  for (const [method, patch, position] of [
+    ['publishFloorHistory', (facts) => ({ ...facts, size: facts.size + 1 }), 2],
+    ['publishFloorHistory', (facts) => ({ ...facts, sha256: sha('x') }), 2],
+    ['publishFloorHistory', (facts) => ({ ...facts, owner: 'uid:1001' }), 2],
+    ['publishRecord', (facts) => ({ ...facts, size: facts.size + 1 }), 3],
+    ['publishRecord', (facts) => ({ ...facts, sha256: sha('x') }), 3],
+    ['publishRecord', (facts) => ({ ...facts, owner: 'uid:1001' }), 3],
+  ]) {
+    const other = installed();
+    other.reset();
+    const original = other.session[method];
+    other.session[method] = (...args) => { const result = original(...args); return { ...result, facts: patch(result.facts) }; };
+    refused(() => reserveLinuxSuccessorFloor(reserveInput(other)), { writes: position, ambiguous: true });
+    assert.equal(other.mutations, position, 'stops at the first wrong answer');
+  }
+});
+
+test('a final read of intent.json or state.json with other file facts than the write returned is refused', () => {
+  for (const file of ['intent.json', 'state.json']) {
+    const world = installed();
+    world.reset();
+    world.afterMutation = (index) => {
+      if (index !== 6) return;
+      const dir = world.dirs.get(nameOf(3, 'reserve', UPDATE_RESERVE));
+      world.putFile(dir, file, dir.files.get(file).bytes);
+    };
+    refused(() => reserveLinuxSuccessorFloor(reserveInput(world)), { writes: 6, ambiguous: true });
+  }
+});
+
+test('floor bytes, history bytes and file facts that are inconsistent with each other are refused before any write', () => {
+  const buffers = (patch) => (world) => { world.pre = (op, args, result, writes) => (writes === 0 ? patch(op, args, result) : result); };
+  for (const patch of [
+    (op, args, result) => (op === 'readRecord' && args[0] === 'floor' ? { ...result, bytes: new Uint8Array(result.bytes) } : result),
+    (op, args, result) => (op === 'readFloorHistory' && args[1] === 'state.json' ? { ...result, facts: { ...result.facts, size: result.facts.size + 1 } } : result),
+    (op, args, result) => (op === 'readFloorHistory' && args[1] === 'state.json' ? { ...result, facts: { ...result.facts, sha256: sha('x') } } : result),
+  ]) {
+    const world = installed();
+    world.reset();
+    buffers(patch)(world);
+    assertNoWrites(world, () => reserveLinuxSuccessorFloor(reserveInput(world)));
+  }
+});
