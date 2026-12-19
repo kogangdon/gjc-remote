@@ -57,6 +57,35 @@ node native-control/scripts/sign-deployment-manifest.mjs \
   --openssl openssl
 ```
 
+Before signing a Shawl manifest, prepare it from the retained upstream archive
+with the builder. It records facts and signs nothing:
+
+```text
+node native-control/scripts/build-shawl-deployment-manifest.mjs \
+  --zip /retained/shawl-v1.9.0-win64.zip \
+  --zip-sha256 <64 lowercase hex the operator expects for that archive> \
+  --asset-id <upstream release asset id> \
+  --version-output /retained/shawl-version.txt \
+  --key-id shawl-release-2026 \
+  --release-sequence 1 \
+  --project-tag <project release tag> \
+  --output-directory /retained/shawl-inputs
+```
+
+Every flag is required once and paths are absolute. The builder refuses unless
+the archive digest equals `--zip-sha256` and the file is named
+`shawl-v1.9.0-win64.zip`; it parses the ZIP with a strict bounded reader,
+requires exactly one `shawl.exe`, checks it is a PE32+ x64 image and writes
+`authenticode: "unsigned"` only when the image's certificate table is empty
+(a statement about that table, not a Windows trust evaluation). It never
+executes the image: `--version-output` is the operator-captured output of
+`shawl.exe --version` from an isolated guest and is recorded as supplied.
+It exclusively creates `gjc-remote-shawl-win32-x64.manifest.json` and
+`gjc-remote-shawl-win32-x64.exe` in the existing output directory (never
+overwriting), re-reads both, and prints one canonical receipt with
+`executed: false` and `signed: false`. Sign the manifest next, then place
+the `.sig` beside them.
+
 Use `--purpose shawl` with the Shawl manifest and its separately held key. All
 manifest, key, and output paths must be absolute; `--openssl` may be an
 absolute executable path or a plain executable name. The signer validates the

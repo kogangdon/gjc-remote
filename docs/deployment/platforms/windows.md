@@ -254,6 +254,8 @@ disposable-host evidence remain unclaimed.
 
 The Shawl contract uses absolute Node/Bun paths, a protected log directory, `--kill-process-tree`, restart on non-zero exit (`--restart-if-not 0`, not `--restart`), and a restart delay. Its stop bounds are 20 seconds for the daemon and 30 seconds for the bot. The daemon's `GJC_SHUTDOWN_TIMEOUT_MS` must remain below its supervisor stop timeout.
 
+To prepare the three retained Shawl inputs, run `native-control/scripts/build-shawl-deployment-manifest.mjs` on the retained upstream archive together with the digest you expect for it and the `shawl.exe --version` output captured in an isolated guest. It writes the unsigned manifest and `gjc-remote-shawl-win32-x64.exe`, never executes or signs anything, and records `authenticode: "unsigned"` only from an empty PE certificate table. Signing and verification use the commands in `native-control/deployment-keys/README.md`.
+
 Do not use NSSM: it is discarded and no NSSM implementation, script, or test exists in this repository.
 
 `sc.exe` direct registration is only the documented fallback when Shawl is unsuitable; no production `sc.exe` installer, update, or removal script is claimed. A directly registered Bun or Node process cannot acknowledge `SERVICE_CONTROL_STOP`; SCM ultimately force-ends the tree. Its restart behavior is only a fixed `sc failure` recovery-action list: no clean-exit/crash distinction, jitter, shaped backoff, or coordination with application timers. Accept that degraded contract explicitly or use a reviewed wrapper; do not describe `sc.exe` as equivalent to Shawl.
