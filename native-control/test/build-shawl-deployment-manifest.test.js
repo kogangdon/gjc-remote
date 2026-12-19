@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { crc32, deflateRawSync } from 'node:zlib';
@@ -684,7 +684,8 @@ test('arguments: every flag exactly once, absolute paths, strict digest and inte
       cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--zip': 'relative.zip' }),
       cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--version-output': 'relative.txt' }),
       cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--output-directory': 'relative' }),
-      cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--zip': `${root}\\..\\${ZIP_NAME}` }),
+      // A non-normalized absolute path, written with this platform's separator.
+      cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--zip': `${root}${sep}..${sep}${ZIP_NAME}` }),
       cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--asset-id': '0' }),
       cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--asset-id': '012' }),
       cliArgs(root, out, { '--zip-sha256': 'a'.repeat(64), '--asset-id': '1.5' }),
@@ -701,7 +702,7 @@ test('arguments: every flag exactly once, absolute paths, strict digest and inte
     for (const args of bad) refuses(() => parseArguments(args), 'SHAWL_ARGUMENTS_INVALID');
     const cli = runCli(bad[0]);
     cliRefusal(cli, 'SHAWL_ARGUMENTS_INVALID');
-    assert.doesNotMatch(cli.stderr, new RegExp(root.replaceAll('\\', '\\\\')));
+    assert.equal(cli.stderr.includes(root), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
