@@ -182,7 +182,7 @@ for (const version of [1, 3]) {
     const model = fixture({ version, count: 80 });
     const result = await model.inspect(model.input);
     assert.deepEqual(result, { listingFingerprint: model.input.originalListingFingerprint,
-      rootIdentity: model.rootIdentity, entryCount: model.paths.length + 1, writes: 0 });
+      rootIdentity: model.rootIdentity, entryCount: model.paths.length + 1, baseline: 'retained', writes: 0 });
     assert.ok(Object.isFrozen(result) && Object.isFrozen(result.rootIdentity));
     assert.deepEqual(model.hashed, model.paths.filter((path) => path !== 'package.json'));
     assert.deepEqual([...model.batches.values()], [79, 4]);
@@ -216,6 +216,14 @@ test('invalid target, roles, deadline controls, inspection or original digest ca
     (input) => { input.timeoutMs = 5; },
     (input) => { input.candidate = { ...input.candidate }; },
     (input) => { delete input.originalListingFingerprint; },
+    (input) => { input.originalListingFingerprint = undefined; },
+    (input) => { input.originalListingFingerprint = ''; },
+    (input) => { input.originalListingFingerprint = 'abc'; },
+    (input) => { input.originalListingFingerprint = hash('x').toUpperCase(); },
+    (input) => { input.originalListingFingerprint = `${hash('x')}0`; },
+    (input) => { input.originalListingFingerprint = 0; },
+    (input) => { input.originalListingFingerprint = false; },
+    (input) => { input.originalListingFingerprint = {}; },
     (input) => {
       const { manifest, inspection } = input.candidate;
       const entryCount = SERVICE_COMPATIBILITY_LIMITS.inventoryEntries + 1;
@@ -237,4 +245,51 @@ test('a valid but different original listing stops before content reads', async 
   await refuses(model);
   assert.equal(model.state.scans, 1);
   assert.deepEqual(model.hashed, []);
+});
+
+test('null takes this call\'s first scan as the baseline and reports first-scan', async () => {
+  const model = fixture({ count: 80 });
+  const listingFingerprint = model.input.originalListingFingerprint;
+  model.input.originalListingFingerprint = null;
+  const result = await model.inspect(model.input);
+  assert.deepEqual(result, { listingFingerprint, rootIdentity: model.rootIdentity,
+    entryCount: model.paths.length + 1, baseline: 'first-scan', writes: 0 });
+  assert.ok(Object.isFrozen(result));
+  assert.equal(model.state.scans, 2);
+  assert.equal(model.state.inspections, 1);
+  assert.deepEqual(model.hashed, model.paths.filter((path) => path !== 'package.json'));
+  assert.equal(model.handles.size, 0);
+});
+
+test('with null a tree that changes between the two scans is refused after the content comparison', async () => {
+  const model = fixture({ fault: 'recreated' });
+  model.input.originalListingFingerprint = null;
+  await refuses(model);
+  assert.equal(model.state.scans, 2);
+  assert.equal(model.state.inspections, 1);
+});
+
+// Every other check stays in force without a retained fingerprint.
+for (const fault of ['empty', 'extra', 'missing', 'alias', 'executable', 'owner', 'writable', 'root', 'root-security',
+  'metadata', 'selection-security', 'raw-identity', 'daemon/body-1', inventory, 'sdk', 'close', 'ambiguous', 'abort',
+  'timeout', 'writes', 'root-acl', 'second-acl', 'file-acl', 'directory-acl']) {
+  test(`publication with a null baseline still refuses ${fault}`, async () => {
+    const model = fixture({ fault });
+    model.input.originalListingFingerprint = null;
+    await refuses(model);
+  });
+}
+
+test('a null baseline cannot start a walk with invalid roles, binding or signal', async () => {
+  for (const change of [
+    (input) => { input.roles = { ...roles, daemon: roles.bot }; },
+    (input) => { input.binding.bindingFingerprint = hash('other'); },
+    (input) => { input.signal = AbortSignal.abort(); },
+  ]) {
+    const model = fixture();
+    model.input.originalListingFingerprint = null;
+    change(model.input);
+    await refuses(model);
+    assert.equal(model.state.opens, 0);
+  }
 });

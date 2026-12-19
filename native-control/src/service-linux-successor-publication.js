@@ -118,7 +118,7 @@ function scan(reader, scope, original, profiles) {
     const identity = opened.rootIdentity;
     const identityFingerprint = serviceNativeIdentityFingerprint(identity, 'linux', 'service-sdk-install-directory');
     const tree = scanLinuxPublicationTree(reader, scope, { handle: opened.handle, identity, identityFingerprint });
-    requireObservation(tree.listingFingerprint === original);
+    requireObservation(original === null || tree.listingFingerprint === original);
     // sdk-install alone also admits non-release inputs. Check the stricter
     // release policy on the fixed root and all listed paths on both scans.
     reader.requireReleaseAcl(scope.installationRoot, 'service-release-directory');
@@ -149,7 +149,8 @@ export async function inspectLinuxSuccessorPublication(input) {
     const { native, roles, candidate, binding, originalListingFingerprint, signal } = input;
     const check = () => requireObservation((signal === undefined || !aborted.call(signal)) && performance.now() < deadline);
     check();
-    requireObservation(isHex64(originalListingFingerprint));
+    // null: nothing was retained, so this call's first scan is the baseline.
+    requireObservation(originalListingFingerprint === null || isHex64(originalListingFingerprint));
     validateServiceRoles(roles, 'linux');
     const files = publicationFiles(candidate, binding);
     const profiles = new Map(files.map(entry => [entry.path,
@@ -157,6 +158,7 @@ export async function inspectLinuxSuccessorPublication(input) {
     const scope = { roles: structuredClone(roles), installationRoot: `/opt/gjc-remote/releases/${binding.artifactFingerprint}` };
     const reader = checkedReader(native, scope.installationRoot, { ...binding.directoryIdentity }, check, cleanup);
     const { tree, rootIdentity } = scan(reader, scope, originalListingFingerprint, profiles);
+    const baseline = originalListingFingerprint ?? tree.listingFingerprint;
     await setImmediate();
     check();
     // Selection derives every parent and rejects aliases. bundle-files.json is
@@ -172,10 +174,10 @@ export async function inspectLinuxSuccessorPublication(input) {
     await inspectLinuxCandidate(candidate, captured);
     await setImmediate();
     check();
-    const { listingFingerprint, entryCount } = scan(reader, scope, originalListingFingerprint, profiles).tree;
+    const { listingFingerprint, entryCount } = scan(reader, scope, baseline, profiles).tree;
     await setImmediate();
     check();
-    return Object.freeze({ listingFingerprint, rootIdentity, entryCount, writes: 0 });
+    return Object.freeze({ listingFingerprint, rootIdentity, entryCount, baseline: originalListingFingerprint === null ? 'first-scan' : 'retained', writes: 0 });
   } catch {
     throw Object.assign(new Error('SERVICE_LINUX_SUCCESSOR_PUBLICATION_REFUSED'), {
       code: 'SERVICE_LINUX_SUCCESSOR_PUBLICATION_REFUSED', writes: 0, ambiguous: cleanup.uncertain,
