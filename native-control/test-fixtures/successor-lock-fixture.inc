@@ -4,6 +4,79 @@ static constexpr int kFixtureDir = O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEX
 
 // The roles of the fixture CONTROL root, for the seams that plant objects with its ACL rules.
 InventoryRoles fixtureRoles{};
+napi_ref fixtureReenterCallback = nullptr;
+bool fixtureReenterNext = false;
+bool fixtureClearWeakAfterPins = false;
+
+void SuccessorFixtureAfterPins(napi_env env) {
+  if (fixtureClearWeakAfterPins) {
+    fixtureClearWeakAfterPins = false;
+    for (ServiceStoreHandle* handle : gServiceStoreLocks) {
+      if (!handle || !handle->weak_self) continue;
+      if (napi_delete_reference(env, handle->weak_self) == napi_ok) handle->weak_self = nullptr;
+    }
+  }
+  if (!fixtureReenterNext) return;
+  fixtureReenterNext = false;
+  napi_value callback = nullptr, global = nullptr, result = nullptr;
+  if (fixtureReenterCallback &&
+      napi_get_reference_value(env, fixtureReenterCallback, &callback) == napi_ok && callback &&
+      napi_get_global(env, &global) == napi_ok) {
+    napi_call_function(env, global, callback, 0, nullptr, &result);
+  }
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
+    napi_value ignored;
+    napi_get_and_clear_last_exception(env, &ignored);
+  }
+  if (fixtureReenterCallback) {
+    napi_delete_reference(env, fixtureReenterCallback);
+    fixtureReenterCallback = nullptr;
+  }
+}
+
+napi_value FixtureReenter(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  napi_valuetype type;
+  if (!InventoryArgs(env, info, 1, args) ||
+      napi_typeof(env, args[0], &type) != napi_ok || type != napi_function) return nullptr;
+  if (fixtureReenterCallback) napi_delete_reference(env, fixtureReenterCallback);
+  if (napi_create_reference(env, args[0], 1, &fixtureReenterCallback) != napi_ok) return nullptr;
+  fixtureReenterNext = true;
+  napi_value result;
+  napi_get_undefined(env, &result);
+  return result;
+}
+
+napi_value FixtureClearWeakDuringNextCall(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  if (!InventoryArgs(env, info, 0, args)) return nullptr;
+  fixtureClearWeakAfterPins = true;
+  napi_value result;
+  napi_get_undefined(env, &result);
+  return result;
+}
+
+napi_value FixtureLockCount(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  if (!InventoryArgs(env, info, 0, args)) return nullptr;
+  napi_value result;
+  napi_create_uint32(env, static_cast<uint32_t>(gServiceStoreLocks.size()), &result);
+  return result;
+}
+
+napi_value FixtureClearLockWeak(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  ServiceStoreHandle* handle = nullptr;
+  if (!InventoryArgs(env, info, 1, args) ||
+      !ServiceStoreHandleArg(env, args[0], &handle) ||
+      handle->kind != ServiceStoreHandleKind::Lock || !handle->weak_self ||
+      napi_delete_reference(env, handle->weak_self) != napi_ok) return nullptr;
+  handle->weak_self = nullptr;
+  napi_value result;
+  napi_get_boolean(env, true, &result);
+  return result;
+}
 
 bool FixturePrivateRoot() {
   struct stat st{};

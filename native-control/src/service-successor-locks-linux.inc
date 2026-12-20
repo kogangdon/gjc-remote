@@ -167,6 +167,84 @@ bool SuccessorAllLocksHeld(napi_env env, ServiceStoreHandle** root_out) {
   return true;
 }
 
+thread_local bool successor_callback_active = false;
+
+class SuccessorCallbackGuard {
+ public:
+  SuccessorCallbackGuard() {
+    if (successor_callback_active) return;
+    successor_callback_active = true;
+    entered_ = true;
+  }
+
+  SuccessorCallbackGuard(const SuccessorCallbackGuard&) = delete;
+  SuccessorCallbackGuard& operator=(const SuccessorCallbackGuard&) = delete;
+
+  ~SuccessorCallbackGuard() {
+    if (entered_) successor_callback_active = false;
+  }
+
+  bool entered() const { return entered_; }
+
+ private:
+  bool entered_ = false;
+};
+
+class SuccessorLockPins {
+ public:
+  SuccessorLockPins() = default;
+  SuccessorLockPins(const SuccessorLockPins&) = delete;
+  SuccessorLockPins& operator=(const SuccessorLockPins&) = delete;
+
+  ~SuccessorLockPins() { Reset(); }
+
+  bool PinPrefix(napi_env env, size_t count) {
+    if (count > refs_.size() || count_ != 0 ||
+        gServiceStoreLocks.size() != count) return false;
+    env_ = env;
+    for (size_t index = 0; index < count; ++index) {
+      ServiceStoreHandle* handle = gServiceStoreLocks[index];
+      napi_value wrapped = nullptr;
+      if (!handle || handle->env != env || !handle->weak_self ||
+          napi_get_reference_value(env, handle->weak_self, &wrapped) != napi_ok ||
+          !wrapped ||
+          napi_create_reference(env, wrapped, 1, &refs_[count_]) != napi_ok) {
+        Reset();
+        return false;
+      }
+      ++count_;
+    }
+    return true;
+  }
+
+  bool PinCurrentPrefix(napi_env env) {
+    return gServiceStoreLocks.size() <= 2 &&
+        PinPrefix(env, gServiceStoreLocks.size());
+  }
+
+  bool Reset() {
+    bool clean = true;
+    while (count_ != 0) {
+      --count_;
+      if (napi_delete_reference(env_, refs_[count_]) != napi_ok) {
+        clean = false;
+        cleanup_failed_ = true;
+      }
+      refs_[count_] = nullptr;
+    }
+    env_ = nullptr;
+    return clean;
+  }
+
+  bool cleanup_failed() const { return cleanup_failed_; }
+
+ private:
+  std::array<napi_ref, 3> refs_{};
+  size_t count_ = 0;
+  napi_env env_ = nullptr;
+  bool cleanup_failed_ = false;
+};
+
 // staging and releases roots opened from the held CONTROL root. They have no
 // origin record of their own; the actor and the opt-root kind are the claim.
 bool SuccessorOptRootAllowed(const ServiceStoreHandle* root) {
