@@ -126,8 +126,8 @@ Readiness is a current-run property, not `active (running)` or a stale log line.
 
 ### Transaction ownership and recovery
 
-The protected store, lifecycle coordinator, CLI, and platform-driver source now
-implement this contract boundary. They remain contract/fake-driver evidence:
+The protected store, lifecycle coordinator, CLI, and platform service controller source now
+implement this contract boundary. They remain contract/fake service controller evidence:
 no production deployment, signing, or disposable-host fault-injection evidence
 is claimed. The following rules remain mandatory before production use.
 
@@ -162,7 +162,7 @@ users is therefore not a release gate for the dedicated-host model. Service-acco
 separation and protected credential/profile/session storage remain mandatory for any
 supervised deployment.
 
-Platform evidence is **pending**. G003 fake-native driver tests and modeled
+Platform evidence is **pending**. G003 fake-native service controller tests and modeled
 platform checks establish contract behavior only; they do not prove Shawl byte
 provenance, Windows stop/readiness, Linux boot/readiness, relay behavior,
 transaction fault injection, rotation, or secret scans. Release requires
