@@ -2,6 +2,9 @@
 // replaces OS provisioning and credentials, not lock acquisition or release.
 static constexpr int kFixtureDir = O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
 
+// The roles of the fixture CONTROL root, for the seams that plant objects with its ACL rules.
+InventoryRoles fixtureRoles{};
+
 bool FixturePrivateRoot() {
   struct stat st{};
   return getuid() == 1000 && geteuid() == 1000 && fstat(fixtureFd, &st) == 0 &&
@@ -36,7 +39,12 @@ napi_value FixtureControl(napi_env env, napi_callback_info) {
   root->roles.bot = 999;
   root->roles.daemon = 997;
   root->roles.recovery = 995;
+#ifdef FIXTURE_ARTIFACTS
+  root->roles.system = 1000;  // maps the artifact owner to the test user, see successor-artifact-fixture.inc
+#else
   root->roles.system = 0;
+#endif
+  fixtureRoles = root->roles;
   root->root_nonce = std::string(32, '1');
   root->origin.binding = root->binding_fingerprint = std::string(64, '2');
   root->name = "control";
@@ -114,3 +122,6 @@ napi_value FixtureDropFlock(napi_env env, napi_callback_info info) {
       flock(held->object, LOCK_UN) != 0) return nullptr;
   return args[0];
 }
+#ifdef FIXTURE_SURFACE
+#include "successor-artifact-fixture.inc"
+#endif

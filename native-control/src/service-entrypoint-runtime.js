@@ -1,5 +1,7 @@
 import { createServiceNative, createDefaultWindowsHostOperation } from './service-platform-dependencies.js';
 import { types } from 'node:util';
+import { createHash } from 'node:crypto';
+import { canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
 import { createLinuxPackageStatusDriver, createLinuxServiceDriver } from './service-linux.js';
 import { observeLinuxServiceAbsence } from './service-linux-status.js';
 import { createServiceAcquisition } from './service-acquisition.js';
@@ -9,6 +11,7 @@ import { beginServiceOutputInternal } from './service-output-lease.js';
 import * as statusSlot from './service-linux-status-installation.js';
 import { computeQualifiedLinuxStatusInternal } from './service-linux-status-host.js';
 import { linuxFirstInstallation } from './service-linux-first-installation.js';
+import { linuxSuccessorInstallation } from './service-linux-successor-installation.js';
 import { createLinuxFirstInstallHost } from './service-linux-install-host.js';
 import { bindLinuxFirstInstallRequest } from './service-linux-first-install-config.js';
 import { snapshotLinuxFirstInstallAdapterBindingInternal } from './service-linux-first-install-adapter.js';
@@ -302,6 +305,77 @@ function acquireLinuxFirstInstallationInternal(request) {
     return installation;
 }
 
+const SUCCESSOR_OPERATIONS = Object.freeze(['update', 'rollback', 'uninstall', 'recover']);
+
+function plainDataFields(value, names) {
+  if (value === null || typeof value !== 'object' || types.isProxy(value) ||
+      Object.getPrototypeOf(value) !== Object.prototype) return null;
+  const keys = Reflect.ownKeys(value);
+  if (keys.length !== names.length) return null;
+  const fields = {};
+  for (const name of names) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, name);
+    if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value')) return null;
+    fields[name] = descriptor.value;
+  }
+  return fields;
+}
+
+function plainSynchronousFunction(value) {
+  return typeof value === 'function' && !types.isProxy(value) &&
+    !types.isAsyncFunction(value) && !types.isGeneratorFunction(value);
+}
+
+// Independent successor-only composition. The slot is bound to one operation
+// and one canonical request; any other request treats it as null so its
+// one-shot authority cannot be consumed by a different command. The selector
+// runs before that comparison, so it must consume nothing. Once acquire has
+// been called, only a strict null is a clean denial: anything else that is not
+// a well-formed facade may follow a consumed authority and is ambiguous.
+function acquireLinuxSuccessorInstallationInternal(slot, operation, request) {
+  if (!SUCCESSOR_OPERATIONS.includes(operation) || !plainSynchronousFunction(slot)) return null;
+  let adapter;
+  try { adapter = Reflect.apply(slot, undefined, []); }
+  catch {
+    throw Object.assign(new Error('successor selection failed'), {
+      code: 'SERVICE_IO_FAILED', writes: 0, ambiguous: true,
+    });
+  }
+  const fields = plainDataFields(adapter, ['binding', 'acquire']);
+  if (fields === null || !Object.isFrozen(adapter) || !plainSynchronousFunction(fields.acquire)) return null;
+  const binding = plainDataFields(fields.binding, ['operation', 'requestSha256']);
+  if (binding === null || !Object.isFrozen(fields.binding) || binding.operation !== operation) return null;
+  try {
+    // Lower-case hex from the digest itself: any other value, of any type, differs.
+    const digest = createHash('sha256').update(canonicalJsonBytes(request, REQUEST_LIMITS)).digest('hex');
+    if (digest !== binding.requestSha256) return null;
+  } catch { return null; }
+  let facade;
+  try { facade = Reflect.apply(fields.acquire, adapter, []); }
+  catch (cause) {
+    const field = (key) => cause && typeof cause === 'object' && !types.isProxy(cause)
+      ? Object.getOwnPropertyDescriptor(cause, key)?.value : undefined;
+    const writes = field('writes');
+    const known = Number.isSafeInteger(writes) && writes >= 0;
+    const code = field('code');
+    throw Object.assign(new Error('successor acquisition failed'), {
+      code: ['SERVICE_UNSUPPORTED', 'SERVICE_ACCESS_DENIED', 'SERVICE_IO_FAILED', 'SERVICE_STALE',
+        'SERVICE_MANUAL_CLEANUP'].includes(code) ? code : 'SERVICE_IO_FAILED',
+      writes: known ? writes : 0,
+      ambiguous: !known || field('ambiguous') !== false,
+    });
+  }
+  if (facade === null) return null;
+  const method = plainDataFields(facade, [operation]);
+  if (method === null || !Object.isFrozen(facade) || typeof method[operation] !== 'function' ||
+      types.isProxy(method[operation])) {
+    throw Object.assign(new Error('successor acquisition returned no facade'), {
+      code: 'SERVICE_IO_FAILED', writes: 0, ambiguous: true,
+    });
+  }
+  return facade;
+}
+
 export function productionLifecycle(context) {
   return composeLifecycle(context, createServiceStore);
 }
@@ -536,6 +610,12 @@ export async function runServiceEntrypoint({
               const installation = acquireLinuxFirstInstallationInternal(request);
               if (installation !== null) return createLinuxFirstInstallHost({ installation, context });
             }
+            if (input === undefined && lifecycleOptions === undefined && SUCCESSOR_OPERATIONS.includes(operation) &&
+                process.platform === 'linux' && process.arch === 'x64' && platform === 'linux' && architecture === 'x64' &&
+                process.getuid() === 0 && process.geteuid() === 0 && request.target.component === 'daemon') {
+              const successor = acquireLinuxSuccessorInstallationInternal(linuxSuccessorInstallation, operation, request);
+              if (successor !== null) return successor;
+            }
             return productionLifecycle({
               options: host !== null ? host.lifecycleOptions(context) : lifecycleOptions,
               ...context, platform, architecture,
@@ -559,4 +639,4 @@ export async function runServiceEntrypoint({
   }
 }
 
-export { EXIT_CODES, beginServiceOutputInternal, createServiceInputGuardInternal, readBoundedStdin };
+export { EXIT_CODES, acquireLinuxSuccessorInstallationInternal, beginServiceOutputInternal, createServiceInputGuardInternal, readBoundedStdin };

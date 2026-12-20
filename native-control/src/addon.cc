@@ -23517,6 +23517,9 @@ napi_value EnumerateWorkspaceProcessHolders(napi_env env, napi_callback_info inf
 // linux.inc), and only then delegates to the unchanged shared implementation
 // with the same callback info. A refusal throws SERVICE_INVALID, writes 0, and
 // touches no descriptor, so it can never latch successor_retirement_uncertain.
+static_assert(kSuccessorPlaceDepth == kServiceSealedDepthLimit + 2,
+              "successor place depth: scratch and candidate plus the sealed tree depth");
+
 napi_value SuccessorRefuse(napi_env env, const char* operation) {
   ServiceError(env, "SERVICE_INVALID", operation);
   return nullptr;
@@ -23642,6 +23645,8 @@ napi_value SuccessorBeginArtifactWrite(napi_env env, napi_callback_info info) {
   napi_value args[5];
   ServiceStoreHandle *control = nullptr, *parent = nullptr, *lock = nullptr;
   if (!SuccessorGate(env, info, 5, args, operation, &control)) return nullptr;
+  // SuccessorStagingScratchHandle is also guaranteed by the open rule: no staging directory outside a
+  // scratch name can be opened, so no other handle can reach BeginServiceArtifactWrite.
   if (!SuccessorStagingScratchHandle(env, args[0], control, &parent) ||
       !SuccessorHeldLockArg(env, args[4], &lock)) {
     return SuccessorRefuse(env, operation);
@@ -23701,7 +23706,10 @@ napi_value SuccessorPublishDirectory(napi_env env, napi_callback_info info) {
   if (!SuccessorStagingScratchHandle(env, args[0], control, &source) ||
       !ServiceStoreHandleArg(env, args[1], &destination) ||
       !SuccessorPlaceOf(destination, control, &place) || !place.root ||
+      // Also refused first by PublishServiceDirectoryNoReplace: destination->access must be Write and
+      // root_kind "releases"; releases directories are only ever opened read-only (see the open rule).
       place.root->root_kind != "releases" || !place.path.empty() ||
+      // The fingerprint check is repeated first-hand in PublishServiceDirectoryNoReplace.
       !InventoryString(env, args[2], &name) || !ValidServiceFingerprint(name) ||
       !SuccessorHeldLockArg(env, args[4], &lock)) {
     return SuccessorRefuse(env, operation);
@@ -23809,6 +23817,7 @@ napi_value SuccessorPublishLinuxObject(napi_env env, napi_callback_info info) {
   if (!SuccessorGate(env, info, 5, args, operation, &control)) return nullptr;
   if (!SuccessorScopeArg(env, args[0], control, true, &scope) ||
       !InventoryString(env, args[1], &kind) ||
+      // Unprivileged: LinuxServiceMutationLock refuses first (root actor, Write scope). Not provable here.
       (kind != "daemon-dropin" && kind != "enablement-link") ||
       !SuccessorHeldLockArg(env, args[4], &lock)) {
     return SuccessorRefuse(env, operation);

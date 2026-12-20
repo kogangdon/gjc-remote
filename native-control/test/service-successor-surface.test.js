@@ -8,14 +8,13 @@
 //     outside the allow-lists, and of expected=null/non-null mismatches;
 //   * read, create-only publish, compare-and-set publish and exact removal of
 //     allow-listed CONTROL files, and that a rejection never freezes the process.
-// What it does NOT exercise (an unprivileged fixture cannot): staging/releases
-// roots under /opt, systemd scopes, cgroups, external roots, artifact writers,
-// seal/publish of release directories, and the real root actor. For those
-// exports only the gate/argument/name refusal paths are checked, never an
-// accepted call.
+// The private staging/releases fixture also exercises artifact writes, depth
+// limits, sealing and publication. It does not exercise real /opt roots,
+// systemd scopes, cgroups, external roots or the privileged actor.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { closeSync, constants, fstatSync, mkdtempSync, openSync, readFileSync, readdirSync,
+import { createHash } from 'node:crypto';
+import { closeSync, constants, existsSync, fstatSync, mkdtempSync, openSync, readFileSync, readdirSync,
   rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -40,7 +39,7 @@ function replace(source, from, to) {
   return source.replace(from, to);
 }
 
-function build(t) {
+function build(t, { artifacts = false } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'gjc-surface-probe-'));
   const fd = openSync(cwd, constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_RDONLY);
   t.after(() => { closeSync(fd); rmSync(cwd, { recursive: true, force: true }); });
@@ -62,12 +61,30 @@ bool FixturePrivateRoot();
   addon = replace(addon, 'napi_value NativeControlContract(napi_env env, napi_callback_info) {',
     '#include "successor-lock-fixture.inc"\nnapi_value NativeControlContract(napi_env env, napi_callback_info) {');
   addon = replace(addon, '"open_successor_control", nullptr, OpenServiceRoot,',
+    ['artifacts', 'seed', 'lose', 'deepRelease', 'closeNegative', 'openLocks'].map(name => '"' + name + '", nullptr, Fixture' + name[0].toUpperCase() + name.slice(1) + ', nullptr, nullptr, nullptr, napi_default, nullptr},\n    {').join('') +
     '"drop", nullptr, FixtureDropFlock, nullptr, nullptr, nullptr, napi_default, nullptr},\n    {"fixture", nullptr, FixtureControl,');
+  // Lost acknowledgement of a close after release, as in service-successor-locks.test.js.
+  addon = replace(addon, 'const int result = ::close(fd);',
+    'int result = ::close(fd); if (fixtureLostFd == fd) { fixtureLostFd = -1; result = -1; }');
+  addon = replace(addon, 'int close(int fd) {', 'int fixtureLostFd = -1;\nint close(int fd) {');
+  if (artifacts) {
+    // Unit seam only: the artifact owner and the root actor become the test user and
+    // /opt/gjc-remote becomes <cwd>/optbase. Lock gate, place rules, name rules, ACL,
+    // witness and revalidation code stay the real ones.
+    for (const [before, after] of [
+      ['roles.system == 0 && getuid() == 0 && geteuid() == 0;', 'roles.system == 1000 && getuid() == 1000 && geteuid() == 1000;'],
+      ['return metadata.st_uid == 0 &&\n      !(metadata.st_mode &', 'return metadata.st_uid == 1000 &&\n      !(metadata.st_mode &'],
+      ['roles.system != 0 || !LinuxArtifactMetadataSafe(metadata)', 'roles.system != 1000 || !LinuxArtifactMetadataSafe(metadata)'],
+      ['*parent_path = "/opt/gjc-remote";', `*parent_path = "${cwd}/optbase";`],
+      ['ServiceContainerState PrepareServiceBaseContainer(\n    const std::string& root_kind, const InventoryRoles& roles,\n    bool create, uint32_t* writes,\n    ServiceStoreIdentity* container_identity) {\n  ServiceContainerSpec spec;',
+        'ServiceContainerState FixtureBase(const InventoryRoles&, ServiceStoreIdentity*);\nServiceContainerState PrepareServiceBaseContainer(\n    const std::string& root_kind, const InventoryRoles& roles,\n    bool create, uint32_t* writes,\n    ServiceStoreIdentity* container_identity) {\n  if (ServiceOptRoot(root_kind)) return FixtureBase(roles, container_identity);\n  ServiceContainerSpec spec;'],
+    ]) addon = replace(addon, before, after);
+  }
   writeFileSync(join(cwd, 'fixture.cc'), addon);
   const headers = process.env.npm_config_nodedir ?? resolve(dirname(process.execPath), '..');
   const binary = join(cwd, 'fixture.node');
   execFileSync('/usr/bin/g++', ['-std=c++17', '-fexceptions', '-fPIC', '-shared', '-O1', '-DNAPI_VERSION=8',
-    '-DGJC_SUCCESSOR_LOCKS=1', '-I', join(headers, 'include/node'), '-I', src, '-I', fixtures, 'fixture.cc', '-lacl', '-o', binary],
+    '-DGJC_SUCCESSOR_LOCKS=1', '-DFIXTURE_SURFACE=1', ...(artifacts ? ['-DFIXTURE_ARTIFACTS=1'] : []), '-I', join(headers, 'include/node'), '-I', src, '-I', fixtures, 'fixture.cc', '-lacl', '-o', binary],
   { cwd, timeout: 120000, env: { PATH: '/usr/bin:/bin', TMPDIR: cwd } });
   const addonUnderTest = require(binary);
   const origin = addonUnderTest.fixture();
@@ -115,7 +132,7 @@ test('the successor binary exports exactly the 26 contract names in contract ord
 test('the fixture addon has the 25 other exports in contract order (its fixture hook takes the place of open_successor_control)', { skip }, (t) => {
   const { addon } = build(t);
   const names = [...successorNativeContract.capabilities, 'native_control_contract'].filter(name => name !== 'open_successor_control');
-  assert.deepEqual(Reflect.ownKeys(addon).filter(name => name !== 'drop' && name !== 'fixture'), names);
+  assert.deepEqual(Reflect.ownKeys(addon).filter(name => !['drop', 'fixture', 'artifacts', 'seed', 'lose', 'deepRelease', 'closeNegative', 'openLocks'].includes(name)), names);
   for (const name of forbidden) assert.equal(addon[name], undefined, name);
   assert.deepEqual(addon.native_control_contract(), successorNativeContract);
 });
@@ -274,5 +291,293 @@ test('the same refusals hold after one handle is closed twice and a ghost handle
   assert.throws(() => addon.read_service_file({}, 'current.json', 1024), invalid);
   assert.throws(() => addon.read_service_file(held[0], 'current.json', 1024), invalid);
   addon.close_service_handle(parent);
+  release(env, held);
+});
+
+// ---- Staging and releases roots (accepted calls run for real in the fixture) ----
+// The fixture maps the artifact owner and the root actor to UID 1000 and
+// /opt/gjc-remote to a private directory. Nothing else is replaced.
+const scratchOf = (env, nonce = 'a'.repeat(32)) => `${env.origin.key}-${nonce}-application`;
+const releaseName = 'e'.repeat(64);
+
+function artifactEnv(t) {
+  const env = build(t, { artifacts: true });
+  env.addon.artifacts();
+  env.held = hold(env);
+  env.staging = env.addon.open_successor_artifact_root(env.origin.handle, 'staging').handle;
+  env.releases = env.addon.open_successor_artifact_root(env.origin.handle, 'releases').handle;
+  env.mkdir = (parent, name) => env.addon.open_service_directory(parent, name, 'create-new', null, env.held[0]);
+  return env;
+}
+
+function putFile(env, parent, name, text, profile = 'service-release-file') {
+  const data = bytesOf(text);
+  const begun = env.addon.begin_service_artifact_write(parent, name, data.length, createHash('sha256').update(data).digest('hex'), env.held[0]);
+  env.addon.write_service_artifact_chunk(begun.handle, 0, data);
+  return env.addon.finish_service_artifact_write(begun.handle, profile);
+}
+
+const deepNames = ['node_modules', '@gajae-code', 'coding-agent', 'dist', 'types', 'defaults', 'gjc', 'extensions',
+  'grok-cli-vendor', 'src', 'models'];
+
+test('a release tree with the signed archives\' 12-component file paths is created, written, listed and sealed bottom-up', { skip }, (t) => {
+  const env = artifactEnv(t);
+  const { addon } = env;
+  const scratch = env.mkdir(env.staging, scratchOf(env));
+  const candidate = env.mkdir(scratch.handle, 'candidate');
+  const chain = [candidate];
+  for (const name of deepNames) chain.push(env.mkdir(chain.at(-1).handle, name));
+  assert.equal(chain.length, 12);
+  const written = putFile(env, chain.at(-1).handle, 'catalog.d.ts', 'export {};\n');
+  assert.equal(written.facts.size, 11);
+  assert.deepEqual(addon.list_service_directory(chain.at(-1).handle, 10, env.held[0]).entries.map(entry => entry.name), ['catalog.d.ts']);
+  let sealed;
+  for (let index = chain.length - 1; index >= 0; --index) {
+    sealed = addon.seal_service_directory(chain[index].handle, chain[index].identity, env.held[0]);
+    addon.close_service_handle(chain[index].handle);
+  }
+  assert.equal(sealed.identity.profile, 'service-release-directory');
+  const top = addon.seal_service_directory(scratch.handle, scratch.identity, env.held[0]);
+  addon.publish_service_directory_no_replace(scratch.handle, env.releases, releaseName, top.identity, env.held[0]);
+  assert.equal(readFileSync(join(env.cwd, 'optbase/releases', releaseName, 'candidate', ...deepNames, 'catalog.d.ts'), 'utf8'), 'export {};\n');
+});
+
+test('the directory depth bound is scratch + candidate + 64 levels: the last level is created, one more is refused', { skip }, (t) => {
+  const env = artifactEnv(t);
+  const { addon } = env;
+  // staging: path.size() of the parent is 1 for the scratch; a directory may sit at 66 names.
+  let current = env.mkdir(env.staging, scratchOf(env));
+  const chain = [current];
+  for (let level = 2; level <= 66; ++level) {
+    current = env.mkdir(current.handle, level === 2 ? 'candidate' : 'd' + level);
+    chain.push(current);
+  }
+  assert.equal(chain.length, 66);
+  assert.throws(() => env.mkdir(current.handle, 'd67'), invalid);
+  assert.deepEqual(addon.list_service_directory(current.handle, 10, env.held[0]).entries, []);
+  // releases: read-only opens follow the same bound.
+  const identities = addon.deepRelease(67);
+  let parent = env.releases;
+  const opened = [];
+  for (let level = 1; level <= 66; ++level) {
+    const name = level === 1 ? releaseName : 'n' + level;
+    parent = addon.open_service_directory(parent, name, 'read-existing', identities[level - 1], null).handle;
+    opened.push(parent);
+  }
+  assert.throws(() => addon.open_service_directory(parent, 'n67', 'read-existing', identities[66], null), invalid);
+  for (const handle of opened.reverse()) addon.close_service_handle(handle);
+  for (const entry of chain.reverse()) addon.close_service_handle(entry.handle);
+});
+
+// ---- Rules that earlier tests never reached: every operand below is well-formed, so the ----
+// ---- successor rule is the only thing that can refuse, and the neighbouring call succeeds. ----
+const uid = (value) => ({ kind: 'uid', value: `uid:${value}` });
+const roleSet = (over = {}) => ({ management: uid(1000), bot: uid(999), recovery: uid(995), daemon: uid(997), system: uid(0), ...over });
+const expectedOf = (read) => ({ facts: read.facts, bytes: read.bytes });
+const otherKey = `alpha-${'b'.repeat(64)}`;
+const absentRelease = `/opt/gjc-remote/releases/${'a'.repeat(64)}`;
+const fileAt = (env, ...parts) => join(env.cwd, 'control', ...parts);
+
+test('transaction entries are create-only, head.json is compare-and-set only, and no manifest name is removable there', { skip }, (t) => {
+  const env = artifactEnv(t);
+  const { addon, origin } = env;
+  const { keyed } = openKeyed(env, 'transaction', env.held, 'write-existing');
+  const entry = 'entry-0000000000000001.json';
+  assert.equal(addon.publish_service_file_atomic(keyed, entry, bytesOf('{"n":1}'), null, env.held[2]).writes > 0, true);
+  const read = addon.read_service_file(keyed, entry, 1024);
+  // a replace of an existing entry is refused by the rule, not by a malformed operand
+  assert.throws(() => addon.publish_service_file_atomic(keyed, entry, bytesOf('{"n":2}'), expectedOf(read), env.held[2]), invalid);
+  assert.deepEqual(readFileSync(fileAt(env, 'transaction', origin.key, entry)), bytesOf('{"n":1}'));
+  // head.json cannot be created, but a planted head is replaced by compare-and-set
+  assert.throws(() => addon.publish_service_file_atomic(keyed, 'head.json', bytesOf('{"h":0}'), null, env.held[2]), invalid);
+  assert.equal(existsSync(fileAt(env, 'transaction', origin.key, 'head.json')), false);
+  addon.seed(`transaction/${origin.key}`, 'head.json', '{"h":1}', 'file');
+  const head = addon.read_service_file(keyed, 'head.json', 1024);
+  addon.publish_service_file_atomic(keyed, 'head.json', bytesOf('{"h":2}'), expectedOf(head), env.held[2]);
+  assert.deepEqual(readFileSync(fileAt(env, 'transaction', origin.key, 'head.json')), bytesOf('{"h":2}'));
+  // a manifest-named file inside transaction/<key> is not removable
+  addon.seed(`transaction/${origin.key}`, 'current.json', '{}', 'file');
+  const planted = addon.read_service_file(keyed, 'current.json', 1024);
+  assert.throws(() => addon.remove_service_object_exact(keyed, 'current.json', expectedOf(planted), env.held[2]), invalid);
+  assert.equal(existsSync(fileAt(env, 'transaction', origin.key, 'current.json')), true);
+});
+
+test('manifest removal needs a file-shaped operand and an allow-listed name; other names and directories stay', { skip }, (t) => {
+  const env = artifactEnv(t);
+  const { addon, origin } = env;
+  const { keyed } = openKeyed(env, 'manifest', env.held, 'write-existing');
+  const dir = ['manifest', origin.key];
+  addon.seed(dir.join('/'), 'other.json', '{}', 'file');
+  const other = addon.read_service_file(keyed, 'other.json', 1024);
+  assert.throws(() => addon.remove_service_object_exact(keyed, 'other.json', expectedOf(other), env.held[2]), invalid);
+  assert.equal(existsSync(fileAt(env, ...dir, 'other.json')), true);
+  const planted = addon.seed(dir.join('/'), 'startup.json', '', 'directory');
+  assert.throws(() => addon.remove_service_object_exact(keyed, 'startup.json', { identity: planted }, env.held[2]), invalid);
+  assert.equal(existsSync(fileAt(env, ...dir, 'startup.json')), true);
+  // the neighbouring allowed call: an allow-listed file with a file-shaped operand is removed
+  addon.seed(dir.join('/'), 'current.json', '{}', 'file');
+  const current = addon.read_service_file(keyed, 'current.json', 1024);
+  assert.deepEqual(addon.remove_service_object_exact(keyed, 'current.json', expectedOf(current), env.held[2]).removed, true);
+  assert.equal(existsSync(fileAt(env, ...dir, 'current.json')), false);
+});
+
+test('tombstone, reference, floor and floor history files follow their create/replace rules exactly', { skip }, (t) => {
+  const env = artifactEnv(t);
+  const { addon, origin } = env;
+  const { held } = env;
+  const open = (parent, name, access, identity, lock) => addon.open_service_directory(parent, name, access, identity, lock).handle;
+  // tombstone/<key>/current.json is create-only
+  const tombstones = open(origin.handle, 'tombstone', 'write-existing', origin.identities.tombstone, held[0]);
+  const tombstone = addon.open_service_directory(tombstones, origin.key, 'create-new', null, held[2]).handle;
+  addon.publish_service_file_atomic(tombstone, 'current.json', bytesOf('{"t":1}'), null, held[2]);
+  const mark = addon.read_service_file(tombstone, 'current.json', 1024);
+  assert.throws(() => addon.publish_service_file_atomic(tombstone, 'current.json', bytesOf('{"t":2}'), expectedOf(mark), held[2]), invalid);
+  assert.throws(() => addon.publish_service_file_atomic(tombstone, 'other.json', bytesOf('{}'), null, held[2]), invalid);
+  assert.deepEqual(readFileSync(fileAt(env, 'tombstone', origin.key, 'current.json')), bytesOf('{"t":1}'));
+  // reference/<key>.json is compare-and-set only and only for this key
+  const references = open(origin.handle, 'reference', 'write-existing', origin.identities.reference, held[0]);
+  const name = `${origin.key}.json`;
+  assert.throws(() => addon.publish_service_file_atomic(references, name, bytesOf('{"r":0}'), null, held[0]), invalid);
+  assert.equal(existsSync(fileAt(env, 'reference', name)), false);
+  addon.seed('reference', name, '{"r":1}', 'file');
+  addon.seed('reference', `${otherKey}.json`, '{"r":1}', 'file');
+  assert.throws(() => addon.publish_service_file_atomic(references, name, bytesOf('{"r":9}'), null, held[0]), invalid);
+  const other = addon.read_service_file(references, `${otherKey}.json`, 1024);
+  assert.throws(() => addon.publish_service_file_atomic(references, `${otherKey}.json`, bytesOf('{"r":9}'), expectedOf(other), held[0]), invalid);
+  const reference = addon.read_service_file(references, name, 1024);
+  addon.publish_service_file_atomic(references, name, bytesOf('{"r":2}'), expectedOf(reference), held[0]);
+  assert.deepEqual(readFileSync(fileAt(env, 'reference', name)), bytesOf('{"r":2}'));
+  // floor records are compare-and-set only
+  const floor = open(origin.handle, 'floor', 'write-existing', origin.identities.floor, held[0]);
+  for (const record of ['application-linux-x64.json', 'application-linux-x64.witness.json']) {
+    assert.throws(() => addon.publish_service_file_atomic(floor, record, bytesOf('{"f":0}'), null, held[0]), invalid, record);
+    assert.equal(existsSync(fileAt(env, 'floor', record)), false);
+    addon.seed('floor', record, '{"f":1}', 'file');
+    const planted = addon.read_service_file(floor, record, 1024);
+    addon.publish_service_file_atomic(floor, record, bytesOf('{"f":2}'), expectedOf(planted), held[0]);
+    assert.deepEqual(readFileSync(fileAt(env, 'floor', record)), bytesOf('{"f":2}'));
+  }
+  assert.throws(() => addon.publish_service_file_atomic(floor, 'other.json', bytesOf('{}'), null, held[0]), invalid);
+  // floor history records are create-only, one directory level below floor/history
+  const history = open(floor, 'history', 'write-existing', origin.identities['floor/history'], held[0]);
+  assert.throws(() => addon.publish_service_file_atomic(history, 'intent.json', bytesOf('{}'), null, held[0]), invalid);
+  const generation = addon.open_service_directory(history, 'g1', 'create-new', null, held[0]).handle;
+  for (const record of ['intent.json', 'state.json']) {
+    addon.publish_service_file_atomic(generation, record, bytesOf('{"h":1}'), null, held[0]);
+    const made = addon.read_service_file(generation, record, 1024);
+    assert.throws(() => addon.publish_service_file_atomic(generation, record, bytesOf('{"h":2}'), expectedOf(made), held[0]), invalid, record);
+    assert.throws(() => addon.publish_service_file_atomic(generation, record, bytesOf('{"h":3}'), null, held[0]), { code: 'SERVICE_ALREADY_EXISTS' });
+    assert.deepEqual(readFileSync(fileAt(env, 'floor', 'history', 'g1', record)), bytesOf('{"h":1}'));
+  }
+  assert.throws(() => addon.publish_service_file_atomic(generation, 'other.json', bytesOf('{}'), null, held[0]), invalid);
+});
+
+test('reads refuse the locks directory and every handle outside CONTROL; write opens need a held lock', { skip }, (t) => {
+  const env = artifactEnv(t);
+  const { addon, origin } = env;
+  const locks = addon.openLocks(origin.handle);
+  assert.throws(() => addon.read_service_file(locks, 'artifact.lock', 1024), invalid);
+  const scratch = env.mkdir(env.staging, scratchOf(env));
+  assert.throws(() => addon.read_service_file(scratch.handle, 'x', 1024), invalid);
+  assert.throws(() => addon.read_service_file(env.staging, 'x', 1024), invalid);
+  assert.throws(() => addon.read_service_file(env.releases, 'x', 1024), invalid);
+  // a write-existing open without a lock is refused by the rule (not later by the shared access check)
+  assert.throws(() => addon.open_service_directory(origin.handle, 'manifest', 'write-existing', origin.identities.manifest, null), invalid);
+  // the neighbouring allowed opens: read-only without a lock, write with the artifact lock
+  addon.close_service_handle(addon.open_service_directory(origin.handle, 'manifest', 'read-existing', origin.identities.manifest, null).handle);
+  addon.close_service_handle(addon.open_service_directory(origin.handle, 'manifest', 'write-existing', origin.identities.manifest, env.held[0]).handle);
+  assert.equal(addon.read_service_file(openKeyed(env, 'manifest', env.held).keyed, 'current.json', 1024), null);
+});
+
+test('a negative descriptor never latches retirement, a lost close acknowledgement does, and a dropped flock is refused', { skip }, (t) => {
+  const env = artifactEnv(t);
+  const { addon, origin } = env;
+  const { parent, keyed } = openKeyed(env, 'manifest', env.held);
+  assert.equal(addon.closeNegative(), 9);
+  assert.equal(addon.read_service_file(keyed, 'current.json', 1024), null);
+  // flock released behind the addon's back: the gate refuses (RevalidateServiceStoreHandle -> SuccessorOwnsLock)
+  addon.drop(env.held[1]);
+  assert.throws(() => addon.read_service_file(keyed, 'current.json', 1024), invalid);
+  assert.throws(() => addon.open_service_directory(origin.handle, 'manifest', 'read-existing', origin.identities.manifest, null), invalid);
+  // a lost close acknowledgement latches the process; every later call is refused as uncertain
+  addon.lose(keyed);
+  assert.throws(() => addon.close_service_handle(keyed), { code: 'SERVICE_MANUAL_CLEANUP', ambiguous: true });
+  assert.throws(() => addon.read_service_file(parent, 'current.json', 1024), { code: 'SERVICE_MANUAL_CLEANUP', ambiguous: true });
+});
+
+test('staging scratch names, read-only releases, finish profiles, seal and publish follow the rules exactly', { skip }, (t) => {
+  const env = artifactEnv(t);
+  const { addon, origin } = env;
+  const { key } = origin;
+  const good = '0123456789abcdef'.repeat(2);
+  const bad = ['other', `${key}-${'a'.repeat(32)}`, `${key}-${'A'.repeat(32)}-application`, `${key}-${'a'.repeat(31)}-application`,
+    `${key}-${'a'.repeat(33)}-application`, `${otherKey}-${good}-application`, `${key}_${good}-application`,
+    `${key}-${good}-applicatioX`, `${key}-${good}-application-x`];
+  for (const name of bad) assert.throws(() => env.mkdir(env.staging, name), invalid, name);
+  assert.deepEqual(addon.list_service_directory(env.staging, 10, env.held[0]).entries, []);
+  const scratch = env.mkdir(env.staging, scratchOf(env, good));
+  assert.deepEqual(addon.list_service_directory(env.staging, 10, env.held[0]).entries.map(entry => entry.name), [scratchOf(env, good)]);
+  // releases roots are read-only and hold only fingerprint names
+  assert.throws(() => addon.open_service_directory(env.releases, releaseName, 'create-new', null, env.held[0]), invalid);
+  const identities = addon.deepRelease(2);
+  assert.throws(() => addon.open_service_directory(env.releases, releaseName, 'write-existing', identities[0], env.held[0]), invalid);
+  const release = addon.open_service_directory(env.releases, releaseName, 'read-existing', identities[0], null);
+  assert.deepEqual(addon.list_service_directory(release.handle, 10, env.held[0]).entries.map(entry => entry.name), ['n2']);
+  // artifact writes: only a scratch child, only the two release profiles at finish
+  const data = bytesOf('abc');
+  const sha = createHash('sha256').update(data).digest('hex');
+  const begun = addon.begin_service_artifact_write(scratch.handle, 'one', 3, sha, env.held[0]);
+  addon.write_service_artifact_chunk(begun.handle, 0, data);
+  assert.throws(() => addon.finish_service_artifact_write(begun.handle, 'service-staging-file'), invalid);
+  const finished = addon.finish_service_artifact_write(begun.handle, 'service-release-executable');
+  assert.equal(finished.facts.size, 3);
+  assert.equal(putFile(env, scratch.handle, 'two', 'abc').facts.size, 3);
+  assert.deepEqual(addon.list_service_directory(scratch.handle, 10, env.held[0]).entries.map(entry => [entry.name, entry.identity.profile]),
+    [['one', 'service-release-executable'], ['two', 'service-release-file']]);
+  const sealed = addon.seal_service_directory(scratch.handle, scratch.identity, env.held[0]);
+  assert.throws(() => addon.publish_service_directory_no_replace(scratch.handle, env.releases, 'not-a-fingerprint', sealed.identity, env.held[0]), invalid);
+  assert.throws(() => addon.publish_service_directory_no_replace(scratch.handle, env.staging, releaseName.replace(/e/g, 'f'), sealed.identity, env.held[0]), invalid);
+  addon.publish_service_directory_no_replace(scratch.handle, env.releases, releaseName.replace(/e/g, 'f'), sealed.identity, env.held[0]);
+  assert.equal(readFileSync(join(env.cwd, 'optbase/releases', 'f'.repeat(64), 'two'), 'utf8'), 'abc');
+  assert.equal(existsSync(join(env.cwd, 'optbase/.staging', scratchOf(env, good))), false);
+});
+
+test('the successor key, other roles and the release path rules refuse well-formed operands; the neighbouring calls are accepted', { skip }, (t) => {
+  const env = build(t);
+  const { addon, origin } = env;
+  const held = hold(env);
+  const fp = 'a'.repeat(64);
+  const roles = roleSet();
+  // Linux scopes: this key and no key are accepted; another key or other roles are not
+  addon.close_service_handle(addon.open_linux_service_scope(roles, origin.key, 'read-existing').handle);
+  addon.close_service_handle(addon.open_linux_service_scope(roles, null, 'read-existing').handle);
+  assert.throws(() => addon.open_linux_service_scope(roles, otherKey, 'read-existing'), invalid);
+  assert.throws(() => addon.open_linux_service_scope(roleSet({ bot: uid(997), daemon: uid(999) }), origin.key, 'read-existing'), invalid);
+  const scope = addon.open_linux_service_scope(roles, origin.key, 'read-existing').handle;
+  assert.equal(addon.read_linux_service_object(scope, 'daemon-dropin').snapshot.objectKind, 'daemon-dropin');
+  assert.throws(() => addon.read_linux_service_cgroup(`/sys/fs/cgroup/system.slice/gjc-remote-daemon@${otherKey}.service`), invalid);
+  assert.equal(addon.read_linux_service_cgroup(`/sys/fs/cgroup/system.slice/gjc-remote-daemon@${origin.key}.service`), null);
+  addon.close_service_handle(scope);
+  // External roots and absolute paths. /opt/gjc-remote/releases does not exist in the guest, so
+  // the accepted calls open an absent root and observe absence; no accepted call reads a real release.
+  const root = `/opt/gjc-remote/releases/${fp}`;
+  const external = addon.open_service_external_root(root, 'sdk-install', roles);
+  assert.equal(addon.read_service_external_object(external.handle, 'x', 'bytes', 1024).kind, 'absent');
+  addon.close_service_handle(external.handle);
+  assert.throws(() => addon.open_service_external_root(root, 'config', roles), invalid);
+  assert.throws(() => addon.open_service_external_root(root, 'retained-state', roles), invalid);
+  assert.throws(() => addon.open_service_external_root(`${root}/x`, 'sdk-install', roles), invalid);
+  assert.throws(() => addon.open_service_external_root(root.slice(0, -1), 'sdk-install', roles), invalid);
+  assert.throws(() => addon.open_service_external_root(root, 'sdk-install', roleSet({ bot: uid(997), daemon: uid(999) })), invalid);
+  assert.equal(addon.read_file_facts_no_follow(`${root}/x`, 1024), null);
+  assert.equal(addon.verify_exact_service_acl(`${root}/x`, roles, 'service-release-file'), false);
+  assert.equal(addon.verify_exact_service_acl(`${root}/x`, roles, 'service-release-directory'), false);
+  assert.equal(addon.verify_exact_service_acl(`${root}/x`, roles, 'service-release-executable'), false);
+  for (const path of [`${root}/../${fp}/x`, `${root}/./x`, `${root}//x`, `/etc/${'a'.repeat(30)}/passwd`, `/opt/gjc-remote/other/${fp}/x`]) {
+    assert.throws(() => addon.read_file_facts_no_follow(path, 1024), invalid, path);
+    assert.throws(() => addon.verify_exact_service_acl(path, roles, 'service-release-file'), invalid, path);
+  }
+  assert.throws(() => addon.verify_exact_service_acl(`${root}/x`, roles, 'service-control-file'), invalid);
+  assert.throws(() => addon.verify_exact_service_acl(`${root}/x`, roleSet({ bot: uid(997), daemon: uid(999) }), 'service-release-file'), invalid);
   release(env, held);
 });

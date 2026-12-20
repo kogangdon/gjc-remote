@@ -279,8 +279,12 @@ function advance(entry, state) {
   }
 }
 
-// Both arguments are canonical bytes. The second is the independent retained
-// commitment, not an optional caller override or a request to repair the head.
+// Both arguments are canonical bytes. For every exported checker the second is
+// the independent retained commitment, not an optional caller override or a
+// request to repair the head. The generators below replay a proposal a second
+// time against that same commitment with only the pending digest replaced by
+// the entry they just produced; that second replay checks the proposal and is
+// no evidence about the commitment.
 function replay(documentBytes, retainedBytes) {
   try {
     const retained = parse(retainedBytes);
@@ -328,7 +332,7 @@ function replay(documentBytes, retainedBytes) {
       removed: state.removed, pending: pending !== null, committed: state.transaction === undefined || state.transaction === null });
     // Do not let an unacknowledged publication, promotion or removal change
     // the projected reference bytes. Still validate the complete pending entry
-    // before either value leaves this function.
+    // before anything leaves this function.
     const projected = projectReferences(state, references, firstReferences);
     if (entries.length !== published) advance(entries[published], state);
     return { result, references: projected, state, anchor, head, entries, pending: pending !== null };
@@ -393,10 +397,22 @@ function exactDocument(value) {
 }
 
 // --- Generation. Pure functions over the same canonical bytes. They decide
-// nothing the checker does not already decide: every result is replayed by the
-// checker above before it is returned. They perform no effect, hold no
-// authority, and a generated entry is only a proposal until a store has
+// nothing the checker does not already decide: a document returned by plan or
+// append has been replayed by the checker above with its new entry. Two values
+// leave this module without a replay of their own. A head is built by the
+// function the checker itself uses to verify a head, from an entry that was
+// replayed as pending. The expected evidence of the next step restates the
+// checker's rule for that step; the checker compares the observation itself
+// when the observed entry is appended. These functions perform no effect, hold
+// no authority, and a generated entry is only a proposal until a store has
 // published it and an independent head commitment covers it.
+
+// A generator fails closed with the one module error. A reference error is a
+// defect of this file, never a refusal, and must not be reported as one.
+function refused(error) {
+  if (error instanceof ReferenceError) throw error;
+  throw new Error('LINUX_SUCCESSOR_JOURNAL_INVALID');
+}
 
 // Evidence that the history alone determines for the step whose observed entry
 // comes next. Null where the evidence is a separate physical observation or a
@@ -450,16 +466,18 @@ export function nextLinuxSuccessorStep(documentBytes, retainedBytes) {
   try {
     const step = position(replay(documentBytes, retainedBytes));
     return step === null ? null : Object.freeze(structuredClone(step));
-  } catch {
-    throw new Error('LINUX_SUCCESSOR_JOURNAL_INVALID');
+  } catch (error) {
+    refused(error);
   }
 }
 
 // The first entry of the next transaction, with its complete plan. The caller
-// supplies only what the history cannot know: the transaction ID and nonce,
-// the authorization commitment and, for an update, the new release and its
-// two manager-resource digests. A rollback takes those from G1; an uninstall
-// has none. Returns the new document bytes with that prepared entry pending.
+// names the operation and supplies the transaction ID and nonce, the
+// authorization commitment and, for an update, the new release and its two
+// manager-resource digests. The checker bounds every one of them: the
+// operation by the generation, the release's compatibility digest by G1. A
+// rollback takes its release from G1; an uninstall has none. Returns the new
+// document bytes with that prepared entry pending.
 export function planLinuxSuccessorTransaction(documentBytes, retainedBytes, input) {
   try {
     const replayed = replay(documentBytes, retainedBytes);
@@ -473,11 +491,11 @@ export function planLinuxSuccessorTransaction(documentBytes, retainedBytes, inpu
     const base = derived(state);
     const { first } = state;
     const identity = { serviceKey: first.serviceKey, serviceGeneration: base.generation, operation, transactionId, transactionNonce };
-    const common = { old: base.old, beforeResource: base.beforeResource, suppressedOld: base.suppressedOld, authorityFingerprint };
+    const fixed = { old: base.old, beforeResource: base.beforeResource, suppressedOld: base.suppressedOld, authorityFingerprint };
     let plan;
     if (operation === 'uninstall') {
       check(input.candidate === null && input.suppressedCandidate === null && input.afterResource === null);
-      plan = { ...common, suppressedCandidate: null, afterResource: null,
+      plan = { ...fixed, suppressedCandidate: null, afterResource: null,
         candidate: buildServiceCandidateProof({ disposition: 'none', applicationManifestFingerprint: null,
           shawlManifestFingerprint: null, releaseSequence: 0, releaseTreeFingerprint: null, compatibilityFingerprint: null }, 'linux'),
         final: buildServiceFinalProof({ disposition: 'absent', manifestFingerprint: null, resourceProof: null,
@@ -491,13 +509,14 @@ export function planLinuxSuccessorTransaction(documentBytes, retainedBytes, inpu
         suppressedCandidate = first.transition.platformResourceFingerprint;
         afterResource = first.transition.expectedAfterResourceFingerprint;
       } else {
-        check(operation === 'update');
+        // An update. Any other operation name fails the checker's replay below.
+        // The release has exactly these fields: none is inherited from G1.
         exact(input.candidate, ['applicationManifestFingerprint', 'releaseTreeFingerprint', 'compatibilityFingerprint']);
         const { candidateFingerprint: ignored, ...g1 } = first.candidate;
         candidate = buildServiceCandidateProof({ ...g1, ...input.candidate, releaseSequence: 16 }, 'linux');
         ({ suppressedCandidate, afterResource } = input);
       }
-      const draft = { ...common, candidate, suppressedCandidate, afterResource };
+      const draft = { ...fixed, candidate, suppressedCandidate, afterResource };
       const records = successorRecords(state, { ...identity, plan: draft });
       const { finalFingerprint: unused, ...g1Final } = first.final;
       plan = { ...draft, final: buildServiceFinalProof({ ...g1Final, serviceGeneration: base.generation,
@@ -506,13 +525,15 @@ export function planLinuxSuccessorTransaction(documentBytes, retainedBytes, inpu
     }
     return propose(replayed, parse(retainedBytes), { serviceGeneration: identity.serviceGeneration, operation,
       transactionId, transactionNonce, plan, ordinal: 0, action: 'prepared', substep: 'none', evidence: null });
-  } catch {
-    throw new Error('LINUX_SUCCESSOR_JOURNAL_INVALID');
+  } catch (error) {
+    refused(error);
   }
 }
 
 // Build one entry, append it as the single unpublished entry and let the
 // checker replay the result. Nothing is returned unless that replay accepts it.
+// The commitment for that replay is the caller's own, already verified by the
+// first replay, with only the pending digest set to the new entry.
 function propose(replayed, retained, fields) {
   const { state, anchor, head, entries } = replayed;
   const after = predict(state, fields);
@@ -525,32 +546,34 @@ function propose(replayed, retained, fields) {
   const entry = { ...body, transactionFingerprint: hash(body) };
   const document = canonicalJsonBytes({ anchor, head, entries: [...entries, entry] }, limits);
   const commitment = canonicalJsonBytes({ ...retained, pendingFingerprint: entry.transactionFingerprint }, limits);
-  check(replay(document, commitment).pending);
+  replay(document, commitment);
   return document;
 }
 
 // Append the next entry of the open transaction as the single unpublished
-// entry. The input is {evidence} for an observed step whose evidence the
-// history does not determine, and {} for every other entry, including the
-// final committed one. Returns the new document bytes. No head is produced.
+// entry. The input is {evidence} for every observed step and {} for an intent,
+// an action and the final committed entry. Evidence is what the caller
+// observed, also where the history fixes its value: nothing is filled in
+// here, so the checker's replay compares the observation itself and an entry
+// never records an observation that was not made. Returns the new document
+// bytes. No head is produced.
 export function appendLinuxSuccessorEntry(documentBytes, retainedBytes, input) {
   try {
     const replayed = replay(documentBytes, retainedBytes);
-    // With no open transaction there is no step, and the destructuring below
-    // throws. A transaction is opened only by planLinuxSuccessorTransaction.
     const step = position(replayed);
-    const { expected, ...identity } = step;
+    // A transaction is opened only by planLinuxSuccessorTransaction.
+    check(step !== null);
+    const { expected: unused, ...identity } = step;
     let evidence = null;
-    if (step.substep === 'observed' && step.action !== 'committed' && expected === null) {
+    if (step.substep === 'observed' && step.action !== 'committed') {
       exact(input, ['evidence']);
-      evidence = input.evidence;
+      ({ evidence } = input);
     } else {
       exact(input, []);
-      evidence = step.action === 'committed' ? null : expected;
     }
     return propose(replayed, parse(retainedBytes), { ...identity, plan: replayed.state.transaction.plan, evidence });
-  } catch {
-    throw new Error('LINUX_SUCCESSOR_JOURNAL_INVALID');
+  } catch (error) {
+    refused(error);
   }
 }
 
@@ -579,15 +602,16 @@ function predict(state, fields) {
 }
 
 // The head that publishes the single pending entry of a document. A store
-// publishes the entry first and this head second. It is not a repair: the
-// document must already replay with exactly that entry pending.
+// publishes the entry first and this head second, in the same controller run
+// that proposed the entry. The function cannot tell who left a pending entry:
+// a recovering controller must refuse a document with a pending entry and must
+// never complete it through this function.
 export function headLinuxSuccessorEntry(documentBytes, retainedBytes) {
   try {
     const replayed = replay(documentBytes, retainedBytes);
     check(replayed.pending);
-    const entry = replayed.entries.at(-1);
-    return canonicalJsonBytes(headFor(entry, replayed.head.sequence + 1), limits);
-  } catch {
-    throw new Error('LINUX_SUCCESSOR_JOURNAL_INVALID');
+    return canonicalJsonBytes(headFor(replayed.entries.at(-1), replayed.head.sequence + 1), limits);
+  } catch (error) {
+    refused(error);
   }
 }
