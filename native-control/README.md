@@ -344,9 +344,11 @@ floor and floor history files named by the contract, existing release
 roots read-only, and this transaction's `<key>-<nonce>-application`
 staging scratch, whose directories may nest to the scratch, `candidate` and 64 release-tree levels (`kSuccessorPlaceDepth`, tied to the sealed-closure depth limit). Create-only and compare-and-set operands must match the
 file kind, a directory cannot be removed, and a release is published only
-by a no-replace rename into a 64-hex name. Systemd access is limited to the
-`daemon-dropin` and `enablement-link` objects of that key, and a cgroup
-read to that key's unit. There is no create, repair, terminate, install,
+by a no-replace rename into a 64-hex name. Systemd reads, publishes and
+removals accept only the `daemon-dropin` and `enablement-link` kinds for that
+exact service key; they exclude the shared daemon template, global enablement
+directory and daemon-drop-in directory. A cgroup read is limited to that key's
+unit. There is no create, repair, terminate, install,
 path-based write, artifact reader or process-tree API. The separate Ed25519
 integrity verifier requires independent source-tree, policy and
 signing-key pins. This is still an inert foundation: a verifier result or

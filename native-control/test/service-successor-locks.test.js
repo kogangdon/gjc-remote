@@ -43,7 +43,7 @@ bool FixturePrivateRoot();
   addon = replace(addon, 'if (!CheckSuccessorOrigin(root)) return false;', 'return CheckSuccessorOrigin(root);');
   addon = replace(addon, 'napi_value NativeControlContract(napi_env env, napi_callback_info) {',
     '#include "successor-lock-fixture.inc"\nnapi_value NativeControlContract(napi_env env, napi_callback_info) {');
-  addon = replace(addon, '"open_successor_control", nullptr, OpenServiceRoot,',
+  addon = replace(addon, '"open_successor_control", nullptr, SuccessorOpenControl,',
     '"drop", nullptr, FixtureDropFlock, nullptr, nullptr, nullptr, napi_default, nullptr},\n    {"fixture", nullptr, FixtureControl,');
   if (failClose) {
     // Inject a lost acknowledgement after release, never retry a numeric fd.
