@@ -65,7 +65,7 @@ async function fixture(t, options = {}) {
 }
 
 for (const createEnablementDirectory of [false, true]) {
-  test(`successor journal requires a complete ${createEnablementDirectory ? 38 : 35}-entry installation`, async t => {
+  test(`successor sampled evidence requires a complete ${createEnablementDirectory ? 38 : 35}-entry installation and socket binding`, async t => {
     const f = await fixture(t, { createEnablementDirectory });
     const reserve = successorJournalFloorInput(f.documents['protected-running.json'].before, f.candidate, 'reserve');
     const commit = successorJournalFloorInput(f.documents['protected-running.json'].before, f.candidate, 'commit');
@@ -73,7 +73,7 @@ for (const createEnablementDirectory of [false, true]) {
     assert.ok(Buffer.isBuffer(commit.documentBytes) && Buffer.isBuffer(commit.retainedBytes));
     assert.deepEqual(exerciseSuccessorEvidence(
       exerciseSuccessorJournal(f.documents['protected-running.json'].before, f.candidate)),
-    { accepted: 9, rejected: 18 });
+    { accepted: 11, rejected: 30 });
   });
 }
 

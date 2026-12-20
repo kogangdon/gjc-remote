@@ -9,6 +9,7 @@ import {
   appendLinuxSuccessorEntry, checkLinuxSuccessorReferences, headLinuxSuccessorEntry, inspectLinuxSuccessorJournal,
   nextLinuxSuccessorStep, planLinuxSuccessorTransaction, projectLinuxSuccessorReferences,
 } from '../linux-successor-journal.mjs';
+import { linuxSuccessorG1PhysicalFingerprint } from '../linux-successor-evidence.mjs';
 
 const encode = value => canonicalJsonBytes(value, { maxBytes: 16 << 20, maxNodes: 500000, maxDepth: 48 });
 const fingerprint = value => hash(value, { maxBytes: 16 << 20, maxNodes: 500000, maxDepth: 48 });

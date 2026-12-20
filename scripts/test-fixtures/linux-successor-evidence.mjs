@@ -27,7 +27,7 @@ const OBJECTS = { dropin: { ...FACTS, ino: '1001' }, enablementLink: { ...FACTS,
 
 /** The facts of a journal document the builder needs; the verifier derives the same from the same bytes. */
 export function readSuccessorJournal(document) {
-  const { anchor, entries } = JSON.parse(document);
+  const { anchor, head, entries } = JSON.parse(document);
   const byGeneration = new Map();
   for (const entry of entries) {
     if (!byGeneration.has(entry.serviceGeneration)) {
@@ -36,7 +36,10 @@ export function readSuccessorJournal(document) {
     }
     if (entry.substep === 'observed') byGeneration.get(entry.serviceGeneration).observed.add(entry.action);
   }
-  return { boot: anchor.boot, machine: anchor.machine, serviceKey: anchor.installation.serviceKey, transactions: [...byGeneration.values()] };
+  return { boot: anchor.boot, machine: anchor.machine, serviceKey: anchor.installation.serviceKey,
+    templateSha256: anchor.installation.templateSha256, anchorFingerprint: digest(anchor),
+    physicalFingerprint: anchor.physicalFingerprint, headFingerprint: head.headFingerprint,
+    entries, transactions: [...byGeneration.values()] };
 }
 
 /**
@@ -48,10 +51,17 @@ export function readSuccessorJournal(document) {
  * Returns the head digest.
  */
 export function sealSuccessorEvidence(records, { index = true, link = (i, previous) => previous } = {}) {
-  let previous = ZERO, stop = null;
+  let previous = ZERO, stop = null, checkpointFenceHeadSha256 = null;
   for (const [i, record] of records.entries()) {
     if (index) record.index = i;
     record.previous = link(i, previous);
+    if (['g1', 'checkpoint', 'step-fence'].includes(record.kind) && record.fenceHeadSha256 === ZERO) {
+      record.fenceHeadSha256 = previous;
+    }
+    if (record.kind === 'checkpoint') checkpointFenceHeadSha256 = record.fenceHeadSha256;
+    if (record.kind === 'handover' && record.checkpointFenceHeadSha256 === ZERO) {
+      record.checkpointFenceHeadSha256 = checkpointFenceHeadSha256;
+    }
     if (record.kind === 'registry-stop') {
       const { scope, trial, transaction, socket, ordinal, challenge } = record.request;
       if (record.response.stopCommitment === ZERO) record.response.stopCommitment = digest({ scope, trial, transaction, socket, ordinal, challenge });
@@ -73,7 +83,7 @@ const tx = (item) => item.transaction;
 function defaults(options) {
   return {
     spacing: 5n * S, fast: ms(500), exitDelay: ms(1500), quiet: 30n * S, closeAfter: ms(1200), retireLag: ms(50),
-    handover: null, rowEnd: null, fastStep: null, quietStep: null, stayAlive: false, unloaded: true, retained: false,
+    checkpoint: null, rowEnd: null, fastStep: null, quietStep: null, stayAlive: false, unloaded: true, retained: false,
     skipStart: false, skipStop: false, afterSpacing: 5n * S, waitRegistry: true, processes: PROCESSES, extraStart: false, unseenStart: false,
     stoppingAt: null, stoppingStamp: null, retireAfterStart: false, startRowLate: false, earlyStartRow: false,
     ...options };
@@ -92,6 +102,14 @@ function defaults(options) {
 export function buildSuccessorEvidence(document, options = {}) {
   const o = defaults(options);
   const journal = readSuccessorJournal(document);
+  const checkpoint = o.checkpoint === null ? null : readSuccessorJournal(o.checkpoint.journal.document);
+  const checkpointRetained = o.checkpoint === null ? null : JSON.parse(o.checkpoint.journal.retained);
+  const checkpointHead = checkpoint?.entries.at(-1) ?? null;
+  const predecessor = o.checkpoint?.predecessor ?? {
+    unit: `gjc-successor-controller-${o.checkpoint?.point.toLowerCase() ?? 'none'}-1.service`,
+    invocationId: sha('predecessor invocation').slice(0, 32), pid: 8181, startTicks: '818100',
+    cgroup: `/system.slice/gjc-successor-controller-${o.checkpoint?.point.toLowerCase() ?? 'none'}-1.service`,
+  };
   const boot32 = journal.boot.replaceAll('-', '');
   const unit = `gjc-remote-daemon@${journal.serviceKey}.service`;
   const scope = { guest: 'gjc-issue240-successor', machineId: journal.machine, bootId: journal.boot,
@@ -105,15 +123,17 @@ export function buildSuccessorEvidence(document, options = {}) {
     records.push({ schemaVersion: 1, profile: 'linux-daemon-successor-sampled-v1', index: 0, previous: ZERO, kind,
       bootId: journal.boot, sampler: { ...SAMPLER }, monotonicNs: String(at), boottimeNs: String(at + OFFSET), ...fields });
   };
-  const row = (kind, at, inv, extra = {}) => {
+  const row = (kind, at, inv, extra = {}, rowUnit = unit) => {
     const shapes = {
-      started: { MESSAGE_ID: MESSAGE_ID.started, JOB_TYPE: 'start', JOB_RESULT: 'done', MESSAGE: `Started ${unit} - gjc daemon.` },
-      starting: { MESSAGE_ID: '7d4958e842da4a758f6c1cdc7b36dcc5', JOB_TYPE: 'start', MESSAGE: `Starting ${unit} - gjc daemon...` },
-      stopping: { MESSAGE_ID: MESSAGE_ID.stopping, JOB_TYPE: 'stop', MESSAGE: `Stopping ${unit} - gjc daemon...` },
-      deactivated: { MESSAGE_ID: MESSAGE_ID.success, MESSAGE: `${unit}: Deactivated successfully.` },
-      stopped: { MESSAGE_ID: MESSAGE_ID.stopped, JOB_TYPE: 'stop', JOB_RESULT: 'done', MESSAGE: `Stopped ${unit} - gjc daemon.` },
+      started: { MESSAGE_ID: MESSAGE_ID.started, JOB_TYPE: 'start', JOB_RESULT: 'done', MESSAGE: `Started ${rowUnit} - gjc daemon.` },
+      controllerStarted: { MESSAGE_ID: MESSAGE_ID.started, JOB_TYPE: 'start', JOB_RESULT: 'done', MESSAGE: `Started ${rowUnit} - gjc successor controller.` },
+      starting: { MESSAGE_ID: '7d4958e842da4a758f6c1cdc7b36dcc5', JOB_TYPE: 'start', MESSAGE: `Starting ${rowUnit} - gjc daemon...` },
+      stopping: { MESSAGE_ID: MESSAGE_ID.stopping, JOB_TYPE: 'stop', MESSAGE: `Stopping ${rowUnit} - gjc daemon...` },
+      deactivated: { MESSAGE_ID: MESSAGE_ID.success, MESSAGE: `${rowUnit}: Deactivated successfully.` },
+      stopped: { MESSAGE_ID: MESSAGE_ID.stopped, JOB_TYPE: 'stop', JOB_RESULT: 'done', MESSAGE: `Stopped ${rowUnit} - gjc daemon.` },
+      controllerStopped: { MESSAGE_ID: MESSAGE_ID.stopped, JOB_TYPE: 'stop', JOB_RESULT: 'done', MESSAGE: `Stopped ${rowUnit} - gjc successor controller.` },
     };
-    return { at, row: { PRIORITY: '6', UNIT: unit, _BOOT_ID: boot32, _PID: '1', __SEQNUM_ID: SEQNUM_ID,
+    return { at, row: { PRIORITY: '6', UNIT: rowUnit, _BOOT_ID: boot32, _PID: '1', __SEQNUM_ID: SEQNUM_ID,
       __MONOTONIC_TIMESTAMP: String(at / 1000n), INVOCATION_ID: inv, ...shapes[kind], ...extra } };
   };
   function sample(at, state) {
@@ -135,8 +155,10 @@ export function buildSuccessorEvidence(document, options = {}) {
       : { ActiveState: 'inactive', ControlGroup: '', ExecMainCode: '0', ExecMainPID: '0', ExecMainStartTimestampMonotonic: '0',
         ExecMainStatus: '0', InvocationID: '', LoadState: o.unloaded ? 'not-found' : 'loaded', MainPID: '0', NRestarts: '0',
         NeedDaemonReload: 'no', Restart: 'no', Result: 'success', SubState: 'dead', UnitFileState: o.unloaded ? '' : 'disabled' };
+    const objects = structuredClone(OBJECTS);
+    objects.template.sha256 = journal.templateSha256;
     push('sample', at, { manager, managerLogLevel: 'info', unitLogLevelMax: '-1', process: alive ? { ...alive } : null,
-      cgroupExists: alive !== null, objects: structuredClone(OBJECTS) });
+      cgroupExists: alive !== null, objects });
     // The cursor read follows the sample immediately. The unfiltered range holds
     // the unit's PID 1 rows and filler rows of other units; the last sequence
     // number is free so a test can place one more unit row there.
@@ -150,20 +172,56 @@ export function buildSuccessorEvidence(document, options = {}) {
     push('excerpt', at + ms(1), { fromCursor: lastCursor, toCursor: cursor(last),
       range: { seqnumId: SEQNUM_ID, firstSeqnum: String(first), lastSeqnum: String(last), count: Number(last - first + 1n), lossNotices: 0 },
       records: rows });
+    const excerpt = records.at(-1);
     lastCursor = cursor(last);
     seq = last;
     now = at + ms(1);
+    return excerpt;
   }
   const alive = () => (o.unseenStart && epoch > 0 ? gone() : { inv: invocation(epoch), process: o.processes[epoch] });
   const gone = () => (o.retained ? { inv: invocation(epoch), process: null, keep: o.processes[epoch] } : { inv: '', process: null });
   const run = (count) => { for (let i = 0; i < count; i++) sample(lastAt + o.spacing, alive()); };
+  let checkpointRecord = null;
+  function emitCheckpoint(point, stop = null, afterAt = null) {
+    if (o.checkpoint === null || o.checkpoint.point !== point || checkpointRecord !== null) return;
+    const fenceAt = afterAt ?? lastAt + ms(20);
+    sample(fenceAt, running ? alive() : gone());
+    const stopCommitment = stop === null ? null : digest({ scope: stop.request.scope, trial: stop.request.trial,
+      transaction: stop.request.transaction, socket: stop.request.socket, ordinal: stop.request.ordinal, challenge: stop.request.challenge });
+    push('checkpoint', lastAt + ms(1), { point, anchorFingerprint: checkpointRetained.anchorFingerprint,
+      headFingerprint: checkpointRetained.headFingerprint, pendingFingerprint: checkpointRetained.pendingFingerprint,
+      fenceHeadSha256: ZERO, transaction: { serviceGeneration: checkpointHead.serviceGeneration, operation: checkpointHead.operation,
+        transactionId: checkpointHead.transactionId, transactionNonce: checkpointHead.transactionNonce },
+      stopCommitment, stopExpectedAtNs: stop === null ? null : String(stop.response.stopExpectedAtNs), predecessor: { ...predecessor } });
+    checkpointRecord = records.at(-1);
+    if (!o.checkpoint.continued) return;
+    push('handover', lastAt + ms(2), { point, transaction: { serviceGeneration: checkpointHead.serviceGeneration,
+      operation: checkpointHead.operation, transactionId: checkpointHead.transactionId, transactionNonce: checkpointHead.transactionNonce },
+    delegationSha256: sha('recovery delegation'), checkpointHeadFingerprint: checkpointRetained.headFingerprint,
+    checkpointFenceHeadSha256: ZERO, predecessor });
+    const eventAt = lastAt + ms(12);
+    pending.push(row('controllerStopped', eventAt, predecessor.invocationId, {}, predecessor.unit));
+    const excerpt = sample(eventAt + ms(1), running ? alive() : gone());
+    const retiredRow = excerpt.records.find(item => item.UNIT === predecessor.unit && item.INVOCATION_ID === predecessor.invocationId &&
+      item.MESSAGE_ID === MESSAGE_ID.stopped);
+    if (!retiredRow) throw new Error('fixture: controller stop row was not sampled');
+    const unitState = o.checkpoint.controllerLoadState ?? 'failed';
+    push('controller-retirement', lastAt + ms(1), { point, predecessor: { ...predecessor },
+      loadState: unitState, activeState: unitState === 'failed' ? 'failed' : 'inactive', mainPid: '0', process: null,
+      cgroupExists: false, eventSeqnum: retiredRow.__SEQNUM });
+  }
 
   function stopSequence(item, retire) {
     const T = now + ms(200);
     const transaction = tx(item);
+    const socket = { localAddress: '127.0.0.1', localPort: 32100 + epoch,
+      remoteAddress: '127.0.0.1', remotePort: 32200 + epoch };
     const request = { schemaVersion: 1, operation: 'stop-expect', scope, trial: transaction.serviceGeneration - 1, transaction,
-      socket: { dev: '2', ino: String(900 + epoch) }, ordinal: 1, challenge: sha(`challenge ${challenge++}`) };
-    push('registry-stop', T + ms(10), { request, response: { stopExpectedAtNs: String(T), stopCommitment: ZERO } });
+      socket,
+      ordinal: 1, challenge: sha(`challenge ${challenge++}`) };
+    push('registry-stop', T + ms(10), { request, response: { stopExpectedAtNs: String(T), stopCommitment: ZERO },
+      socketObservation: { ...socket, inode: String(900 + epoch), fds: [4 + epoch, 5 + epoch] } });
+    if (transaction.operation === 'update') emitCheckpoint('R2', { request, response: { stopExpectedAtNs: String(T) } }, T + ms(20));
     const inv = invocation(epoch);
     const exit = T + o.exitDelay;
     pending.push(row('stopping', o.stoppingAt === null ? T + ms(300) : T + o.stoppingAt, inv,
@@ -199,15 +257,15 @@ export function buildSuccessorEvidence(document, options = {}) {
       const statement = { schemaVersion: 1, operation: 'retired', scope, trial: request.trial, transaction, stopCommitment: ZERO,
         dispatchAtNs: String(T), exitedAtNs: String(exit), quietUntilNs: String(end), maxSampleGapNs: String(largest),
         forced: false, evidenceSha256: ZERO, challenge: sha(`challenge ${challenge++}`) };
-      if (o.earlyStartRow) {
-        pending.push(row('started', end + ms(100), invocation(epoch + 1)));
-        earlyStarted = true;
-      }
       const emit = () => {
         // The registry accepts the acknowledgement only 30 seconds after the close it saw.
         while (o.waitRegistry && !o.retireAfterStart && lastAt + o.retireLag < closed + 30n * S + ms(1)) sample(lastAt + o.afterSpacing, after());
         push('registry-retire', lastAt + o.retireLag, { request: statement, response: { retirementCommitment: ZERO, closedAtNs: String(closed) } });
         now = lastAt + o.retireLag;
+        if (o.earlyStartRow) {
+          pending.push(row('started', end + ms(100), invocation(epoch + 1)));
+          earlyStarted = true;
+        }
       };
       if (o.retireAfterStart) deferred = emit; else emit();
     } else {
@@ -235,9 +293,16 @@ export function buildSuccessorEvidence(document, options = {}) {
   }
 
   // Genesis: the daemon runs, with its Started record in the first excerpt.
+  if (o.checkpoint !== null) {
+    pending.push(row('controllerStarted', now - 2n * S, predecessor.invocationId, {}, predecessor.unit));
+  }
   pending.push(row('started', now - S, invocation(0)));
   sample(now, alive());
+  push('g1', now + ms(2), { anchorFingerprint: journal.anchorFingerprint, physicalFingerprint: journal.physicalFingerprint,
+    fenceHeadSha256: ZERO, sampler: { ...SAMPLER }, daemon: { unit, invocationId: invocation(0), pid: o.processes[0].pid,
+      startTicks: o.processes[0].startTicks, cgroup: `/system.slice/${unit}` } });
   run(2);
+  emitCheckpoint('R1');
   const planned = journal.transactions;
   for (const item of planned) {
     if (item.observed.has('stop-old') && !o.skipStop) {
@@ -254,14 +319,19 @@ export function buildSuccessorEvidence(document, options = {}) {
     startSequence();
     run(2);
   }
-  if (o.handover !== null) {
-    const update = planned.find(item => tx(item).operation === 'update') ?? planned[0];
-    push('handover', now + ms(10), { point: o.handover, transaction: tx(update), delegationSha256: sha('recovery delegation') });
+  if (o.checkpoint?.continued) {
+    for (const entry of journal.entries.slice(checkpoint.entries.length)) {
+      sample(BigInt(records.at(-1).monotonicNs) + ms(10), running ? alive() : gone());
+      push('step-fence', lastAt + ms(1), { nextEntryFingerprint: entry.transactionFingerprint,
+        previousJournalFingerprint: entry.previousJournalFingerprint, fenceHeadSha256: ZERO });
+    }
   }
   records.forEach((record, i) => { record.index = i; });
   options.edit?.(records, { ticks, scope, unit, boot32 });
   const headSha256 = sealSuccessorEvidence(records, { index: !options.keepIndex, link: options.link });
-  return { records, headSha256, ticks, scope, unit, boot32, recoveryDelegationSha256: o.handover === null ? null : sha('recovery delegation') };
+  return { records, headSha256, ticks, scope, unit, boot32,
+    recoveryDelegationSha256: o.checkpoint?.continued ? sha('recovery delegation') : null,
+    checkpointFenceHeadSha256: checkpointRecord?.fenceHeadSha256 ?? null, predecessor };
 }
 
 /** A journalctl cursor of the stand-in sequence domain; `value` is the sequence number. */
@@ -280,14 +350,14 @@ export const SUCCESSOR_FIXTURE = Object.freeze({ MESSAGE_ID, SEQNUM_ID, SAMPLER,
 export function exerciseSuccessorEvidence(documents) {
   const invalid = /LINUX_SUCCESSOR_EVIDENCE_INVALID/;
   let accepted = 0, rejected = 0;
-  const input = (built, pair, recovery = built.recoveryDelegationSha256) => ({
+  const input = (built, pair, checkpoint = null, recovery = built.recoveryDelegationSha256) => ({
     records: built.records, headSha256: built.headSha256,
-    journal: { document: pair[0], retained: pair[1] }, recoveryDelegationSha256: recovery,
+    journal: { document: pair[0], retained: pair[1] }, checkpoint, recoveryDelegationSha256: recovery,
   });
   const verify = (pair, options = {}, recovery) => {
     const built = buildSuccessorEvidence(pair[0], options);
     return { built, result: verifyLinuxSuccessorEvidence(input(built, pair,
-      recovery === undefined ? built.recoveryDelegationSha256 : recovery)) };
+      null, recovery === undefined ? built.recoveryDelegationSha256 : recovery)) };
   };
   const accept = (pair, options = {}) => {
     const { result } = verify(pair, options);
@@ -296,9 +366,9 @@ export function exerciseSuccessorEvidence(documents) {
     assert.equal(result.assurance, 'sampled');
     accepted++;
   };
-  const reject = (pair, options = {}, recovery) => {
+  const reject = (pair, options = {}, recovery, checkpoint = null) => {
     const built = buildSuccessorEvidence(pair[0], options);
-    assert.throws(() => verifyLinuxSuccessorEvidence(input(built, pair,
+    assert.throws(() => verifyLinuxSuccessorEvidence(input(built, pair, checkpoint,
       recovery === undefined ? built.recoveryDelegationSha256 : recovery)), invalid);
     rejected++;
   };
@@ -313,38 +383,69 @@ export function exerciseSuccessorEvidence(documents) {
     }
     return sealSuccessorEvidence(records);
   };
-  const rejectMutation = (pair, mutate) => {
-    const built = buildSuccessorEvidence(pair[0]);
+  const rejectMutation = (pair, mutate, options = {}, checkpoint = null) => {
+    const built = buildSuccessorEvidence(pair[0], options);
     mutate(built.records);
     built.headSha256 = reseal(built.records);
-    assert.throws(() => verifyLinuxSuccessorEvidence(input(built, pair)), invalid);
+    assert.throws(() => verifyLinuxSuccessorEvidence(input(built, pair, checkpoint)), invalid);
     rejected++;
+  };
+  const checkpointInput = (point, pair, built, fenceHeadSha256 = built.checkpointFenceHeadSha256) => ({
+    point, journal: { document: pair[0], retained: pair[1] }, fenceHeadSha256, predecessor: built.predecessor,
+  });
+  const acceptCheckpointOnly = (point, pair) => {
+    const options = { checkpoint: { point, journal: { document: pair[0], retained: pair[1] }, continued: false } };
+    const independent = buildSuccessorEvidence(pair[0], options);
+    const built = buildSuccessorEvidence(pair[0], options);
+    const checkpoint = checkpointInput(point, pair, built, independent.checkpointFenceHeadSha256);
+    const result = verifyLinuxSuccessorEvidence(input(built, pair, checkpoint, null));
+    assert.equal(result.scope, 'offline-validation');
+    assert.equal(result.consistent, true);
+    assert.equal(result.assurance, 'checkpoint-only');
+    assert.equal(result.checkpoint.resumed, false);
+    accepted++;
+  };
+  const acceptContinuation = (point, prefix, controllerLoadState = 'failed') => {
+    const baseOptions = { checkpoint: { point, journal: { document: prefix[0], retained: prefix[1] }, continued: false } };
+    const independent = buildSuccessorEvidence(prefix[0], baseOptions);
+    const options = { checkpoint: { ...baseOptions.checkpoint, continued: true, controllerLoadState,
+      predecessor: independent.predecessor } };
+    const built = buildSuccessorEvidence(documents.full[0], options);
+    const checkpoint = checkpointInput(point, prefix, built, independent.checkpointFenceHeadSha256);
+    assert.equal(built.checkpointFenceHeadSha256, independent.checkpointFenceHeadSha256);
+    const result = verifyLinuxSuccessorEvidence(input(built, documents.full, checkpoint));
+    assert.equal(result.scope, 'offline-validation');
+    assert.equal(result.consistent, true);
+    assert.equal(result.assurance, 'sampled');
+    assert.equal(result.handover, point);
+    assert.equal(result.checkpoint.resumed, true);
+    accepted++;
+    return { built, checkpoint };
   };
 
   accept(documents.full);
   accept(documents.direct);
-  accept(documents.r1, { handover: 'R1' });
-  accept(documents.r2, { handover: 'R2' });
-  accept(documents.r1); // A no-handover prefix is not a recovery.
+  const r1 = acceptContinuation('R1', documents.r1);
+  const r2 = acceptContinuation('R2', documents.r2);
+  acceptContinuation('R2', documents.r2, 'not-found');
+  acceptCheckpointOnly('R1', documents.r1);
+  acceptCheckpointOnly('R2', documents.r2);
   accept(documents.full, { spacing: 10n * S });
   accept(documents.full, { fast: S });
   accept(documents.full, { exitDelay: 35n * S });
   accept(documents.full, { quiet: 30n * S });
 
+  reject(documents.r1); // A bare historical prefix is not a pinned checkpoint.
   reject(documents.r2); // `none` cannot leave an open stop at R2.
-  reject(documents.r1, { handover: 'R2' });
-  reject(documents.r2, { handover: 'R1' });
-  reject(documents.r1, { handover: 'R1' }, null);
-  reject(documents.r2, { handover: 'R2' }, null);
   reject(documents.full, {}, digest({ label: 'unused recovery delegation' }));
   const wrongHead = buildSuccessorEvidence(documents.full[0]);
   wrongHead.headSha256 = digest({ label: 'wrong retained head' });
-  assert.throws(() => verifyLinuxSuccessorEvidence(input(wrongHead, documents.full)), invalid);
+  assert.throws(() => verifyLinuxSuccessorEvidence(input(wrongHead, documents.full, null, null)), invalid);
   rejected++;
   const changedJournal = buildSuccessorEvidence(documents.full[0]);
   const changedDocument = Buffer.from(documents.full[0]);
   changedDocument[0] = 0x20;
-  assert.throws(() => verifyLinuxSuccessorEvidence(input(changedJournal, [changedDocument, documents.full[1]])), invalid);
+  assert.throws(() => verifyLinuxSuccessorEvidence(input(changedJournal, [changedDocument, documents.full[1]], null, null)), invalid);
   rejected++;
   rejectMutation(documents.full, records => {
     records.find(record => record.kind === 'sample').managerLogLevel = 'debug';
@@ -364,17 +465,75 @@ export function exerciseSuccessorEvidence(documents) {
   rejectMutation(documents.full, records => {
     records.find(record => record.kind === 'excerpt').range.count++;
   });
+  rejectMutation(documents.full, records => {
+    records.find(record => record.kind === 'sample').objects.dropin.ino = '9999';
+  });
+  rejectMutation(documents.full, records => {
+    const stop = records.find(record => record.kind === 'registry-stop');
+    stop.request.socket = { localAddress: '127.0.0.1', localPort: 32100, remoteAddress: '127.0.0.1', remotePort: 32200,
+      inode: '900', fds: [4, 5] };
+  });
+  rejectMutation(documents.full, records => {
+    delete records.find(record => record.kind === 'registry-stop').socketObservation;
+  });
+  rejectMutation(documents.full, records => {
+    records.find(record => record.kind === 'registry-stop').socketObservation.remotePort++;
+  });
+  rejectMutation(documents.full, records => {
+    const handover = records.find(record => record.kind === 'handover');
+    handover.predecessor.unit = 'gjc-successor-controller-other.service';
+  }, { checkpoint: { point: 'R1', journal: { document: documents.r1[0], retained: documents.r1[1] }, continued: true } }, r1.checkpoint);
+  rejectMutation(documents.full, records => {
+    const retired = records.find(record => record.kind === 'controller-retirement');
+    retired.predecessor.pid++;
+  }, { checkpoint: { point: 'R1', journal: { document: documents.r1[0], retained: documents.r1[1] }, continued: true } }, r1.checkpoint);
+  rejectMutation(documents.full, records => {
+    const retired = records.find(record => record.kind === 'controller-retirement');
+    retired.predecessor.cgroup = '/sys/fs/cgroup/other';
+  }, { checkpoint: { point: 'R1', journal: { document: documents.r1[0], retained: documents.r1[1] }, continued: true } }, r1.checkpoint);
+  rejectMutation(documents.full, records => {
+    const sample = records.find(record => record.kind === 'sample');
+    sample.process = null;
+  });
+  rejectMutation(documents.full, records => {
+    const sample = records.find(record => record.kind === 'sample');
+    sample.process = null;
+    sample.manager.ActiveState = 'active';
+    sample.manager.MainPID = '4242';
+    sample.cgroupExists = true;
+  });
   reject(documents.full, { spacing: 10n * S + 1n });
   reject(documents.full, { fast: S + 1n });
   reject(documents.full, { exitDelay: 35n * S + 1n });
+  reject(documents.full, { earlyStartRow: true, closeAfter: 2n * S });
   rejectMutation(documents.full, records => {
     const retirement = records.find(record => record.kind === 'registry-retire');
     retirement.request.quietUntilNs = String(BigInt(retirement.request.quietUntilNs) - 1n);
   });
-  const handover = buildSuccessorEvidence(documents.r1[0], { handover: 'R1' });
-  handover.records.find(record => record.kind === 'handover').delegationSha256 = digest({ label: 'other delegation' });
-  handover.headSha256 = reseal(handover.records);
-  assert.throws(() => verifyLinuxSuccessorEvidence(input(handover, documents.r1)), invalid);
+  const wrongCheckpoint = { ...r1.checkpoint, headFingerprint: digest({ label: 'wrong checkpoint head' }) };
+  assert.throws(() => verifyLinuxSuccessorEvidence(input(r1.built, documents.full, wrongCheckpoint)), invalid);
+  rejected++;
+  rejectMutation(documents.full, records => {
+    records.find(record => record.kind === 'handover').delegationSha256 = digest({ label: 'other delegation' });
+  }, { checkpoint: { point: 'R1', journal: { document: documents.r1[0], retained: documents.r1[1] }, continued: true } }, r1.checkpoint);
+  rejectMutation(documents.full, records => {
+    const retirement = records.find(record => record.kind === 'controller-retirement');
+    retirement.process = { pid: retirement.predecessor.pid, startTicks: retirement.predecessor.startTicks };
+  }, { checkpoint: { point: 'R1', journal: { document: documents.r1[0], retained: documents.r1[1] }, continued: true } }, r1.checkpoint);
+  rejectMutation(documents.full, records => {
+    const retirement = records.find(record => record.kind === 'controller-retirement');
+    retirement.cgroupExists = true;
+  }, { checkpoint: { point: 'R1', journal: { document: documents.r1[0], retained: documents.r1[1] }, continued: true } }, r1.checkpoint);
+  rejectMutation(documents.full, records => {
+    const first = records.find(record => record.kind === 'sample');
+    const excerpt = records[1];
+    [records[0], records[1]] = [excerpt, first];
+  });
+  const getter = buildSuccessorEvidence(documents.full[0]);
+  let getterCalled = false;
+  Object.defineProperty(getter.records[0], 'managerLogLevel', { enumerable: true, get() { getterCalled = true; throw new Error('getter executed'); } });
+  assert.throws(() => verifyLinuxSuccessorEvidence(input(getter, documents.full, null, null)), invalid);
+  assert.equal(getterCalled, false);
   rejected++;
 
   return Object.freeze({ accepted, rejected });

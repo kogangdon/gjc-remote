@@ -547,22 +547,42 @@ const journal = {
   document: await readFile('evidence/successor-journal.json'),
   retained: await readFile('evidence/successor-journal-pins.json'),
 };
-// Use null for a non-handover chain. For R1/R2 supply the digest retained
-// independently from the one-shot recovery delegation, not a digest copied
-// from the chain under review.
+// null for an ordinary full run. For R1/R2 this must be a separately retained
+// canonical prefix and its retained pin file, not a prefix reconstructed from
+// the final journal or a head copied from the evidence chain.
+const checkpoint = null;
+// Independently retained from the one-shot recovery delegation, not copied
+// from the chain under review. Use null when there is no hand-over.
 const recoveryDelegationSha256 = null;
-const result = verifyLinuxSuccessorEvidence({ records, headSha256, journal, recoveryDelegationSha256 });
+const result = verifyLinuxSuccessorEvidence({ records, headSha256, journal, checkpoint, recoveryDelegationSha256 });
 console.log(JSON.stringify(result));
 ```
 
 The file names above are an example offline input layout, not a repository
-CLI or an issued evidence bundle. For R1/R2, replace `null` only with the
-independently retained delegation digest. Success reports
-`scope: "offline-validation"` and `assurance: "sampled"`; it means only that
-the chain is internally consistent with the published journal, cursor ranges,
-manager projections, process samples, registry exchanges, and the profile's
-rules. Invalid or incomplete input throws the generic
+CLI or an issued evidence bundle. A checkpoint input contains its point, the
+independently retained prefix document and pins, and the fence head recorded
+at that boundary. The verifier replays that prefix, matches its canonical
+entries to the same prefix of the final journal, and checks the pinned anchor,
+head and null pending fingerprint. If the chain ends at that prefix without a
+verified continuation, the result is `assurance: "checkpoint-only"`; prefix
+agreement is not hand-over validation and does not authorize a controller to
+resume. A resumed result is `assurance: "sampled"` only after a matching
+handover, the predecessor's PID 1 stop record and observed PID/start-time and
+cgroup absence, and a fence mapped in order to every journal entry after the
+checkpoint. Invalid or incomplete input throws the generic
 `LINUX_SUCCESSOR_EVIDENCE_INVALID` error.
+
+G1 is bound to a canonical physical digest over the validated G1 snapshot and
+the first sampler, daemon process/invocation, and unit-object facts. A G1
+record immediately follows the first sample/cursor fence and commits that
+fence head, so matching labels alone cannot substitute another physical
+sample chain. R1 must pin `publish-release/observed` with its active floor
+reservation; continuation must begin at `commit-floor` and include a complete
+`verify-publications/observed` before provisional protection. R2 must pin
+`stop-old/observed` and preserve the registry stop commitment and announcement
+tick; its continuation starts at `prove-quiescence` and includes the complete
+quiescence observation. Neither prefix can be reconstructed from the final
+head and then presented as an independent checkpoint.
 
 The verifier requires contiguous, loss-free unfiltered journal ranges and a
 sample immediately followed by each cursor read. It bounds gaps between
@@ -570,15 +590,27 @@ ordinary samples to 10 seconds, the announced-stop-to-first-absent-sample
 interval to 35 seconds, and the post-exit quiet interval to at least 30
 seconds. From the last sample showing the process through the end of that
 quiet interval, every sample gap must be at most one second on both clocks.
-When a hand-over record is present, R1 and R2 are accepted only when the
-journal head, hand-over point, update transaction and independently supplied
-recovery-delegation digest agree. An unused digest or a hand-over without
-that digest is refused. A no-handover chain may still validate as a sampled
-prefix at R1; that consistency result is not evidence that a controller was
-authorized to resume there. An open R2 stop without a hand-over is invalid.
-The verifier does not read or authenticate the original delegation and does
-not decide whether its stop point was `none`, R1 or R2. Check that policy
-separately; a `none` delegation never authorizes resumption at either point.
+When a hand-over record is present, its separately supplied recovery
+delegation digest, point, transaction and independent checkpoint must agree.
+The predecessor is identified by its exact unit, invocation, PID/start time
+and cgroup. A `failed` or collected `not-found` state alone is insufficient:
+the matching PID 1 stop record, main PID zero, process absence and cgroup
+absence are all required in the same sampler chain. `Started` event timestamps,
+not the later excerpt-collection position, must follow retirement. An absent
+daemon process is rejected when the same sample says the unit is active, has a
+main PID, or still has its cgroup. The registry stop request retains the
+peer's four-field loopback socket tuple; a separate same-record physical
+observation must bind that exact tuple to a nonzero inode and a sorted,
+nonempty descriptor list. Missing physical attribution or a mismatched tuple
+is refused. An unused delegation digest or a hand-over without that digest is
+refused.
+
+The verifier does not read or authenticate either the original or recovery
+delegation and does not decide whether the original stop point was `none`, R1
+or R2. Check that policy separately; a `none` delegation never authorizes
+resumption at either point. It also cannot establish that a host acquired new
+exclusive locks, consumed a delegation, ran the next step, or authorized a
+writer. Those host-side checks remain separate.
 
 The `starting`, `failed` and `restart-scheduled` journal `MESSAGE_ID` values
 are systemd catalog values not measured by this qualification. Their checks
