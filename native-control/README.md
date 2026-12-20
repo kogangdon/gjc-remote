@@ -321,13 +321,39 @@ validation and the nine record primitives still stop at 16 MiB.
 
 **Private Linux x64 successor lock controller.** The separately built
 `native_successor_controller.node` is not an application addon or the
-first-install controller. Its complete surface is `native_control_contract`,
-`open_successor_control(roles, expectedBinding)`,
-`acquire_successor_lock(rootHandle, scope, serviceKey, expectedPair)` and
-`close_service_handle(handle)`. There is no create, repair or writer API.
-The separate Ed25519 integrity verifier requires independent source-tree,
-policy and signing-key pins. A verifier result is not authority to load
-the image or change a service.
+first-install controller. Its surface is `native_control_contract`
+(`successorSessionVersion: 2`) and 25 methods in this fixed order:
+`open_successor_control`, `acquire_successor_lock`, `close_service_handle`,
+then `open_successor_artifact_root`, `open_service_directory`,
+`read_service_file`, `list_service_directory`,
+`publish_service_file_atomic`, `remove_service_object_exact`,
+`begin_service_artifact_write`, `write_service_artifact_chunk`,
+`finish_service_artifact_write`, `seal_service_directory`,
+`publish_service_directory_no_replace`, `open_service_external_root`,
+`read_service_external_object`, `read_file_facts_no_follow`,
+`verify_exact_service_acl`, `open_linux_service_scope`,
+`read_linux_service_object`, `publish_linux_service_object`,
+`remove_linux_service_object`, `read_boot_id`, `read_process_facts` and
+`read_linux_service_cgroup`. The first three only acquire existing locks.
+Every later method reuses the stock implementation behind one extra
+gate: exactly the artifact, shared-template and successor service-key locks
+are held, exclusive, on one CONTROL root, with no uncertain retirement. A
+refusal writes nothing. Allowed targets are only the one successor key's
+transaction, manifest, tombstone and manual directories, the reference,
+floor and floor history files named by the contract, existing release
+roots read-only, and this transaction's `<key>-<nonce>-application`
+staging scratch, whose directories may nest to the scratch, `candidate` and 64 release-tree levels (`kSuccessorPlaceDepth`, tied to the sealed-closure depth limit). Create-only and compare-and-set operands must match the
+file kind, a directory cannot be removed, and a release is published only
+by a no-replace rename into a 64-hex name. Systemd reads, publishes and
+removals accept only the `daemon-dropin` and `enablement-link` kinds for that
+exact service key; they exclude the shared daemon template, global enablement
+directory and daemon-drop-in directory. A cgroup read is limited to that key's
+unit. There is no create, repair, terminate, install,
+path-based write, artifact reader or process-tree API. The separate Ed25519
+integrity verifier requires independent source-tree, policy and
+signing-key pins. This is still an inert foundation: a verifier result or
+the presence of these methods is not authority to load the image or change
+a service.
 
 The isolated administrator must retain the original CONTROL binding,
 root witness, history directory, registration and incarnation identities
@@ -335,10 +361,11 @@ and both registration record digests. For each existing lock retain both
 the lock and its witness identities. Never derive the expected values from
 the names being checked at recovery. Acquire only the artifact, shared
 template and exact daemon service-key locks, in that order, on one root.
-The first two take a null key. Release in reverse order. The controller
-requires Linux `/proc/self/fdinfo` lock evidence. Missing or changed
-objects are not adopted, recreated or repaired. On uncertain retirement
-drain the remaining handles and discard the controller process.
+The first two take a null key. Release in reverse order, after releasing
+every handle derived from the root. The controller requires Linux
+`/proc/self/fdinfo` lock evidence. Missing or changed objects are not
+adopted, recreated or repaired. On uncertain retirement drain the remaining
+handles and discard the controller process.
 
 **Private Linux x64 first-install controller.** Only the pinned offline
 daemon install with no predecessor, generation 1, uses `linux-package-v3`

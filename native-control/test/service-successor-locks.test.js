@@ -43,7 +43,7 @@ bool FixturePrivateRoot();
   addon = replace(addon, 'if (!CheckSuccessorOrigin(root)) return false;', 'return CheckSuccessorOrigin(root);');
   addon = replace(addon, 'napi_value NativeControlContract(napi_env env, napi_callback_info) {',
     '#include "successor-lock-fixture.inc"\nnapi_value NativeControlContract(napi_env env, napi_callback_info) {');
-  addon = replace(addon, '"open_successor_control", nullptr, OpenServiceRoot,',
+  addon = replace(addon, '"open_successor_control", nullptr, SuccessorOpenControl,',
     '"drop", nullptr, FixtureDropFlock, nullptr, nullptr, nullptr, napi_default, nullptr},\n    {"fixture", nullptr, FixtureControl,');
   if (failClose) {
     // Inject a lost acknowledgement after release, never retry a numeric fd.
@@ -77,6 +77,20 @@ test('successor binary has no first-install or stock authority', { skip: !linux 
   assert.throws(() => addon.open_successor_control('control', {}, 'create-new'), invalid);
   assert.throws(() => addon.acquire_successor_lock({}, 'artifact', null, 'exclusive'), invalid);
   assert.throws(() => addon.close_service_handle({}), invalid);
+});
+
+test('successor session v2 keeps the lock surface and refuses every new export without three held locks', { skip: !linux }, () => {
+  const addon = require('../build/Release/native_successor_controller.node');
+  // Real binary, no fixture: nothing is held, so the shared gate must refuse first.
+  for (const name of ['open_successor_artifact_root', 'open_service_directory', 'read_service_file',
+    'list_service_directory', 'publish_service_file_atomic', 'remove_service_object_exact',
+    'begin_service_artifact_write', 'write_service_artifact_chunk', 'finish_service_artifact_write',
+    'seal_service_directory', 'publish_service_directory_no_replace', 'open_service_external_root',
+    'read_service_external_object', 'read_file_facts_no_follow', 'verify_exact_service_acl',
+    'open_linux_service_scope', 'read_linux_service_object', 'publish_linux_service_object',
+    'remove_linux_service_object', 'read_boot_id', 'read_process_facts', 'read_linux_service_cgroup']) {
+    assert.throws(() => addon[name](...new Array(addon.native_control_contract().capabilitySignatures[name].length).fill({})), invalid, name);
+  }
 });
 
 test('existing-only successor locks are ordered, origin-bound and not repaired', { skip }, t => {

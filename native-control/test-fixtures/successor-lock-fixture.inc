@@ -2,6 +2,82 @@
 // replaces OS provisioning and credentials, not lock acquisition or release.
 static constexpr int kFixtureDir = O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
 
+// The roles of the fixture CONTROL root, for the seams that plant objects with its ACL rules.
+InventoryRoles fixtureRoles{};
+napi_ref fixtureReenterCallback = nullptr;
+bool fixtureReenterNext = false;
+bool fixtureClearWeakAfterPins = false;
+
+void SuccessorFixtureAfterPins(napi_env env) {
+  if (fixtureClearWeakAfterPins) {
+    fixtureClearWeakAfterPins = false;
+    for (ServiceStoreHandle* handle : gServiceStoreLocks) {
+      if (!handle || !handle->weak_self) continue;
+      if (napi_delete_reference(env, handle->weak_self) == napi_ok) handle->weak_self = nullptr;
+    }
+  }
+  if (!fixtureReenterNext) return;
+  fixtureReenterNext = false;
+  napi_value callback = nullptr, global = nullptr, result = nullptr;
+  if (fixtureReenterCallback &&
+      napi_get_reference_value(env, fixtureReenterCallback, &callback) == napi_ok && callback &&
+      napi_get_global(env, &global) == napi_ok) {
+    napi_call_function(env, global, callback, 0, nullptr, &result);
+  }
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
+    napi_value ignored;
+    napi_get_and_clear_last_exception(env, &ignored);
+  }
+  if (fixtureReenterCallback) {
+    napi_delete_reference(env, fixtureReenterCallback);
+    fixtureReenterCallback = nullptr;
+  }
+}
+
+napi_value FixtureReenter(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  napi_valuetype type;
+  if (!InventoryArgs(env, info, 1, args) ||
+      napi_typeof(env, args[0], &type) != napi_ok || type != napi_function) return nullptr;
+  if (fixtureReenterCallback) napi_delete_reference(env, fixtureReenterCallback);
+  if (napi_create_reference(env, args[0], 1, &fixtureReenterCallback) != napi_ok) return nullptr;
+  fixtureReenterNext = true;
+  napi_value result;
+  napi_get_undefined(env, &result);
+  return result;
+}
+
+napi_value FixtureClearWeakDuringNextCall(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  if (!InventoryArgs(env, info, 0, args)) return nullptr;
+  fixtureClearWeakAfterPins = true;
+  napi_value result;
+  napi_get_undefined(env, &result);
+  return result;
+}
+
+napi_value FixtureLockCount(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  if (!InventoryArgs(env, info, 0, args)) return nullptr;
+  napi_value result;
+  napi_create_uint32(env, static_cast<uint32_t>(gServiceStoreLocks.size()), &result);
+  return result;
+}
+
+napi_value FixtureClearLockWeak(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  ServiceStoreHandle* handle = nullptr;
+  if (!InventoryArgs(env, info, 1, args) ||
+      !ServiceStoreHandleArg(env, args[0], &handle) ||
+      handle->kind != ServiceStoreHandleKind::Lock || !handle->weak_self ||
+      napi_delete_reference(env, handle->weak_self) != napi_ok) return nullptr;
+  handle->weak_self = nullptr;
+  napi_value result;
+  napi_get_boolean(env, true, &result);
+  return result;
+}
+
 bool FixturePrivateRoot() {
   struct stat st{};
   return getuid() == 1000 && geteuid() == 1000 && fstat(fixtureFd, &st) == 0 &&
@@ -36,7 +112,12 @@ napi_value FixtureControl(napi_env env, napi_callback_info) {
   root->roles.bot = 999;
   root->roles.daemon = 997;
   root->roles.recovery = 995;
+#ifdef FIXTURE_ARTIFACTS
+  root->roles.system = 1000;  // maps the artifact owner to the test user, see successor-artifact-fixture.inc
+#else
   root->roles.system = 0;
+#endif
+  fixtureRoles = root->roles;
   root->root_nonce = std::string(32, '1');
   root->origin.binding = root->binding_fingerprint = std::string(64, '2');
   root->name = "control";
@@ -56,6 +137,28 @@ napi_value FixtureControl(napi_env env, napi_callback_info) {
       !FixtureObject(history, roles, dir, &root->origin.history) ||
       !FixtureFile(floor, "store-registration.json", roles, "registration", &root->origin.registration) ||
       !FixtureFile(history, "registration-incarnation.json", roles, "incarnation", &root->origin.incarnation)) return nullptr;
+  // The remaining CONTROL namespaces and the per-key directories below them,
+  // so the restricted read/write surface has real objects to act on.
+  napi_value identities;
+  napi_create_object(env, &identities);
+  for (const std::string name : {"transaction", "manifest", "reference", "tombstone", "manual"}) {
+    if (mkdirat(root->object, name.c_str(), 0700)) return nullptr;
+    int directory = openat(root->object, name.c_str(), kFixtureDir);
+    if (!FixtureObject(directory, roles, dir, &root->directory_identities[name])) return nullptr;
+    if (name == "transaction" || name == "manifest") {
+      if (mkdirat(directory, kSuccessorKey, 0700)) return nullptr;
+      int keyed = openat(directory, kSuccessorKey, kFixtureDir);
+      ServiceStoreIdentity keyed_identity;
+      if (!FixtureObject(keyed, roles, dir, &keyed_identity) || close(keyed)) return nullptr;
+      napi_set_named_property(env, identities, (name + "/" + kSuccessorKey).c_str(),
+                              ServiceStoreIdentityValue(env, keyed_identity));
+    }
+    if (close(directory)) return nullptr;
+  }
+  for (const auto& [name, identity] : root->directory_identities) {
+    napi_set_named_property(env, identities, name.c_str(), ServiceStoreIdentityValue(env, identity));
+  }
+  napi_set_named_property(env, identities, "floor/history", ServiceStoreIdentityValue(env, root->origin.history));
   Sha256 registration, incarnation;
   registration.Update("registration");
   incarnation.Update("incarnation");
@@ -80,6 +183,7 @@ napi_value FixtureControl(napi_env env, napi_callback_info) {
   if (close(locks) || close(floor) || close(history)) return nullptr;
   napi_set_named_property(env, result, "handle", WrapServiceStoreHandle(env, root));
   ServiceSetString(env, result, "key", kSuccessorKey);
+  napi_set_named_property(env, result, "identities", identities);
   return result;
 }
 
@@ -91,3 +195,6 @@ napi_value FixtureDropFlock(napi_env env, napi_callback_info info) {
       flock(held->object, LOCK_UN) != 0) return nullptr;
   return args[0];
 }
+#ifdef FIXTURE_SURFACE
+#include "successor-artifact-fixture.inc"
+#endif
