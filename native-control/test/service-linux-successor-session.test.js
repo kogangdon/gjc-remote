@@ -100,6 +100,29 @@ test('withLease keeps locks alive until async work settles and close rejection l
   assert.deepEqual(session.close(), { released: true });
 });
 
+test('async descendants cannot reuse an expired lease between or during later leases', async () => {
+  const { fake, session } = setup();
+  const stale = refused({ writes: 0, ambiguous: false });
+  let trigger, descendant;
+  const wait = new Promise(resolve => { trigger = resolve; });
+  await session.withLease(async () => {
+    descendant = wait.then(async () => {
+      assert.throws(() => session.readRecord('startup'), stale);
+      assert.throws(() => session.close(), stale);
+      await assert.rejects(session.withLease(async () => {}), stale);
+    });
+  });
+  const before = fake.calls.length;
+  await session.withLease(async () => {
+    trigger();
+    await descendant;
+    assert.equal(fake.calls.length, before);
+    assert.deepEqual(session.readRecord('startup'), { present: false });
+  });
+  assert.ok(fake.calls.length > before);
+  assert.deepEqual(session.close(), { released: true });
+});
+
 test('open refuses anything but exact plain data and calls no native method', () => {
   const fake = createSuccessorStoreNative();
   const good = () => ({ native: fake.native, ...fake.openInput() });
