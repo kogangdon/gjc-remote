@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
+import { parseCanonicalJsonBytes } from '@gjc-remote/shared/strict-json';
 
 import { successorNativeContract } from '../src/service-successor-native-provenance.js';
 import { LINUX_SUCCESSOR_SESSION_REFUSED, openLinuxSuccessorSession } from '../src/service-linux-successor-session.js';
@@ -68,6 +69,30 @@ test('the session passes the roles it was given and exposes them with a running 
   assert.deepEqual(session.roles, input.roles);
   assert.deepEqual(fake.calls[0].args, [input.roles, input.origin]);
   assert.equal(session.writes, 0);
+});
+
+test('withLease keeps locks alive until async work settles and close rejection leaves session state unchanged', async () => {
+  const { fake, session } = setup();
+  let enter;
+  let release;
+  const entered = new Promise((resolve) => { enter = resolve; });
+  const wait = new Promise((resolve) => { release = resolve; });
+  const closeCount = () => where(fake, 'close_service_handle').length;
+  const beforeCloseCount = closeCount();
+  const beforeHandles = fake.openHandles();
+  const work = session.withLease(async () => {
+    enter();
+    await wait;
+    return session.readRecord('startup');
+  });
+  await entered;
+  assert.throws(() => session.close(), refused({ writes: 0, ambiguous: false }));
+  assert.equal(closeCount(), beforeCloseCount);
+  assert.equal(fake.openHandles(), beforeHandles);
+  release();
+  assert.deepEqual(await work, { present: false });
+  assert.deepEqual(session.readRecord('startup'), { present: false }, 'the rejected close did not close the session');
+  assert.deepEqual(session.close(), { released: true });
 });
 
 test('open refuses anything but exact plain data and calls no native method', () => {
@@ -276,6 +301,24 @@ test('appendEntry reports the written entry and makes the session unusable when 
   assert.throws(() => session.readJournal(), refused({ ambiguous: true }));
   assert.equal(fake.calls.length, from, 'nothing but close works afterwards');
   assert.deepEqual(session.close, session.close);
+  assert.throws(() => session.close(), refused({ ambiguous: true }));
+  assert.equal(fake.openHandles(), 0);
+});
+
+test('appendEntry reports an uncertain head CAS after the replacement rename already took effect', () => {
+  const { fake, session } = setup();
+  session.readJournal();
+  fake.failCall('publish_service_file_atomic', 2,
+    { code: 'SERVICE_IO_FAILED', writes: 2, ambiguous: true }, { afterEffect: true });
+  assert.throws(() => session.appendEntry(entry(2), head(2)), (error) => {
+    refused({ writes: 3, ambiguous: true })(error);
+    assert.match(error.message, /head CAS outcome is uncertain/);
+    return true;
+  });
+  assert.deepEqual(fake.bytesAt([...TX, name(2)]), entry(2));
+  assert.deepEqual(fake.bytesAt([...TX, 'head.json']), head(2), 'the head replacement took effect before the injected fault');
+  assert.equal(session.writes, 3);
+  assert.throws(() => session.readJournal(), refused({ ambiguous: true }));
   assert.throws(() => session.close(), refused({ ambiguous: true }));
   assert.equal(fake.openHandles(), 0);
 });
@@ -522,6 +565,42 @@ test('floor history: list, create, read and publish use only issued names and th
   assert.deepEqual([publish.args[1], publish.args[3]], ['intent.json', null]);
   assert.throws(() => session.publishFloorHistory(RESERVE, 'intent.json', Buffer.from('i2')), refused({ ambiguous: false }));
   assert.equal(session.writes, 2);
+});
+
+test('readFloorBindings verifies the authoritative registration bytes against origin and live root binding', () => {
+  const fake = createSuccessorStoreNative();
+  const input = fake.openInput();
+  const session = openLinuxSuccessorSession({ native: fake.native, ...input });
+  const bindings = session.readFloorBindings();
+  assert.deepEqual(bindings, {
+    rootBindingFingerprint: input.origin.bindingFingerprint,
+    registrationFingerprint: parseCanonicalJsonBytes(fake.bytesAt(['floor', 'store-registration.json'])).registrationFingerprint,
+  });
+  assert.notEqual(bindings.registrationFingerprint, input.origin.registrationSha256);
+  assert.ok(Object.isFrozen(bindings));
+
+  fake.tamper(['floor', 'store-registration.json'], Buffer.from('{}'));
+  assert.throws(() => session.readFloorBindings(), refused({ ambiguous: true }));
+  assert.throws(() => session.readRecord('startup'), refused({ ambiguous: true }), 'a registration mismatch makes the session unusable');
+  assert.throws(() => session.close(), refused({ ambiguous: true }));
+});
+
+test('listFloorHistoryFiles returns the complete direct file listing with immutable file identities', () => {
+  const { fake, session } = setup();
+  fake.makeDirectory(['floor', 'history', HISTORY]);
+  fake.seedFile(['floor', 'history', HISTORY, 'state.json'], Buffer.from('s'));
+  fake.seedFile(['floor', 'history', HISTORY, 'intent.json'], Buffer.from('i'));
+  session.listFloorHistory();
+  const listing = session.listFloorHistoryFiles(HISTORY);
+  assert.deepEqual(listing.map(({ name }) => name), ['intent.json', 'state.json']);
+  assert.ok(listing.every(({ identity }) => identity.profile === 'service-control-file'));
+  assert.ok(Object.isFrozen(listing) && listing.every(Object.isFrozen));
+  const before = mark(fake);
+  assert.throws(() => session.listFloorHistoryFiles(RESERVE), refused({ ambiguous: false }));
+  assert.equal(fake.calls.length, before, 'unissued history names make no native call');
+
+  fake.seedFile(['floor', 'history', HISTORY, 'extra.json'], Buffer.from('x'));
+  assert.throws(() => session.listFloorHistoryFiles(HISTORY), refused({ ambiguous: false }));
 });
 
 test('floor history refuses names that were not issued, odd names and other files without a native call', () => {

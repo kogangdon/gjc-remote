@@ -5,8 +5,9 @@
 // close(), and never creates a root or a lock, repairs a head, retries a native
 // call or calls an export outside successorNativeContract.capabilities.
 import { createHash } from 'node:crypto';
-import { types } from 'node:util';
-import { isHex64, parseStrictJsonBytes } from '@gjc-remote/shared/strict-json';
+import { isDeepStrictEqual, types } from 'node:util';
+import { isHex64, parseCanonicalJsonBytes, parseStrictJsonBytes } from '@gjc-remote/shared/strict-json';
+import { validateServiceStoreRegistration } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { successorNativeContract } from './service-successor-native-provenance.js';
 
 export const LINUX_SUCCESSOR_SESSION_REFUSED = 'SERVICE_LINUX_SUCCESSOR_SESSION_REFUSED';
@@ -19,7 +20,7 @@ const FILE = 'service-control-file';
 const ENTRY = /^entry-([0-9]{16})\.json$/;
 const FLOOR_HISTORY = new RegExp(`^application-linux-x64-r[0-9]{16}-(bootstrap|(reserve|commit|abandon)-[0-9a-f]{64}-${KEY})$`);
 const FLOOR_FILES = Object.freeze(['intent.json', 'state.json']);
-const NAMESPACES = Object.freeze(['transaction', 'manifest', 'reference', 'tombstone', 'floor']);
+const NAMESPACES = Object.freeze(['transaction', 'manifest', 'reference', 'tombstone', 'floor', 'manual', 'locks']);
 const ROLE_KEYS = ['management', 'bot', 'recovery', 'daemon', 'system'];
 const ORIGIN_KEYS = ['bindingFingerprint', 'rootWitness', 'history', 'registration', 'registrationSha256', 'incarnation', 'incarnationSha256'];
 const IDENTITY_KEYS = ['profile', 'kind', 'device', 'inode', 'mode', 'owner', 'securitySha256'];
@@ -28,7 +29,12 @@ const LOCK_ORDER = Object.freeze([['artifact', null, 'artifact'], ['shared-templ
 const NATIVE_USED = Object.freeze(['open_successor_control', 'acquire_successor_lock', 'close_service_handle',
   'open_service_directory', 'read_service_file', 'list_service_directory', 'publish_service_file_atomic',
   'remove_service_object_exact']);
+const SYSTEMD_USED = Object.freeze(['open_linux_service_scope', 'read_linux_service_object', 'publish_linux_service_object',
+  'remove_linux_service_object', 'read_linux_service_cgroup']);
 if (!NATIVE_USED.every((name) => successorNativeContract.capabilities.includes(name))) {
+  throw new Error('successor session uses an export outside the native contract');
+}
+if (!SYSTEMD_USED.every((name) => successorNativeContract.capabilities.includes(name))) {
   throw new Error('successor session uses an export outside the native contract');
 }
 
@@ -133,6 +139,12 @@ function validateOpen(input) {
     if (typeof fn !== 'function' || types.isProxy(fn)) refuse(`native ${name}`);
     fns.set(name, fn);
   }
+  for (const name of SYSTEMD_USED) {
+    if (!Object.hasOwn(native, name)) continue;
+    const fn = native[name];
+    if (typeof fn !== 'function' || types.isProxy(fn)) refuse(`native ${name}`);
+    fns.set(name, fn);
+  }
   if (!exactData(roles, ROLE_KEYS) || !ROLE_KEYS.every((key) => uint32(roles[key]))) refuse('roles');
   if (!exactData(origin, ORIGIN_KEYS) || !isHex64(origin.bindingFingerprint) || !isHex64(origin.registrationSha256) ||
       !isHex64(origin.incarnationSha256)) refuse('origin');
@@ -155,21 +167,24 @@ function validateOpen(input) {
   }
   return {
     native, fns,
+    systemdAvailable: SYSTEMD_USED.every((name) => fns.has(name)),
     roles: Object.freeze(Object.fromEntries(ROLE_KEYS.map((key) => [key, roles[key]]))),
     origin: originCopy, locks: lockCopy,
   };
 }
 
 export function openLinuxSuccessorSession(input) {
-  const { native, fns, roles, origin, locks } = validateOpen(input);
+  const { native, fns, roles, origin, locks, systemdAvailable } = validateOpen(input);
   let phase = 'open';
   let total = 0;
   let call = { writes: 0 };
+  let activeLeases = 0;
   const stack = [];
   const floorNames = new Set();
   const namespaces = new Map();
   const handles = {};
   let control;
+  let rootBinding;
   let journal = null;
 
   function fail(message, ambiguous = false, cause) {
@@ -241,6 +256,74 @@ export function openLinuxSuccessorSession(input) {
       if (ours.has(error)) throw error;
       phase = 'unusable';
       throw refusal('unexpected session failure', call.writes, true, error);
+    }
+  }
+
+  function requireLease() {
+    if (phase !== 'open') throw refusal(phase === 'closed' ? 'session closed' : 'session unusable', 0, phase === 'unusable');
+    if (activeLeases === 0) throw refusal('session operation requires an active lease', 0, false);
+  }
+
+  function leasedInvoke(name, ...args) {
+    call = { writes: 0 };
+    requireLease();
+    let result;
+    try {
+      result = Reflect.apply(fns.get(name), native, args);
+    } catch (error) {
+      let writes = 0;
+      let ambiguous = false;
+      try {
+        if (error !== null && typeof error === 'object') {
+          if (isWrites(error.writes)) writes = error.writes;
+          ambiguous = error.ambiguous === true;
+        }
+      } catch { ambiguous = true; }
+      addWrites(writes);
+      if (ambiguous && phase === 'open') phase = 'unusable';
+      throw refusal(`${name} refused`, call.writes, ambiguous, error);
+    }
+    const writes = plain(result) ? own(result, 'writes') : undefined;
+    if (isWrites(writes)) addWrites(writes);
+    return result;
+  }
+
+  function systemdOpenScope(key, access) {
+    requireLease();
+    need(systemdAvailable, 'systemd native surface');
+    need((key === null || key === KEY) && (access === 'read-existing' || access === 'mutate'), 'systemd scope');
+    const result = leasedInvoke('open_linux_service_scope', roles, key, access);
+    // Register a native handle before checking any other part of the result.
+    adopt(result);
+    return result;
+  }
+
+  function systemdReadObject(scope, objectKind) {
+    return leasedInvoke('read_linux_service_object', scope, objectKind);
+  }
+
+  function systemdPublishObject(scope, objectKind, bytes, expected) {
+    return leasedInvoke('publish_linux_service_object', scope, objectKind, bytes, expected, handles.serviceKey);
+  }
+
+  function systemdRemoveObject(scope, objectKind, expected) {
+    return leasedInvoke('remove_linux_service_object', scope, objectKind, expected, handles.serviceKey);
+  }
+
+  function systemdReadCgroup(path) {
+    requireLease();
+    need(systemdAvailable, 'systemd native surface');
+    return leasedInvoke('read_linux_service_cgroup', path);
+  }
+
+  async function withLease(callback) {
+    if (typeof callback !== 'function' || types.isProxy(callback)) throw refusal('lease callback', 0, false);
+    if (phase !== 'open') throw refusal(phase === 'closed' ? 'session closed' : 'session unusable', 0, phase === 'unusable');
+    activeLeases += 1;
+    try {
+      return await callback();
+    } finally {
+      activeLeases -= 1;
     }
   }
 
@@ -369,6 +452,10 @@ export function openLinuxSuccessorSession(input) {
       check(id !== null, `root binding ${name}`);
       namespaces.set(name, id);
     }
+    rootBinding = Object.freeze({
+      bindingFingerprint: origin.bindingFingerprint,
+      directoryIdentities: Object.freeze(Object.fromEntries(namespaces)),
+    });
     for (const [scope, key, member] of LOCK_ORDER) {
       const acquired = invoke('acquire_successor_lock', control, scope, key, locks[scope]);
       adopt(acquired);
@@ -453,7 +540,7 @@ export function openLinuxSuccessorSession(input) {
             handles.serviceKey);
         } catch (error) {
           if (phase === 'open') phase = 'unusable';
-          throw refusal('entry was published but the head was not', call.writes, true, error);
+          throw refusal('entry was published; head CAS outcome is uncertain', call.writes, true, error);
         }
         journal = null;
         return Object.freeze({ sequence, writes: call.writes });
@@ -524,6 +611,46 @@ export function openLinuxSuccessorSession(input) {
     });
   }
 
+  function readFloorBindings() {
+    return op(() => {
+      const directory = namespaceDirectory('floor', false);
+      const record = readFile(directory, 'store-registration.json');
+      check(record.present && record.facts.sha256 === origin.registrationSha256 &&
+        origin.registration.device === record.facts.device && origin.registration.inode === record.facts.inode &&
+        origin.registration.mode === record.facts.mode && origin.registration.owner === record.facts.owner &&
+        origin.registration.securitySha256 === record.facts.securitySha256, 'store registration identity');
+      let registration;
+      try {
+        registration = parseCanonicalJsonBytes(record.bytes);
+        validateServiceStoreRegistration(registration);
+      } catch (error) {
+        fail('store registration', true, error);
+      }
+      const rolesMatch = ROLE_KEYS.every((key) => registration.roles[key].value === `uid:${roles[key]}`);
+      check(registration.platform === 'linux' && registration.architecture === 'x64' && rolesMatch &&
+        registration.rootBinding.bindingFingerprint === rootBinding.bindingFingerprint &&
+        isDeepStrictEqual(registration.rootBinding.directoryIdentities, rootBinding.directoryIdentities) &&
+        isDeepStrictEqual(registration.historyRootIdentity, origin.history), 'store registration binding');
+      return Object.freeze({
+        rootBindingFingerprint: rootBinding.bindingFingerprint,
+        registrationFingerprint: registration.registrationFingerprint,
+      });
+    });
+  }
+
+  function listFloorHistoryFiles(name) {
+    return op(() => {
+      need(typeof name === 'string' && floorNames.has(name), 'floor history name was not issued in this session');
+      const listing = listDirectory(openFloorEntry(name, false), handles.artifact);
+      const result = [];
+      for (const [file, id] of [...listing.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
+        need(FLOOR_FILES.includes(file) && id.profile === FILE, `unknown floor history file ${file}`);
+        result.push(Object.freeze({ name: file, identity: id }));
+      }
+      return Object.freeze(result);
+    });
+  }
+
   function createFloorHistory(name) {
     return op(() => {
       need(typeof name === 'string' && FLOOR_HISTORY.test(name), 'floor history name');
@@ -553,6 +680,7 @@ export function openLinuxSuccessorSession(input) {
   }
 
   function close() {
+    if (activeLeases > 0) throw refusal('session lease is active', 0, false);
     if (phase === 'closed') throw refusal('session closed', 0, false);
     const uncertain = phase === 'unusable';
     phase = 'closed';
@@ -568,8 +696,17 @@ export function openLinuxSuccessorSession(input) {
     control,
     roles,
     locks: Object.freeze({ artifact: handles.artifact, sharedTemplate: handles.sharedTemplate, serviceKey: handles.serviceKey }),
+    systemd: systemdAvailable ? Object.freeze({
+      assertLease: requireLease,
+      openScope: systemdOpenScope,
+      readObject: systemdReadObject,
+      publishObject: systemdPublishObject,
+      removeObject: systemdRemoveObject,
+      readCgroup: systemdReadCgroup,
+    }) : null,
     get writes() { return total; },
     readJournal, appendEntry, readRecord, publishRecord, removeRecord,
-    listFloorHistory, createFloorHistory, readFloorHistory, publishFloorHistory, close,
+    listFloorHistory, readFloorBindings, listFloorHistoryFiles,
+    createFloorHistory, readFloorHistory, publishFloorHistory, withLease, close,
   });
 }

@@ -12,10 +12,6 @@ import { LINUX_SUCCESSOR_SERVICE_KEY, linuxSuccessorCommandArgv } from './servic
 // slow or fails: it reports what it observed and the caller decides. Only the
 // isolated-guest successor controller may construct it.
 
-const NATIVE_NAMES = Object.freeze([
-  'open_linux_service_scope', 'read_linux_service_object', 'publish_linux_service_object',
-  'remove_linux_service_object', 'read_linux_service_cgroup',
-]);
 const SHOW_BYTES = 64 * 1024;
 const SYSTEMD_ROOT = '/etc/systemd/system';
 const LINK_TARGET = `${SYSTEMD_ROOT}/gjc-remote-daemon@.service`;
@@ -23,7 +19,6 @@ const CGROUP_ROOT = '/sys/fs/cgroup/system.slice';
 const OBJECT_STATES = new Set(['file', 'directory', 'symlink', 'absent', 'parent-absent']);
 const SNAPSHOT_KEYS = Object.freeze(['objectKind', 'state', 'parentIdentity', 'containerIdentity', 'bytes', 'facts', 'target']);
 const CGROUP_KEYS = Object.freeze(['identity', 'processes', 'treeFingerprint', 'processCount']);
-const LOCK_KEYS = Object.freeze(['artifact', 'sharedTemplate', 'serviceKey']);
 const RELEASE_KEYS = Object.freeze(['entrypointPath', 'applicationManifestFingerprint']);
 
 function refuse(operation, reason, writes = 0, ambiguous = false, extra = {}) {
@@ -57,8 +52,11 @@ function writesOf(value) {
 // A failure of an injected call: keep one module code, the lower-bound write
 // count and the ambiguity the callee reported; never its text or output.
 function rethrow(operation, error, fallbackReason) {
-  const nativeCode = typeof error?.code === 'string' ? error.code : null;
-  const reason = typeof error?.reason === 'string' ? error.reason : fallbackReason;
+  const source = error?.code === 'SERVICE_LINUX_SUCCESSOR_SESSION_REFUSED' && error.cause !== undefined
+    ? error.cause : error;
+  const nativeCode = typeof source?.code === 'string' ? source.code : null;
+  const reason = typeof error?.reason === 'string' ? error.reason
+    : typeof source?.reason === 'string' ? source.reason : fallbackReason;
   refuse(operation, reason, writesOf(error?.writes), error?.ambiguous === true, { nativeCode });
 }
 
@@ -76,19 +74,20 @@ function validateSnapshot(snapshot, objectKind, operation, writes = 0) {
   return snapshot;
 }
 
-function nativeSurface(native) {
-  if (native === null || typeof native !== 'object' ||
-      NATIVE_NAMES.some((name) => typeof native[name] !== 'function')) {
-    refuse('create_linux_successor_driver', 'native');
-  }
-  return native;
-}
-
-function lockSet(locks) {
-  if (!exactKeys(locks, LOCK_KEYS) || LOCK_KEYS.some((key) => locks[key] === null || typeof locks[key] !== 'object')) {
-    refuse('create_linux_successor_driver', 'locks');
-  }
-  return locks;
+function sessionSurface(session) {
+  const lease = session !== null && typeof session === 'object' && !types.isProxy(session)
+    ? Object.getOwnPropertyDescriptor(session, 'withLease') : undefined;
+  const systemdField = session !== null && typeof session === 'object' && !types.isProxy(session)
+    ? Object.getOwnPropertyDescriptor(session, 'systemd') : undefined;
+  const methods = ['assertLease', 'openScope', 'readObject', 'publishObject', 'removeObject', 'readCgroup'];
+  const systemd = systemdField !== undefined && Object.hasOwn(systemdField, 'value') ? systemdField.value : null;
+  if (!plain(session) || lease === undefined || !Object.hasOwn(lease, 'value') || typeof lease.value !== 'function' ||
+      types.isProxy(lease.value) || !exactKeys(systemd, methods) ||
+      methods.some((name) => {
+        const field = Object.getOwnPropertyDescriptor(systemd, name);
+        return field === undefined || !Object.hasOwn(field, 'value') || typeof field.value !== 'function' || types.isProxy(field.value);
+      })) refuse('create_linux_successor_driver', 'session');
+  return { systemd, withLease: lease.value };
 }
 
 function parseShow(text, properties, operation) {
@@ -122,23 +121,21 @@ function commandResult(result, operation) {
 }
 
 /**
- * Only the isolated-guest successor controller may call this. `locks` are the
- * three lock handles of the open successor session; every object this driver
- * changes belongs to the service-key lock. The returned object has no close:
- * its scope handles are released with the session's root, and the driver
- * itself performs no native call outside the five it needs.
+ * Only the isolated-guest successor controller may call this. The session owns
+ * every native handle and lock; this driver sees only its lease-bound systemd
+ * surface. The returned object has no close because its scope handles are
+ * released with the session's root.
  */
 export function createLinuxSuccessorDriver(options) {
-  const keys = ['native', 'roles', 'locks', 'invoke', 'configuration', 'serviceKey'];
+  const keys = ['session', 'invoke', 'configuration', 'serviceKey'];
   if (!exactKeys(options, keys)) refuse('create_linux_successor_driver', 'options');
   if (options.serviceKey !== LINUX_SUCCESSOR_SERVICE_KEY) refuse('create_linux_successor_driver', 'service-key');
   if (typeof options.invoke !== 'function' || types.isProxy(options.invoke)) {
     refuse('create_linux_successor_driver', 'invoke');
   }
-  if (!plain(options.roles) || !plain(options.configuration)) refuse('create_linux_successor_driver', 'options');
-  const native = nativeSurface(options.native);
-  const locks = lockSet(options.locks);
-  const { roles, configuration, invoke } = options;
+  if (!plain(options.configuration)) refuse('create_linux_successor_driver', 'options');
+  const { systemd, withLease } = sessionSurface(options.session);
+  const { configuration, invoke } = options;
   const serviceKey = LINUX_SUCCESSOR_SERVICE_KEY;
   const unit = linuxServiceUnitName('daemon', serviceKey);
   const argvs = linuxSuccessorCommandArgv();
@@ -151,7 +148,7 @@ export function createLinuxSuccessorDriver(options) {
   function scope(slot, key, access, operation) {
     if (scopes[slot] !== null) return scopes[slot];
     let result;
-    try { result = native.open_linux_service_scope(roles, key, access); }
+    try { result = systemd.openScope(key, access); }
     catch (error) { rethrow(operation, error, 'scope'); }
     if (!exactKeys(result, ['handle', 'parentIdentity', 'writes']) || result.handle === null ||
         typeof result.handle !== 'object' || result.writes !== 0) refuse(operation, 'scope');
@@ -162,7 +159,7 @@ export function createLinuxSuccessorDriver(options) {
   function read(slot, key, objectKind, operation) {
     const handle = scope(slot, key, 'read-existing', operation);
     let result;
-    try { result = native.read_linux_service_object(handle, objectKind); }
+    try { result = systemd.readObject(handle, objectKind); }
     catch (error) { rethrow(operation, error, 'read'); }
     if (!exactKeys(result, ['snapshot', 'writes']) || result.writes !== 0) refuse(operation, 'read');
     return validateSnapshot(result.snapshot, objectKind, operation);
@@ -179,7 +176,7 @@ export function createLinuxSuccessorDriver(options) {
   function publish(objectKind, bytes, expected, operation, check) {
     const handle = scope('instanceMutate', serviceKey, 'mutate', operation);
     let result;
-    try { result = native.publish_linux_service_object(handle, objectKind, bytes, expected, locks.serviceKey); }
+    try { result = systemd.publishObject(handle, objectKind, bytes, expected); }
     catch (error) { rethrow(operation, error, 'publish'); }
     const writes = exactKeys(result, ['snapshot', 'writes']) ? writesOf(result.writes) : 0;
     if (writes < 1) refuse(operation, 'publish', 0, true);
@@ -191,7 +188,7 @@ export function createLinuxSuccessorDriver(options) {
   function remove(objectKind, expected, operation) {
     const handle = scope('instanceMutate', serviceKey, 'mutate', operation);
     let result;
-    try { result = native.remove_linux_service_object(handle, objectKind, expected, locks.serviceKey); }
+    try { result = systemd.removeObject(handle, objectKind, expected); }
     catch (error) { rethrow(operation, error, 'remove'); }
     const writes = exactKeys(result, ['snapshot', 'writes']) ? writesOf(result.writes) : 0;
     if (writes < 1) refuse(operation, 'remove', 0, true);
@@ -204,6 +201,7 @@ export function createLinuxSuccessorDriver(options) {
 
   async function command(argv, operation, reason) {
     let result;
+    systemd.assertLease();
     try { result = await invoke(argv); }
     catch (error) { rethrow(operation, error, reason); }
     return commandResult(result, operation);
@@ -226,85 +224,99 @@ export function createLinuxSuccessorDriver(options) {
     // unloaded: InvocationID is empty and MainPID and the timestamps are zero.
     // That is neither an error nor proof that the stop was clean.
     async observe() {
-      const operation = 'observe_linux_successor_service';
-      const objects = {
-        template: read('sharedRead', null, 'daemon-template', operation),
-        dropinDirectory: read('instanceRead', serviceKey, 'daemon-dropin-directory', operation),
-        dropin: read('instanceRead', serviceKey, 'daemon-dropin', operation),
-        enablementLink: read('instanceRead', serviceKey, 'enablement-link', operation),
-        enablementDirectory: read('sharedRead', null, 'enablement-directory', operation),
-      };
-      const shown = await command(showArgv, operation, 'show');
-      if (shown.code !== 0 || shown.writes !== 0) refuse(operation, 'show');
-      const manager = parseShow(shown.stdout, properties, operation);
-      let cgroup;
-      try { cgroup = native.read_linux_service_cgroup(cgroupPath); }
-      catch (error) { rethrow(operation, error, 'cgroup'); }
-      validateCgroup(cgroup, operation);
-      let resourceFingerprint;
-      try { resourceFingerprint = linuxServiceResourceFingerprint(descriptor(objects)); }
-      catch (error) { rethrow(operation, error, 'resource'); }
-      return Object.freeze({ objects: Object.freeze(objects), manager, cgroup, resourceFingerprint });
+      return withLease(async () => {
+        const operation = 'observe_linux_successor_service';
+        const objects = {
+          template: read('sharedRead', null, 'daemon-template', operation),
+          dropinDirectory: read('instanceRead', serviceKey, 'daemon-dropin-directory', operation),
+          dropin: read('instanceRead', serviceKey, 'daemon-dropin', operation),
+          enablementLink: read('instanceRead', serviceKey, 'enablement-link', operation),
+          enablementDirectory: read('sharedRead', null, 'enablement-directory', operation),
+        };
+        const shown = await command(showArgv, operation, 'show');
+        if (shown.code !== 0 || shown.writes !== 0) refuse(operation, 'show');
+        const manager = parseShow(shown.stdout, properties, operation);
+        let cgroup;
+        try { cgroup = systemd.readCgroup(cgroupPath); }
+        catch (error) { rethrow(operation, error, 'cgroup'); }
+        validateCgroup(cgroup, operation);
+        let resourceFingerprint;
+        try { resourceFingerprint = linuxServiceResourceFingerprint(descriptor(objects)); }
+        catch (error) { rethrow(operation, error, 'resource'); }
+        return Object.freeze({ objects: Object.freeze(objects), manager, cgroup, resourceFingerprint });
+      });
     },
 
     async unlinkEnablement(expected) {
-      const operation = 'unlink_linux_successor_enablement';
-      expectedOperand(expected, 'enablement-link', 'symlink', operation);
-      if (expected === null) refuse(operation, 'expected');
-      return remove('enablement-link', expected, operation);
+      return withLease(async () => {
+        const operation = 'unlink_linux_successor_enablement';
+        expectedOperand(expected, 'enablement-link', 'symlink', operation);
+        if (expected === null) refuse(operation, 'expected');
+        return remove('enablement-link', expected, operation);
+      });
     },
 
     async publishDropin(input) {
-      const operation = 'publish_linux_successor_dropin';
-      if (!exactKeys(input, ['restart', 'release', 'expected']) ||
-          !exactKeys(input.release, RELEASE_KEYS)) refuse(operation, 'input');
-      expectedOperand(input.expected, 'daemon-dropin', 'file', operation);
-      let bytes;
-      try {
-        bytes = renderLinuxDaemonDropin({
-          configuration, entrypointPath: input.release.entrypointPath, restart: input.restart,
-          releaseFingerprint: input.release.applicationManifestFingerprint,
-        });
-      } catch { refuse(operation, 'render'); }
-      return publish('daemon-dropin', bytes, input.expected, operation,
-        (snapshot) => snapshot.state === 'file' && snapshot.bytes.equals(bytes));
+      return withLease(async () => {
+        const operation = 'publish_linux_successor_dropin';
+        if (!exactKeys(input, ['restart', 'release', 'expected']) ||
+            !exactKeys(input.release, RELEASE_KEYS)) refuse(operation, 'input');
+        expectedOperand(input.expected, 'daemon-dropin', 'file', operation);
+        let bytes;
+        try {
+          bytes = renderLinuxDaemonDropin({
+            configuration, entrypointPath: input.release.entrypointPath, restart: input.restart,
+            releaseFingerprint: input.release.applicationManifestFingerprint,
+          });
+        } catch { refuse(operation, 'render'); }
+        return publish('daemon-dropin', bytes, input.expected, operation,
+          (snapshot) => snapshot.state === 'file' && snapshot.bytes.equals(bytes));
+      });
     },
 
     async reload() {
-      return command(argvs.reload, 'reload_linux_successor_manager', 'reload');
+      return withLease(() => command(argvs.reload, 'reload_linux_successor_manager', 'reload'));
     },
 
     async start() {
-      return command(argvs.start, 'start_linux_successor_unit', 'start');
+      return withLease(() => command(argvs.start, 'start_linux_successor_unit', 'start'));
     },
 
     // At most once per driver instance. There is no retry, signal or
     // fallback; a slow or failed stop is reported as observed.
     async stop() {
-      const operation = 'stop_linux_successor_unit';
-      if (stopCalled) refuse(operation, 'stop-repeated');
-      stopCalled = true;
-      return command(argvs.stop, operation, 'stop');
+      return withLease(async () => {
+        const operation = 'stop_linux_successor_unit';
+        if (stopCalled) refuse(operation, 'stop-repeated');
+        stopCalled = true;
+        return command(argvs.stop, operation, 'stop');
+      });
     },
 
     async enable() {
-      const operation = 'enable_linux_successor_unit';
-      return publish('enablement-link', null, null, operation,
-        (snapshot) => snapshot.state === 'symlink');
+      return withLease(() => {
+        const operation = 'enable_linux_successor_unit';
+        return publish('enablement-link', null, null, operation,
+          (snapshot) => snapshot.state === 'symlink');
+      });
     },
 
     async removeDropin(expected) {
-      const operation = 'remove_linux_successor_dropin';
-      expectedOperand(expected, 'daemon-dropin', 'file', operation);
-      if (expected === null) refuse(operation, 'expected');
-      return remove('daemon-dropin', expected, operation);
+      return withLease(async () => {
+        const operation = 'remove_linux_successor_dropin';
+        expectedOperand(expected, 'daemon-dropin', 'file', operation);
+        if (expected === null) refuse(operation, 'expected');
+        return remove('daemon-dropin', expected, operation);
+      });
     },
 
     async removeDropinDirectory(expected) {
-      const operation = 'remove_linux_successor_dropin_directory';
-      expectedOperand(expected, 'daemon-dropin-directory', 'directory', operation);
-      if (expected === null) refuse(operation, 'expected');
-      return remove('daemon-dropin-directory', expected, operation);
+      return withLease(async () => {
+        const operation = 'remove_linux_successor_dropin_directory';
+        expectedOperand(expected, 'daemon-dropin-directory', 'directory', operation);
+        if (expected === null) refuse(operation, 'expected');
+        return remove('daemon-dropin-directory', expected, operation);
+      });
     },
   });
 }

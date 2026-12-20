@@ -89,11 +89,12 @@ function validate(input) {
   const fields = exactData(input, ['session', 'native', 'source', 'transaction', 'original'], ['signal']);
   if (fields === null) throw refuse();
   const { session, native, source, transaction, original, signal } = fields;
-  // Only these two members of the session are read, as data properties.
+  // Session authority and its lease runner are read only as data properties.
   const control = ownValue(session, 'control');
   const lock = field(session, 'locks', 'artifact');
+  const withLease = ownValue(session, 'withLease');
   if (control === null || typeof control !== 'object' || lock === null || typeof lock !== 'object' ||
-      native === null || typeof native !== 'object') throw refuse();
+      typeof withLease !== 'function' || native === null || typeof native !== 'object') throw refuse();
   const natives = {};
   for (const name of NATIVE) {
     natives[name] = native[name];
@@ -153,7 +154,8 @@ function validate(input) {
   if (release === null || !isHex64(release.artifactFingerprint) || release.artifactFingerprint === archiveSha256) throw refuse();
   validateServiceNativeIdentity(release.directoryIdentity, 'linux', 'service-release-directory');
   return {
-    natives, native, control, lock, signal, original: structuredClone(release), files, archiveSha256, manifestFingerprint, treeFingerprint,
+    natives, native, session, withLease, control, lock, signal, original: structuredClone(release), files,
+    archiveSha256, manifestFingerprint, treeFingerprint,
     consume: parts.consume, source,
     scratchName: `${identity.serviceKey}-${identity.transactionNonce}-application`,
   };
@@ -166,6 +168,7 @@ function checkpoint(ctx) {
 
 function account(state, error) {
   const writes = ownValue(error, 'writes');
+  if (ownValue(error, 'ambiguous') === true) state.unknown = true;
   if (!Number.isSafeInteger(writes) || writes < 0) {
     state.unknown = true;
     return 0;
@@ -245,6 +248,7 @@ function ensureAbsent(ctx, directory, name) {
 }
 
 function createDirectory(ctx, parent, name) {
+  checkpoint(ctx);
   const raw = call(ctx, 'open_service_directory', parent, name, 'create-new', null, ctx.lock);
   const handle = adopt(ctx, raw);
   const values = receive(ctx, raw, ['handle', 'identity', 'writes']);
@@ -256,6 +260,7 @@ async function streamFile(ctx, parent, entry, chunks) {
   const name = entry.path.slice(entry.path.lastIndexOf('/') + 1);
   const profile = entry.executablePolicy === 'required' ? 'service-release-executable' : 'service-release-file';
   if (chunks === null || chunks === undefined || typeof chunks[Symbol.asyncIterator] !== 'function') throw refuse();
+  checkpoint(ctx);
   const begun = call(ctx, 'begin_service_artifact_write', parent, name, entry.size, entry.sha256, ctx.lock);
   const writer = adopt(ctx, begun);
   receive(ctx, begun, ['handle', 'identity', 'writes']);
@@ -270,12 +275,14 @@ async function streamFile(ctx, parent, entry, chunks) {
     }
     for (let at = 0; at < part.length; at += CHUNK_BYTES) {
       const piece = part.subarray(at, Math.min(at + CHUNK_BYTES, part.length));
+      checkpoint(ctx);
       const written = receive(ctx, call(ctx, 'write_service_artifact_chunk', writer, offset, piece), ['nextOffset', 'writes']);
       if (written.nextOffset !== offset + piece.length) throw refuse();
       offset = written.nextOffset;
     }
   }
   if (offset !== entry.size) throw refuse();
+  checkpoint(ctx);
   let finished;
   try {
     finished = call(ctx, 'finish_service_artifact_write', writer, profile);
@@ -315,6 +322,7 @@ function sameEntry(entry, expected) {
 }
 
 function sealDirectory(ctx, handle, identity) {
+  checkpoint(ctx);
   const raw = call(ctx, 'seal_service_directory', handle, identity, ctx.lock);
   const values = receive(ctx, raw, ['handle', 'identity', 'writes']);
   validateServiceNativeIdentity(values.identity, 'linux', 'service-release-directory');
@@ -328,6 +336,7 @@ function sealDirectory(ctx, handle, identity) {
 // created, so only the current path is ever open.
 function sealTree(ctx, node, handle) {
   for (const child of node.children) {
+    checkpoint(ctx);
     const raw = call(ctx, 'open_service_directory', handle, child.name, 'write-existing', child.identity, ctx.lock);
     const opened = adopt(ctx, raw);
     const values = receive(ctx, raw, ['handle', 'identity', 'writes']);
@@ -397,7 +406,7 @@ async function run(ctx, input) {
   checkpoint(ctx);
   const sealed = sealTree(ctx, ctx.tree.candidate.node, candidate.handle);
   checkpoint(ctx);
-  // From here the rename is never abandoned: no signal or clock check follows.
+  // Once invoked, rename settlement is never preempted; post-rename expiry is reported as late.
   const raw = call(ctx, 'publish_service_directory_no_replace', candidate.handle, ctx.releases.handle,
     ctx.archiveSha256, sealed, ctx.lock);
   state.published = true;
@@ -442,14 +451,26 @@ export async function publishLinuxSuccessorRelease(input) {
     ledger: [],
     state: { writes: 0, unknown: false, published: false, late: false, stopped: false },
   };
-  let outcome = null;
-  let failed = false;
+  const fields = exactData(input, ['session', 'native', 'source', 'transaction', 'original'], ['signal']);
+  const session = fields?.session;
+  const withLease = ownValue(session, 'withLease');
+  if (typeof withLease !== 'function') throw refusal(ctx.state);
+  ctx.session = session;
+  ctx.withLease = withLease;
   try {
-    outcome = await run(ctx, input);
+    return await Reflect.apply(ctx.withLease, ctx.session, [async () => {
+      let outcome = null;
+      let failed = false;
+      try {
+        outcome = await run(ctx, input);
+      } catch {
+        failed = true;
+      }
+      const closeFailure = closeAll(ctx);
+      if (failed || closeFailure !== null) throw refusal(ctx.state);
+      return Object.freeze({ ...outcome, writes: ctx.state.writes });
+    }]);
   } catch {
-    failed = true;
+    throw refusal(ctx.state);
   }
-  const closeFailure = closeAll(ctx);
-  if (failed || closeFailure !== null) throw refusal(ctx.state);
-  return Object.freeze({ ...outcome, writes: ctx.state.writes });
 }

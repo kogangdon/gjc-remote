@@ -29,6 +29,7 @@ function nativeError(code, operation, writes = 0, ambiguous = false) {
 
 export function createSuccessorSystemdNative({ serviceKey, roles, locks, cgroupPath }) {
   const calls = [];
+  const scopeHandles = new Set();
   let inode = 100;
   const nextIdentity = () => ({ device: '64768', inode: String(inode += 1) });
   const objects = {
@@ -81,7 +82,10 @@ export function createSuccessorSystemdNative({ serviceKey, roles, locks, cgroupP
           (key !== null && key !== serviceKey) || (access !== 'read-existing' && access !== 'mutate')) {
         throw nativeError('SERVICE_INVALID', 'open_linux_service_scope');
       }
-      return { handle: { kind: 'scope', key, access, roles: givenRoles }, parentIdentity: { ...PARENT }, writes: 0 };
+      const handle = { kind: 'scope', key, access, roles: givenRoles };
+      scopeHandles.add(handle);
+      calls.at(-1).opened = handle;
+      return { handle, parentIdentity: { ...PARENT }, writes: 0 };
     },
     read_linux_service_object(...args) {
       calls.push({ name: 'read_linux_service_object', args });
@@ -165,6 +169,15 @@ export function createSuccessorSystemdNative({ serviceKey, roles, locks, cgroupP
   return {
     native,
     calls,
+    setContext(context) {
+      roles = context.roles;
+      locks = context.locks;
+    },
+    closeScope(handle) {
+      calls.push({ name: 'close_service_handle', args: [handle] });
+      if (!scopeHandles.delete(handle)) throw nativeError('SERVICE_INVALID', 'close_service_handle');
+      return undefined;
+    },
     set(kind, patch) { Object.assign(objects[kind], patch, { identity: nextIdentity() }); },
     setCgroup(value) { cgroup = value; },
     snapshot,

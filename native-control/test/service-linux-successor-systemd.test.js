@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createLinuxSuccessorDriver } from '../src/service-linux-successor-systemd.js';
+import { openLinuxSuccessorSession } from '../src/service-linux-successor-session.js';
 import { LINUX_SUCCESSOR_SERVICE_KEY, createLinuxSuccessorInvokeForTest } from '../src/service-linux-successor-command.js';
 import {
   linuxServiceResourceFingerprint, linuxServiceShowArgv, linuxServiceUnitName, renderLinuxDaemonDropin,
 } from '../src/service-linux.js';
 import { SUCCESSOR_SYSTEMD_NATIVE_NAMES, createSuccessorSystemdNative } from '../test-fixtures/successor-systemd-native.mjs';
+import { createSuccessorStoreNative } from '../test-fixtures/successor-store-native.mjs';
 
 // Deterministic doubles ONLY: an in-memory fake of the seven native calls and a
 // fake spawn behind the real command allow list. Nothing here needs, and the
@@ -49,21 +51,35 @@ function showText(values) {
 }
 
 function rig({ show = LOADED, exits = {}, drift = false } = {}) {
-  const locks = { artifact: { name: 'artifact' }, sharedTemplate: { name: 'shared' }, serviceKey: { name: 'key' } };
-  const fake = createSuccessorSystemdNative({ serviceKey: KEY, roles: ROLES, locks, cgroupPath: CGROUP });
+  return configuredRig({ show, exits, drift });
+}
+
+function configuredRig({ show = LOADED, exits = {}, native = {}, invoke: invokeOverride, drift = false } = {}) {
+  const store = createSuccessorStoreNative();
+  const input = store.openInput();
+  const fake = createSuccessorSystemdNative({ serviceKey: KEY, roles: input.roles, locks: {}, cgroupPath: CGROUP });
   const spawned = [];
   const state = { show };
-  const invoke = createLinuxSuccessorInvokeForTest({ unit: UNIT }, (program, argv) => {
+  const defaultInvoke = createLinuxSuccessorInvokeForTest({ unit: UNIT }, (program, argv) => {
     spawned.push({ program, argv: [...argv] });
     const verb = argv[0];
     const status = exits[verb] ?? 0;
     const text = verb === 'show' ? showText(state.show) : '';
     return { pid: 99, status, signal: null, stdout: Buffer.from(text), stderr: Buffer.alloc(0) };
   });
-  const driver = createLinuxSuccessorDriver({
-    native: fake.native, roles: ROLES, locks, invoke, configuration: CONFIGURATION, serviceKey: KEY,
-  });
-  return { driver, fake, spawned, locks, state, invoke };
+  const invoke = invokeOverride ?? defaultInvoke;
+  const systemdMethods = { ...Object.fromEntries(SUCCESSOR_SYSTEMD_NATIVE_NAMES.map((name) => [name, fake.native[name]])), ...native };
+  const combinedNative = {
+    ...store.native,
+    ...systemdMethods,
+    close_service_handle(handle) {
+      return store.ownsHandle(handle) ? store.native.close_service_handle(handle) : fake.closeScope(handle);
+    },
+  };
+  const session = openLinuxSuccessorSession({ native: combinedNative, ...input });
+  fake.setContext({ roles: session.roles, locks: session.locks });
+  const driver = createLinuxSuccessorDriver({ session, invoke, configuration: CONFIGURATION, serviceKey: KEY });
+  return { driver, fake, store, session, spawned, locks: session.locks, state, invoke };
 }
 
 function names(fake) {
@@ -96,20 +112,20 @@ test('the driver is frozen and exposes exactly the nine operations, none of them
   ]);
 });
 
-test('construction refuses another service key, a missing native call, bad locks and a bad invoke', async () => {
+test('construction requires a session and refuses duplicate raw authority inputs or a bad invoke', async () => {
   const base = () => {
     const r = rig();
-    return { native: r.fake.native, roles: ROLES, locks: r.locks, invoke: r.invoke, configuration: CONFIGURATION, serviceKey: KEY };
+    return { session: r.session, invoke: r.invoke, configuration: CONFIGURATION, serviceKey: KEY };
   };
   const good = base();
   const withOverride = (patch) => ({ ...good, ...patch });
   sync(() => createLinuxSuccessorDriver(withOverride({ serviceKey: 'b'.repeat(64) })));
   sync(() => createLinuxSuccessorDriver(withOverride({ serviceKey: null })));
   sync(() => createLinuxSuccessorDriver(withOverride({ invoke: null })));
-  sync(() => createLinuxSuccessorDriver(withOverride({ locks: { artifact: {}, sharedTemplate: {} } })));
-  sync(() => createLinuxSuccessorDriver(withOverride({ locks: { artifact: {}, sharedTemplate: {}, serviceKey: null } })));
-  sync(() => createLinuxSuccessorDriver(withOverride({ native: { open_linux_service_scope() {} } })));
-  sync(() => createLinuxSuccessorDriver(withOverride({ native: null })));
+  sync(() => createLinuxSuccessorDriver(withOverride({ session: null })), { reason: 'session' });
+  sync(() => createLinuxSuccessorDriver({ ...good, native: {} }));
+  sync(() => createLinuxSuccessorDriver({ ...good, roles: ROLES }));
+  sync(() => createLinuxSuccessorDriver({ ...good, locks: {} }));
   sync(() => createLinuxSuccessorDriver({ ...good, extra: 1 }));
   sync(() => createLinuxSuccessorDriver(null));
 });
@@ -191,18 +207,14 @@ test('observe refuses a partial, duplicated or unknown show property and a faile
     `${base.join('\n')}\nLoadState=loaded\n`,
     '',
   ]) {
-    const { driver, invoke } = rig();
-    const bad = createLinuxSuccessorDriver({
-      native: rig().fake.native, roles: ROLES, locks: rig().locks, configuration: CONFIGURATION, serviceKey: KEY,
+    const bad = configuredRig({
       invoke: async () => ({ code: 0, stdout: text, stderr: '', writes: 0 }),
-    });
-    void driver; void invoke;
+    }).driver;
     await refused(bad.observe(), { reason: 'show' });
   }
-  const failing = createLinuxSuccessorDriver({
-    native: rig().fake.native, roles: ROLES, locks: rig().locks, configuration: CONFIGURATION, serviceKey: KEY,
+  const failing = configuredRig({
     invoke: async () => ({ code: 1, stdout: '', stderr: 'x', writes: 0 }),
-  });
+  }).driver;
   await refused(failing.observe(), { reason: 'show' });
 });
 
@@ -391,17 +403,14 @@ test('enable: one create-only publish of enablement-link with null bytes and nul
 });
 
 test('a native failure surfaces as the module error with the native code and no native text', async () => {
-  const { driver, fake } = rig();
-  const failing = createLinuxSuccessorDriver({
-    native: new Proxy(fake.native, {
-      get: (target, name) => (name === 'publish_linux_service_object'
-        ? () => { throw Object.assign(new Error('/private/path'), { code: 'SERVICE_IO_FAILED', writes: 1, ambiguous: true }); }
-        : target[name]),
-    }),
-    roles: ROLES, locks: rig().locks, invoke: rig().invoke, configuration: CONFIGURATION, serviceKey: KEY,
+  const failing = configuredRig({
+    native: {
+      publish_linux_service_object: () => {
+        throw Object.assign(new Error('/private/path'), { code: 'SERVICE_IO_FAILED', writes: 1, ambiguous: true });
+      },
+    },
   });
-  void driver;
-  try { await failing.enable(); assert.fail("must throw"); } catch (error) {
+  try { await failing.driver.enable(); assert.fail("must throw"); } catch (error) {
     assert.equal(error.code, CODE);
     assert.equal(error.nativeCode, 'SERVICE_IO_FAILED');
     assert.equal(error.writes, 1);
@@ -437,10 +446,9 @@ test('a failed or slow stop is reported, never retried, and a second stop still 
     await refused(driver.stop(), { reason: 'stop-repeated' });
     assert.equal(spawned.length, 1);
   }
-  const timedOut = createLinuxSuccessorDriver({
-    native: rig().fake.native, roles: ROLES, locks: rig().locks, configuration: CONFIGURATION, serviceKey: KEY,
+  const timedOut = configuredRig({
     invoke: async () => { throw Object.assign(new Error('deadline'), { code: 'SERVICE_LINUX_SUCCESSOR_COMMAND_REFUSED', reason: 'deadline', writes: 1, ambiguous: true }); },
-  });
+  }).driver;
   await refused(timedOut.stop(), { reason: 'deadline', writes: 1, ambiguous: true });
   await refused(timedOut.stop(), { reason: 'stop-repeated' });
 });
@@ -481,37 +489,19 @@ test('a full successor sequence uses only the seven native names and the four ve
 
 // A driver whose native layer or invoke misbehaves in one chosen way.
 function odd({ native = {}, invoke } = {}) {
-  const r = rig();
-  const methods = {
-    open_linux_service_scope: (...a) => r.fake.native.open_linux_service_scope(...a),
-    read_linux_service_object: (...a) => r.fake.native.read_linux_service_object(...a),
-    publish_linux_service_object: (...a) => r.fake.native.publish_linux_service_object(...a),
-    remove_linux_service_object: (...a) => r.fake.native.remove_linux_service_object(...a),
-    read_linux_service_cgroup: (...a) => r.fake.native.read_linux_service_cgroup(...a),
-    ...native,
-  };
-  const driver = createLinuxSuccessorDriver({
-    native: methods, roles: ROLES, locks: r.locks, invoke: invoke ?? r.invoke, configuration: CONFIGURATION, serviceKey: KEY,
-  });
-  return { ...r, driver };
+  return configuredRig({ native, invoke });
 }
 
 const okShow = async () => ({ code: 0, stdout: showText(LOADED), stderr: '', writes: 0 });
 
-test('construction: only the five native calls are required, and every other option is type-checked', () => {
+test('construction accepts only the lease-bound session surface and type-checks the invoke and configuration', () => {
   const r = rig();
-  const five = Object.fromEntries(['open_linux_service_scope', 'read_linux_service_object', 'publish_linux_service_object',
-    'remove_linux_service_object', 'read_linux_service_cgroup'].map((name) => [name, r.fake.native[name]]));
-  const base = { native: five, roles: ROLES, locks: r.locks, invoke: r.invoke, configuration: CONFIGURATION, serviceKey: KEY };
+  const base = { session: r.session, invoke: r.invoke, configuration: CONFIGURATION, serviceKey: KEY };
   assert.ok(createLinuxSuccessorDriver(base));
   sync(() => createLinuxSuccessorDriver({ ...base, invoke: {} }), { reason: 'invoke' });
   sync(() => createLinuxSuccessorDriver({ ...base, invoke: new Proxy(r.invoke, {}) }), { reason: 'invoke' });
-  sync(() => createLinuxSuccessorDriver({ ...base, roles: null }), { reason: 'options' });
   sync(() => createLinuxSuccessorDriver({ ...base, configuration: null }), { reason: 'options' });
-  sync(() => createLinuxSuccessorDriver({ ...base, locks: { ...r.locks, extra: {} } }), { reason: 'locks' });
-  sync(() => createLinuxSuccessorDriver({ ...base, locks: { artifact: {}, sharedTemplate: {}, serviceKey: 'x' } }), { reason: 'locks' });
-  sync(() => createLinuxSuccessorDriver({ ...base, native: { ...five, read_linux_service_cgroup: 5 } }), { reason: 'native' });
-  sync(() => createLinuxSuccessorDriver({ ...base, native: 'native' }), { reason: 'native' });
+  sync(() => createLinuxSuccessorDriver({ ...base, session: { ...r.session, systemd: null } }), { reason: 'session' });
 });
 
 test('observe refuses a malformed scope result or object read, whatever the shape error', async () => {
@@ -608,7 +598,7 @@ test('a malformed publish or remove result is refused as ambiguous and a write c
   const r = rig();
   const real = r.fake.native;
   const link = '/etc/systemd/system/gjc-remote-daemon@.service';
-  const symlink = (patch = {}) => ({ ...real.read_linux_service_object(real.open_linux_service_scope(ROLES, KEY, 'read-existing').handle, 'enablement-link').snapshot,
+  const symlink = (patch = {}) => ({ ...real.read_linux_service_object(real.open_linux_service_scope(r.session.roles, KEY, 'read-existing').handle, 'enablement-link').snapshot,
     state: 'symlink', target: link, ...patch });
   for (const [result, fields] of [
     [{ snapshot: symlink(), writes: 0 }, { reason: 'publish', writes: 0, ambiguous: true }],
@@ -674,4 +664,46 @@ test('the driver reaches only its five native calls even when the others exist',
   // Reading any other native name on the fake is logged and throws.
   assert.throws(() => fake.native.terminate_linux_service_cgroup, /outside the seven/);
   assert.equal(fake.calls.at(-1).outside, true);
+});
+
+test('driver leases span async commands and stale session systemd methods refuse before native invocation', async () => {
+  let enter;
+  let release;
+  const entered = new Promise((resolve) => { enter = resolve; });
+  const wait = new Promise((resolve) => { release = resolve; });
+  const r = configuredRig({ invoke: async () => {
+    enter();
+    await wait;
+    return { code: 0, stdout: '', stderr: '', writes: 1 };
+  } });
+  const pending = r.driver.reload();
+  await entered;
+  const beforeHandles = r.store.openHandles();
+  const beforeCloseCalls = r.store.calls.filter((call) => call.method === 'close_service_handle').length;
+  assert.throws(() => r.session.close(), (error) => {
+    assert.equal(error.code, 'SERVICE_LINUX_SUCCESSOR_SESSION_REFUSED');
+    assert.equal(error.ambiguous, false);
+    return true;
+  });
+  assert.equal(r.store.openHandles(), beforeHandles);
+  assert.equal(r.store.calls.filter((call) => call.method === 'close_service_handle').length, beforeCloseCalls);
+  release();
+  assert.equal((await pending).writes, 1);
+
+  const beforeNative = r.fake.calls.length;
+  assert.throws(() => r.session.systemd.readCgroup(CGROUP), (error) => error.code === 'SERVICE_LINUX_SUCCESSOR_SESSION_REFUSED');
+  assert.equal(r.fake.calls.length, beforeNative, 'a method captured from the session cannot outlive its lease');
+  assert.deepEqual(r.session.close(), { released: true });
+  assert.equal(r.store.openHandles(), 0);
+});
+
+test('systemd scopes are registered by the session and released in reverse order at session close', async () => {
+  const { driver, fake, session, store } = rig();
+  await driver.observe();
+  const opened = fake.calls.filter((call) => call.name === 'open_linux_service_scope').map((call) => call.opened);
+  assert.equal(opened.length, 2);
+  assert.deepEqual(session.close(), { released: true });
+  const closed = fake.calls.filter((call) => call.name === 'close_service_handle').map((call) => call.args[0]);
+  assert.deepEqual(closed, [...opened].reverse());
+  assert.equal(store.openHandles(), 0);
 });

@@ -103,18 +103,42 @@ function releaseOf(fake, { device, inode = '999999' } = {}) {
     directoryIdentity: { ...root, device: device ?? root.device, inode, securitySha256: hash('A') } };
 }
 
+function makeLeasedSession(session) {
+  let active = 0;
+  let closed = false;
+  return {
+    active: () => active,
+    session: Object.freeze({
+      ...session,
+      async withLease(callback) {
+        if (closed) throw new Error('session closed');
+        active += 1;
+        try { return await callback(); }
+        finally { active -= 1; }
+      },
+      close() {
+        if (active !== 0) throw new Error('session has an active lease');
+        if (closed) throw new Error('session closed');
+        closed = true;
+        return Object.freeze({ released: true });
+      },
+    }),
+  };
+}
+
 function setup({ fakeOptions, sourceOptions, spec } = {}) {
   const fake = createSuccessorArtifactNative(fakeOptions);
   const built = makeCandidate(spec);
   const source = makeSource(built, sourceOptions);
+  const lease = makeLeasedSession(fake.session);
   const input = {
-    session: fake.session,
+    session: lease.session,
     native: fake.native,
     source: source.source,
     transaction: { serviceKey: SERVICE_KEY, transactionNonce: NONCE },
     original: releaseOf(fake),
   };
-  return { fake, built, source, input };
+  return { fake, built, source, input, lease };
 }
 
 async function capture(promise) {
@@ -319,6 +343,55 @@ test('success: the binding passes the shared validator and the journal checker r
   assert.equal(binding.directoryIdentity.profile, 'service-release-directory');
 });
 
+test('close cannot race an awaited publish, and every handle closes before the lease ends', async () => {
+  const { fake, source, input, lease } = setup();
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  let resume;
+  const paused = new Promise((resolve) => { resume = resolve; });
+  input.source = { ...source.source, async consume(onFile) {
+    entered();
+    await paused;
+    await Reflect.apply(source.source.consume, source.source, [onFile]);
+  } };
+  const closesDuringLease = [];
+  const native = input.native;
+  input.native = { ...native, close_service_handle(...args) {
+    closesDuringLease.push(lease.active());
+    return Reflect.apply(native.close_service_handle, native, args);
+  } };
+
+  const pending = publishLinuxSuccessorRelease(input);
+  await started;
+  assert.equal(lease.active(), 1);
+  assert.throws(() => input.session.close(), /active lease/);
+  resume();
+  const result = await pending;
+  assert.equal(result.binding.artifactFingerprint, ARCHIVE);
+  assert.ok(closesDuringLease.length > 0);
+  assert.ok(closesDuringLease.every((active) => active === 1), 'ledger and tree handles close inside the lease');
+  assert.equal(lease.active(), 0);
+  assert.deepEqual(input.session.close(), { released: true });
+  assertAllHandlesRetiredOnce(fake);
+});
+
+test('ledger cleanup after a native failure stays inside the session lease', async () => {
+  const { fake, input, lease } = setup();
+  fake.fail('open_successor_artifact_root', 2, { code: 'SERVICE_IO_FAILED', writes: 0 });
+  const closesDuringLease = [];
+  const native = input.native;
+  input.native = { ...native, close_service_handle(...args) {
+    closesDuringLease.push(lease.active());
+    return Reflect.apply(native.close_service_handle, native, args);
+  } };
+
+  const { error } = await capture(publishLinuxSuccessorRelease(input));
+  assert.equal(error?.code, CODE);
+  assert.deepEqual(closesDuringLease, [1]);
+  assert.equal(lease.active(), 0);
+  assertAllHandlesRetiredOnce(fake);
+});
+
 test('a source chunk larger than the native limit is split into contiguous writes of at most 1 MiB', async () => {
   const { fake, built, input } = setup({ sourceOptions: { part: 3 * MIB } });
   await publishLinuxSuccessorRelease(input);
@@ -381,8 +454,9 @@ test('input is exact plain data and refused before the first native call', async
   });
   add('prototype', (input) => Object.setPrototypeOf(input, { inherited: true }));
   add('array', (input) => Object.assign(input, { transaction: [] }));
-  add('no control', (input) => { input.session = { locks: input.session.locks }; });
-  add('no artifact lock', (input) => { input.session = { control: input.session.control, locks: {} }; });
+  add('no control', (input) => { input.session = { locks: input.session.locks, withLease: input.session.withLease }; });
+  add('no artifact lock', (input) => { input.session = { control: input.session.control, locks: {}, withLease: input.session.withLease }; });
+  add('no lease runner', (input) => { input.session = { control: input.session.control, locks: input.session.locks }; });
   add('native method missing', (input) => { input.native = { ...input.native, seal_service_directory: undefined }; });
   add('consume missing', (input) => { input.source = { ...input.source, consume: undefined }; });
   add('source extra key', (input) => { input.source = { ...input.source, other: 1 }; });
@@ -433,7 +507,7 @@ test('inventory paths follow the shared rules; a bad path refuses before any nat
     }
     const fake = createSuccessorArtifactNative();
     const source = makeSource(built);
-    const input = { session: fake.session, native: fake.native, source: source.source,
+    const input = { session: makeLeasedSession(fake.session).session, native: fake.native, source: source.source,
       transaction: { serviceKey: SERVICE_KEY, transactionNonce: NONCE }, original: releaseOf(fake) };
     const { error } = await capture(publishLinuxSuccessorRelease(input));
     assert.equal(error?.code, CODE, path);
@@ -467,7 +541,7 @@ test('inventory consistency: order, duplicates, digests and sizes are refused be
   for (const [name, built] of Object.entries(cases)) {
     const fake = createSuccessorArtifactNative();
     const source = makeSource(built);
-    const input = { session: fake.session, native: fake.native, source: source.source,
+    const input = { session: makeLeasedSession(fake.session).session, native: fake.native, source: source.source,
       transaction: { serviceKey: SERVICE_KEY, transactionNonce: NONCE }, original: releaseOf(fake) };
     const { error } = await capture(publishLinuxSuccessorRelease(input));
     assert.equal(error?.code, CODE, name);
@@ -574,6 +648,17 @@ test('a fault at the n-th call of every method stops at once with exact accounti
     }
   }
   assert.ok(runs > 150);
+});
+
+test('a first-root failure preserves ambiguous manual-cleanup evidence with zero writes', async () => {
+  const { fake, input } = setup();
+  fake.fail('open_successor_artifact_root', 1, { code: 'SERVICE_IO_FAILED', writes: 0, ambiguous: true });
+  const { error } = await capture(publishLinuxSuccessorRelease(input));
+  assert.equal(error?.code, CODE);
+  assert.equal(error.writes, 0);
+  assert.equal(error.ambiguous, true);
+  assert.equal(error.published, false);
+  assert.equal(fake.log.length, 1, 'no ledger cleanup or further native call was needed');
 });
 
 test('a finish refused as SERVICE_INVALID leaves the writer open and the module closes it exactly once', async () => {
@@ -773,7 +858,11 @@ test('the 1800 s bound refuses just outside and passes just inside at every chec
     assert.equal(insideRun.outcome.value.writes, inside.fake.writes());
     // One millisecond past the bound refuses.
     const outside = setup();
-    const outsideRun = await withClock((index) => (index >= from ? 5000 + BOUND_MS + 1 : 5000), async () => ({
+    let writesAtExpiry;
+    const outsideRun = await withClock((index) => {
+      if (index === from) writesAtExpiry = outside.fake.writes();
+      return index >= from ? 5000 + BOUND_MS + 1 : 5000;
+    }, async () => ({
       outcome: await capture(publishLinuxSuccessorRelease(outside.input)) }));
     const { error } = outsideRun.outcome;
     assert.equal(error?.code, CODE, `outside from reading ${from}`);
@@ -788,7 +877,7 @@ test('the 1800 s bound refuses just outside and passes just inside at every chec
     } else {
       assert.equal(outside.fake.calls('publish_service_directory_no_replace').length, 0);
       // The refusal stops at once: no mutating call follows the last native call made before the checkpoint.
-      assert.equal(outside.fake.calls('seal_service_directory').length === 0 || from >= total - 2, true);
+      assert.equal(outside.fake.writes(), writesAtExpiry, `no writes after expiry at reading ${from}`);
     }
     assertDiscipline(outside.fake);
     assertAllHandlesRetiredOnce(outside.fake);
@@ -837,6 +926,57 @@ test('an abort before the call or at any checkpoint before the rename refuses an
     assertDiscipline(fake);
     assertAllHandlesRetiredOnce(fake);
   }
+});
+
+test('an abort after each pre-rename mutation blocks every later mutation', async () => {
+  const baseline = setup();
+  await publishLinuxSuccessorRelease(baseline.input);
+  const mutations = baseline.fake.log.filter(mutating);
+  const trace = mutations.map(({ method, n }) => `${method}#${n}`);
+  const renameIndex = mutations.findIndex((entry) => entry.method === 'publish_service_directory_no_replace');
+  assert.ok(renameIndex > 0);
+
+  for (let index = 0; index < renameIndex; index += 1) {
+    const { fake, input } = setup();
+    const controller = new AbortController();
+    input.signal = controller.signal;
+    const target = mutations[index];
+    fake.on(target.method, target.n, () => controller.abort(), 'after');
+    const { error } = await capture(publishLinuxSuccessorRelease(input));
+    assert.equal(error?.code, CODE, trace[index]);
+    assert.equal(error.published, false, trace[index]);
+    assert.deepEqual(fake.log.filter(mutating).map(({ method, n }) => `${method}#${n}`), trace.slice(0, index + 1),
+      `${trace[index]}: no later mutation starts`);
+    assert.equal(fake.calls('publish_service_directory_no_replace').length, 0, trace[index]);
+    assertDiscipline(fake);
+    assertAllHandlesRetiredOnce(fake);
+  }
+});
+
+test('the deadline is checked before a following chunk and before file ACL finalization', async () => {
+  const chunks = setup();
+  const chunkRun = await withClock(() => chunks.fake.calls('write_service_artifact_chunk')
+    .some((entry) => entry.at.endsWith('/big.bin')) ? 5000 + BOUND_MS + 1 : 5000,
+  async () => ({ outcome: await capture(publishLinuxSuccessorRelease(chunks.input)) }));
+  assert.equal(chunkRun.outcome.error?.code, CODE);
+  assert.equal(chunks.fake.calls('write_service_artifact_chunk').filter((entry) => entry.at.endsWith('/big.bin')).length, 1,
+    'expiry after the first big-file chunk blocks the next chunk');
+  assert.equal(chunks.fake.calls('finish_service_artifact_write').some((entry) => entry.at.endsWith('/big.bin')), false,
+    'expiry blocks file ACL finalization');
+  assert.equal(chunks.fake.calls('publish_service_directory_no_replace').length, 0);
+  assertDiscipline(chunks.fake);
+  assertAllHandlesRetiredOnce(chunks.fake);
+
+  const acl = setup();
+  const aclRun = await withClock(() => acl.fake.calls('write_service_artifact_chunk').length > 0
+    ? 5000 + BOUND_MS + 1 : 5000,
+  async () => ({ outcome: await capture(publishLinuxSuccessorRelease(acl.input)) }));
+  assert.equal(aclRun.outcome.error?.code, CODE);
+  assert.equal(acl.fake.calls('finish_service_artifact_write').length, 0,
+    'expiry after a successful chunk blocks its pending finish/ACL write');
+  assert.equal(acl.fake.calls('publish_service_directory_no_replace').length, 0);
+  assertDiscipline(acl.fake);
+  assertAllHandlesRetiredOnce(acl.fake);
 });
 
 test('an abort raised during or after the rename does not prevent the result', async () => {

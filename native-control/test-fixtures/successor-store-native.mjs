@@ -5,6 +5,10 @@
 // publication, writes counts, an ordered call log and fault injection. It is test
 // equipment, not a second implementation of the store.
 import { createHash } from 'node:crypto';
+import { canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
+import {
+  buildServiceStoreRegistration, serviceNativeIdentityFingerprint, serviceRolesFingerprint,
+} from '@gjc-remote/shared/service-lifecycle-envelope';
 
 export const SUCCESSOR_FAKE_KEY = 'gjc-first-install-daemon-16ea138cc41a90c78d3a0fbea270c0df7b512cbdfcb441879ec7cca455022134';
 const CONTROL_CHILDREN = new Set(['transaction', 'manifest', 'reference', 'tombstone', 'floor', 'manual', 'locks']);
@@ -44,11 +48,11 @@ export function createSuccessorStoreNative({ layout = true } = {}) {
   const dirNode = () => ({ kind: 'dir', inode: next(), children: new Map() });
   const fileNode = (bytes) => ({ kind: 'file', inode: next(), bytes: Buffer.from(bytes) });
   const dirIdentity = (node) => ({ profile: 'service-control-directory', kind: 'linux-service-object-v1', device: '64768',
-    inode: node.inode, mode: 16832, owner: '1000', securitySha256: sha(`d${node.inode}`) });
+    inode: node.inode, mode: 16832, owner: 'uid:1000', securitySha256: sha(`d${node.inode}`) });
   const fileIdentity = (node) => ({ profile: 'service-control-file', kind: 'linux-service-object-v1', device: '64768',
-    inode: node.inode, mode: 33152, owner: '1000', securitySha256: sha(`f${node.inode}`) });
+    inode: node.inode, mode: 33152, owner: 'uid:1000', securitySha256: sha(`f${node.inode}`) });
   const factsOf = (node) => ({ kind: 'linux-file-v1', device: '64768', inode: node.inode, size: node.bytes.length,
-    sha256: sha(node.bytes), mode: 33152, owner: '1000', securitySha256: sha(`f${node.inode}`) });
+    sha256: sha(node.bytes), mode: 33152, owner: 'uid:1000', securitySha256: sha(`f${node.inode}`) });
   const identityOf = (node) => (node.kind === 'dir' ? dirIdentity(node) : fileIdentity(node));
   const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
@@ -294,13 +298,15 @@ export function createSuccessorStoreNative({ layout = true } = {}) {
     }),
   };
 
+  let savedOpenInput;
+
   return {
     native: Object.freeze(exports),
     // Name of a handle as it appears in the log; calls that created one carry it as `opened`.
     nameOf: (handle) => names.get(handle),
     // Ordered log of every native call: { method, args (plain), outcome, opened? }.
     calls,
-    // Fail the n-th call (1-based) of `method` with `error`. With afterEffect the effect is applied first.
+    // Fail the n-th call (1-based) of `method` with `error`. With afterEffect the effect (including a replacement rename) happens first.
     failCall(method, nth, error, { afterEffect = false } = {}) {
       faults.push({ method, nth, afterEffect, error: Object.assign(new Error(`${method} injected`), error) });
     },
@@ -326,17 +332,52 @@ export function createSuccessorStoreNative({ layout = true } = {}) {
     // Identities and origin accepted by the fake's open/acquire calls.
     openInput() {
       const id = (tag, profile = 'service-control-file') => ({ profile, kind: 'linux-service-object-v1', device: '64768',
-        inode: `9${tag}`, mode: 33152, owner: '1000', securitySha256: sha(`o${tag}`) });
+        inode: `9${tag}`, mode: 33152, owner: 'uid:1000', securitySha256: sha(`o${tag}`) });
       const pair = (tag) => ({ lock: id(`1${tag}`), witness: id(`2${tag}`) });
-      return {
+      if (savedOpenInput !== undefined) return structuredClone(savedOpenInput);
+      const roles = { management: 1000, bot: 999, recovery: 995, daemon: 997, system: 0 };
+      const bindingFingerprint = sha('binding');
+      let registrationIdentity = id('3');
+      let registrationSha256 = sha('registration');
+      let historyIdentity = id('2', 'service-control-directory');
+      if (layout) {
+        const directoryIdentities = Object.fromEntries(['transaction', 'manifest', 'reference', 'tombstone', 'floor', 'manual', 'locks']
+          .map((name) => [name, dirIdentity(control.children.get(name))]));
+        const history = dirIdentity(control.children.get('floor').children.get('history'));
+        const serviceRoles = {
+          management: { kind: 'uid', value: 'uid:1000' }, bot: { kind: 'uid', value: 'uid:999' },
+          recovery: { kind: 'uid', value: 'uid:995' }, daemon: { kind: 'uid', value: 'uid:997' },
+          system: { kind: 'uid', value: 'uid:0' },
+        };
+        const rootBinding = {
+          schemaVersion: 1, rootKind: 'control', rootPath: '/var/lib/gjc-remote/control', rootNonce: 'a'.repeat(32),
+          rolesFingerprint: serviceRolesFingerprint(serviceRoles, 'linux'), identity: dirIdentity(control),
+          directoryIdentities, bindingFingerprint,
+        };
+        const registration = buildServiceStoreRegistration({
+          platform: 'linux', architecture: 'x64', roles: serviceRoles,
+          serviceRolesFingerprint: serviceRolesFingerprint(serviceRoles, 'linux'), rootBinding,
+          historyRootIdentity: history,
+          historyRootIdentityFingerprint: serviceNativeIdentityFingerprint(history, 'linux', 'service-control-directory'),
+        });
+        const bytes = canonicalJsonBytes(registration);
+        const file = fileNode(bytes);
+        control.children.get('floor').children.set('store-registration.json', file);
+        registrationIdentity = fileIdentity(file);
+        registrationSha256 = sha(bytes);
+        historyIdentity = history;
+      }
+      savedOpenInput = {
         roles: { management: 1000, bot: 999, recovery: 995, daemon: 997, system: 0 },
         origin: {
-          bindingFingerprint: sha('binding'), rootWitness: id('1'), history: id('2', 'service-control-directory'),
-          registration: id('3'), registrationSha256: sha('registration'), incarnation: id('4'), incarnationSha256: sha('incarnation'),
+          bindingFingerprint, rootWitness: id('1'), history: historyIdentity,
+          registration: registrationIdentity, registrationSha256, incarnation: id('4'), incarnationSha256: sha('incarnation'),
         },
         locks: { artifact: pair('1'), 'shared-template': pair('2'), 'service-key': pair('3') },
       };
+      return structuredClone(savedOpenInput);
     },
+    ownsHandle: (handle) => handles.has(handle),
     openHandles() {
       return everOpened.filter((state) => !state.closed).length;
     },

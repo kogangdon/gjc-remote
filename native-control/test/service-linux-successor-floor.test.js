@@ -1,7 +1,7 @@
 // Guest-runnable: the floor module only talks to a session object, so every test
 // here drives it against an in-memory fake of the CONTROL session members it
-// calls (readRecord, listFloorHistory, readFloorHistory, createFloorHistory,
-// publishRecord, publishFloorHistory). Nothing here needs root, systemd,
+// calls (readFloorBindings, readRecord, listFloorHistory, listFloorHistoryFiles,
+// readFloorHistory, createFloorHistory, publishRecord, publishFloorHistory). Nothing here needs root, systemd,
 // /opt/gjc-remote or /var/lib/gjc-remote, and the native lock controller itself
 // is not exercised: that is the session's job and is not verified by this file.
 import assert from 'node:assert/strict';
@@ -94,7 +94,8 @@ function commitFields(head, tx, binding) {
 
 function makeWorld() {
   let counter = 100;
-  const world = { files: new Map(), dirs: new Map(), log: [], mutations: 0, fault: null, lie: null, beforeMutation: null, head: null };
+  const world = { files: new Map(), dirs: new Map(), log: [], mutations: 0, fault: null, lie: null, beforeMutation: null,
+    head: null, bindings: { rootBindingFingerprint: ROOT, registrationFingerprint: REGISTRATION } };
   world.facts = (bytes, owner = 'uid:1000') => ({ kind: 'linux-file-v1', device: '1', inode: String(counter++),
     size: bytes.length, sha256: sha(bytes), mode: 0o100660, owner, securitySha256: SEC });
   world.identity = () => ({ profile: 'service-control-directory', kind: 'linux-service-object-v1', device: '1',
@@ -165,7 +166,13 @@ function makeWorld() {
   const FLOOR_HISTORY = new RegExp(`^application-linux-x64-r[0-9]{16}-(bootstrap|(reserve|commit|abandon)-[0-9a-f]{64}-${KEY})$`);
   const issued = new Set();
   const issuedName = (name) => { if (!issued.has(name)) throw Object.assign(new Error('NOT_ISSUED'), { writes: 0 }); };
+  const fileIdentity = (facts) => ({ profile: 'service-control-file', kind: 'linux-service-object-v1', device: facts.device,
+    inode: facts.inode, mode: facts.mode, owner: facts.owner, securitySha256: facts.securitySha256 });
   world.session = {
+    readFloorBindings() {
+      world.log.push({ op: 'readFloorBindings' });
+      return read('readFloorBindings', [], structuredClone(world.bindings));
+    },
     readRecord(name) {
       world.log.push({ op: 'readRecord', name });
       const entry = world.files.get(name);
@@ -175,6 +182,13 @@ function makeWorld() {
       world.log.push({ op: 'listFloorHistory' });
       const list = [...world.dirs].map(([name, dir]) => { issued.add(name); return { name, identity: structuredClone(dir.identity) }; });
       return read('listFloorHistory', [], list);
+    },
+    listFloorHistoryFiles(name) {
+      world.log.push({ op: 'listFloorHistoryFiles', name });
+      issuedName(name);
+      const directory = world.dirs.get(name);
+      const list = directory ? [...directory.files].map(([file, entry]) => ({ name: file, identity: fileIdentity(entry.facts) })) : [];
+      return read('listFloorHistoryFiles', [name], list);
     },
     readFloorHistory(name, file) {
       world.log.push({ op: 'readFloorHistory', name, file });
@@ -386,14 +400,16 @@ test('reserve reads before it writes and re-reads floor, witness and history aft
   const world = installed();
   reserveLinuxSuccessorFloor(reserveInput(world));
   const ops = world.log.map((entry) => entry.op);
-  const first = ops.findIndex((op) => !['readRecord', 'listFloorHistory', 'readFloorHistory'].includes(op));
-  const last = ops.length - 1 - [...ops].reverse().findIndex((op) => !['readRecord', 'listFloorHistory', 'readFloorHistory'].includes(op));
-  assert.deepEqual(ops.slice(0, 2), ['readRecord', 'readRecord']);
-  assert.deepEqual(world.log.slice(0, 2).map((entry) => entry.name), ['floor', 'floor-witness']);
+  const reads = ['readFloorBindings', 'readRecord', 'listFloorHistory', 'listFloorHistoryFiles', 'readFloorHistory'];
+  const first = ops.findIndex((op) => !reads.includes(op));
+  const last = ops.length - 1 - [...ops].reverse().findIndex((op) => !reads.includes(op));
+  assert.deepEqual(ops.slice(0, 3), ['readFloorBindings', 'readRecord', 'readRecord']);
+  assert.deepEqual(world.log.slice(1, 3).map((entry) => entry.name), ['floor', 'floor-witness']);
   assert.equal(first, ops.indexOf('createFloorHistory'));
   assert.equal(ops.slice(0, first).filter((op) => op === 'readFloorHistory').length, 6);
   const tail = world.log.slice(last + 1);
-  assert.deepEqual(tail.slice(0, 2).map((entry) => entry.name), ['floor', 'floor-witness']);
+  assert.equal(tail[0].op, 'readFloorBindings');
+  assert.deepEqual(tail.slice(1, 3).map((entry) => entry.name), ['floor', 'floor-witness']);
   assert.equal(tail.filter((entry) => entry.op === 'readFloorHistory').length, 8);
   assert.ok(tail.some((entry) => entry.op === 'readFloorHistory' && entry.name === nameOf(3, 'reserve', UPDATE_RESERVE) && entry.file === 'state.json'));
 });
@@ -512,6 +528,8 @@ test('reserve refuses malformed inputs without touching the session', async (t) 
     'session is a proxy': { session: new Proxy(world.session, {}) },
     'transaction fingerprint not a digest': { transaction: { ...UPDATE_RESERVE, transactionFingerprint: 'x' } },
     'transaction extra key': { transaction: { ...UPDATE_RESERVE, extra: 1 } },
+    'session without independent floor bindings': { session: { ...world.session, readFloorBindings: undefined } },
+    'session without history file listing': { session: { ...world.session, listFloorHistoryFiles: undefined } },
     'session missing a member': { session: { ...world.session, publishFloorHistory: undefined } },
     'session absent': { session: null },
   };
@@ -650,6 +668,10 @@ for (const [label, run, start] of [
 test('a final re-read that disagrees with what was written is refused with all six writes reported', async (t) => {
   const stale = (name, hook) => ({ name, hook });
   const cases = [
+    stale('independent root binding differs', (op, args, result) => op === 'readFloorBindings'
+      ? { ...result, rootBindingFingerprint: sha('another root') } : result),
+    stale('independent registration differs', (op, args, result) => op === 'readFloorBindings'
+      ? { ...result, registrationFingerprint: sha('another registration') } : result),
     stale('floor bytes differ', (op, args, result) => op === 'readRecord' && args[0] === 'floor'
       ? { ...result, bytes: Buffer.from(bytesOf(buildServiceSequenceFloor({ ...JSON.parse(result.bytes), committedSequence: 15, floorFingerprint: null, previousHistoryStateFingerprint: sha('p') }))) } : result),
     stale('floor facts differ', (op, args, result) => op === 'readRecord' && args[0] === 'floor' ? { ...result, facts: { ...result.facts, inode: '9999' } } : result),
@@ -659,9 +681,19 @@ test('a final re-read that disagrees with what was written is refused with all s
     stale('new state.json missing', (op, args, result) => op === 'readFloorHistory' && args[1] === 'state.json' && /-r000000000000000[34]-/.test(args[0]) ? { present: false } : result),
     stale('new intent.json missing', (op, args, result) => op === 'readFloorHistory' && args[1] === 'intent.json' && /-r000000000000000[34]-/.test(args[0]) ? { present: false } : result),
     stale('new state.json facts differ', (op, args, result) => op === 'readFloorHistory' && args[1] === 'state.json' && /-r000000000000000[34]-/.test(args[0]) ? { ...result, facts: { ...result.facts, inode: '9999' } } : result),
-    stale('new directory identity differs', (op, args, result) => op === 'listFloorHistory' ? result.map((entry) => /-r000000000000000[34]-/.test(entry.name) ? { ...entry, identity: { ...entry.identity, inode: '9999' } } : entry) : result),
+    stale('the new directory identity differs', (op, args, result) => op === 'listFloorHistory' ? result.map((entry) => /-r000000000000000[34]-/.test(entry.name) ? { ...entry, identity: { ...entry.identity, inode: '9999' } } : entry) : result),
     stale('an extra history directory appears', (op, args, result) => op === 'listFloorHistory' ? [...result, { name: nameOf(9, 'commit', UPDATE_COMMIT), identity: result[0].identity }] : result),
     stale('the new directory vanished', (op, args, result) => op === 'listFloorHistory' ? result.filter((entry) => !/-r000000000000000[34]-/.test(entry.name)) : result),
+    stale('an old history intent is missing from its directory', (op, args, result) =>
+      op === 'listFloorHistoryFiles' && /-r0000000000000001-/.test(args[0]) ? result.filter((entry) => entry.name !== 'intent.json') : result),
+    stale('an old history state is missing from its directory', (op, args, result) =>
+      op === 'listFloorHistoryFiles' && /-r0000000000000001-/.test(args[0]) ? result.filter((entry) => entry.name !== 'state.json') : result),
+    stale('an old history directory contains an unexpected file', (op, args, result) =>
+      op === 'listFloorHistoryFiles' && /-r0000000000000001-/.test(args[0])
+        ? [...result, { name: 'surprise.json', identity: result[0].identity }] : result),
+    stale('a listed history file identity differs from its read facts', (op, args, result) =>
+      op === 'listFloorHistoryFiles' && /-r0000000000000001-/.test(args[0])
+        ? result.map((entry) => entry.name === 'intent.json' ? { ...entry, identity: { ...entry.identity, inode: '9999' } } : entry) : result),
   ];
   for (const [label, run, start] of [
     ['reserve', (world) => reserveLinuxSuccessorFloor(reserveInput(world)), () => installed()],
@@ -726,6 +758,22 @@ for (const [label, start, run] of FLOWS) {
   const fileRead = (name, patch) => read(name, (op, args, result) => (op === 'readRecord' && args[0] === 'floor' ? patch(result) : result));
   const historyRead = (name, patch) => read(name, (op, args, result) => (op === 'readFloorHistory' && args[1] === 'state.json' ? patch(result, args) : result));
 
+  read('independent root binding differs from r0', (op, args, result) => op === 'readFloorBindings'
+    ? { ...result, rootBindingFingerprint: sha('different root') } : result);
+  read('independent registration differs from r0', (op, args, result) => op === 'readFloorBindings'
+    ? { ...result, registrationFingerprint: sha('different registration') } : result);
+  read('floor bindings have an extra field', (op, args, result) => op === 'readFloorBindings' ? { ...result, extra: true } : result);
+  read('history file listing is not an array', (op, args, result) => op === 'listFloorHistoryFiles' ? { length: 1 } : result);
+  read('history file listing has an extra item key', (op, args, result) => op === 'listFloorHistoryFiles'
+    ? result.map((item) => ({ ...item, extra: true })) : result);
+  read('history file identity is not a control file', (op, args, result) => op === 'listFloorHistoryFiles'
+    ? result.map((item) => ({ ...item, identity: { ...item.identity, profile: 'service-control-directory' } })) : result);
+  read('bootstrap directory has an unexpected file', (op, args, result) => op === 'listFloorHistoryFiles' && /-r0{16}-bootstrap$/.test(args[0])
+    ? [...result, { name: 'intent.json', identity: result[0].identity }] : result);
+  read('historical directory has an unexpected file', (op, args, result) => op === 'listFloorHistoryFiles' && /-r0000000000000001-/.test(args[0])
+    ? [...result, { name: 'extra.json', identity: result[0].identity }] : result);
+  read('historical directory is missing its state', (op, args, result) => op === 'listFloorHistoryFiles' && /-r0000000000000001-/.test(args[0])
+    ? result.filter((item) => item.name !== 'state.json') : result);
   fileRead('floor bytes are a string', (result) => ({ ...result, bytes: String(result.bytes) }));
   fileRead('floor bytes are empty', (result) => ({ ...result, bytes: Buffer.alloc(0) }));
   fileRead('floor size fact is wrong', (result) => ({ ...result, facts: { ...result.facts, size: result.facts.size + 1 } }));
@@ -833,6 +881,16 @@ test('floor bytes, history bytes and file facts that are inconsistent with each 
 
 const NEWEST_PATCHES = [
   ['state names another intent', { state: (state) => { state.intentFingerprint = sha('other intent'); } }],
+  ['state records another intended floor digest', { state: (state) => {
+    const digest = sha('other floor bytes');
+    state.floorRecordSha256 = digest;
+    state.floorFileFacts = { ...state.floorFileFacts, sha256: digest };
+  } }],
+  ['state records another stable witness digest', { state: (state) => {
+    const digest = sha('other witness bytes');
+    state.witnessRecordSha256 = digest;
+    state.witnessFileFacts = { ...state.witnessFileFacts, sha256: digest };
+  } }],
   ['intent names another previous floor', { intent: (intent) => {
     intent.previousFloorFingerprint = sha('pf');
     intent.intendedWitness = buildServiceFloorWitness({ ...intent.intendedWitness, currentFloorFingerprint: sha('pf'), witnessFingerprint: null });
@@ -902,6 +960,55 @@ for (const [label, start, run] of FLOWS) {
     assertNoWrites(world, () => run(world));
   });
 }
+
+test('r0 is rebuilt from the independent bindings and its recorded floor/witness hashes', () => {
+  for (const patch of [
+    (state) => {
+      state.floorFingerprint = sha('other bootstrap floor');
+      const digest = sha('other bootstrap floor bytes');
+      state.floorRecordSha256 = digest;
+      state.floorFileFacts = { ...state.floorFileFacts, sha256: digest };
+    },
+    (state) => {
+      state.witnessFingerprint = sha('other bootstrap witness');
+      const digest = sha('other bootstrap witness bytes');
+      state.witnessRecordSha256 = digest;
+      state.witnessFileFacts = { ...state.witnessFileFacts, sha256: digest };
+    },
+  ]) {
+    const world = installed();
+    world.reset();
+    const dir = world.dirs.get(nameOf(0));
+    const state = JSON.parse(dir.files.get('state.json').bytes);
+    patch(state);
+    world.putFile(dir, 'state.json', bytesOf(buildServiceFloorHistoryState({ ...state, stateFingerprint: null })));
+    assertNoWrites(world, () => reserveLinuxSuccessorFloor(reserveInput(world)));
+  }
+});
+
+test('every historical intent and state must agree on transaction id and nonce', () => {
+  for (const [, start, run] of FLOWS) {
+    for (const [field, value] of [['transactionId', 'tx-other'], ['transactionNonce', '3'.repeat(32)]]) {
+      const world = start();
+      world.reset();
+      const dir = world.dirs.get(nameOf(1, 'reserve', G1_RESERVE));
+      const intent = JSON.parse(dir.files.get('intent.json').bytes);
+      const activeReservation = { ...intent.intendedFloor.activeReservation, [field]: value };
+      const intendedFloor = buildServiceSequenceFloor({ ...intent.intendedFloor, activeReservation, floorFingerprint: null });
+      const alteredWitness = buildServiceFloorWitness({ ...intent.intendedWitness, [field]: value,
+        intendedFloorFingerprint: intendedFloor.floorFingerprint, witnessFingerprint: null });
+      const stableWitness = buildServiceFloorWitness({ ...intent.stableWitness,
+        currentFloorFingerprint: intendedFloor.floorFingerprint, witnessFingerprint: null });
+      const alteredIntent = buildServiceFloorHistoryIntent({ ...intent, [field]: value, intendedFloor,
+        intendedWitness: alteredWitness, stableWitness, intentFingerprint: null });
+      world.putFile(dir, 'intent.json', bytesOf(alteredIntent));
+      const state = JSON.parse(dir.files.get('state.json').bytes);
+      state.intentFingerprint = alteredIntent.intentFingerprint;
+      world.putFile(dir, 'state.json', bytesOf(buildServiceFloorHistoryState({ ...state, stateFingerprint: null })));
+      assertNoWrites(world, () => run(world));
+    }
+  }
+});
 
 test('a transaction nonce or id that only stringifies to a valid value is refused', () => {
   const world = installed();

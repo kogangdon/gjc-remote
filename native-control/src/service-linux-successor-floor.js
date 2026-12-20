@@ -36,8 +36,8 @@ const LIMITS = Object.freeze({ maxBytes: 1024 * 1024, maxDepth: 64, maxNodes: 10
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const NONCE = /^[0-9a-f]{32}$/;
 const HISTORY_NAME = /^application-linux-x64-r(?:(0{16})-bootstrap|((?!0{16})[0-9]{16})-(reserve|commit|abandon)-([0-9a-f]{64})-(.+))$/;
-const SESSION_METHODS = ['readRecord', 'listFloorHistory', 'readFloorHistory', 'createFloorHistory',
-  'publishRecord', 'publishFloorHistory'];
+const SESSION_METHODS = ['readFloorBindings', 'readRecord', 'listFloorHistory', 'listFloorHistoryFiles',
+  'readFloorHistory', 'createFloorHistory', 'publishRecord', 'publishFloorHistory'];
 
 class Failure extends Error {}
 
@@ -127,9 +127,17 @@ function fileResult(result) {
 }
 
 function parseRead(read, validator) {
+  check(read !== null);
   const value = parseCanonicalJsonBytes(read.bytes, LIMITS);
   validator(value);
   return { value, bytes: read.bytes, facts: read.facts };
+}
+
+function readFloorBindings(run, session) {
+  const bindings = call(run, () => session.readFloorBindings());
+  check(exactData(bindings, ['rootBindingFingerprint', 'registrationFingerprint']) &&
+    isHex64(bindings.rootBindingFingerprint) && isHex64(bindings.registrationFingerprint));
+  return bindings;
 }
 
 function readRecord(run, session, name, validator) {
@@ -144,6 +152,7 @@ function readHistoryFile(run, session, name, file, validator) {
 
 function listHistory(run, session) {
   const listing = call(run, () => session.listFloorHistory());
+  check(Array.isArray(listing) && !types.isProxy(listing));
   const entries = [];
   for (const item of listing) {
     check(exactData(item, ['name', 'identity']));
@@ -153,68 +162,177 @@ function listHistory(run, session) {
   return entries.sort((left, right) => left.revision - right.revision);
 }
 
-// What this module re-verifies, and what it deliberately does not.
-// Verified here, on every revision: the listing is exactly the expected
-// revisions and actions, each state and intent carries the identity its
-// directory name states, and the states chain through previousHistoryStateFingerprint.
-// Verified on the newest revision only: the live floor and witness are exactly what its
-// intent recorded and its state names the live files. The deeper G1 relations of r0..r2
-// (owners, modes, bootstrap rebuild, per-step floor transitions, previous* links of each
-// intent) were checked by the stock store and by scripts/linux-first-install-snapshot.mjs
-// when G1 was installed and are not repeated.
-function checkEntries(entries, floor, witness) {
+function listHistoryFiles(run, session, entry) {
+  const listing = call(run, () => session.listFloorHistoryFiles(entry.name));
+  check(Array.isArray(listing) && !types.isProxy(listing));
+  const files = [];
+  for (const item of listing) {
+    check(exactData(item, ['name', 'identity']) && typeof item.name === 'string');
+    validateServiceNativeIdentity(item.identity, 'linux', 'service-control-file');
+    files.push(item);
+  }
+  files.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+  const expected = entry.revision === 0 ? ['state.json'] : ['intent.json', 'state.json'];
+  check(files.length === expected.length && files.every((item, index) => item.name === expected[index]));
+  return files;
+}
+
+function checkFileIdentity(identity, facts) {
+  check(identity.device === facts.device && identity.inode === facts.inode && identity.mode === facts.mode &&
+    identity.owner === facts.owner && identity.securitySha256 === facts.securitySha256);
+}
+
+function checkRecordFacts(facts, value) {
+  const bytes = encode(value);
+  check(facts.size === bytes.length && facts.sha256 === sha256(bytes));
+}
+
+function checkEntries(entries, floor, witness, bindings) {
+  check(entries.length > 0);
   const first = entries[0].state.value;
+  check(first.rootBindingFingerprint === bindings.rootBindingFingerprint &&
+    first.registrationFingerprint === bindings.registrationFingerprint);
+
+  const initialFloor = buildServiceSequenceFloor({
+    scope: SCOPE, revision: 0, historyEntryIdentityFingerprint: first.historyEntryIdentityFingerprint,
+    previousHistoryStateFingerprint: null, highestReservedSequence: 0, highestReservedManifestFingerprint: null,
+    committedSequence: 0, committedManifestFingerprint: null, committedPublicationFingerprint: null,
+    committedTransactionId: null, committedTransactionNonce: null, committedTransactionFingerprint: null,
+    activeReservation: null,
+  });
+  const initialWitness = buildServiceFloorWitness({
+    scope: SCOPE, platform: 'linux', architecture: 'x64', rootBindingFingerprint: bindings.rootBindingFingerprint,
+    revision: 0, historyEntryIdentityFingerprint: first.historyEntryIdentityFingerprint,
+    previousHistoryStateFingerprint: null, state: 'stable', action: null, component: null, serviceKey: null,
+    currentFloorFingerprint: initialFloor.floorFingerprint, intendedFloorFingerprint: null,
+    transactionId: null, transactionNonce: null, transactionFingerprint: null,
+  });
+  check(first.floorFingerprint === initialFloor.floorFingerprint &&
+    first.witnessFingerprint === initialWitness.witnessFingerprint &&
+    first.floorRecordSha256 === canonicalJsonHash(initialFloor, LIMITS) &&
+    first.witnessRecordSha256 === canonicalJsonHash(initialWitness, LIMITS));
+  checkRecordFacts(first.floorFileFacts, initialFloor);
+  checkRecordFacts(first.witnessFileFacts, initialWitness);
+
   let previous = null;
+  let component = null;
   for (const entry of entries) {
     const state = entry.state.value;
     const intent = entry.intent?.value ?? null;
+    const identityFingerprint = serviceNativeIdentityFingerprint(entry.identity, 'linux', 'service-control-directory');
     const context = {
       scope: SCOPE, platform: 'linux', architecture: 'x64',
-      rootBindingFingerprint: first.rootBindingFingerprint, registrationFingerprint: first.registrationFingerprint,
+      rootBindingFingerprint: bindings.rootBindingFingerprint, registrationFingerprint: bindings.registrationFingerprint,
       revision: entry.revision, action: entry.action, previousHistoryStateFingerprint: previous?.stateFingerprint ?? null,
       serviceKey: entry.serviceKey, transactionFingerprint: entry.transactionFingerprint,
-      historyEntryIdentityFingerprint: serviceNativeIdentityFingerprint(entry.identity, 'linux', 'service-control-directory'),
+      historyEntryIdentityFingerprint: identityFingerprint,
     };
     const checkContext = (record) => {
       for (const [key, value] of Object.entries(context)) check(record[key] === value);
+      check(same(record.historyEntryIdentity, entry.identity));
+      check(record.historyEntryIdentity.owner === entry.identity.owner);
     };
     checkContext(state);
     check((entry.revision === 0) === (intent === null));
+    check(state.floorFileFacts.owner === entry.identity.owner && state.witnessFileFacts.owner === entry.identity.owner);
+    if (intent === null) {
+      check(state.component === null && state.transactionId === null && state.transactionNonce === null &&
+        state.intentFingerprint === null);
+    }
     if (intent !== null) {
       checkContext(intent);
-      check(state.intentFingerprint === intent.intentFingerprint);
+      check(state.intentFingerprint === intent.intentFingerprint &&
+        state.action === intent.action && state.component === intent.component && state.serviceKey === intent.serviceKey &&
+        state.transactionId === intent.transactionId && state.transactionNonce === intent.transactionNonce &&
+        state.transactionFingerprint === intent.transactionFingerprint &&
+        state.floorFingerprint === intent.intendedFloor.floorFingerprint &&
+        state.witnessFingerprint === intent.stableWitness.witnessFingerprint &&
+        state.floorRecordSha256 === canonicalJsonHash(intent.intendedFloor, LIMITS) &&
+        state.witnessRecordSha256 === canonicalJsonHash(intent.stableWitness, LIMITS));
+      check(intent.component !== null && typeof intent.component === 'string');
+      component ??= intent.component;
+      check(intent.component === component);
+      check(intent.intendedFloor.scope === SCOPE && intent.intendedFloor.revision === entry.revision &&
+        intent.intendedFloor.historyEntryIdentityFingerprint === identityFingerprint &&
+        intent.intendedFloor.previousHistoryStateFingerprint === (previous?.stateFingerprint ?? null));
+      check(intent.intendedWitness.scope === SCOPE && intent.intendedWitness.platform === 'linux' &&
+        intent.intendedWitness.architecture === 'x64' &&
+        intent.intendedWitness.rootBindingFingerprint === bindings.rootBindingFingerprint &&
+        intent.intendedWitness.revision === entry.revision &&
+        intent.intendedWitness.historyEntryIdentityFingerprint === identityFingerprint &&
+        intent.intendedWitness.previousHistoryStateFingerprint === (previous?.stateFingerprint ?? null) &&
+        intent.intendedWitness.state === 'intent' && intent.intendedWitness.action === intent.action &&
+        intent.intendedWitness.component === intent.component && intent.intendedWitness.serviceKey === intent.serviceKey &&
+        intent.intendedWitness.transactionId === intent.transactionId &&
+        intent.intendedWitness.transactionNonce === intent.transactionNonce &&
+        intent.intendedWitness.transactionFingerprint === intent.transactionFingerprint &&
+        intent.intendedWitness.currentFloorFingerprint === intent.previousFloorFingerprint &&
+        intent.intendedWitness.intendedFloorFingerprint === intent.intendedFloor.floorFingerprint);
+      check(intent.stableWitness.scope === SCOPE && intent.stableWitness.platform === 'linux' &&
+        intent.stableWitness.architecture === 'x64' &&
+        intent.stableWitness.rootBindingFingerprint === bindings.rootBindingFingerprint &&
+        intent.stableWitness.revision === entry.revision &&
+        intent.stableWitness.historyEntryIdentityFingerprint === identityFingerprint &&
+        intent.stableWitness.previousHistoryStateFingerprint === (previous?.stateFingerprint ?? null) &&
+        intent.stableWitness.state === 'stable' && intent.stableWitness.action === null &&
+        intent.stableWitness.component === null && intent.stableWitness.serviceKey === null &&
+        intent.stableWitness.currentFloorFingerprint === intent.intendedFloor.floorFingerprint &&
+        intent.stableWitness.intendedFloorFingerprint === null && intent.stableWitness.transactionId === null &&
+        intent.stableWitness.transactionNonce === null && intent.stableWitness.transactionFingerprint === null);
+      checkRecordFacts(state.floorFileFacts, intent.intendedFloor);
+      checkRecordFacts(state.witnessFileFacts, intent.stableWitness);
+      if (previous !== null) {
+        check(intent.previousHistoryStateFingerprint === previous.stateFingerprint &&
+          intent.previousFloorFingerprint === previous.floorFingerprint &&
+          intent.previousWitnessFingerprint === previous.witnessFingerprint &&
+          intent.previousFloorRecordSha256 === previous.floorRecordSha256 &&
+          intent.previousWitnessRecordSha256 === previous.witnessRecordSha256 &&
+          same(intent.previousFloorFileFacts, previous.floorFileFacts) &&
+          same(intent.previousWitnessFileFacts, previous.witnessFileFacts));
+      }
+    }
+    for (const file of entry.files) {
+      const read = file.name === 'intent.json' ? entry.intent : entry.state;
+      check(read !== null);
+      checkFileIdentity(file.identity, read.facts);
     }
     previous = state;
   }
+
   const newest = entries.at(-1);
   const recorded = newest.state.value;
-  const before = entries.at(-2)?.state.value;
-  if (before !== undefined) {
-    const intent = newest.intent.value;
-    check(intent.previousFloorFingerprint === before.floorFingerprint &&
-      intent.previousWitnessFingerprint === before.witnessFingerprint &&
-      same(intent.previousFloorFileFacts, before.floorFileFacts) &&
-      same(intent.previousWitnessFileFacts, before.witnessFileFacts));
-  }
-  check(floor.value.floorFingerprint === newest.intent.value.intendedFloor.floorFingerprint);
-  check(witness.value.witnessFingerprint === newest.intent.value.stableWitness.witnessFingerprint);
-  check(same(recorded.floorFileFacts, floor.facts));
-  check(same(recorded.witnessFileFacts, witness.facts));
-  check(recorded.floorFingerprint === floor.value.floorFingerprint);
-  check(recorded.witnessFingerprint === witness.value.witnessFingerprint);
+  const intended = newest.intent.value;
+  check(floor.value.scope === SCOPE && floor.value.revision === newest.revision &&
+    floor.value.historyEntryIdentityFingerprint === recorded.historyEntryIdentityFingerprint &&
+    floor.value.previousHistoryStateFingerprint === recorded.previousHistoryStateFingerprint);
+  check(witness.value.rootBindingFingerprint === bindings.rootBindingFingerprint &&
+    witness.value.platform === 'linux' && witness.value.architecture === 'x64' &&
+    witness.value.revision === newest.revision &&
+    witness.value.historyEntryIdentityFingerprint === recorded.historyEntryIdentityFingerprint &&
+    witness.value.previousHistoryStateFingerprint === recorded.previousHistoryStateFingerprint &&
+    floor.value.floorFingerprint === intended.intendedFloor.floorFingerprint && same(floor.value, intended.intendedFloor) &&
+    witness.value.witnessFingerprint === intended.stableWitness.witnessFingerprint &&
+    same(witness.value, intended.stableWitness));
+  check(same(recorded.floorFileFacts, floor.facts) && same(recorded.witnessFileFacts, witness.facts));
+  check(recorded.floorFingerprint === floor.value.floorFingerprint &&
+    recorded.witnessFingerprint === witness.value.witnessFingerprint &&
+    recorded.floorRecordSha256 === canonicalJsonHash(floor.value, LIMITS) &&
+    recorded.witnessRecordSha256 === canonicalJsonHash(witness.value, LIMITS));
 }
 
 function load(run, session, actions) {
+  const bindings = readFloorBindings(run, session);
   const floor = readRecord(run, session, 'floor', validateServiceSequenceFloor);
   const witness = readRecord(run, session, 'floor-witness', validateServiceFloorWitness);
   const entries = listHistory(run, session);
   check(entries.map((entry) => `${entry.revision}:${entry.action}`).join() ===
     actions.map((action, index) => `${index}:${action}`).join());
   for (const entry of entries) {
+    entry.files = listHistoryFiles(run, session, entry);
     entry.intent = readHistoryFile(run, session, entry.name, 'intent.json', validateServiceFloorHistoryIntent);
     entry.state = readHistoryFile(run, session, entry.name, 'state.json', validateServiceFloorHistoryState);
   }
-  checkEntries(entries, floor, witness);
+  checkEntries(entries, floor, witness, bindings);
   return { floor, witness, entries };
 }
 
