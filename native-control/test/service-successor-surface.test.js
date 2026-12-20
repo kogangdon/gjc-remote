@@ -39,7 +39,7 @@ function replace(source, from, to) {
   return source.replace(from, to);
 }
 
-function build(t, { artifacts = false, latchAfterOpen = false, latchAfterPublish = false } = {}) {
+function build(t, { artifacts = false, latchAfterOpen = false, latchAfterPublish = false, loseOnAbsence = false, loseOnChunk = false } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'gjc-surface-probe-'));
   const fd = openSync(cwd, constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_RDONLY);
   t.after(() => { closeSync(fd); rmSync(cwd, { recursive: true, force: true }); });
@@ -74,6 +74,16 @@ bool FixturePrivateRoot();
   addon = replace(addon, 'const int result = ::close(fd);',
     'int result = ::close(fd); if (fixtureLostFd == fd) { fixtureLostFd = -1; result = -1; }');
   addon = replace(addon, 'int close(int fd) {', 'int fixtureLostFd = -1;\nint close(int fd) {');
+  if (loseOnChunk) addon = replace(addon,
+    'if (close(named) != 0 || successor_retirement_uncertain) return false;\n#else\n  close(named);\n#endif\n  return sizes;',
+    'fixtureLostFd = named;\n  if (close(named) != 0 || successor_retirement_uncertain) return false;\n#else\n  close(named);\n#endif\n  return sizes;');
+  if (loseOnAbsence) {
+    addon = replace(addon, 'int fixtureLostFd = -1;', 'int fixtureLostFd = -1; bool probingAbsence = false;');
+    addon = replace(addon, 'if (error == ENOENT) {\n      *absent = true;\n      return RevalidateServiceStoreHandle(parent);',
+      'if (error == ENOENT) {\n      *absent = true;\n      probingAbsence = true;\n      return RevalidateServiceStoreHandle(parent);');
+    addon = replace(addon, '      if (close(named) != 0 || successor_retirement_uncertain) return false;',
+      'if (probingAbsence) fixtureLostFd = named;\n      if (close(named) != 0 || successor_retirement_uncertain) return false;');
+  }
   if (artifacts) {
     // Unit seam only: the artifact owner and the root actor become the test user and
     // /opt/gjc-remote becomes <cwd>/optbase. Lock gate, place rules, name rules, ACL,
@@ -309,8 +319,8 @@ test('the same refusals hold after one handle is closed twice and a ghost handle
 const scratchOf = (env, nonce = 'a'.repeat(32)) => `${env.origin.key}-${nonce}-application`;
 const releaseName = 'e'.repeat(64);
 
-function artifactEnv(t) {
-  const env = build(t, { artifacts: true });
+function artifactEnv(t, options) {
+  const env = build(t, { artifacts: true, ...options });
   env.addon.artifacts();
   env.held = hold(env);
   env.staging = env.addon.open_successor_artifact_root(env.origin.handle, 'staging').handle;
@@ -578,6 +588,29 @@ test('a latch after an open hides success and closes the unreturned native handl
     origin.handle, 'manifest', 'read-existing', origin.identities.manifest, null),
   { code: 'SERVICE_MANUAL_CLEANUP', writes: 0, ambiguous: true });
   assert.equal(readdirSync('/proc/self/fd').length, before);
+});
+
+test('a lost close during writer revalidation stops before the next chunk', { skip }, (t) => {
+  const env = artifactEnv(t, { loseOnChunk: true });
+  const scratch = env.mkdir(env.staging, scratchOf(env));
+  const data = bytesOf('abc');
+  const writer = env.addon.begin_service_artifact_write(scratch.handle, 'file', data.length,
+    createHash('sha256').update(data).digest('hex'), env.held[0]);
+  assert.throws(() => env.addon.write_service_artifact_chunk(writer.handle, 0, data),
+    { code: 'SERVICE_MANUAL_CLEANUP', ambiguous: true, writes: 0 });
+  assert.equal(readFileSync(join(env.cwd, 'optbase/.staging', scratchOf(env), 'file')).length, 0);
+});
+
+test('a lost close during absent-file revalidation refuses before creating a temporary file', { skip }, (t) => {
+  const env = build(t, { loseOnAbsence: true });
+  const held = hold(env);
+  const { keyed } = openKeyed(env, 'manifest', held, 'write-existing');
+  const path = join(env.cwd, 'control/manifest', env.origin.key);
+  const before = readdirSync(path);
+  assert.throws(() => env.addon.publish_service_file_atomic(
+    keyed, 'current.json', bytesOf('{}'), null, held[2]),
+  { code: 'SERVICE_MANUAL_CLEANUP', ambiguous: true, writes: 0 });
+  assert.deepEqual(readdirSync(path), before);
 });
 
 test('a latch after a committed publish blocks its result but preserves writes and drains locks', { skip }, (t) => {

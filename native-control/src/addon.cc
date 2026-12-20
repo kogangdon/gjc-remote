@@ -79,6 +79,18 @@ namespace {
 // Even temporary probe descriptors belong to its operation. Once retirement
 // is uncertain the process can only drain handles; never retry close(2).
 thread_local bool successor_retirement_uncertain = false;
+struct ServiceStoreHandle;
+struct SuccessorSettlement {
+  napi_env env;
+  ServiceStoreHandle* opened = nullptr;
+  uint32_t writes = 0;
+};
+thread_local SuccessorSettlement* successor_call = nullptr;
+
+void RecordSuccessorWrites(napi_env env, uint32_t writes) {
+  if (successor_call && successor_call->env == env)
+    successor_call->writes = std::max(successor_call->writes, writes);
+}
 // Set only by the artifact-root wrapper so one shared body reports the right export name.
 thread_local bool successor_artifact_root_call = false;
 int close(int fd) {
@@ -5503,6 +5515,7 @@ napi_value PublishInventoryObjectAtomic(napi_env env, napi_callback_info info) {
 void ServiceError(napi_env env, const char* code, const char* operation,
                   uint32_t writes = 0, bool ambiguous = false) {
 #ifdef GJC_SUCCESSOR_LOCKS
+  RecordSuccessorWrites(env, writes);
   if (std::strcmp(operation, "acquire_service_lock") == 0) operation = "acquire_successor_lock";
   if (std::strcmp(operation, "open_service_root") == 0) operation = "open_successor_control";
   if (successor_artifact_root_call && std::strcmp(operation, "open_successor_control") == 0)
@@ -5556,6 +5569,9 @@ void ServiceSetString(napi_env env, napi_value object, const char* name,
 
 void ServiceSetUint32(napi_env env, napi_value object, const char* name,
                       uint32_t number) {
+#ifdef GJC_SUCCESSOR_LOCKS
+  if (std::strcmp(name, "writes") == 0) RecordSuccessorWrites(env, number);
+#endif
   napi_value value;
   napi_create_uint32(env, number, &value);
   napi_set_named_property(env, object, name, value);
@@ -10886,6 +10902,12 @@ bool CloseServiceStoreNative(ServiceStoreHandle* handle,
   if (!handle || handle->closed) return true;
   if (!finalizing && handle->children != 0) return false;
   bool released = true;
+#ifdef GJC_SUCCESSOR_LOCKS
+  if (handle->stream_hash) {
+    released = handle->stream_hash->Close();
+    handle->stream_hash.reset();
+  }
+#endif
   if (handle->kind == ServiceStoreHandleKind::Lock &&
       handle->lock_held) {
 #ifdef _WIN32
@@ -10985,6 +11007,9 @@ napi_value WrapServiceStoreHandle(napi_env env,
     delete handle;
     return nullptr;
   }
+#ifdef GJC_SUCCESSOR_LOCKS
+  if (successor_call && successor_call->env == env) successor_call->opened = handle;
+#endif
   return object;
 }
 
@@ -14142,7 +14167,11 @@ bool RevalidateServiceStoreHandle(ServiceStoreHandle* handle) {
           InstallSameMount(handle->parent->object, named);
       if (close(named) != 0 || !same_mount) return false;
     } else {
+#ifdef GJC_SUCCESSOR_LOCKS
+      if (close(named) != 0 || successor_retirement_uncertain) return false;
+#else
       close(named);
+#endif
     }
 #else
     close(named);
@@ -16658,6 +16687,8 @@ bool RevalidateServiceArtifactStream(ServiceStoreHandle* handle) {
   } else {
     close(named);
   }
+#elif defined(GJC_SUCCESSOR_LOCKS)
+  if (close(named) != 0 || successor_retirement_uncertain) return false;
 #else
   close(named);
 #endif
@@ -21121,6 +21152,13 @@ napi_value PublishServiceFileAtomic(napi_env env,
 #endif
   ServiceStoreIdentity candidate_identity;
   uint32_t writes = 0;
+#ifdef GJC_SUCCESSOR_LOCKS
+  if (successor_retirement_uncertain) {
+    ServiceError(env, "SERVICE_MANUAL_CLEANUP",
+                 "publish_service_file_atomic", 0, true);
+    return nullptr;
+  }
+#endif
   if (!CreateServiceStoreFile(
           parent->object,
 #ifdef _WIN32
@@ -23700,8 +23738,9 @@ class SuccessorCallbackScope {
  public:
   SuccessorCallbackScope(napi_env env, SuccessorPinMode pin_mode = SuccessorPinMode::None,
                          bool allow_latched_cleanup = false)
-      : env_(env), guard_() {
+      : env_(env), settlement_{env}, guard_() {
     if (!guard_.entered()) return;
+    successor_call = &settlement_;
     if (!allow_latched_cleanup && successor_retirement_uncertain) return;
     if (pin_mode == SuccessorPinMode::CurrentPrefix &&
         !pins_.PinCurrentPrefix(env)) return;
@@ -23713,6 +23752,9 @@ class SuccessorCallbackScope {
 #endif
   }
 
+  ~SuccessorCallbackScope() {
+    if (successor_call == &settlement_) successor_call = nullptr;
+  }
   SuccessorCallbackScope(const SuccessorCallbackScope&) = delete;
   SuccessorCallbackScope& operator=(const SuccessorCallbackScope&) = delete;
 
@@ -23726,54 +23768,31 @@ class SuccessorCallbackScope {
   }
 
   napi_value Complete(const char* operation, napi_value result) {
-    const bool pins_released = pins_.Reset();
     bool pending = false;
-    const bool has_pending = !result &&
-        napi_is_exception_pending(env_, &pending) == napi_ok && pending;
-    const bool cleanup_uncertain = !pins_released || pins_.cleanup_failed() ||
-        successor_retirement_uncertain;
-    if (cleanup_uncertain) {
-      uint32_t writes = ResultWrites(result);
-      if (has_pending) {
-        napi_value error = nullptr;
-        if (napi_get_and_clear_last_exception(env_, &error) == napi_ok) {
-          writes = ResultWrites(error);
-        }
-      }
-      DiscardUnreturnedHandle(result);
-      ServiceError(env_, "SERVICE_MANUAL_CLEANUP", operation, writes, true);
+    napi_value error = nullptr;
+    if (napi_is_exception_pending(env_, &pending) != napi_ok ||
+        (pending && napi_get_and_clear_last_exception(env_, &error) != napi_ok))
+      successor_retirement_uncertain = true;
+    if (!pins_.Reset() || pins_.cleanup_failed()) successor_retirement_uncertain = true;
+    // Only this call's freshly wrapped handle can have failed to reach JS.
+    // The callback's local N-API scope keeps the wrapper alive through cleanup.
+    if ((!result || pending || successor_retirement_uncertain) && settlement_.opened &&
+        !settlement_.opened->closed && !CloseServiceStoreNative(settlement_.opened))
+      successor_retirement_uncertain = true;
+    if (successor_retirement_uncertain) {
+      ServiceError(env_, "SERVICE_MANUAL_CLEANUP", operation, settlement_.writes, true);
       return nullptr;
     }
-    if (has_pending) return nullptr;
+    if (pending) {
+      napi_throw(env_, error);
+      return nullptr;
+    }
     return result;
   }
 
  private:
-  uint32_t ResultWrites(napi_value result) const {
-    napi_valuetype type, value_type;
-    napi_value value;
-    uint32_t writes = 0;
-    if (result && napi_typeof(env_, result, &type) == napi_ok && type == napi_object &&
-        napi_get_named_property(env_, result, "writes", &value) == napi_ok &&
-        napi_typeof(env_, value, &value_type) == napi_ok && value_type == napi_number) {
-      napi_get_value_uint32(env_, value, &writes);
-    }
-    return writes;
-  }
-
-  void DiscardUnreturnedHandle(napi_value result) const {
-    napi_valuetype type, handle_type;
-    napi_value value;
-    ServiceStoreHandle* handle = nullptr;
-    if (result && napi_typeof(env_, result, &type) == napi_ok && type == napi_object &&
-        napi_get_named_property(env_, result, "handle", &value) == napi_ok &&
-        napi_typeof(env_, value, &handle_type) == napi_ok && handle_type == napi_object &&
-        ServiceStoreHandleArg(env_, value, &handle, false) && !handle->closed) {
-      CloseServiceStoreNative(handle, true);
-    }
-  }
-
   napi_env env_ = nullptr;
+  SuccessorSettlement settlement_;
   SuccessorCallbackGuard guard_;
   SuccessorLockPins pins_;
   bool ready_ = false;
