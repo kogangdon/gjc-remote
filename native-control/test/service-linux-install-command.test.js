@@ -60,7 +60,7 @@ function refusal(run, { code = 'SERVICE_IO_FAILED', writes = 0, ambiguous = fals
   });
 }
 
-test('only exact private driver/absence queries and the fixed journal read forms are dispatched', () => {
+test('only exact private service controller/absence queries and the fixed journal read forms are dispatched', () => {
   const runner = harness(() => completed({ stdout: Buffer.from('controlled output\n') }));
   const escaped = UNIT.replace(/[^A-Za-z0-9]/g, (char) => `_${char.charCodeAt(0).toString(16)}`);
   assert.deepEqual(linuxFirstInstallConditionsArgv(UNIT), [

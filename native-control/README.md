@@ -24,9 +24,9 @@ for inventory/native-reader state. rc.9 was deployed; its CLI and SDK archive
 contents matched the signed release, application signatures were verified, and
 protected ACLs were verified. The canonical Windows SCM install was refused
 before journal creation with `SERVICE_INVALID` and zero writes because the JS
-driver rejected valid opaque native lock handles. No SCM mutation occurred, and
+service controller rejected valid opaque native lock handles. No SCM mutation occurred, and
 no service was installed or qualified. Published rc.10 removes the
-unnecessary JS driver lock-handle input and shape check;
+unnecessary JS service controller lock-handle input and shape check;
 authority validation and lock lifetime remain at the existing native/session
 boundary. It also projects the already-exported `read_win32_boot_clock`
 capability through the `serviceNative` role facade without adding a native ABI
@@ -429,7 +429,7 @@ The historical V2 [dwait Linux observation fixture](../docs/deployment/platforms
 uses separate running-only and stopped-only management copies with inert
 install slots. The latter requires the original, previously evaluated
 invocation; it cannot authorize a stop or accept the never-started sentinel. Its V2
-driver registers the same probe-only object it returns, so primary failures
+service controller registers the same probe-only object it returns, so primary failures
 cannot hide scope-close uncertainty. The bootstrap worker checks the typed
 manager observations before sealing success; an unconfirmed descriptor
 close is never retried or reported as clean. This does not activate status
@@ -900,7 +900,7 @@ Application inventory hashes use the existing deployment `INVENTORY_LIMITS`
 for both canonical hash operations (32 MiB, depth 16, and 600,032 JSON nodes),
 so full-size signed inventories remain within the established bounds. Lifecycle
 errors are newly owned rather than mutations of immutable dependency errors;
-safe error codes, ambiguity, and accumulated session/driver writes are
+safe error codes, ambiguity, and accumulated session/service controller writes are
 preserved.
 
 Fresh native-control outputs must come from their exact immutable release tag
@@ -956,12 +956,12 @@ Successful recovery returns the strict recovery result: `operation: "recover"`,
 mutation-only `serviceGeneration` result field or substitute the original
 transaction's operation for the CLI command. The journal still records the
 original install/update/rollback/uninstall operation and generation; the
-recovery result retains the actual store/driver write count. Recovery admission
+recovery result retains the actual store/service controller write count. Recovery admission
 keeps an uninstall's schema-valid absent final generation zero distinct from
 its positive transaction generation; stable final generations must still match
 their transaction. Uninstall continuation skips suppressed-resource publication
 and trial startup but retains the stop required by `stop-and-continue`.
-Modeled classifier/session/driver coverage does not establish that a concrete
+Modeled classifier/session/service controller coverage does not establish that a concrete
 platform classifier supports the modeled uninstall state. These recovery
 repairs do not change disruption-acknowledgment enforcement or establish real
 systemd/SCM recovery evidence.
@@ -972,7 +972,7 @@ service-changing route with `SERVICE_PENDING` before optional acquisition,
 payload/floor progression, tombstone preparation, or pre-activation
 observer/startup replay. Caller-side guards also precede stop, suppressed
 publication/replacement, trial start, restart-policy arming, activation, and
-removal, even when a driver might replay them without a new platform write.
+removal, even when a service controller might replay them without a new platform write.
 
 False is not a read-only/status request: admitted classifier journal/boundary
 reconciliation and manual-cleanup records can write. An already-removed
@@ -981,7 +981,7 @@ metadata tail only when `continue`/`resume` actually selects it; a disruptive
 classifier cannot obtain this exception from a later-looking phase. Existing
 ownership/CAS/epoch/proof checks and true-path behavior remain required.
 The local returned-result validation checks and permission denials count
-recorded session plus distinct-driver writes; existing authority-helper and
+recorded session plus distinct service controller writes; existing authority-helper and
 thrown-classifier error handling is unchanged. Later cleanup evidence remains
 separate from the primary error snapshot. These are source/model contract guarantees,
 not new concrete classifier, protected-store, systemd, or SCM qualification.
@@ -1004,7 +1004,7 @@ checkout, uses fake native and in-memory model inputs, and performs no service,
 systemd, SCM, protected-root, host, key, or signing operation. Its receipt is
 limited to the modeled operation matrix, crash/recovery classifications,
 external-sentinel byte preservation, startup/status observations, and explicit
-safe platform-driver refusals. It contains no fixture paths, secrets, or raw
+safe platform service controller refusals. It contains no fixture paths, secrets, or raw
 diagnostics; generation also fences the source fingerprint and verifies
 identity-safe cleanup before returning.
 

@@ -6,7 +6,7 @@ import {
 } from './service-compatibility.js';
 import { createServiceStartupObserver } from './service-startup-observer.js';
 import {
-  createWindowsServiceDriver,
+  createWindowsServiceController,
   windowsServiceRuntimePolicyFingerprint,
 } from './service-windows.js';
 import {
@@ -30,7 +30,7 @@ import {
 // runtime binary facts) through native read-only external roots, and derives
 // the signed Launch from the lifecycle-provided release. It never provisions
 // accounts, ACLs, configuration or runtimes and never writes outside the
-// lifecycle/driver authorities it hands out.
+// lifecycle/service controller authorities it hands out.
 
 export const WINDOWS_HOST_LIMITS = Object.freeze({
   envBytes: 256 * 1024,
@@ -49,7 +49,7 @@ const OBJECT_KEYS = Object.freeze(['kind', 'identity', 'absence', 'bytes', 'entr
 const IDENTITY_KEYS = Object.freeze(['profile', 'kind', 'volumeSerial', 'fileId', 'attributes', 'owner', 'securitySha256']);
 const HEX = /^[0-9a-f]{64}$/;
 const DEPENDENCY_KEYS = Object.freeze([
-  'createNative', 'createDriver', 'createCompatibilityObserver', 'readAuthorityScope',
+  'createNative', 'createServiceController', 'createCompatibilityObserver', 'readAuthorityScope',
   'createStartupObserver', 'parseDotenv', 'clock', 'sleep',
 ]);
 
@@ -303,7 +303,7 @@ export function createWindowsHostOperationFactory(dependencyValues) {
     let bound = null;
     let native = null;
     let authority = null;
-    let driver = null;
+    let serviceController = null;
     let compatibilityObserver = null;
 
     const nativeFor = (roles) => {
@@ -362,16 +362,16 @@ export function createWindowsHostOperationFactory(dependencyValues) {
       if (!current?.present || !plain(current.value?.configuration)) refuse('SERVICE_PENDING', bound.operation, 'configuration-unavailable');
       return current.value.configuration;
     };
-    const driverFor = ({ session, request, release }) => {
+    const serviceControllerFor = ({ session, request, release }) => {
       const serviceKey = serviceKeyOf(session);
       const configuration = retainedConfiguration(session, request);
       const captured = authorityFor(configuration, serviceKey);
       const launch = deriveWindowsServiceLaunch({ component: bound.component, serviceKey, release, authority: captured }, bound.operation);
-      if (driver !== null) {
-        if (driver.session !== session || driver.launch.runtimePolicyFingerprint !== launch.runtimePolicyFingerprint) {
+      if (serviceController !== null) {
+        if (serviceController.session !== session || serviceController.launch.runtimePolicyFingerprint !== launch.runtimePolicyFingerprint) {
           refuse('SERVICE_STALE', bound.operation, 'launch-drift');
         }
-        return driver.value;
+        return serviceController.value;
       }
       const options = {
         native: nativeFor(bound.roles), session, roles: bound.roles,
@@ -384,8 +384,8 @@ export function createWindowsHostOperationFactory(dependencyValues) {
         clock: dependencies.clock, sleep: dependencies.sleep,
       };
       if (bound.operation === 'install' && Object.hasOwn(request, 'servicePassword')) options.servicePassword = request.servicePassword;
-      const value = dependencies.createDriver(options);
-      driver = Object.freeze({ session, launch, value });
+      const value = dependencies.createServiceController(options);
+      serviceController = Object.freeze({ session, launch, value });
       return value;
     };
 
@@ -406,14 +406,14 @@ export function createWindowsHostOperationFactory(dependencyValues) {
       }
       state = 'composed';
       const planResource = ({ session, request, release }) => {
-        const planner = driverFor({ session, request, release });
+        const planner = serviceControllerFor({ session, request, release });
         const trial = planner.planResource({ phase: 'trial', applicationManifestFingerprint: release.applicationManifestFingerprint });
         const final = planner.planResource({ phase: 'final', applicationManifestFingerprint: release.applicationManifestFingerprint });
         return { trial: { ...trial }, final: { ...final } };
       };
       const compatibility = async ({ operation, request, release, old, session }) => {
         if (operation !== 'install' && operation !== 'update') refuse('SERVICE_INVALID', operation, 'compatibility-operation');
-        // Recovery passes the recover request; the driver (created first)
+        // Recovery passes the recover request; the service controller (created first)
         // already bound the authenticated recovery configuration.
         const configuration = authority?.value.configuration ?? retainedConfiguration(session, request);
         if (compatibilityObserver === null) {
@@ -451,7 +451,7 @@ export function createWindowsHostOperationFactory(dependencyValues) {
         observeApplication,
         compatibility,
         planResource,
-        createWindowsDriver: driverFor,
+        createWindowsServiceController: serviceControllerFor,
         clock: dependencies.clock,
         sleep: dependencies.sleep,
       });
@@ -460,7 +460,7 @@ export function createWindowsHostOperationFactory(dependencyValues) {
     function close() {
       state = 'closed';
       authority = null;
-      driver = null;
+      serviceController = null;
       compatibilityObserver = null;
     }
 
@@ -470,7 +470,7 @@ export function createWindowsHostOperationFactory(dependencyValues) {
 
 export const createWindowsHostOperation = createWindowsHostOperationFactory({
   createNative: (options) => createServiceNative(options),
-  createDriver: (options) => createWindowsServiceDriver(options),
+  createServiceController: (options) => createWindowsServiceController(options),
   createCompatibilityObserver: (input) => createServiceCompatibilityObserver(input),
   readAuthorityScope: (native, input) => readServiceAuthorityScope(native, input),
   createStartupObserver: (options) => createServiceStartupObserver(options),

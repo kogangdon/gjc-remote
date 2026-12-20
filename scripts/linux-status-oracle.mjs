@@ -191,7 +191,7 @@ export const INSTALLED_STATUS_CELLS = Object.freeze(['root', 'management'].flatM
     Object.freeze({ cell: `M${String(callerIndex * 6 + componentIndex * 3 + stateIndex + 1).padStart(2, '0')}`, caller, component, scenario })))));
 
 // The public manager projection is checked independently, not imported from a
-// driver or actor. Missing managed properties are never given default values.
+// service controller or actor. Missing managed properties are never given default values.
 export const INSTALLED_MANAGER_PROPERTIES = Object.freeze([
   'LoadState', 'UnitFileState', 'Type', 'User', 'UID', 'Description', 'SyslogIdentifier',
   'ActiveState', 'SubState', 'InvocationID', 'MainPID', 'ExecMainStartTimestamp', 'Restart',

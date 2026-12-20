@@ -1,10 +1,10 @@
-// Test-only inputs to the package status driver. No commands are executed.
+// Test-only inputs to the package status service controller. No commands are executed.
 import { createHash } from 'node:crypto';
 import { canonicalJsonHash as hash } from '@gjc-remote/shared/strict-json';
 import { LINUX_PACKAGE_PROFILE } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { FIRST_INSTALL_NETWORK } from '../src/service-linux-first-install-scope.js';
 import {
-  createLinuxPackageStatusDriver, linuxDaemonDropinDirectoryName,
+  createLinuxPackageStatusController, linuxDaemonDropinDirectoryName,
   linuxServiceShowArgv, linuxServiceUnitName,
 } from '../src/service-linux.js';
 
@@ -116,8 +116,8 @@ export function replayStatus({ serviceKey, roles, configuration, template, dropi
     return { code: 0, stdout, stderr: '', writes: 0 };
   }
   return {
-    driver(session, locks, facts) {
-      return createLinuxPackageStatusDriver({ session, locks, native, invoke, roles, configuration,
+    serviceController(session, locks, facts) {
+      return createLinuxPackageStatusController({ session, locks, native, invoke, roles, configuration,
         clock: undefined, sleep: undefined, templates: undefined }, (tx, bootId, manager) => {
         if (tx.schemaVersion !== 3 || tx.evidenceProfile !== LINUX_PACKAGE_PROFILE || tx.serviceKey !== serviceKey ||
             tx.phase !== 'committed' || tx.substep !== 'observed' || tx.transactionFingerprint !== facts.transactionFingerprint ||

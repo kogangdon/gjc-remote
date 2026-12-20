@@ -25,10 +25,10 @@ import {
 } from '../src/service-linux-first-install-scope.js';
 import { getServiceCleanupEvidenceInternal, recordServiceCleanupOutcomeInternal, runWithServiceStatusCheckpointsInternal } from '../src/service-store.js';
 import {
-  createLinuxFirstInstallDriver,
-  createLinuxPackageStatusDriver,
-  createLinuxServiceDriver,
-  LINUX_DRIVER_LIMITS,
+  createLinuxFirstInstallController,
+  createLinuxPackageStatusController,
+  createLinuxServiceController,
+  LINUX_SERVICE_CONTROLLER_LIMITS,
   linuxDaemonTemplateFingerprint,
   linuxDaemonDropinDirectoryName,
   linuxServiceResourceFingerprint,
@@ -74,7 +74,7 @@ function release(fingerprint = hex('a')) {
 }
 
 function fakeTemplates() {
-  // The fake-native model uses the exact checked-in bytes. Driver construction
+  // The fake-native model uses the exact checked-in bytes. Service controller construction
   // owns its defensive copy; callers may mutate these buffers afterward.
   return loadLinuxServiceTemplates();
 }
@@ -493,21 +493,21 @@ function sessionFixture(transaction, { references = { present: false, value: nul
   };
 }
 
-function driverFixture(options = {}) {
+function serviceControllerFixture(options = {}) {
   const component = options.component ?? 'bot';
   const serviceKey = options.serviceKey ?? (component === 'bot' ? 'bot' : 'daemon-host-' + '1'.repeat(64));
   const configuration = options.configuration ?? (component === 'bot' ? botConfiguration : daemonConfiguration);
   const transaction = options.transaction ?? transactionFixture({ component, serviceKey, configuration, releaseFingerprint: options.releaseFingerprint ?? hex('a') });
   const native = options.native ?? new FakeLinuxNative({ component, serviceKey, configuration });
   const session = options.sessionObject ?? sessionFixture(transaction, options.session);
-  const driver = createLinuxServiceDriver({ native: native.facade, session, locks: { artifact: {}, sharedTemplate: {}, serviceKey: {} }, invoke: native.invoke.bind(native), roles, configuration, clock: () => baseClock, sleep: async () => {}, templates: options.templates ?? fakeTemplates() });
-  return { driver, native, session, transaction, configuration };
+  const serviceController = createLinuxServiceController({ native: native.facade, session, locks: { artifact: {}, sharedTemplate: {}, serviceKey: {} }, invoke: native.invoke.bind(native), roles, configuration, clock: () => baseClock, sleep: async () => {}, templates: options.templates ?? fakeTemplates() });
+  return { serviceController, native, session, transaction, configuration };
 }
 
 function linuxStatusFixture(options = {}) {
   const target = options.component === 'daemon' ? { component: 'daemon', hostId: 'status-host' } : { component: 'bot' };
-  const fixture = driverFixture({ ...options, serviceKey: serviceKeyForTarget(target) });
-  const { native, session, driver, transaction, configuration } = fixture;
+  const fixture = serviceControllerFixture({ ...options, serviceKey: serviceKeyForTarget(target) });
+  const { native, session, serviceController, transaction, configuration } = fixture;
   const component = session.component;
   const input = { configuration, entrypointPath: release().entrypointPath, restart: 'on-failure', releaseFingerprint: hex('a') };
   if (component === 'bot') {
@@ -523,7 +523,7 @@ function linuxStatusFixture(options = {}) {
     target: component === 'bot' ? '/etc/systemd/system/gjc-remote-bot.service' : '/etc/systemd/system/gjc-remote-daemon@.service',
   });
   session.state.entries = [buildServiceTransaction({ ...transaction, phase: 'committed', substep: 'observed', previousJournalFingerprint: transaction.transactionFingerprint })];
-  const baseline = driver.probe();
+  const baseline = serviceController.probe();
   assert.equal(baseline.platformPhase, 'final');
   assert.strictEqual(Object.getPrototypeOf(baseline.manager), null);
   assert.throws(() => canonicalJsonBytes(baseline.manager), /JSON objects must be plain objects/);
@@ -552,14 +552,14 @@ function linuxStatusFixture(options = {}) {
   session.close = () => { closes += 1; };
   native.calls.length = 0;
   native.managerProbeCount = 0;
-  const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store: { openReadOnly: () => session }, driver, clock: () => baseClock });
+  const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store: { openReadOnly: () => session }, serviceController, clock: () => baseClock });
   const request = { schemaVersion: 1, target, roles };
   return { ...fixture, baseline, lifecycle, request, closes: () => closes, retainedReads: () => retainedReads };
 }
 
-async function publicLinuxStatus(fixture, driver = fixture.driver) {
-  const lifecycle = driver === fixture.driver ? fixture.lifecycle : createServiceLifecycle({
-    platform: 'linux', architecture: 'x64', store: { openReadOnly: () => fixture.session }, driver, clock: () => baseClock,
+async function publicLinuxStatus(fixture, serviceController = fixture.serviceController) {
+  const lifecycle = serviceController === fixture.serviceController ? fixture.lifecycle : createServiceLifecycle({
+    platform: 'linux', architecture: 'x64', store: { openReadOnly: () => fixture.session }, serviceController, clock: () => baseClock,
   });
   const result = await runServiceCli({
     argv: ['status'], input: canonicalJsonBytes(fixture.request), lifecycle,
@@ -567,7 +567,7 @@ async function publicLinuxStatus(fixture, driver = fixture.driver) {
   });
   assert.deepEqual(JSON.parse(serviceReceiptBytes(result).toString('utf8')), result);
   assert.equal(fixture.native.writes, 0);
-  assert.equal(fixture.driver.writes, 0);
+  assert.equal(fixture.serviceController.writes, 0);
   assert.equal(fixture.session.writes, 0);
   assert.equal(fixture.native.managerProbeCount, 2);
   assert.equal(fixture.closes(), 1);
@@ -676,9 +676,9 @@ function systemd255CommittedFixture(network = FIRST_INSTALL_NETWORK) {
   session.writes = 0;
   let closes = 0;
   session.close = () => { closes += 1; };
-  const fixture = driverFixture({ component, serviceKey, configuration, transaction: committed, native, sessionObject: session });
+  const fixture = serviceControllerFixture({ component, serviceKey, configuration, transaction: committed, native, sessionObject: session });
   const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store: { openReadOnly: () => session },
-    driver: fixture.driver, clock: () => baseClock });
+    serviceController: fixture.serviceController, clock: () => baseClock });
   return { ...fixture, lifecycle, request: { schemaVersion: 1, target: FIRST_INSTALL_TARGET, roles },
     template, original, resource, manifest, reference, application, appBinding, templateBinding, committed, entrypointPath,
     closes: () => closes, retainedReads: () => retainedReads };
@@ -720,13 +720,13 @@ function systemd255TrialFixture(mutateSentinel = null, configure = null) {
   const options = { native: native.facade, session, locks: { artifact: {}, sharedTemplate: {}, serviceKey: {} },
     invoke: native.invoke.bind(native), roles, configuration, clock: () => baseClock, sleep: async () => {}, templates: undefined };
   const checkpoint = configure?.(options, native, session) ?? (() => {});
-  const driver = createLinuxFirstInstallDriver(options, checkpoint);
-  driver.probeInitialInstall();
+  const serviceController = createLinuxFirstInstallController(options, checkpoint);
+  serviceController.probeInitialInstall();
   session.state.entries = [prepared, transaction];
   const release = { entrypointPath: `/opt/gjc-remote/releases/${committed.application.archive.sha256}/${committed.application.entrypoints.daemon}`,
     applicationManifestFingerprint: committed.application.manifestFingerprint };
-  driver.publishSuppressedResource({ phase: 'transition-marker-intent', release, expectedCurrentSha256: null, siblings: [] });
-  return { driver, native, session, transaction, configuration, release, options,
+  serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release, expectedCurrentSha256: null, siblings: [] });
+  return { serviceController, native, session, transaction, configuration, release, options,
     template: committed.template, original: committed.original, templateBinding: committed.templateBinding };
 }
 
@@ -738,14 +738,14 @@ for (const [label, patch] of Object.entries({
   'timestamp-after': { ExecMainStartTimestamp: 'Mon 2024-01-01 00:00:02 UTC' },
 })) {
   test(`private G004 retains only the first start predicate: ${label}`, async () => {
-    const { driver, native, session } = systemd255TrialFixture();
+    const { serviceController, native, session } = systemd255TrialFixture();
     const apply = native.managerMutator;
     native.managerMutator = (manager) => {
       apply(manager);
       if (native.process) Object.assign(manager, patch);
     };
-    const writes = driver.writes;
-    await assert.rejects(driver.startTrial({}), (error) => {
+    const writes = serviceController.writes;
+    await assert.rejects(serviceController.startTrial({}), (error) => {
       assert.equal(error.code, 'SERVICE_TRIAL_NOT_OBSERVED');
       assert.equal(error.ambiguous, false);
       assert.equal(error.writes, writes);
@@ -753,7 +753,7 @@ for (const [label, patch] of Object.entries({
       assert.doesNotMatch(JSON.stringify(error), /secret|start\./);
       return true;
     });
-    assert.equal(driver.firstInstallTrialDiagnostic(), `start.${label}`);
+    assert.equal(serviceController.firstInstallTrialDiagnostic(), `start.${label}`);
     assert.equal(session.state.entries.at(-1).substep, 'action');
     assert.equal(native.invocation, 1);
   });
@@ -775,7 +775,7 @@ for (const [label, method, change] of [
 ]) {
   test(`private G004 identifies ${label} without additional observations`, async () => {
     const trace = [];
-    const { driver, native, session } = systemd255TrialFixture(null, (options, model) => {
+    const { serviceController, native, session } = systemd255TrialFixture(null, (options, model) => {
       const calls = { ...options.native };
       for (const name of ['read_process_facts', 'enumerate_process_tree', 'read_linux_service_cgroup']) {
         const read = calls[name];
@@ -788,9 +788,9 @@ for (const [label, method, change] of [
       }
       options.native = calls;
     });
-    await assert.rejects(driver.startTrial({}), { code: 'SERVICE_TRIAL_NOT_OBSERVED',
-      ambiguous: true, writes: driver.writes, reason: 'invocation-not-observed' });
-    assert.equal(driver.firstInstallTrialDiagnostic(), `start.${label}`);
+    await assert.rejects(serviceController.startTrial({}), { code: 'SERVICE_TRIAL_NOT_OBSERVED',
+      ambiguous: true, writes: serviceController.writes, reason: 'invocation-not-observed' });
+    assert.equal(serviceController.firstInstallTrialDiagnostic(), `start.${label}`);
     assert.deepEqual(trace, method === 'read_process_facts' ? [method] :
       ['read_process_facts', 'enumerate_process_tree', method]);
     assert.equal(native.invocation, 1);
@@ -830,7 +830,7 @@ function delayedTrial({ afterSleep, onRead, onGroup, onManager } = {}) {
     };
     options.clock = () => state.now;
     options.sleep = async (ms) => {
-      assert.equal(ms, LINUX_DRIVER_LIMITS.startPollMs);
+      assert.equal(ms, LINUX_SERVICE_CONTROLLER_LIMITS.startPollMs);
       state.sleeps++;
       state.now += ms;
       if (state.samples) {
@@ -847,23 +847,23 @@ function delayedTrial({ afterSleep, onRead, onGroup, onManager } = {}) {
 
 for (const [count, live] of [[1, 'S'], [2, 'R'], [29, 'S']]) {
   test(`private D wait accepts ${live} after ${count} sleeps on the original start only`, async () => {
-    const { driver, native, session, state } = delayedTrial({
+    const { serviceController, native, session, state } = delayedTrial({
       afterSleep(n, s) { n.process.state = s.sleeps === count ? live : 'D'; },
     });
-    const writes = driver.writes;
-    const trial = await driver.startTrial({});
+    const writes = serviceController.writes;
+    const trial = await serviceController.startTrial({});
     assert.equal(trial.mainStartTime, '14510465');
     assert.equal(trial.invocationId, native.process.invocation);
     assert.equal(trial.boundaryMs, baseClock);
     assert.equal(state.sleeps, count);
     assert.equal(state.samples, count + 1);
-    assert.equal(driver.writes, writes);
+    assert.equal(serviceController.writes, writes);
     assert.equal(native.invocation, 1);
-    assert.equal(driver.firstInstallTrialDiagnostic(), null);
+    assert.equal(serviceController.firstInstallTrialDiagnostic(), null);
     assert.deepEqual(session.state.entries.slice(-3).map(({phase,substep}) => [phase,substep]), [
       ['trial-start-intent', 'intent'], ['trial-start-intent', 'action'], ['trial-start-observed', 'observed'],
     ]);
-    await driver.runStartupGate({ trial, observeApplication: async () => ({
+    await serviceController.runStartupGate({ trial, observeApplication: async () => ({
       applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'startup-only',
     }) });
     assert.ok(session.state.proof);
@@ -871,11 +871,11 @@ for (const [count, live] of [[1, 'S'], [2, 'R'], [29, 'S']]) {
 }
 
 async function refusedWait(fixture, code = 'SERVICE_TRIAL_NOT_OBSERVED') {
-  const { driver, native, session } = fixture;
-  const writes = driver.writes;
-  await assert.rejects(driver.startTrial({}), { code });
+  const { serviceController, native, session } = fixture;
+  const writes = serviceController.writes;
+  await assert.rejects(serviceController.startTrial({}), { code });
   assert.equal(native.invocation, 1);
-  assert.equal(driver.writes, writes);
+  assert.equal(serviceController.writes, writes);
   assert.equal(session.state.proof, null);
   assert.equal(session.state.entries.some(e => e.phase === 'trial-start-observed'), false);
 }
@@ -885,8 +885,8 @@ test('private D wait consumes the original poll budget and never extends a pendi
   await refusedWait(f);
   assert.equal(f.state.samples, 30);
   assert.equal(f.state.sleeps, 29);
-  assert.equal(f.driver.firstInstallTrialDiagnostic(), 'start.process-state');
-  await assert.rejects(f.driver.startTrial({}), { code: 'SERVICE_TRIAL_NOT_OBSERVED', ambiguous: true });
+  assert.equal(f.serviceController.firstInstallTrialDiagnostic(), 'start.process-state');
+  await assert.rejects(f.serviceController.startTrial({}), { code: 'SERVICE_TRIAL_NOT_OBSERVED', ambiguous: true });
   assert.equal(f.state.sleeps, 29);
   assert.equal(f.native.invocation, 1);
 });
@@ -907,8 +907,8 @@ test('stock Linux rejects D immediately, without consuming a second process samp
     if (facts && ++samples === 1) return { ...facts, startTime: '14510465', state: 'D' };
     return facts;
   } };
-  const fixture = driverFixture({ native });
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(),
+  const fixture = serviceControllerFixture({ native });
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(),
     expectedCurrentSha256: null, siblings: [] });
   await refusedWait(fixture);
   assert.equal(samples, 1);
@@ -968,37 +968,37 @@ for (const [name, setup, code] of [
     if (code === undefined) {
       const expected = name === 'nonlive state' ? 'process-state' :
         name === 'disappearance' ? 'process-absent' : 'process-time';
-      assert.equal(f.driver.firstInstallTrialDiagnostic(), `start.${expected}`);
+      assert.equal(f.serviceController.firstInstallTrialDiagnostic(), `start.${expected}`);
     }
     assert.equal(f.state.sleeps, name === 'no time left to sleep' ? 0 : 1);
   });
 }
 
 test('first-install diagnostics retain the original failure across subsequent probes', async () => {
-  const { driver, native, session } = systemd255TrialFixture();
+  const { serviceController, native, session } = systemd255TrialFixture();
   native.cgroupPartial = true;
-  await assert.rejects(driver.startTrial({}), { code: 'SERVICE_TRIAL_NOT_OBSERVED', ambiguous: true });
-  assert.equal(driver.firstInstallTrialDiagnostic(), 'start.cgroup-members');
+  await assert.rejects(serviceController.startTrial({}), { code: 'SERVICE_TRIAL_NOT_OBSERVED', ambiguous: true });
+  assert.equal(serviceController.firstInstallTrialDiagnostic(), 'start.cgroup-members');
   native.cgroupPartial = false;
   native.cgroupTree = hex('c');
-  await assert.rejects(driver.startTrial({}), { code: 'SERVICE_TRIAL_NOT_OBSERVED', ambiguous: true });
-  assert.equal(driver.firstInstallTrialDiagnostic(), 'start.cgroup-members');
+  await assert.rejects(serviceController.startTrial({}), { code: 'SERVICE_TRIAL_NOT_OBSERVED', ambiguous: true });
+  assert.equal(serviceController.firstInstallTrialDiagnostic(), 'start.cgroup-members');
   assert.equal(native.invocation, 1);
   assert.equal(session.state.entries.at(-1).substep, 'action');
 });
 
 for (const label of ['startup.boot', 'startup.cgroup-identity', 'final.process-start', 'journal.empty']) {
   test(`private G004 distinguishes ${label} from initial observation`, async () => {
-    const { driver, native, session } = systemd255TrialFixture();
-    const trial = await driver.startTrial({});
+    const { serviceController, native, session } = systemd255TrialFixture();
+    const trial = await serviceController.startTrial({});
     if (label === 'startup.boot') native.boot = 'linux:00000000-0000-0000-0000-000000000002';
     if (label === 'startup.cgroup-identity') native.cgroupIdentity.inode = '99';
-    await assert.rejects(driver.runStartupGate({ trial, observeApplication: async () => {
+    await assert.rejects(serviceController.runStartupGate({ trial, observeApplication: async () => {
       if (label === 'final.process-start') native.process.startTime = 'other';
       if (label === 'journal.empty') native.journalEntries.splice(1);
       return { applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'startup-only' };
     } }), { code: 'SERVICE_TRIAL_NOT_OBSERVED', ambiguous: false });
-    assert.equal(driver.firstInstallTrialDiagnostic(), label);
+    assert.equal(serviceController.firstInstallTrialDiagnostic(), label);
     assert.equal(session.state.proof, null);
     assert.equal(native.invocation, 1);
   });
@@ -1011,7 +1011,7 @@ test('pinned G004 systemd255 dependencies apply to the exact build-selected tria
     'systemd-private': '22e210d4437a4980a4a903410dd98f3561866109f710d2e9754ea3fffb8d2763',
     'guest-loopback': 'caee2583bd3c53d98bed3d7df61880835cb8e65c98f48ee12194cfdd21456d50',
   }[FIRST_INSTALL_NETWORK]);
-  const observed = fixture.driver.probe();
+  const observed = fixture.serviceController.probe();
   assert.equal(observed.platformPhase, 'trial');
   assert.equal(observed.manager.Conditions, '[unprintable]');
   assert.equal(observed.manager.AssertResult, 'no');
@@ -1022,17 +1022,17 @@ test('pinned G004 systemd255 dependencies apply to the exact build-selected tria
   assert.equal(observed.manager.After.split(' ').includes(registryUnit), FIRST_INSTALL_NETWORK === 'systemd-private');
   assert.equal(observed.manager.Requisite, FIRST_INSTALL_NETWORK === 'systemd-private' ? registryUnit : '');
   assert.equal(observed.resourceDescriptor.templateSha256, fixture.templateBinding.artifactFingerprint);
-  const trial = await fixture.driver.startTrial({});
-  await fixture.driver.runStartupGate({ trial, observeApplication: async () => ({
+  const trial = await fixture.serviceController.startTrial({});
+  await fixture.serviceController.runStartupGate({ trial, observeApplication: async () => ({
     applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'startup-only',
   }) });
-  assert.equal(fixture.driver.firstInstallTrialDiagnostic(), null);
-  fixture.driver.armFinalRestart({ release: fixture.release, siblings: [] });
-  assert.equal(fixture.driver.probe().platformPhase, 'final-restart-armed');
-  const writes = fixture.driver.writes;
-  const enabled = fixture.driver.enableFinal();
+  assert.equal(fixture.serviceController.firstInstallTrialDiagnostic(), null);
+  fixture.serviceController.armFinalRestart({ release: fixture.release, siblings: [] });
+  assert.equal(fixture.serviceController.probe().platformPhase, 'final-restart-armed');
+  const writes = fixture.serviceController.writes;
+  const enabled = fixture.serviceController.enableFinal();
   assert.equal(enabled.platformPhase, 'final');
-  assert.equal(fixture.driver.writes > writes, true);
+  assert.equal(fixture.serviceController.writes > writes, true);
   assert.equal(enabled.manager.Before, 'multi-user.target shutdown.target');
   assert.equal(enabled.manager.WantedBy, 'multi-user.target');
   assert.equal(enabled.manager.ConditionResult, 'yes');
@@ -1081,28 +1081,28 @@ for (const [label, mutate] of [
   ['extra key', (rows) => { rows[9].extra = false; }],
 ]) {
   test(`private G004 refuses typed observation with ${label}`, () => {
-    const { driver, native } = systemd255TrialFixture();
+    const { serviceController, native } = systemd255TrialFixture();
     native.mutateProperties = mutate;
-    assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_STALE');
+    assert.throws(() => serviceController.probe(), (error) => error.code === 'SERVICE_STALE');
     assert.equal(native.writes, 3);
   });
 }
 
 for (const result of [{ code: 1 }, { stderr: 'warning' }, { writes: 1 }]) {
   test(`private G004 rejects busctl ${Object.keys(result)[0]} failure`, () => {
-    const { driver, native } = systemd255TrialFixture();
+    const { serviceController, native } = systemd255TrialFixture();
     native.mutateBusResult = (response) => Object.assign(response, result);
-    assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_IO_FAILED');
+    assert.throws(() => serviceController.probe(), (error) => error.code === 'SERVICE_IO_FAILED');
   });
 }
 
 test('private G004 refuses a display change across otherwise valid typed observations', () => {
-  const { driver, native } = systemd255TrialFixture();
+  const { serviceController, native } = systemd255TrialFixture();
   const apply = native.managerMutator;
   native.mutateBusResult = () => {
     native.managerMutator = (manager) => { apply(manager); manager.Asserts = ''; };
   };
-  assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_STALE');
+  assert.throws(() => serviceController.probe(), (error) => error.code === 'SERVICE_STALE');
 });
 
 for (const [property, value] of [
@@ -1112,10 +1112,10 @@ for (const [property, value] of [
   ['ControlGroup', `/system.slice/${installUnit}`],
 ]) {
   test(`private G004 refuses stale suppressed trial ${property} before start`, async () => {
-    const { driver, native } = systemd255TrialFixture();
+    const { serviceController, native } = systemd255TrialFixture();
     const apply = native.managerMutator;
     native.managerMutator = (manager) => { apply(manager); manager[property] = value; };
-    await assert.rejects(driver.startTrial({}), (error) => error.code === 'SERVICE_STALE');
+    await assert.rejects(serviceController.startTrial({}), (error) => error.code === 'SERVICE_STALE');
     assert.equal(native.calls.some((call) => call[2] === 'start'), false);
   });
 }
@@ -1126,18 +1126,18 @@ for (const [property, value] of [
   ['ExecMainStartTimestampMonotonic', '0'], ['NRestarts', '1'],
 ]) {
   test(`private G004 active trial refuses ${property}=${value}`, async () => {
-    const { driver, native } = systemd255TrialFixture();
-    const trial = await driver.startTrial({});
+    const { serviceController, native } = systemd255TrialFixture();
+    const trial = await serviceController.startTrial({});
     const apply = native.managerMutator;
     native.managerMutator = (manager) => { apply(manager); manager[property] = value; };
-    assert.throws(() => driver.captureFirstInstallTrialEvidence(trial, 'trial'), (error) => error.code === 'SERVICE_STALE');
+    assert.throws(() => serviceController.captureFirstInstallTrialEvidence(trial, 'trial'), (error) => error.code === 'SERVICE_STALE');
   });
 }
 
 test('private G004 refuses typed invocation bytes from another active run during start polling', async () => {
-  const { driver, native } = systemd255TrialFixture();
+  const { serviceController, native } = systemd255TrialFixture();
   native.mutateProperties = (rows) => { if (native.process !== null) rows[7].data[15] ^= 1; };
-  await assert.rejects(driver.startTrial({}), (error) => error.code === 'SERVICE_STALE');
+  await assert.rejects(serviceController.startTrial({}), (error) => error.code === 'SERVICE_STALE');
   assert.equal(native.invocation, 1);
 });
 
@@ -1162,17 +1162,17 @@ for (const [label, mutate] of [
   ['duplicate cursor index', (record) => { record.__CURSOR += `;i=${BigInt(record.__SEQNUM).toString(16)}`; }],
 ]) {
   test(`private G004 rejects journal ${label}`, async () => {
-    const { driver, native } = systemd255TrialFixture();
-    const trial = await driver.startTrial({});
+    const { serviceController, native } = systemd255TrialFixture();
+    const trial = await serviceController.startTrial({});
     mutate(native.journalEntries[1]);
-    assert.throws(() => driver.captureFirstInstallTrialEvidence(trial, 'trial'), (error) => error.code === 'SERVICE_IO_FAILED');
+    assert.throws(() => serviceController.captureFirstInstallTrialEvidence(trial, 'trial'), (error) => error.code === 'SERVICE_IO_FAILED');
   });
 }
 
 test('private G004 requires sequence metadata on the original journal boundary before start', async () => {
-  const { driver, native } = systemd255TrialFixture();
+  const { serviceController, native } = systemd255TrialFixture();
   delete native.journalEntries[0].__SEQNUM_ID;
-  await assert.rejects(driver.startTrial({}), (error) => error.code === 'SERVICE_IO_FAILED');
+  await assert.rejects(serviceController.startTrial({}), (error) => error.code === 'SERVICE_IO_FAILED');
   assert.equal(native.invocation, 0);
 });
 
@@ -1184,7 +1184,7 @@ test('pinned G004 dependency sets normalize ordering without ignoring missing or
     if (fixture.native.managerProbeCount % 2 === 0) return;
     for (const key of ['Requires', 'After', 'Before', 'Conflicts']) manager[key] = manager[key].split(' ').reverse().join(' ');
   };
-  assert.equal(fixture.driver.probe().platformPhase, 'trial');
+  assert.equal(fixture.serviceController.probe().platformPhase, 'trial');
 });
 
 for (const variant of ['changed-original', 'duplicate-network', 'alternate-network']) {
@@ -1203,14 +1203,14 @@ for (const variant of ['changed-original', 'duplicate-network', 'alternate-netwo
     const options = { native: native.facade, session, locks: { artifact: {}, sharedTemplate: {}, serviceKey: {} },
       invoke: native.invoke.bind(native), roles, configuration: FIRST_INSTALL_CONFIGURATION,
       clock: () => baseClock, sleep: async () => {}, templates: undefined };
-    const driver = createLinuxFirstInstallDriver(options, () => {});
-    assert.throws(() => driver.probeInitialInstall(), (error) => error.code === 'SERVICE_MANUAL_CLEANUP' &&
+    const serviceController = createLinuxFirstInstallController(options, () => {});
+    assert.throws(() => serviceController.probeInitialInstall(), (error) => error.code === 'SERVICE_MANUAL_CLEANUP' &&
       error.reason === 'template-drift' && error.writes === 0);
     assert.equal(native.mapFor('__shared__').get('daemon-template').bytes, changed);
     assert.equal(native.calls.some((call) => call[0] === 'invoke' || call[0] === 'publish_linux_service_object'), false);
     assert.equal(native.writes, 0);
-    assert.equal(driver.writes, 0);
-    assert.throws(() => createLinuxFirstInstallDriver({ ...options,
+    assert.equal(serviceController.writes, 0);
+    assert.throws(() => createLinuxFirstInstallController({ ...options,
       templates: { botUnit: base.original.botUnit, daemonTemplate: changed } }, () => {}),
     (error) => error.code === 'SERVICE_INVALID' && error.writes === 0);
     assert.equal(native.writes, 0);
@@ -1226,7 +1226,7 @@ for (const variant of ['other-service-key', 'other-runtime', 'other-architecture
     };
     const configuration = variant === 'other-runtime'
       ? { ...FIRST_INSTALL_CONFIGURATION, runtimePath: '/usr/bin/bun' } : FIRST_INSTALL_CONFIGURATION;
-    assert.throws(() => createLinuxFirstInstallDriver({ native: fixture.native.facade, session,
+    assert.throws(() => createLinuxFirstInstallController({ native: fixture.native.facade, session,
       ...(variant === 'network-override' ? { networkProfile: alternateNetwork } : {}),
       locks: { artifact: {}, sharedTemplate: {}, serviceKey: {} }, invoke: fixture.native.invoke.bind(fixture.native),
       roles, configuration, clock: () => baseClock, sleep: async () => {}, templates: undefined }, () => {}),
@@ -1250,8 +1250,8 @@ for (const [property, missing] of [
       apply(manager);
       manager[property] = manager[property].split(' ').filter((edge) => edge !== missing).join(' ');
     };
-    assert.equal(fixture.driver.probe().platformPhase, null);
-    assert.equal(fixture.driver.writes, 3);
+    assert.equal(fixture.serviceController.probe().platformPhase, null);
+    assert.equal(fixture.serviceController.writes, 3);
     assert.equal(fixture.native.writes, 3);
   });
 }
@@ -1261,7 +1261,7 @@ for (const property of ['After', 'Wants', 'Before', 'Requires', 'Requisite', 'Bi
     const fixture = systemd255TrialFixture();
     const apply = fixture.native.managerMutator;
     fixture.native.managerMutator = (manager) => { apply(manager); manager[property] += ' foreign.service'; };
-    assert.equal(fixture.driver.probe().platformPhase, null);
+    assert.equal(fixture.serviceController.probe().platformPhase, null);
     assert.equal(fixture.native.writes, 3);
   });
 }
@@ -1277,11 +1277,11 @@ for (const running of [false, true]) {
     assert.equal(result.receipt.activation, 'enabled');
     assert.equal(result.receipt.tree, 'unknown');
     assert.equal(fixture.native.mapFor().get('enablement-link').target, '/etc/systemd/system/gjc-remote-daemon@.service');
-    assert.equal(fixture.driver.writes, 0);
+    assert.equal(fixture.serviceController.writes, 0);
     assert.equal(fixture.native.writes, 0);
     assert.equal(fixture.closes(), 1);
     assert.equal(fixture.native.calls.filter((call) => call[0] === 'invoke').every((call) =>
-      call[2] === 'show' && call[3] === fixture.driver.unitName && call[4] === linuxServiceShowArgv(fixture.driver.unitName)[3]), true);
+      call[2] === 'show' && call[3] === fixture.serviceController.unitName && call[4] === linuxServiceShowArgv(fixture.serviceController.unitName)[3]), true);
   });
 }
 
@@ -1298,23 +1298,23 @@ function packageStatusFixture(running, matches = () => true) {
     Object.assign(manager, { InvocationID: invocation, Conditions: '[unprintable]', Asserts: '[unprintable]' });
     if (!running) Object.assign(manager, { UID: '[not set]', ControlGroup: '' });
   };
-  const driver = createLinuxPackageStatusDriver({ native: native.facade, session,
+  const serviceController = createLinuxPackageStatusController({ native: native.facade, session,
     locks: { artifact: {}, sharedTemplate: {}, serviceKey: {} }, invoke: native.invoke.bind(native),
     roles, configuration, clock: () => baseClock, sleep: undefined, templates: undefined,
   }, matches);
-  return { fixture, driver };
+  return { fixture, serviceController };
 }
 
 for (const running of [false, true]) {
   test(`package W preserves raw manager evidence and enabled ownership, running=${running}`, async () => {
-    const { fixture, driver } = packageStatusFixture(running);
-    const result = await publicLinuxStatus(fixture, driver);
+    const { fixture, serviceController } = packageStatusFixture(running);
+    const result = await publicLinuxStatus(fixture, serviceController);
     assert.equal(result.status, 'ok');
     assert.equal(result.receipt.service, running ? 'running' : 'stopped');
     assert.equal(result.receipt.ownership, 'owned');
     assert.equal(result.receipt.activation, 'enabled');
     assert.equal(result.receipt.tree, 'unknown');
-    assert.equal(driver.writes, 0);
+    assert.equal(serviceController.writes, 0);
 
     const changed = packageStatusFixture(running);
     const apply = changed.fixture.native.managerMutator;
@@ -1322,27 +1322,27 @@ for (const running of [false, true]) {
       apply(manager);
       if (changed.fixture.native.managerProbeCount === 1) manager.Asserts = '';
     };
-    const refused = await publicLinuxStatus(changed.fixture, changed.driver);
+    const refused = await publicLinuxStatus(changed.fixture, changed.serviceController);
     assert.equal(refused.code, 'SERVICE_PENDING');
   });
 }
 
 test('package W inactive policy is neither stock nor the never-started installer exception', () => {
-  const { fixture, driver } = packageStatusFixture(false);
-  const raw = driver.probe();
+  const { fixture, serviceController } = packageStatusFixture(false);
+  const raw = serviceController.probe();
   assert.equal(raw.platformPhase, 'final');
   assert.equal(raw.manager.UID, '[not set]');
   assert.equal(raw.manager.ControlGroup, '');
   assert.equal(raw.manager.Conditions, '[unprintable]');
   assert.equal(raw.manager.Asserts, '[unprintable]');
-  assert.equal(fixture.driver.probe().platformPhase, null);
+  assert.equal(fixture.serviceController.probe().platformPhase, null);
   const apply = fixture.native.managerMutator;
   for (const change of [{ ConditionResult: 'no', AssertResult: 'no', InvocationID: '' },
     { UID: '1003' }, { ControlGroup: '/system.slice/unit' }, { ActiveState: 'failed' }]) {
     fixture.native.managerMutator = manager => { apply(manager); Object.assign(manager, change); };
-    assert.equal(driver.probe().platformPhase, null);
+    assert.equal(serviceController.probe().platformPhase, null);
   }
-  assert.throws(() => packageStatusFixture(false, () => false).driver.probe(), { code: 'SERVICE_STALE' });
+  assert.throws(() => packageStatusFixture(false, () => false).serviceController.probe(), { code: 'SERVICE_STALE' });
 });
 
 for (const [label, before, wantedBy] of [
@@ -1356,8 +1356,8 @@ for (const [label, before, wantedBy] of [
     const fixture = systemd255CommittedFixture();
     const apply = fixture.native.managerMutator;
     fixture.native.managerMutator = (manager) => { apply(manager); manager.Before = before; manager.WantedBy = wantedBy; };
-    assert.equal(fixture.driver.probe().platformPhase, null);
-    assert.equal(fixture.driver.writes, 0);
+    assert.equal(fixture.serviceController.probe().platformPhase, null);
+    assert.equal(fixture.serviceController.writes, 0);
     assert.equal(fixture.native.writes, 0);
   });
 }
@@ -1369,18 +1369,18 @@ for (const [property, value] of [['WantedBy', 'multi-user.target foreign.target'
     const apply = fixture.native.managerMutator;
     fixture.native.managerMutator = (manager) => { apply(manager); manager[property] = value; };
     if (property === 'UnitFileState') {
-      assert.throws(() => fixture.driver.probe(), (error) => error.code === 'SERVICE_STALE');
+      assert.throws(() => fixture.serviceController.probe(), (error) => error.code === 'SERVICE_STALE');
     } else {
-      assert.notEqual(fixture.driver.probe().platformPhase, 'trial');
+      assert.notEqual(fixture.serviceController.probe().platformPhase, 'trial');
     }
     assert.equal(fixture.native.writes, 3);
-    assert.equal(fixture.driver.writes, 3);
+    assert.equal(fixture.serviceController.writes, 3);
   });
 }
 
 test('default status rejects a coherent alternate network template, manager, journal and retained proof', () => {
   const fixture = systemd255CommittedFixture(alternateNetwork);
-  assert.throws(() => fixture.driver.probe(), (error) => error.code === 'SERVICE_PENDING' &&
+  assert.throws(() => fixture.serviceController.probe(), (error) => error.code === 'SERVICE_PENDING' &&
     error.reason === 'template-drift' && error.writes === 0);
   assert.equal(fixture.native.writes, 0);
 });
@@ -1412,20 +1412,20 @@ for (const variant of ['resource-absent', 'references-absent', 'uncommitted', 'w
     if (variant === 'extra-dropin-directive') fixture.native.mapFor().get('daemon-dropin').bytes = Buffer.concat([
       fixture.native.mapFor().get('daemon-dropin').bytes, Buffer.from('After=foreign.service\n'),
     ]);
-    assert.throws(() => fixture.driver.probe(), (error) => error.code === 'SERVICE_PENDING' && error.writes === 0);
+    assert.throws(() => fixture.serviceController.probe(), (error) => error.code === 'SERVICE_PENDING' && error.writes === 0);
     assert.equal(fixture.native.writes, 0);
   });
 }
 
 test('shipping/default policy does not gain the G004 implicit dependencies from manager reports', () => {
-  const fixture = driverFixture({ component: 'daemon' });
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  assert.equal(fixture.driver.probe().platformPhase, 'trial');
+  const fixture = serviceControllerFixture({ component: 'daemon' });
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  assert.equal(fixture.serviceController.probe().platformPhase, 'trial');
   fixture.native.managerMutator = (manager) => Object.assign(manager, {
     Requires: 'sysinit.target system.slice', After: '-.mount basic.target network-online.target sysinit.target system.slice systemd-journald.socket',
     Before: 'shutdown.target', Conflicts: 'shutdown.target',
   });
-  assert.equal(fixture.driver.probe().platformPhase, null);
+  assert.equal(fixture.serviceController.probe().platformPhase, null);
   assert.equal(fixture.native.mapFor('__shared__').get('daemon-template').bytes.equals(fakeTemplates().daemonTemplate), true);
 });
 
@@ -1436,7 +1436,7 @@ for (const component of ['bot', 'daemon']) {
       if (running) fixture.native.process = { pid: 4001, invocation: '1'.repeat(32), startTime: 'fake-start-1', treeFingerprint: hex('2') };
       const file = component === 'bot' ? fixture.baseline.objects.botUnit : fixture.baseline.objects.dropin;
       assert.equal(Buffer.isBuffer(file.bytes), true);
-      const next = fixture.driver.probe();
+      const next = fixture.serviceController.probe();
       const nextFile = component === 'bot' ? next.objects.botUnit : next.objects.dropin;
       assert.notStrictEqual(file.bytes, nextFile.bytes);
       assert.equal(file.bytes.equals(nextFile.bytes), true);
@@ -1456,11 +1456,11 @@ for (const component of ['bot', 'daemon']) {
 }
 
 for (const evidence of ['bytes', 'parentIdentity', 'containerIdentity', 'facts', 'link-target', 'bootId', 'invocation', 'manager-policy']) {
-  test(`Linux status refuses changed ${evidence} in real driver observations`, async () => {
+  test(`Linux status refuses changed ${evidence} in real service controller observations`, async () => {
     const fixture = linuxStatusFixture();
     let probes = 0;
-    const driver = { probe() {
-      const observation = fixture.driver.probe();
+    const serviceController = { probe() {
+      const observation = fixture.serviceController.probe();
       if (++probes !== 2) return observation;
       if (evidence === 'bootId') return { ...observation, bootId: 'linux:00000000-0000-0000-0000-000000000002' };
       if (evidence === 'invocation') return { ...observation, manager: { ...observation.manager, InvocationID: '2'.repeat(32) } };
@@ -1468,12 +1468,12 @@ for (const evidence of ['bytes', 'parentIdentity', 'containerIdentity', 'facts',
       if (evidence === 'link-target') return { ...observation, objects: { ...observation.objects, enablementLink: { ...observation.objects.enablementLink, target: '/foreign.service' } } };
       const file = observation.objects.botUnit;
       // Keep the descriptor/facts hashes fixed: raw byte evidence must also
-      // participate in comparison, not just its driver-reported digest.
+      // participate in comparison, not just its service controller-reported digest.
       if (evidence === 'bytes') file.bytes[0] ^= 0xff;
       else return { ...observation, objects: { ...observation.objects, botUnit: { ...file, [evidence]: { ...file[evidence], inode: '999999999' } } } };
       return observation;
     } };
-    const result = await publicLinuxStatus(fixture, driver);
+    const result = await publicLinuxStatus(fixture, serviceController);
     assert.equal(result.status, 'refused');
     assert.equal(result.code, 'SERVICE_PENDING');
     assert.equal(result.writes, 0);
@@ -1485,12 +1485,12 @@ test('Linux status pins the first native Buffer before the next probe can mutate
   const fixture = linuxStatusFixture();
   const observation = fixture.baseline;
   let probes = 0;
-  const driver = { probe() {
-    fixture.driver.probe();
+  const serviceController = { probe() {
+    fixture.serviceController.probe();
     if (++probes === 2) observation.objects.botUnit.bytes[0] ^= 0xff;
     return observation;
   } };
-  const result = await publicLinuxStatus(fixture, driver);
+  const result = await publicLinuxStatus(fixture, serviceController);
   assert.equal(result.status, 'refused');
   assert.equal(result.code, 'SERVICE_PENDING');
 });
@@ -1528,8 +1528,8 @@ test('Linux failed/dead zero-PID manager evidence reports stopped, not running',
 
 test('Linux status manager runtime overrides a conflicting abstract service hint', async () => {
   const fixture = linuxStatusFixture();
-  const driver = { probe: () => ({ ...fixture.driver.probe(), service: 'running' }) };
-  const result = await publicLinuxStatus(fixture, driver);
+  const serviceController = { probe: () => ({ ...fixture.serviceController.probe(), service: 'running' }) };
+  const result = await publicLinuxStatus(fixture, serviceController);
   assert.equal(result.status, 'ok');
   assert.equal(result.receipt.service, 'stopped');
 });
@@ -1537,14 +1537,14 @@ test('Linux status manager runtime overrides a conflicting abstract service hint
 for (const malformed of ['custom-prototype', 'non-string-value']) {
   test(`Linux status refuses malformed manager maps: ${malformed}`, async () => {
     const fixture = linuxStatusFixture();
-    const driver = { probe() {
-      const observation = fixture.driver.probe();
+    const serviceController = { probe() {
+      const observation = fixture.serviceController.probe();
       const manager = malformed === 'custom-prototype'
         ? Object.assign(Object.create({ inherited: 'not native' }), observation.manager)
         : { ...observation.manager, MainPID: 0 };
       return { ...observation, manager };
     } };
-    const result = await publicLinuxStatus(fixture, driver);
+    const result = await publicLinuxStatus(fixture, serviceController);
     assert.equal(result.status, 'refused');
     assert.equal(result.code, 'SERVICE_PENDING');
     assert.equal(result.writes, 0);
@@ -1557,8 +1557,8 @@ for (const malformed of ['changing-runtime-getters', 'throwing-getter', 'setter-
     const fixture = linuxStatusFixture();
     let accessorCalls = 0;
     const reads = { ActiveState: 0, SubState: 0, MainPID: 0 };
-    const driver = { probe() {
-      const observation = fixture.driver.probe();
+    const serviceController = { probe() {
+      const observation = fixture.serviceController.probe();
       const manager = Object.assign(Object.create(null), observation.manager);
       if (malformed === 'changing-runtime-getters') {
         for (const [key, running] of [['ActiveState', 'active'], ['SubState', 'running'], ['MainPID', '4001']]) {
@@ -1581,7 +1581,7 @@ for (const malformed of ['changing-runtime-getters', 'throwing-getter', 'setter-
       }
       return { ...observation, manager };
     } };
-    const result = await publicLinuxStatus(fixture, driver);
+    const result = await publicLinuxStatus(fixture, serviceController);
     assert.equal(accessorCalls, 0);
     assert.deepEqual(reads, { ActiveState: 0, SubState: 0, MainPID: 0 });
     assert.equal(result.status, 'refused');
@@ -1603,12 +1603,12 @@ function admitPreparedBaseline(fixture) {
     previousJournalFingerprint: current.previousJournalFingerprint,
   });
   fixture.session.state.entries[0] = prepared;
-  fixture.driver.probe();
+  fixture.serviceController.probe();
   fixture.session.state.entries[0] = current;
 }
 
 function initialInstallFixture(options = {}) {
-  const fixture = driverFixture(options);
+  const fixture = serviceControllerFixture(options);
   fixture.session.state.entries = [];
   fixture.native.omitAbsentExecStart = true;
   fixture.native.realAbsenceParents = true;
@@ -1620,7 +1620,7 @@ for (const [field, changed] of [['owner', 'uid:1000'], ['mode', 0o100664]]) {
     const model = linuxStatusFixture();
     const unit = model.native.mapFor('bot').get('bot-unit');
     unit.identity = { ...(unit.identity ?? fakePhysicalIdentity('unsafe-unit')), [field]: changed };
-    assert.throws(() => model.driver.probe(), { code: 'SERVICE_INVALID', writes: 0 });
+    assert.throws(() => model.serviceController.probe(), { code: 'SERVICE_INVALID', writes: 0 });
     assert.equal(model.native.writes, 0);
   });
 }
@@ -1656,29 +1656,29 @@ for (const component of ['bot', 'daemon']) {
   test(`${component} initial install admits real-format absence before prepared and publishes without absent ExecStart`, () => {
     const fixture = initialInstallFixture({ component });
     fixture.native.mapFor('__shared__').set('enablement-directory', { state: 'directory' });
-    const baseline = fixture.driver.probeInitialInstall();
+    const baseline = fixture.serviceController.probeInitialInstall();
     assert.equal(baseline.platformPhase, 'absent');
     assert.deepEqual(baseline.manager, { LoadState: 'not-found', ActiveState: 'inactive', SubState: 'dead', MainPID: '0' });
     assert.equal(fixture.session.state.entries.length, 0);
-    assert.equal(fixture.driver.writes, 0);
+    assert.equal(fixture.serviceController.writes, 0);
     const initialShows = fixture.native.calls.filter((call) => call[0] === 'invoke');
     assert.equal(initialShows.length, 2);
     for (const call of initialShows) {
-      assert.deepEqual(call.slice(1), ['/usr/bin/systemctl', 'show', fixture.driver.unitName,
+      assert.deepEqual(call.slice(1), ['/usr/bin/systemctl', 'show', fixture.serviceController.unitName,
         '--property=LoadState,ActiveState,SubState,MainPID']);
     }
     prepareInitialInstall(fixture);
-    assert.equal(fixture.driver.probe().platformPhase, 'absent');
-    const published = fixture.driver.publishSuppressedResource({
+    assert.equal(fixture.serviceController.probe().platformPhase, 'absent');
+    const published = fixture.serviceController.publishSuppressedResource({
       phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [],
     });
     assert.equal(published.platformPhase, 'trial');
     const firstPublish = fixture.native.calls.findIndex((call) => call[0] === 'publish_linux_service_object');
     assert.equal(fixture.native.calls.slice(0, firstPublish).filter((call) => call[0] === 'invoke')
       .every((call) => call[4] === '--property=LoadState,ActiveState,SubState,MainPID'), true);
-    assert.equal(fixture.driver.writes, component === 'bot' ? 1 : 3);
-    assert.equal(fixture.driver.writes, fixture.native.writes);
-    assert.equal(fixture.driver.probe().manager.ExecStart.includes(release().entrypointPath), true);
+    assert.equal(fixture.serviceController.writes, component === 'bot' ? 1 : 3);
+    assert.equal(fixture.serviceController.writes, fixture.native.writes);
+    assert.equal(fixture.serviceController.probe().manager.ExecStart.includes(release().entrypointPath), true);
   });
 }
 
@@ -1694,9 +1694,9 @@ for (const [label, result, code, writes] of [
     const native = new FakeLinuxNative();
     native.invoke = (argv) => { native.calls.push(['invoke', ...argv]); return result; };
     const fixture = initialInstallFixture({ native });
-    assert.throws(() => fixture.driver.probeInitialInstall(), (error) => error.code === code && error.writes === writes);
-    assert.equal(fixture.driver.writes, writes);
-    assert.equal(getServiceCleanupEvidenceInternal(fixture.driver).writes, writes);
+    assert.throws(() => fixture.serviceController.probeInitialInstall(), (error) => error.code === code && error.writes === writes);
+    assert.equal(fixture.serviceController.writes, writes);
+    assert.equal(getServiceCleanupEvidenceInternal(fixture.serviceController).writes, writes);
     assert.equal(fixture.native.writes, 0);
     assert.equal(fixture.session.state.entries.length, 0);
     assert.equal(fixture.native.calls.some((call) => call[0] === 'publish_linux_service_object'), false);
@@ -1706,12 +1706,12 @@ for (const [label, result, code, writes] of [
 test('initial daemon install reuses only a live trusted sibling template without publishing it', () => {
   const fixture = initialInstallFixture({ component: 'daemon' });
   const siblingKey = seedTrustedDaemonTemplate(fixture);
-  const baseline = fixture.driver.probeInitialInstall();
+  const baseline = fixture.serviceController.probeInitialInstall();
   assert.equal(baseline.platformPhase, 'absent');
   assert.equal(baseline.manager.LoadState, 'loaded');
   assert.equal(baseline.manager.ExecStart, '/usr/bin/false');
   prepareInitialInstall(fixture);
-  const published = fixture.driver.publishSuppressedResource({
+  const published = fixture.serviceController.publishSuppressedResource({
     phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null,
     siblings: [{ serviceKey: siblingKey }],
   });
@@ -1723,15 +1723,15 @@ test('initial daemon install reuses only a live trusted sibling template without
 test('a new daemon template retaining cached not-found does not trigger a full absent-unit manager read', () => {
   const fixture = initialInstallFixture({ component: 'daemon' });
   fixture.native.templateOnlyManager = false;
-  fixture.driver.probeInitialInstall();
+  fixture.serviceController.probeInitialInstall();
   prepareInitialInstall(fixture);
-  assert.equal(fixture.driver.publishSuppressedResource({
+  assert.equal(fixture.serviceController.publishSuppressedResource({
     phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [],
   }).platformPhase, 'trial');
   const dropinPublish = fixture.native.calls.findIndex((call) => call[0] === 'publish_linux_service_object' && call[1] === 'daemon-dropin');
   assert.equal(fixture.native.calls.slice(0, dropinPublish).filter((call) => call[0] === 'invoke')
     .every((call) => call[4] === '--property=LoadState,ActiveState,SubState,MainPID'), true);
-  assert.equal(fixture.driver.writes, 3);
+  assert.equal(fixture.serviceController.writes, 3);
 });
 
 for (const reusedTemplate of [false, true]) {
@@ -1760,12 +1760,12 @@ for (const reusedTemplate of [false, true]) {
         const inject = () => fixture.native.mapFor('__shared__').set('daemon-template-dropin-directory', foreign);
         if (boundary === 'before-baseline') {
           inject();
-          assert.throws(() => fixture.driver.probeInitialInstall(), (error) => error.code === 'SERVICE_PENDING' && error.writes === 0);
+          assert.throws(() => fixture.serviceController.probeInitialInstall(), (error) => error.code === 'SERVICE_PENDING' && error.writes === 0);
           assert.equal(fixture.session.state.entries.length, 0);
           assert.equal(fixture.native.calls.some((call) => call[0] === 'invoke'), false);
           assert.equal(fixture.native.calls.some((call) => call[0] === 'read_linux_service_object' && call[1] === 'daemon-template'), false);
         } else {
-          fixture.driver.probeInitialInstall();
+          fixture.serviceController.probeInitialInstall();
           prepareInitialInstall(fixture);
           if (boundary === 'after-baseline') inject();
           else {
@@ -1775,7 +1775,7 @@ for (const reusedTemplate of [false, true]) {
               if (entry.substep === 'action') inject();
             };
           }
-          assert.throws(() => fixture.driver.publishSuppressedResource({
+          assert.throws(() => fixture.serviceController.publishSuppressedResource({
             phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null,
             siblings: fixture.session.state.siblings,
           }), (error) => error.code === 'SERVICE_PENDING' && error.writes === 0);
@@ -1786,7 +1786,7 @@ for (const reusedTemplate of [false, true]) {
         assert.equal(fixture.native.calls.some((call) => call[0] === 'publish_linux_service_object' ||
           (call[0] === 'invoke' && call[2] === 'start')), false);
         assert.equal(fixture.native.writes, 0);
-        assert.equal(fixture.driver.writes, 0);
+        assert.equal(fixture.serviceController.writes, 0);
       });
     }
   }
@@ -1815,9 +1815,9 @@ for (const variant of ['unsupported', 'query-error', 'wrong-kind', 'missing-writ
     });
     const fixture = initialInstallFixture({ component: 'daemon', native });
     const writes = variant === 'positive-writes' ? 2 : 0;
-    assert.throws(() => fixture.driver.probeInitialInstall(), (error) => error.code === 'SERVICE_PENDING' && error.writes === writes);
-    assert.equal(fixture.driver.writes, writes);
-    assert.equal(getServiceCleanupEvidenceInternal(fixture.driver).writes, variant === 'missing-writes' ? null : writes);
+    assert.throws(() => fixture.serviceController.probeInitialInstall(), (error) => error.code === 'SERVICE_PENDING' && error.writes === writes);
+    assert.equal(fixture.serviceController.writes, writes);
+    assert.equal(getServiceCleanupEvidenceInternal(fixture.serviceController).writes, variant === 'missing-writes' ? null : writes);
     assert.equal(fixture.native.calls.some((call) => call[0] === 'invoke' || call[0] === 'publish_linux_service_object'), false);
     assert.equal(fixture.native.writes, 0);
     assert.equal(fixture.session.state.entries.length, 0);
@@ -1831,11 +1831,11 @@ for (const kind of ['directory', 'file', 'symlink']) {
       : kind === 'file' ? { state: 'file', bytes: Buffer.from('foreign drop-in path occupant\n') }
         : { state: 'symlink', target: '/missing/dangling-bot-dropin' };
     fixture.native.mapFor().set('bot-dropin-directory', foreign);
-    assert.throws(() => fixture.driver.probeInitialInstall(), (error) => error.code === 'SERVICE_PENDING' && error.writes === 0);
+    assert.throws(() => fixture.serviceController.probeInitialInstall(), (error) => error.code === 'SERVICE_PENDING' && error.writes === 0);
     assert.equal(fixture.native.mapFor().get('bot-dropin-directory'), foreign);
     assert.equal(fixture.native.calls.some((call) => call[0] === 'invoke' || call[0] === 'publish_linux_service_object'), false);
     assert.equal(fixture.native.writes, 0);
-    assert.equal(fixture.driver.writes, 0);
+    assert.equal(fixture.serviceController.writes, 0);
     assert.equal(fixture.session.state.entries.length, 0);
   });
 }
@@ -1849,12 +1849,12 @@ for (const kind of ['file', 'symlink']) {
         : { state: 'symlink', target: '/missing/dangling-instance-unit' };
       fixture.native.mapFor().set('daemon-instance-unit', foreign);
       fixture.native.managerMutator = (manager) => { manager.LoadState = 'not-found'; };
-      assert.throws(() => fixture.driver.probeInitialInstall(), (error) => error.code === 'SERVICE_PENDING' && error.writes === 0);
+      assert.throws(() => fixture.serviceController.probeInitialInstall(), (error) => error.code === 'SERVICE_PENDING' && error.writes === 0);
       assert.equal(fixture.native.mapFor().get('daemon-instance-unit'), foreign);
       assert.equal(fixture.native.calls.some((call) => call[0] === 'invoke' || call[0] === 'publish_linux_service_object'), false);
       assert.equal(fixture.native.calls.some((call) => call[0] === 'read_linux_service_object' && call[1] === 'daemon-template'), false);
       assert.equal(fixture.native.writes, 0);
-      assert.equal(fixture.driver.writes, 0);
+      assert.equal(fixture.serviceController.writes, 0);
       assert.equal(fixture.session.state.entries.length, 0);
     });
   }
@@ -1885,9 +1885,9 @@ for (const variant of ['unsupported', 'query-error', 'wrong-kind', 'wrong-contai
     });
     const fixture = initialInstallFixture({ component: 'daemon', native });
     const writes = variant === 'positive-writes' ? 2 : 0;
-    assert.throws(() => fixture.driver.probeInitialInstall(), (error) => error.code === 'SERVICE_PENDING' && error.writes === writes);
-    assert.equal(fixture.driver.writes, writes);
-    assert.equal(getServiceCleanupEvidenceInternal(fixture.driver).writes, variant === 'missing-writes' ? null : writes);
+    assert.throws(() => fixture.serviceController.probeInitialInstall(), (error) => error.code === 'SERVICE_PENDING' && error.writes === writes);
+    assert.equal(fixture.serviceController.writes, writes);
+    assert.equal(getServiceCleanupEvidenceInternal(fixture.serviceController).writes, variant === 'missing-writes' ? null : writes);
     assert.equal(fixture.native.calls.some((call) => call[0] === 'invoke' || call[0] === 'publish_linux_service_object'), false);
     assert.equal(fixture.native.writes, 0);
     assert.equal(fixture.session.state.entries.length, 0);
@@ -1903,13 +1903,13 @@ for (const variant of ['unreferenced-template', 'foreign-template', 'missing-sib
     if (variant === 'missing-sibling') fixture.native.mapFor(siblingKey).delete('daemon-dropin');
     if (variant === 'activated-target') fixture.native.managerMutator = (manager) => { manager.MainPID = '42'; };
     if (variant === 'template-recreated') {
-      fixture.driver.probeInitialInstall();
+      fixture.serviceController.probeInitialInstall();
       fixture.native.mapFor('__shared__').get('daemon-template').identity = fakePhysicalIdentity('recreated-template');
     }
-    assert.throws(() => fixture.driver.probeInitialInstall(), (error) =>
+    assert.throws(() => fixture.serviceController.probeInitialInstall(), (error) =>
       ['SERVICE_MANUAL_CLEANUP', 'SERVICE_STALE'].includes(error.code) && error.writes === 0);
     assert.equal(fixture.native.writes, 0);
-    assert.equal(fixture.driver.writes, 0);
+    assert.equal(fixture.serviceController.writes, 0);
     assert.equal(fixture.session.state.entries.length, 0);
   });
 }
@@ -1921,7 +1921,7 @@ for (const [component, objectKind] of [
   for (const boundary of ['after-baseline', 'after-action']) {
     test(`${component} initial install refuses ${objectKind} appearing ${boundary} before native writes`, () => {
       const fixture = initialInstallFixture({ component });
-      fixture.driver.probeInitialInstall();
+      fixture.serviceController.probeInitialInstall();
       prepareInitialInstall(fixture);
       const foreign = objectKind === 'enablement-link'
         ? { state: 'symlink', target: '/etc/systemd/system/gjc-remote-bot.service' }
@@ -1936,12 +1936,12 @@ for (const [component, objectKind] of [
           if (entry.phase === 'transition-marker-intent' && entry.substep === 'action') inject();
         };
       }
-      assert.throws(() => fixture.driver.publishSuppressedResource({
+      assert.throws(() => fixture.serviceController.publishSuppressedResource({
         phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [],
       }), (error) => error.code === (['daemon-instance-unit', 'bot-dropin-directory'].includes(objectKind)
         ? 'SERVICE_PENDING' : 'SERVICE_MANUAL_CLEANUP') && error.writes === 0);
       assert.equal(fixture.native.writes, 0);
-      assert.equal(fixture.driver.writes, 0);
+      assert.equal(fixture.serviceController.writes, 0);
       assert.equal(fixture.native.mapFor().get(objectKind), foreign);
       assert.equal(fixture.native.calls.some((call) => call[0] === 'publish_linux_service_object'), false);
       assert.equal(fixture.session.state.entries.at(-1).substep, boundary === 'after-action' ? 'action' : 'intent');
@@ -1961,21 +1961,21 @@ test('a unit appearing inside the native null-CAS is not overwritten after the a
     },
   });
   const fixture = initialInstallFixture({ native });
-  fixture.driver.probeInitialInstall();
+  fixture.serviceController.probeInitialInstall();
   prepareInitialInstall(fixture);
-  assert.throws(() => fixture.driver.publishSuppressedResource({
+  assert.throws(() => fixture.serviceController.publishSuppressedResource({
     phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [],
   }), (error) => error.code === 'SERVICE_STALE' && error.writes === 0);
   assert.equal(fixture.native.mapFor().get('bot-unit'), foreign);
   assert.equal(fixture.native.writes, 0);
-  assert.equal(fixture.driver.writes, 0);
+  assert.equal(fixture.serviceController.writes, 0);
   assert.equal(fixture.session.state.entries.at(-1).substep, 'action');
 });
 
-test('same-driver retry cannot adopt a valid-profile directory rejected by the prepublication guard before native entry', () => {
+test('same-service controller retry cannot adopt a valid-profile directory rejected by the prepublication guard before native entry', () => {
   const fixture = initialInstallFixture({ component: 'daemon' });
   seedTrustedDaemonTemplate(fixture);
-  fixture.driver.probeInitialInstall();
+  fixture.serviceController.probeInitialInstall();
   prepareInitialInstall(fixture);
   const foreign = { state: 'directory', identity: fakeParentIdentity('foreign-directory-before-native-entry') };
   const identity = { ...foreign.identity };
@@ -1990,23 +1990,23 @@ test('same-driver retry cannot adopt a valid-profile directory rejected by the p
     siblings: fixture.session.state.siblings };
   const refused = (error) => error.code === 'SERVICE_MANUAL_CLEANUP' &&
     error.reason === 'recreated-resource' && error.writes === 0;
-  assert.throws(() => fixture.driver.publishSuppressedResource(input), refused);
+  assert.throws(() => fixture.serviceController.publishSuppressedResource(input), refused);
   const head = fixture.session.state.entries.at(-1);
   assert.equal(head.substep, 'action');
   assert.equal(fixture.native.calls.some((call) => call[0] === 'publish_linux_service_object'), false);
   for (let retry = 0; retry < 2; retry += 1) {
-    assert.throws(() => fixture.driver.publishSuppressedResource(input), refused);
+    assert.throws(() => fixture.serviceController.publishSuppressedResource(input), refused);
     assert.equal(fixture.session.state.entries.at(-1), head);
     assert.equal(fixture.native.mapFor().get('daemon-dropin-directory'), foreign);
     assert.deepEqual(foreign.identity, identity);
     assert.equal(fixture.native.mapFor().has('daemon-dropin'), false);
     assert.equal(fixture.native.writes, 0);
-    assert.equal(fixture.driver.writes, 0);
+    assert.equal(fixture.serviceController.writes, 0);
   }
   const callsBeforeFresh = fixture.native.calls.length;
-  const fresh = driverFixture({ component: 'daemon', native: fixture.native,
+  const fresh = serviceControllerFixture({ component: 'daemon', native: fixture.native,
     transaction: fixture.transaction, sessionObject: fixture.session });
-  assert.throws(() => fresh.driver.publishSuppressedResource(input), refused);
+  assert.throws(() => fresh.serviceController.publishSuppressedResource(input), refused);
   assert.equal(fixture.native.calls.length, callsBeforeFresh);
   assert.equal(fixture.native.calls.some((call) => call[0] === 'publish_linux_service_object' ||
     (call[0] === 'invoke' && call[2] === 'start')), false);
@@ -2037,24 +2037,24 @@ for (const boundary of ['native-throw', 'recreated-before-observation']) {
     });
     const fixture = initialInstallFixture({ component: 'daemon', native });
     seedTrustedDaemonTemplate(fixture);
-    fixture.driver.probeInitialInstall();
+    fixture.serviceController.probeInitialInstall();
     prepareInitialInstall(fixture);
     const input = { phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null,
       siblings: fixture.session.state.siblings };
-    assert.throws(() => fixture.driver.publishSuppressedResource(input), (error) =>
+    assert.throws(() => fixture.serviceController.publishSuppressedResource(input), (error) =>
       error.code === (boundary === 'native-throw' ? 'SERVICE_IO_FAILED' : 'SERVICE_MANUAL_CLEANUP') && error.writes === 1);
     const directory = native.mapFor().get('daemon-dropin-directory');
     const identity = { ...directory.identity };
     const head = fixture.session.state.entries.at(-1);
     assert.equal(head.substep, 'action');
-    assert.throws(() => fixture.driver.publishSuppressedResource(input), (error) =>
+    assert.throws(() => fixture.serviceController.publishSuppressedResource(input), (error) =>
       error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource' && error.writes === 1);
     assert.equal(directoryEntries, 1);
     assert.equal(native.mapFor().get('daemon-dropin-directory'), directory);
     assert.deepEqual(directory.identity, identity);
     assert.equal(native.mapFor().has('daemon-dropin'), false);
     assert.equal(native.writes, 1);
-    assert.equal(fixture.driver.writes, 1);
+    assert.equal(fixture.serviceController.writes, 1);
     assert.equal(fixture.session.state.entries.at(-1), head);
     assert.equal(native.calls.some((call) => call[0] === 'invoke' && call[2] === 'start'), false);
   });
@@ -2068,23 +2068,23 @@ for (const boundary of ['between-observations', 'after-action']) {
     }; };
     if (boundary === 'between-observations') {
       fixture.native.afterManagerProbe = () => { activate(); fixture.native.afterManagerProbe = null; };
-      assert.throws(() => fixture.driver.probeInitialInstall(), (error) => error.code === 'SERVICE_PENDING' && error.writes === 0);
+      assert.throws(() => fixture.serviceController.probeInitialInstall(), (error) => error.code === 'SERVICE_PENDING' && error.writes === 0);
       assert.equal(fixture.session.state.entries.length, 0);
     } else {
-      fixture.driver.probeInitialInstall();
+      fixture.serviceController.probeInitialInstall();
       prepareInitialInstall(fixture);
       const append = fixture.session.appendJournal;
       fixture.session.appendJournal = (entry) => {
         append(entry);
         if (entry.substep === 'action') activate();
       };
-      assert.throws(() => fixture.driver.publishSuppressedResource({
+      assert.throws(() => fixture.serviceController.publishSuppressedResource({
         phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [],
       }), (error) => error.code === 'SERVICE_PENDING' && error.writes === 0);
       assert.equal(fixture.session.state.entries.at(-1).substep, 'action');
     }
     assert.equal(fixture.native.writes, 0);
-    assert.equal(fixture.driver.writes, 0);
+    assert.equal(fixture.serviceController.writes, 0);
     assert.equal(fixture.native.calls.some((call) => call[0] === 'publish_linux_service_object'), false);
   });
 }
@@ -2092,7 +2092,7 @@ for (const boundary of ['between-observations', 'after-action']) {
 for (const variant of ['dedicated-unit', 'template-dropin', 'active-manager', 'recreated-template', 'recreated-directory']) {
   test(`initial daemon ${variant} race before drop-in CAS preserves both earlier writes and the refused action`, () => {
     const fixture = initialInstallFixture({ component: 'daemon' });
-    fixture.driver.probeInitialInstall();
+    fixture.serviceController.probeInitialInstall();
     prepareInitialInstall(fixture);
     const append = fixture.session.appendJournal;
     fixture.session.appendJournal = (entry) => {
@@ -2110,11 +2110,11 @@ for (const variant of ['dedicated-unit', 'template-dropin', 'active-manager', 'r
     };
     const code = ['dedicated-unit', 'template-dropin'].includes(variant) ? 'SERVICE_PENDING'
       : variant === 'active-manager' ? 'SERVICE_STALE' : 'SERVICE_MANUAL_CLEANUP';
-    assert.throws(() => fixture.driver.publishSuppressedResource({
+    assert.throws(() => fixture.serviceController.publishSuppressedResource({
       phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [],
     }), (error) => error.code === code && error.writes === 2);
     assert.equal(fixture.native.writes, 2);
-    assert.equal(fixture.driver.writes, 2);
+    assert.equal(fixture.serviceController.writes, 2);
     assert.equal(fixture.native.mapFor().has('daemon-dropin'), false);
     assert.equal(fixture.native.mapFor().has('enablement-link'), false);
     assert.equal(fixture.native.calls.some((call) => call[0] === 'invoke' && call[2] === 'start'), false);
@@ -2124,7 +2124,7 @@ for (const variant of ['dedicated-unit', 'template-dropin', 'active-manager', 'r
 
 test('initial daemon directory-action replay rechecks dedicated-unit absence before publishing the drop-in', () => {
   const fixture = initialInstallFixture({ component: 'daemon' });
-  fixture.driver.probeInitialInstall();
+  fixture.serviceController.probeInitialInstall();
   prepareInitialInstall(fixture);
   const append = fixture.session.appendJournal;
   let crash = true;
@@ -2136,15 +2136,15 @@ test('initial daemon directory-action replay rechecks dedicated-unit absence bef
     append(entry);
   };
   const input = { phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] };
-  assert.throws(() => fixture.driver.publishSuppressedResource(input), /test crash after directory native action/);
+  assert.throws(() => fixture.serviceController.publishSuppressedResource(input), /test crash after directory native action/);
   assert.equal(fixture.native.writes, 2);
   const foreign = { state: 'file', bytes: Buffer.from('foreign dedicated instance appeared during replay\n') };
   fixture.native.mapFor().set('daemon-instance-unit', foreign);
-  assert.throws(() => fixture.driver.publishSuppressedResource(input), (error) => error.code === 'SERVICE_PENDING' && error.writes === 2);
+  assert.throws(() => fixture.serviceController.publishSuppressedResource(input), (error) => error.code === 'SERVICE_PENDING' && error.writes === 2);
   assert.equal(fixture.native.mapFor().get('daemon-instance-unit'), foreign);
   assert.equal(fixture.native.mapFor().has('daemon-dropin'), false);
   assert.equal(fixture.native.writes, 2);
-  assert.equal(fixture.driver.writes, 2);
+  assert.equal(fixture.serviceController.writes, 2);
 });
 
 test('checked-in templates and renders are byte-exact trial/final policy', () => {
@@ -2189,11 +2189,11 @@ test('checked-in templates and renders are byte-exact trial/final policy', () =>
 });
 
 test('fake-native bot lifecycle uses fixed argv and closed cumulative writes', async () => {
-  const { driver, native, session, transaction } = driverFixture();
-  assert.equal(driver.probe().platformPhase, 'absent');
-  assert.equal(driver.writes, 0);
-  driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const suppressed = driver.probe();
+  const { serviceController, native, session, transaction } = serviceControllerFixture();
+  assert.equal(serviceController.probe().platformPhase, 'absent');
+  assert.equal(serviceController.writes, 0);
+  serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const suppressed = serviceController.probe();
   assert.equal(suppressed.platformPhase, 'trial');
   assert.equal(suppressed.manager.LoadState, 'loaded');
   assert.equal(suppressed.manager.UnitFileState, 'disabled');
@@ -2203,66 +2203,66 @@ test('fake-native bot lifecycle uses fixed argv and closed cumulative writes', a
   assert.equal(suppressed.manager.TriggeredBy, '');
   assert.equal(suppressed.manager.WantedBy, '');
   assert.equal(suppressed.manager.RequiredBy, '');
-  const writesAfterPublish = driver.writes;
+  const writesAfterPublish = serviceController.writes;
   assert.ok(writesAfterPublish > 0);
-  assert.equal(Object.hasOwn(driver, 'firstInstallTrialDiagnostic'), false);
-  const trial = await driver.startTrial({});
+  assert.equal(Object.hasOwn(serviceController, 'firstInstallTrialDiagnostic'), false);
+  const trial = await serviceController.startTrial({});
   assert.match(trial.invocationId, /^[0-9a-f]{32}$/);
   assert.equal(trial.mainPid, 4001);
   assert.equal(native.calls.some((call) => call[0] === 'invoke' && call[1] === '/usr/bin/systemctl' && call[2] === 'start' && call[3] === 'gjc-remote-bot.service'), true);
   assert.equal(session.state.entries.at(-1).phase, 'trial-start-observed');
-  await driver.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
+  await serviceController.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
   assert.ok(session.state.proof);
-  driver.armFinalRestart({ release: release(), siblings: [] });
-  const armed = driver.probe();
+  serviceController.armFinalRestart({ release: release(), siblings: [] });
+  const armed = serviceController.probe();
   assert.equal(armed.platformPhase, 'final-restart-armed');
   assert.equal(armed.manager.Restart, 'on-failure');
   assert.equal(armed.manager.UnitFileState, 'disabled');
-  driver.enableFinal();
-  const committed = driver.probe();
+  serviceController.enableFinal();
+  const committed = serviceController.probe();
   assert.equal(committed.platformPhase, 'final');
   assert.equal(committed.manager.UnitFileState, 'enabled');
   assert.equal(committed.manager.WantedBy, 'multi-user.target');
-  assert.equal(driver.writes >= writesAfterPublish, true);
+  assert.equal(serviceController.writes >= writesAfterPublish, true);
   assert.equal(native.calls.filter((call) => call[0] === 'invoke').some((call) => call.includes('sh -c')), false);
   assert.equal(session.state.entries.at(-1).phase, 'activation-observed');
   assert.equal(transaction.transition.platformState.phase, 'trial');
 });
 
 test('journal cursor is stdout-shaped and empty journals use an explicit baseline', async () => {
-  const fixture = driverFixture();
+  const fixture = serviceControllerFixture();
   fixture.native.emptyJournal = true;
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.driver.startTrial({});
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await fixture.serviceController.startTrial({});
   assert.equal(trial.preStartCursor, '');
   const journalInvocation = fixture.native.calls.find((call) => call[0] === 'invoke' && call[1] === '/usr/bin/journalctl');
   assert.deepEqual(journalInvocation.slice(1), ['/usr/bin/journalctl', '-u', 'gjc-remote-bot.service', '-b', '-n', '0', '--quiet', '--show-cursor']);
-  await fixture.driver.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
+  await fixture.serviceController.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
 });
 
 for (const empty of [false, true]) {
   test(`startup and activation retain the original journal boundary while tails advance (empty=${empty})`, async () => {
-    const fixture = driverFixture();
+    const fixture = serviceControllerFixture();
     fixture.native.emptyJournal = empty;
     if (!empty) {
       fixture.native.cursor = 's=0123;i=1;b=00000000000000000000000000000001;m=1;t=1;x=1';
       fixture.native.journalEntries[0].__CURSOR = fixture.native.cursor;
     }
-    fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-    const trial = await fixture.driver.startTrial({});
+    fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+    const trial = await fixture.serviceController.startTrial({});
     const original = trial.preStartCursor;
-    await fixture.driver.runStartupGate({ trial, observeApplication: async (observedTrial) => {
+    await fixture.serviceController.runStartupGate({ trial, observeApplication: async (observedTrial) => {
       assert.equal(observedTrial.preStartCursor, original);
       fixture.native.appendRuntimeJournal();
       return { applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' };
     } });
     const fingerprint = fixture.session.state.proof.platformEvidenceFingerprint;
     fixture.native.appendRuntimeJournal();
-    assert.equal(fixture.driver.recoverTrialState().classification, 'resume-activation');
-    fixture.driver.armFinalRestart({ release: release(), siblings: [] });
+    assert.equal(fixture.serviceController.recoverTrialState().classification, 'resume-activation');
+    fixture.serviceController.armFinalRestart({ release: release(), siblings: [] });
     fixture.native.appendRuntimeJournal();
-    fixture.driver.enableFinal();
-    assert.equal(fixture.driver.probe().platformPhase, 'final');
+    fixture.serviceController.enableFinal();
+    assert.equal(fixture.serviceController.probe().platformPhase, 'final');
     assert.equal(fixture.session.state.proof.platformEvidenceFingerprint, fingerprint);
     assert.equal(trial.preStartCursor, original);
     assert.notEqual(fixture.native.cursor, original);
@@ -2283,11 +2283,11 @@ for (const empty of [false, true]) {
 
 for (const variant of ['boundary-lost', 'required-record-lost', 'rewind', 'wrong-boot', 'wrong-unit', 'wrong-invocation', 'wrong-pid', 'old-record', 'same-cursor-substitution']) {
   test(`retained journal ${variant} refuses activation without replacing the original boundary`, async () => {
-    const fixture = driverFixture();
-    fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-    const trial = await fixture.driver.startTrial({});
+    const fixture = serviceControllerFixture();
+    fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+    const trial = await fixture.serviceController.startTrial({});
     fixture.native.appendRuntimeJournal();
-    await fixture.driver.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
+    await fixture.serviceController.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
     const original = trial.preStartCursor;
     const records = fixture.native.journalEntries;
     if (variant === 'boundary-lost') records.shift();
@@ -2299,10 +2299,10 @@ for (const variant of ['boundary-lost', 'required-record-lost', 'rewind', 'wrong
     if (variant === 'wrong-pid') records[1]._PID = '9999';
     if (variant === 'old-record') records[1].__REALTIME_TIMESTAMP = String((baseClock - 1000) * 1000);
     if (variant === 'same-cursor-substitution') records[1].__MONOTONIC_TIMESTAMP = '2000001';
-    const writes = fixture.driver.writes;
-    assert.throws(() => fixture.driver.armFinalRestart({ release: release(), siblings: [] }),
+    const writes = fixture.serviceController.writes;
+    assert.throws(() => fixture.serviceController.armFinalRestart({ release: release(), siblings: [] }),
       (error) => error.code === 'SERVICE_STALE' && error.writes === writes);
-    assert.equal(fixture.driver.writes, writes);
+    assert.equal(fixture.serviceController.writes, writes);
     assert.equal(fixture.native.phase(), 'trial');
     assert.equal(fixture.native.mapFor().has('enablement-link'), false);
     assert.equal(trial.preStartCursor, original);
@@ -2311,9 +2311,9 @@ for (const variant of ['boundary-lost', 'required-record-lost', 'rewind', 'wrong
 
 for (const variant of ['empty', 'malformed', 'duplicate', 'overflow', 'nonzero', 'writes']) {
   test(`current-invocation journal ${variant} cannot be substituted by application evidence`, async () => {
-    const fixture = driverFixture();
-    fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-    const trial = await fixture.driver.startTrial({});
+    const fixture = serviceControllerFixture();
+    fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+    const trial = await fixture.serviceController.startTrial({});
     fixture.native.journalResultMutator = (result, argv, records) => {
       if (argv.includes('--lines=+1')) return;
       if (variant === 'empty') result.stdout = '';
@@ -2324,8 +2324,8 @@ for (const variant of ['empty', 'malformed', 'duplicate', 'overflow', 'nonzero',
       if (variant === 'nonzero') { result.code = 1; result.stderr = 'required journal unavailable'; }
       if (variant === 'writes') result.writes = 2;
     };
-    const writes = fixture.driver.writes;
-    await assert.rejects(fixture.driver.runStartupGate({ trial, observeApplication: async () => ({
+    const writes = fixture.serviceController.writes;
+    await assert.rejects(fixture.serviceController.runStartupGate({ trial, observeApplication: async () => ({
       applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected',
     }) }), (error) => ['SERVICE_IO_FAILED', 'SERVICE_TRIAL_NOT_OBSERVED'].includes(error.code) &&
       error.writes === writes + (variant === 'writes' ? 2 : 0));
@@ -2335,11 +2335,11 @@ for (const variant of ['empty', 'malformed', 'duplicate', 'overflow', 'nonzero',
 }
 
 test('caller cannot rebase a live trial onto a later journal cursor', async () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.driver.startTrial({});
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await fixture.serviceController.startTrial({});
   fixture.native.appendRuntimeJournal();
-  await assert.rejects(fixture.driver.runStartupGate({ trial: { ...trial, preStartCursor: fixture.native.cursor },
+  await assert.rejects(fixture.serviceController.runStartupGate({ trial: { ...trial, preStartCursor: fixture.native.cursor },
     observeApplication: () => assert.fail('rebased trial must be refused before application observation') }),
   (error) => error.code === 'SERVICE_STALE' && error.reason === 'startup-receipt-invalidated');
   assert.equal(fixture.session.state.proof, null);
@@ -2347,23 +2347,23 @@ test('caller cannot rebase a live trial onto a later journal cursor', async () =
 
 async function firstInstallEvidenceFixture() {
   const fixture = initialInstallFixture({ component: 'daemon' });
-  fixture.driver.probeInitialInstall();
+  fixture.serviceController.probeInitialInstall();
   prepareInitialInstall(fixture);
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.driver.startTrial({});
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await fixture.serviceController.startTrial({});
   return { ...fixture, trial };
 }
 
 test('first-install evidence captures actual manager/native/journal facts through trial and restart-armed edges without writes', async () => {
   const fixture = await firstInstallEvidenceFixture();
-  const { driver, native, session, trial } = fixture;
+  const { serviceController, native, session, trial } = fixture;
   native.journalEntries[1].__MONOTONIC_TIMESTAMP = '2000001';
-  const writes = driver.writes;
+  const writes = serviceController.writes;
   const journalLength = session.state.entries.length;
-  const captured = driver.captureFirstInstallTrialEvidence(trial, 'trial');
+  const captured = serviceController.captureFirstInstallTrialEvidence(trial, 'trial');
   assert.deepEqual(captured.manager, {
-    unitName: driver.unitName, bootId, invocationId: native.process.invocation, mainPid: native.process.pid,
-    activeState: 'active', subState: 'running', cgroupPath: driver.cgroupPath,
+    unitName: serviceController.unitName, bootId, invocationId: native.process.invocation, mainPid: native.process.pid,
+    activeState: 'active', subState: 'running', cgroupPath: serviceController.cgroupPath,
     cgroupIdentity: native.cgroupIdentity, releaseFingerprint: hex('a'),
     configurationFingerprint: serviceConfigurationFingerprint(daemonConfiguration, { component: 'daemon', platform: 'linux' }),
     resourceFingerprint: fixture.transaction.transition.platformResourceFingerprint,
@@ -2371,63 +2371,63 @@ test('first-install evidence captures actual manager/native/journal facts throug
   });
   assert.deepEqual(captured.originalBoundary, { preStartCursor: 'fake-1', boundaryMs: baseClock, bootId });
   assert.deepEqual(captured.journalRecords, [{
-    cursor: native.journalEntries[1].__CURSOR, unitName: driver.unitName, bootId,
+    cursor: native.journalEntries[1].__CURSOR, unitName: serviceController.unitName, bootId,
     invocationId: native.process.invocation, pid: native.process.pid, realtimeMs: baseClock, monotonicUsec: '2000001',
   }]);
   assert.equal(Object.isFrozen(captured.manager), true);
   assert.equal(Object.isFrozen(captured.originalBoundary), true);
   assert.equal(Object.isFrozen(captured.journalRecords[0]), true);
   assert.notEqual(captured.manager.cgroupIdentity, trial.cgroupIdentity);
-  assert.equal(driver.writes, writes);
+  assert.equal(serviceController.writes, writes);
   assert.equal(session.state.entries.length, journalLength);
-  await driver.runStartupGate({ trial, observeApplication: async () => {
+  await serviceController.runStartupGate({ trial, observeApplication: async () => {
     assert.equal(session.state.entries.at(-1).phase, 'starting');
     assert.equal(session.state.entries.at(-1).substep, 'intent');
-    assert.equal(driver.captureFirstInstallTrialEvidence(trial, 'trial').manager.resourceFingerprint, trial.resourceFingerprint);
+    assert.equal(serviceController.captureFirstInstallTrialEvidence(trial, 'trial').manager.resourceFingerprint, trial.resourceFingerprint);
     return { applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'startup-only' };
   } });
   assert.equal(session.state.proof.connectivityObservation, 'startup-only');
   assert.equal(session.state.entries.at(-1).phase, 'startup-observed');
   native.appendRuntimeJournal();
-  const beforeArm = driver.captureFirstInstallTrialEvidence(trial, 'trial');
+  const beforeArm = serviceController.captureFirstInstallTrialEvidence(trial, 'trial');
   assert.equal(beforeArm.journalRecords.length, 2);
   assert.deepEqual(beforeArm.originalBoundary, captured.originalBoundary);
-  driver.armFinalRestart({ release: release(), siblings: [] });
-  const armedWrites = driver.writes;
+  serviceController.armFinalRestart({ release: release(), siblings: [] });
+  const armedWrites = serviceController.writes;
   assert.equal(session.state.entries.at(-1).phase, 'activation-observed');
   assert.equal(session.state.entries.at(-1).substep, 'observed');
-  const beforeEnable = driver.captureFirstInstallTrialEvidence(trial, 'final-restart-armed');
+  const beforeEnable = serviceController.captureFirstInstallTrialEvidence(trial, 'final-restart-armed');
   assert.notEqual(beforeEnable.manager.resourceFingerprint, beforeArm.manager.resourceFingerprint);
   assert.equal(linuxServiceResourceFingerprint({
-    ...driver.probe().resourceDescriptor, enablementLink: 'owned',
+    ...serviceController.probe().resourceDescriptor, enablementLink: 'owned',
   }), fixture.transaction.transition.expectedAfterResourceFingerprint);
   assert.deepEqual(beforeEnable.originalBoundary, captured.originalBoundary);
   assert.equal(beforeEnable.manager.transactionFingerprint, trial.transactionFingerprint);
-  assert.equal(driver.writes, armedWrites);
-  driver.enableFinal();
-  const finalWrites = driver.writes;
-  assert.throws(() => driver.captureFirstInstallTrialEvidence(trial, 'final-restart-armed'),
+  assert.equal(serviceController.writes, armedWrites);
+  serviceController.enableFinal();
+  const finalWrites = serviceController.writes;
+  assert.throws(() => serviceController.captureFirstInstallTrialEvidence(trial, 'final-restart-armed'),
     (error) => ['SERVICE_STALE', 'SERVICE_MANUAL_CLEANUP'].includes(error.code));
-  assert.equal(driver.writes, finalWrites);
+  assert.equal(serviceController.writes, finalWrites);
 });
 
 test('pending first-install evidence may observe no records, but cannot lose an already retained record', async () => {
   const fixture = await firstInstallEvidenceFixture();
-  const { driver, native, trial } = fixture;
+  const { serviceController, native, trial } = fixture;
   const first = native.journalEntries.pop();
-  assert.deepEqual(driver.captureFirstInstallTrialEvidence(trial, 'trial').journalRecords, []);
+  assert.deepEqual(serviceController.captureFirstInstallTrialEvidence(trial, 'trial').journalRecords, []);
   native.journalEntries.push(first);
-  assert.equal(driver.captureFirstInstallTrialEvidence(trial, 'trial').journalRecords.length, 1);
+  assert.equal(serviceController.captureFirstInstallTrialEvidence(trial, 'trial').journalRecords.length, 1);
   native.journalEntries.pop();
-  assert.throws(() => driver.captureFirstInstallTrialEvidence(trial, 'trial'), (error) => error.code === 'SERVICE_STALE');
+  assert.throws(() => serviceController.captureFirstInstallTrialEvidence(trial, 'trial'), (error) => error.code === 'SERVICE_STALE');
 });
 
 for (const variant of ['manager-invocation', 'manager-pid', 'manager-stopped', 'manager-cgroup',
-  'native-start', 'native-dead', 'native-cgroup', 'foreign-unit', 'journal-invocation', 'journal-loss', 'rebased-trial', 'fresh-driver']) {
+  'native-start', 'native-dead', 'native-cgroup', 'foreign-unit', 'journal-invocation', 'journal-loss', 'rebased-trial', 'fresh-service-controller']) {
   test(`first-install evidence refuses independently changed ${variant} instead of echoing the retained trial`, async () => {
     const fixture = await firstInstallEvidenceFixture();
-    const { driver, native, trial } = fixture;
-    driver.captureFirstInstallTrialEvidence(trial, 'trial');
+    const { serviceController, native, trial } = fixture;
+    serviceController.captureFirstInstallTrialEvidence(trial, 'trial');
     if (variant === 'manager-invocation') native.managerMutator = (manager) => { manager.InvocationID = 'f'.repeat(32); };
     if (variant === 'manager-pid') native.managerMutator = (manager) => { manager.MainPID = '9999'; };
     if (variant === 'manager-stopped') native.managerMutator = (manager) => { manager.ActiveState = 'inactive'; manager.SubState = 'dead'; };
@@ -2442,8 +2442,8 @@ for (const variant of ['manager-invocation', 'manager-pid', 'manager-stopped', '
     if (variant === 'journal-loss') native.journalEntries = [];
     let capturedTrial = trial;
     if (variant === 'rebased-trial') capturedTrial = { ...trial, preStartCursor: native.cursor };
-    const subject = variant === 'fresh-driver' ? driverFixture({ component: 'daemon', native,
-      transaction: fixture.transaction, sessionObject: fixture.session }).driver : driver;
+    const subject = variant === 'fresh-service-controller' ? serviceControllerFixture({ component: 'daemon', native,
+      transaction: fixture.transaction, sessionObject: fixture.session }).serviceController : serviceController;
     const writes = subject.writes;
     const nativeWrites = native.writes;
     assert.throws(() => subject.captureFirstInstallTrialEvidence(capturedTrial, 'trial'),
@@ -2456,48 +2456,48 @@ for (const variant of ['manager-invocation', 'manager-pid', 'manager-stopped', '
 
 test('first-install evidence validates requested resource phase and rechecks manager changes during journal reads', async () => {
   const fixture = await firstInstallEvidenceFixture();
-  const { driver, native, trial } = fixture;
-  assert.throws(() => driver.captureFirstInstallTrialEvidence(trial, 'final'), (error) => error.code === 'SERVICE_INVALID');
-  assert.throws(() => driver.captureFirstInstallTrialEvidence(trial, 'final-restart-armed'), (error) => error.code === 'SERVICE_PENDING');
+  const { serviceController, native, trial } = fixture;
+  assert.throws(() => serviceController.captureFirstInstallTrialEvidence(trial, 'final'), (error) => error.code === 'SERVICE_INVALID');
+  assert.throws(() => serviceController.captureFirstInstallTrialEvidence(trial, 'final-restart-armed'), (error) => error.code === 'SERVICE_PENDING');
   let currentJournalReads = 0;
   native.journalResultMutator = (_result, argv) => {
     if (argv.includes('--lines=+1')) return;
     if (++currentJournalReads === 2) native.managerMutator = (manager) => { manager.InvocationID = 'f'.repeat(32); };
   };
-  const writes = driver.writes;
-  assert.throws(() => driver.captureFirstInstallTrialEvidence(trial, 'trial'), (error) => error.code === 'SERVICE_STALE');
+  const writes = serviceController.writes;
+  assert.throws(() => serviceController.captureFirstInstallTrialEvidence(trial, 'trial'), (error) => error.code === 'SERVICE_STALE');
   assert.equal(currentJournalReads, 2);
-  assert.equal(driver.writes, writes);
+  assert.equal(serviceController.writes, writes);
 });
 
 test('first-install capture revalidates new manager and journal facts before each final policy edge', async () => {
   const fixture = await firstInstallEvidenceFixture();
-  const { driver, native, trial } = fixture;
-  await driver.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'startup-only' }) });
+  const { serviceController, native, trial } = fixture;
+  await serviceController.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'startup-only' }) });
   assert.equal(fixture.session.state.proof.connectivityObservation, 'startup-only');
-  driver.captureFirstInstallTrialEvidence(trial, 'trial');
+  serviceController.captureFirstInstallTrialEvidence(trial, 'trial');
   native.managerMutator = (manager) => { manager.InvocationID = 'f'.repeat(32); };
-  const writes = driver.writes;
-  assert.throws(() => driver.armFinalRestart({ release: release(), siblings: [] }), (error) => error.code === 'SERVICE_STALE');
-  assert.equal(driver.writes, writes);
+  const writes = serviceController.writes;
+  assert.throws(() => serviceController.armFinalRestart({ release: release(), siblings: [] }), (error) => error.code === 'SERVICE_STALE');
+  assert.equal(serviceController.writes, writes);
   native.managerMutator = null;
-  driver.armFinalRestart({ release: release(), siblings: [] });
-  driver.captureFirstInstallTrialEvidence(trial, 'final-restart-armed');
+  serviceController.armFinalRestart({ release: release(), siblings: [] });
+  serviceController.captureFirstInstallTrialEvidence(trial, 'final-restart-armed');
   native.journalEntries.pop();
-  const armedWrites = driver.writes;
-  assert.throws(() => driver.enableFinal(), (error) => error.code === 'SERVICE_STALE');
-  assert.equal(driver.writes, armedWrites);
+  const armedWrites = serviceController.writes;
+  assert.throws(() => serviceController.enableFinal(), (error) => error.code === 'SERVICE_STALE');
+  assert.equal(serviceController.writes, armedWrites);
   assert.equal(native.mapFor().has('enablement-link'), false);
 });
 
 test('first-install daemon capture cannot turn bot-only connectivity evidence into a startup proof', async () => {
   const fixture = await firstInstallEvidenceFixture();
-  const { driver, native, session, trial } = fixture;
-  const writes = driver.writes;
+  const { serviceController, native, session, trial } = fixture;
+  const writes = serviceController.writes;
   let captured = false;
-  await assert.rejects(driver.runStartupGate({ trial, observeApplication: async () => {
+  await assert.rejects(serviceController.runStartupGate({ trial, observeApplication: async () => {
     assert.equal(session.state.entries.at(-1).phase, 'starting');
-    const observation = driver.captureFirstInstallTrialEvidence(trial, 'trial');
+    const observation = serviceController.captureFirstInstallTrialEvidence(trial, 'trial');
     assert.equal(observation.manager.invocationId, native.process.invocation);
     assert.ok(observation.journalRecords.length > 0);
     captured = true;
@@ -2506,7 +2506,7 @@ test('first-install daemon capture cannot turn bot-only connectivity evidence in
   assert.equal(captured, true);
   assert.equal(session.state.proof, null);
   assert.equal(session.state.entries.at(-1).phase, 'starting');
-  assert.equal(driver.writes, writes);
+  assert.equal(serviceController.writes, writes);
   assert.equal(native.mapFor().has('enablement-link'), false);
 });
 
@@ -2519,30 +2519,30 @@ test('R/S transitions across independent process/tree/cgroup reads preserve memb
     return facts === null ? null : { ...facts, state: ++reads % 2 === 0 ? 'R' : 'S' };
   };
   native.facade = Object.freeze({ ...native.facade, read_process_facts: native.read_process_facts });
-  const fixture = driverFixture({ native });
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.driver.startTrial({});
-  await fixture.driver.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
-  fixture.driver.armFinalRestart({ release: release(), siblings: [] });
-  fixture.driver.enableFinal();
+  const fixture = serviceControllerFixture({ native });
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await fixture.serviceController.startTrial({});
+  await fixture.serviceController.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
+  fixture.serviceController.armFinalRestart({ release: release(), siblings: [] });
+  fixture.serviceController.enableFinal();
   assert.ok(reads > 10);
-  assert.equal(fixture.driver.probe().platformPhase, 'final');
+  assert.equal(fixture.serviceController.probe().platformPhase, 'final');
 });
 
 test('managed observation keeps all 45 properties and never fills a missing or empty projection', () => {
   const argv = linuxServiceShowArgv('gjc-remote-bot.service');
   assert.equal(argv[3].slice('--property='.length).split(',').length, 45);
   assert.equal(Object.isFrozen(argv), true);
-  const fixture = driverFixture();
+  const fixture = serviceControllerFixture();
   fixture.native.invoke = () => assert.fail('construction captures the runner');
-  assert.deepEqual(fixture.driver.probe().manager, Object.assign(Object.create(null), managerDefaults('gjc-remote-bot.service', 'bot')));
+  assert.deepEqual(fixture.serviceController.probe().manager, Object.assign(Object.create(null), managerDefaults('gjc-remote-bot.service', 'bot')));
   const show = fixture.native.calls.find((call) => call[0] === 'invoke');
   assert.deepEqual(show.slice(1), argv);
   for (const stdout of ['', 'LoadState=loaded\n']) {
     const native = new FakeLinuxNative();
     native.invoke = () => ({ code: 0, stdout, stderr: '', writes: 0 });
-    const missing = driverFixture({ native });
-    assert.throws(() => missing.driver.probe(), (error) => error.code === 'SERVICE_IO_FAILED' && error.writes === 0);
+    const missing = serviceControllerFixture({ native });
+    assert.throws(() => missing.serviceController.probe(), (error) => error.code === 'SERVICE_IO_FAILED' && error.writes === 0);
   }
 });
 
@@ -2556,11 +2556,11 @@ for (const [timestamp, accepted] of [
   ['Mon 2024-02-31 09:00:00 KST', false],
 ]) {
   test(`timezone-bearing start timestamp ${timestamp} ${accepted ? 'binds' : 'refuses'} the actual start boundary`, async () => {
-    const fixture = driverFixture();
-    fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+    const fixture = serviceControllerFixture();
+    fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
     fixture.native.managerMutator = (manager) => { if (manager.MainPID !== '0') manager.ExecMainStartTimestamp = timestamp; };
-    if (accepted) assert.equal((await fixture.driver.startTrial({})).boundaryMs, baseClock);
-    else await assert.rejects(fixture.driver.startTrial({}), (error) =>
+    if (accepted) assert.equal((await fixture.serviceController.startTrial({})).boundaryMs, baseClock);
+    else await assert.rejects(fixture.serviceController.startTrial({}), (error) =>
       error.code === 'SERVICE_TRIAL_NOT_OBSERVED' && error.reason === 'invocation-not-observed');
   });
 }
@@ -2568,10 +2568,10 @@ for (const [timestamp, accepted] of [
 for (const [duration, accepted] of [['0min 35s', true], ['0min 34s', false], ['1min 30s', false],
   ['35s 0min', false], ['35s 1s', false], ['35s  0ms', false], ['35s trailing', false]]) {
   test(`composite duration ${duration} ${accepted ? 'matches' : 'cannot replace'} the exact 35-second stop policy`, () => {
-    const fixture = driverFixture();
-    fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+    const fixture = serviceControllerFixture();
+    fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
     fixture.native.managerMutator = (manager) => { manager.TimeoutStopUSec = duration; manager.KillSignal = '15'; };
-    assert.equal(fixture.driver.probe().platformPhase, accepted ? 'trial' : null);
+    assert.equal(fixture.serviceController.probe().platformPhase, accepted ? 'trial' : null);
   });
 }
 
@@ -2584,19 +2584,19 @@ test('sibling configuration comparison ignores ExecStart invocation display fiel
     if (manager.SyslogIdentifier !== `gjc-remote-daemon-${sibling}`) return;
     manager.ExecStart = `{ path=/usr/bin/bun ; argv[]=/usr/bin/bun ${foreign ? '/foreign/release.js' : release().entrypointPath} ; ignore_errors=no ; start_time=Mon 2024-01-01 00:00:00 UTC ; stop_time=n/a ; pid=${++observations} ; code=(null) ; status=0/0 ; }`;
   };
-  fixture.driver.probeInitialInstall();
+  fixture.serviceController.probeInitialInstall();
   prepareInitialInstall(fixture);
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null,
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null,
     siblings: [{ serviceKey: sibling }] });
-  assert.equal(fixture.driver.probe().platformPhase, 'trial');
+  assert.equal(fixture.serviceController.probe().platformPhase, 'trial');
   // Change the sibling's executable argv across the two snapshots of a new
   // resource publication; changing only its display pid did not drift.
-  const writes = fixture.driver.writes;
+  const writes = fixture.serviceController.writes;
   const before = observations;
   fixture.native.afterManagerProbe = () => { if (observations > before) { foreign = true; fixture.native.afterManagerProbe = null; } };
-  assert.throws(() => fixture.driver.publishSuppressedResource({ phase: 'resource-published', release: release(), expectedCurrentSha256: null,
+  assert.throws(() => fixture.serviceController.publishSuppressedResource({ phase: 'resource-published', release: release(), expectedCurrentSha256: null,
     siblings: [{ serviceKey: sibling }] }), (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'sibling-drift');
-  assert.equal(fixture.driver.writes, writes);
+  assert.equal(fixture.serviceController.writes, writes);
 });
 
 for (const [field, value] of [['state', 'Z'], ['state', 'X'], ['state', 'T'], ['state', 'unknown'],
@@ -2611,11 +2611,11 @@ for (const [field, value] of [['state', 'Z'], ['state', 'X'], ['state', 'T'], ['
       if (mutate && result !== null) result.processes[0][field] = value;
       return result;
     } });
-    const fixture = driverFixture({ native });
-    fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-    const trial = await fixture.driver.startTrial({});
+    const fixture = serviceControllerFixture({ native });
+    fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+    const trial = await fixture.serviceController.startTrial({});
     mutate = true;
-    await assert.rejects(fixture.driver.runStartupGate({ trial, observeApplication: async () => ({
+    await assert.rejects(fixture.serviceController.runStartupGate({ trial, observeApplication: async () => ({
       applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected',
     }) }), (error) => error.code === 'SERVICE_TRIAL_NOT_OBSERVED' && error.reason === 'epoch-lost');
     assert.equal(fixture.session.state.proof, null);
@@ -2624,46 +2624,46 @@ for (const [field, value] of [['state', 'Z'], ['state', 'X'], ['state', 'T'], ['
 }
 
 test('a store-shaped pending journal tail refuses Linux observation before native reads', () => {
-  const fixture = driverFixture({ session: { pending: { phase: 'transition-marker-intent', substep: 'action' } } });
+  const fixture = serviceControllerFixture({ session: { pending: { phase: 'transition-marker-intent', substep: 'action' } } });
   const calls = fixture.native.calls.length;
   const writes = fixture.native.writes;
-  assert.throws(() => fixture.driver.probe(),
+  assert.throws(() => fixture.serviceController.probe(),
     (error) => error.code === 'SERVICE_PENDING' && error.writes === 0);
   assert.equal(fixture.native.calls.length, calls);
   assert.equal(fixture.native.writes, writes);
 });
 
-test('driver CHECK denies before open and remains sticky across calls', () => {
-  const { driver, native } = driverFixture();
+test('service controller CHECK denies before open and remains sticky across calls', () => {
+  const { serviceController, native } = serviceControllerFixture();
   let checks = 0;
   runWithServiceStatusCheckpointsInternal(() => { checks += 1; return false; }, () => {
     let primary;
-    assert.throws(() => driver.probe(), (error) => { primary = error; return error.code === 'SERVICE_ABORTED'; });
-    assert.throws(() => driver.probe(), (error) => error === primary);
+    assert.throws(() => serviceController.probe(), (error) => { primary = error; return error.code === 'SERVICE_ABORTED'; });
+    assert.throws(() => serviceController.probe(), (error) => error === primary);
   });
   assert.equal(checks, 1);
   assert.deepEqual(native.calls, []);
-  assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.total, 0);
+  assert.equal(getServiceCleanupEvidenceInternal(serviceController).cleanup.total, 0);
 });
 
 for (const acquisition of [1, 2]) {
-  test(`driver registers scope ${acquisition} before denied AFTER CHECK`, () => {
+  test(`service controller registers scope ${acquisition} before denied AFTER CHECK`, () => {
     const native = new FakeLinuxNative();
     const closed = [];
     native.facade = Object.freeze({ ...native.facade,
       close_service_handle(handle) { closed.push(handle.key); },
     });
-    const { driver } = driverFixture({ native });
+    const { serviceController } = serviceControllerFixture({ native });
     let opened = 0;
     const checks = [];
     runWithServiceStatusCheckpointsInternal((event) => {
       checks.push(event);
       return event.operation !== 'open_linux_service_scope' || event.phase !== 'AFTER' || ++opened !== acquisition;
-    }, () => assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_ABORTED'));
+    }, () => assert.throws(() => serviceController.probe(), (error) => error.code === 'SERVICE_ABORTED'));
     assert.deepEqual(closed, acquisition === 1 ? ['bot'] : ['__shared__', 'bot']);
     assert.equal(native.calls.some((call) => call[0] === 'read_linux_service_object'), false);
     assert.equal(checks.some((event) => event.operation === 'close_service_handle'), false);
-    const evidence = getServiceCleanupEvidenceInternal(driver);
+    const evidence = getServiceCleanupEvidenceInternal(serviceController);
     assert.equal(evidence.cleanup.total, acquisition);
     assert.equal(evidence.cleanup.closed, acquisition);
     assert.equal(evidence.writes, 0);
@@ -2671,26 +2671,26 @@ for (const acquisition of [1, 2]) {
 }
 
 test('sibling scope is registered before its denied AFTER CHECK', () => {
-  const fixture = driverFixture({ component: 'daemon' });
+  const fixture = serviceControllerFixture({ component: 'daemon' });
   const closed = [];
-  // Capture close ownership before constructing the driver facade.
+  // Capture close ownership before constructing the service controller facade.
   const native = fixture.native;
   native.facade = Object.freeze({ ...native.facade, close_service_handle(handle) { closed.push(handle.key); } });
-  const { driver } = driverFixture({ component: 'daemon', native });
+  const { serviceController } = serviceControllerFixture({ component: 'daemon', native });
   const siblingKey = `daemon-host-${'2'.repeat(64)}`;
   runWithServiceStatusCheckpointsInternal((event) => event.operation !== 'open_linux_service_scope' || event.phase !== 'AFTER', () => {
-    assert.throws(() => driver.publishSuppressedResource({
+    assert.throws(() => serviceController.publishSuppressedResource({
       phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null,
       siblings: [{ serviceKey: siblingKey }],
     }), (error) => error.code === 'SERVICE_ABORTED');
   });
   assert.deepEqual(closed, [siblingKey]);
-  assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.closed, 1);
+  assert.equal(getServiceCleanupEvidenceInternal(serviceController).cleanup.closed, 1);
   assert.equal(native.writes, 0);
 });
 
 for (const primary of [Object.freeze(new Error('private frozen CHECK primary')), undefined, null, false, 0, '']) {
-  test(`driver preserves exact CHECK primary ${String(primary)} through independent failed closes`, () => {
+  test(`service controller preserves exact CHECK primary ${String(primary)} through independent failed closes`, () => {
     const native = new FakeLinuxNative();
     const closed = [];
     native.facade = Object.freeze({ ...native.facade,
@@ -2701,21 +2701,21 @@ for (const primary of [Object.freeze(new Error('private frozen CHECK primary')),
         }));
       },
     });
-    const { driver } = driverFixture({ native });
+    const { serviceController } = serviceControllerFixture({ native });
     const descriptors = primary instanceof Error ? Object.getOwnPropertyDescriptors(primary) : null;
     runWithServiceStatusCheckpointsInternal((event) => {
       if (event.operation === 'read_linux_service_object' && event.phase === 'AFTER') throw primary;
       return true;
     }, () => {
       let caught = false;
-      try { driver.probe(); } catch (error) { caught = true; assert.strictEqual(error, primary); }
+      try { serviceController.probe(); } catch (error) { caught = true; assert.strictEqual(error, primary); }
       assert.equal(caught, true);
     });
     assert.deepEqual(closed, ['__shared__', 'bot']);
-    const evidence = getServiceCleanupEvidenceInternal(driver);
+    const evidence = getServiceCleanupEvidenceInternal(serviceController);
     assert.equal(evidence.hasPrimary, true);
     assert.equal(evidence.writes, 5);
-    assert.equal(driver.writes, 5);
+    assert.equal(serviceController.writes, 5);
     assert.equal(evidence.cleanup.attemptedUnconfirmed, 2);
     assert.equal(evidence.cleanup.closed, 0);
     assert.equal(evidence.cleanup.blockedUnattempted, 0);
@@ -2725,7 +2725,7 @@ for (const primary of [Object.freeze(new Error('private frozen CHECK primary')),
       assert.deepEqual(getServiceCleanupEvidenceInternal(primary), evidence);
     }
     const before = native.calls.length;
-    assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_PENDING');
+    assert.throws(() => serviceController.probe(), (error) => error.code === 'SERVICE_PENDING');
     assert.equal(native.calls.length, before);
     assert.equal(closed.length, 2);
   });
@@ -2740,18 +2740,18 @@ test('two matching probes close their own scopes without settling or closing bor
     open_linux_service_scope(...args) { const value = base.open_linux_service_scope(...args); acquired.push(value.handle); return value; },
     close_service_handle(handle) { assert.ok(acquired.includes(handle), 'borrowed locks are not owned'); closed.push(handle); },
   });
-  const { driver } = driverFixture({ native });
+  const { serviceController } = serviceControllerFixture({ native });
   const checks = [];
   runWithServiceStatusCheckpointsInternal((event) => { checks.push(event); return true; }, () => {
-    assert.deepEqual(driver.probe(), driver.probe());
+    assert.deepEqual(serviceController.probe(), serviceController.probe());
   });
   assert.deepEqual(closed, [acquired[1], acquired[0], acquired[3], acquired[2]]);
   assert.equal(new Set(closed).size, 4);
   assert.deepEqual(checks.filter((event) => event.operation === 'read_boot_id').map((event) => event.phase), ['BEFORE', 'AFTER', 'BEFORE', 'AFTER']);
-  assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.closed, 4);
+  assert.equal(getServiceCleanupEvidenceInternal(serviceController).cleanup.closed, 4);
 });
 
-test('actual driver nested probe spans retain the outer owner until reverse closure', () => {
+test('actual service controller nested probe spans retain the outer owner until reverse closure', () => {
   const native = new FakeLinuxNative();
   const acquired = [];
   const closed = [];
@@ -2760,12 +2760,12 @@ test('actual driver nested probe spans retain the outer owner until reverse clos
     open_linux_service_scope(...args) { const value = base.open_linux_service_scope(...args); acquired.push(value.handle); return value; },
     close_service_handle(handle) { closed.push(handle); },
   });
-  const { driver } = driverFixture({ native });
-  native.managerMutator = () => { native.managerMutator = null; assert.equal(driver.probe().platformPhase, 'absent'); };
-  assert.equal(driver.probe().platformPhase, 'absent');
+  const { serviceController } = serviceControllerFixture({ native });
+  native.managerMutator = () => { native.managerMutator = null; assert.equal(serviceController.probe().platformPhase, 'absent'); };
+  assert.equal(serviceController.probe().platformPhase, 'absent');
   assert.deepEqual(closed, [acquired[3], acquired[2], acquired[1], acquired[0]]);
-  assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.closed, 4);
-  assert.equal(driver.probe().platformPhase, 'absent');
+  assert.equal(getServiceCleanupEvidenceInternal(serviceController).cleanup.closed, 4);
+  assert.equal(serviceController.probe().platformPhase, 'absent');
 });
 
 for (const phase of ['BEFORE', 'AFTER']) {
@@ -2773,18 +2773,18 @@ for (const phase of ['BEFORE', 'AFTER']) {
     const native = new FakeLinuxNative();
     const baseInvoke = native.invoke.bind(native);
     native.invoke = (argv) => ({ ...baseInvoke(argv), writes: 4 });
-    const { driver } = driverFixture({ native });
+    const { serviceController } = serviceControllerFixture({ native });
     const primary = Object.freeze(new Error('private command CHECK'));
     runWithServiceStatusCheckpointsInternal((event) => {
       if (event.operation === 'invoke_linux_service_command' && event.phase === phase) {
-        assert.equal(getServiceCleanupEvidenceInternal(driver).writes, phase === 'BEFORE' ? 0 : 4);
+        assert.equal(getServiceCleanupEvidenceInternal(serviceController).writes, phase === 'BEFORE' ? 0 : 4);
         throw primary;
       }
       return true;
-    }, () => assert.throws(() => driver.probe(), (error) => error === primary));
+    }, () => assert.throws(() => serviceController.probe(), (error) => error === primary));
     assert.equal(native.calls.filter((call) => call[0] === 'invoke').length, phase === 'BEFORE' ? 0 : 1);
-    assert.equal(driver.writes, phase === 'BEFORE' ? 0 : 4);
-    assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.closed, 2);
+    assert.equal(serviceController.writes, phase === 'BEFORE' ? 0 : 4);
+    assert.equal(getServiceCleanupEvidenceInternal(serviceController).cleanup.closed, 2);
   });
 }
 
@@ -2795,11 +2795,11 @@ test('command failure writes and independent close writes are disjoint, never cu
   native.facade = Object.freeze({ ...native.facade, close_service_handle(handle) {
     throw Object.assign(new Error('private close'), { code: 'SERVICE_IO_FAILED', writes: handle.key === '__shared__' ? 3 : 5 });
   } });
-  const { driver } = driverFixture({ native });
-  assert.throws(() => driver.probe(), (error) => error.cause === primary && error.writes === 2);
-  assert.equal(driver.writes, 10);
-  assert.equal(getServiceCleanupEvidenceInternal(driver).writes, 10);
-  assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.attemptedUnconfirmed, 2);
+  const { serviceController } = serviceControllerFixture({ native });
+  assert.throws(() => serviceController.probe(), (error) => error.cause === primary && error.writes === 2);
+  assert.equal(serviceController.writes, 10);
+  assert.equal(getServiceCleanupEvidenceInternal(serviceController).writes, 10);
+  assert.equal(getServiceCleanupEvidenceInternal(serviceController).cleanup.attemptedUnconfirmed, 2);
 });
 
 for (const writes of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, undefined]) {
@@ -2811,12 +2811,12 @@ for (const writes of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, undef
       open_linux_service_scope(...args) { return { ...base.open_linux_service_scope(...args), writes }; },
       close_service_handle(handle) { closed.push(handle.key); },
     });
-    const { driver } = driverFixture({ native });
-    assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_INVALID');
+    const { serviceController } = serviceControllerFixture({ native });
+    assert.throws(() => serviceController.probe(), (error) => error.code === 'SERVICE_INVALID');
     assert.deepEqual(closed, ['bot']);
-    assert.equal(getServiceCleanupEvidenceInternal(driver).writes, null);
-    assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.closed, 1);
-    assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_PENDING');
+    assert.equal(getServiceCleanupEvidenceInternal(serviceController).writes, null);
+    assert.equal(getServiceCleanupEvidenceInternal(serviceController).cleanup.closed, 1);
+    assert.throws(() => serviceController.probe(), (error) => error.code === 'SERVICE_PENDING');
   });
 }
 
@@ -2824,29 +2824,29 @@ for (const missing of [false, true]) {
   test(`unknown command writes (missing=${missing}) are registered before AFTER CHECK`, () => {
     const native = new FakeLinuxNative();
     native.invoke = () => missing ? { code: 0, stdout: '', stderr: '' } : { code: 0, stdout: '', stderr: '', writes: NaN };
-    const { driver } = driverFixture({ native });
+    const { serviceController } = serviceControllerFixture({ native });
     const primary = Object.freeze(new Error('private CHECK'));
     runWithServiceStatusCheckpointsInternal((event) => {
       if (event.operation === 'invoke_linux_service_command' && event.phase === 'AFTER') throw primary;
       return true;
-    }, () => assert.throws(() => driver.probe(), (error) => missing ? error === primary : error.code === 'SERVICE_INVALID'));
-    assert.equal(getServiceCleanupEvidenceInternal(driver).writes, null);
-    assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.closed, 2);
+    }, () => assert.throws(() => serviceController.probe(), (error) => missing ? error === primary : error.code === 'SERVICE_INVALID'));
+    assert.equal(getServiceCleanupEvidenceInternal(serviceController).writes, null);
+    assert.equal(getServiceCleanupEvidenceInternal(serviceController).cleanup.closed, 2);
   });
 }
 
 for (const writes of [0, -1, NaN, undefined]) {
-  test(`no-primary driver cleanup uncertainty refuses prepared success (close writes=${String(writes)})`, () => {
+  test(`no-primary service controller cleanup uncertainty refuses prepared success (close writes=${String(writes)})`, () => {
     const native = new FakeLinuxNative();
     const closed = [];
     native.facade = Object.freeze({ ...native.facade, close_service_handle(handle) {
       closed.push(handle.key);
       throw Object.assign(new Error('private uncertain close'), { code: 'SERVICE_IO_FAILED', writes });
     } });
-    const { driver } = driverFixture({ native });
-    assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_MANUAL_CLEANUP');
+    const { serviceController } = serviceControllerFixture({ native });
+    assert.throws(() => serviceController.probe(), (error) => error.code === 'SERVICE_MANUAL_CLEANUP');
     assert.deepEqual(closed, ['__shared__', 'bot']);
-    const evidence = getServiceCleanupEvidenceInternal(driver);
+    const evidence = getServiceCleanupEvidenceInternal(serviceController);
     assert.equal(evidence.hasPrimary, false);
     assert.equal(evidence.writes, writes === 0 ? 0 : null);
     assert.equal(evidence.cleanup.attemptedUnconfirmed, 2);
@@ -2861,24 +2861,24 @@ for (const writes of [0, undefined]) {
     const facade = { ...native.facade, close_service_handle() {
       throw Object.assign(new Error('close'), { code: 'SERVICE_IO_FAILED', writes });
     } };
-    const driver = createLinuxPackageStatusDriver({ native: facade, session,
+    const serviceController = createLinuxPackageStatusController({ native: facade, session,
       locks: { artifact: {}, sharedTemplate: {}, serviceKey: {} }, invoke: native.invoke.bind(native),
       roles, configuration: botConfiguration, clock: () => baseClock, sleep: undefined, templates: undefined,
     }, () => false);
-    assert.deepEqual(Object.keys(driver).sort(), ['probe', 'writes']);
-    assert.throws(() => driver.probe(), { code: 'SERVICE_STALE' });
-    const evidence = getServiceCleanupEvidenceInternal(driver);
+    assert.deepEqual(Object.keys(serviceController).sort(), ['probe', 'writes']);
+    assert.throws(() => serviceController.probe(), { code: 'SERVICE_STALE' });
+    const evidence = getServiceCleanupEvidenceInternal(serviceController);
     assert.equal(evidence.hasPrimary, true);
     assert.equal(evidence.writes, writes ?? null);
     assert.equal(evidence.cleanup.attemptedUnconfirmed, 2);
   });
 }
 
-test('CLI status merges actual driver and store cleanup uncertainty without counting either twice', async () => {
+test('CLI status merges actual service controller and store cleanup uncertainty without counting either twice', async () => {
   const native = new FakeLinuxNative();
   let failClose = false;
   native.facade = Object.freeze({ ...native.facade, close_service_handle(handle) {
-    if (failClose) throw Object.assign(new Error('private driver close'), { code: 'SERVICE_IO_FAILED', writes: handle.key === '__shared__' ? 2 : 3 });
+    if (failClose) throw Object.assign(new Error('private service controller close'), { code: 'SERVICE_IO_FAILED', writes: handle.key === '__shared__' ? 2 : 3 });
   } });
   const fixture = linuxStatusFixture({ native });
   failClose = true;
@@ -2902,11 +2902,11 @@ test('CLI status merges actual driver and store cleanup uncertainty without coun
   assert.equal(receipt.writes, 8);
   assert.equal(receipt.ambiguous, true);
   const evidence = getServiceCleanupEvidenceInternal(fixture.lifecycle);
-  const driverEvidence = getServiceCleanupEvidenceInternal(fixture.driver);
+  const serviceControllerEvidence = getServiceCleanupEvidenceInternal(fixture.serviceController);
   assert.equal(evidence.writes, 8);
-  assert.equal(driverEvidence.writes, 5);
-  assert.equal(evidence.cleanup.total, driverEvidence.cleanup.total + 1);
-  assert.equal(evidence.cleanup.closed, driverEvidence.cleanup.closed);
+  assert.equal(serviceControllerEvidence.writes, 5);
+  assert.equal(evidence.cleanup.total, serviceControllerEvidence.cleanup.total + 1);
+  assert.equal(evidence.cleanup.closed, serviceControllerEvidence.cleanup.closed);
   assert.equal(evidence.cleanup.attemptedUnconfirmed, 3);
   assert.equal(evidence.cleanup.failures.filter((failure) => failure.resourceKind === 'LINUX_SCOPE').length, 2);
   assert.deepEqual(getServiceCleanupEvidenceInternal(primary), evidence);
@@ -2928,83 +2928,83 @@ for (const operation of ['open_linux_service_scope', 'read_linux_service_object'
       },
       close_service_handle(handle) { closed.push(handle.key); },
     });
-    const { driver } = driverFixture({ native });
+    const { serviceController } = serviceControllerFixture({ native });
     const primary = Object.freeze(new Error('private denied AFTER'));
     runWithServiceStatusCheckpointsInternal((event) => {
       if (event.operation === operation && event.phase === 'AFTER') {
-        assert.equal(getServiceCleanupEvidenceInternal(driver).writes, null);
+        assert.equal(getServiceCleanupEvidenceInternal(serviceController).writes, null);
         throw primary;
       }
       return true;
-    }, () => assert.throws(() => driver.probe(), (error) => error === primary));
+    }, () => assert.throws(() => serviceController.probe(), (error) => error === primary));
     assert.deepEqual(closed, operation === 'open_linux_service_scope' ? ['bot'] : ['__shared__', 'bot']);
-    assert.equal(getServiceCleanupEvidenceInternal(driver).writes, null);
+    assert.equal(getServiceCleanupEvidenceInternal(serviceController).writes, null);
   });
 }
 
 test('zero-write refusal and fixed-argv start without a new invocation stay closed', async () => {
-  const fixture = driverFixture();
-  const before = fixture.driver.writes;
-  assert.throws(() => fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: { ...release(), applicationManifestFingerprint: 'not-hex' }, expectedCurrentSha256: null, siblings: [] }), (error) => error.code === 'SERVICE_INVALID' && error.writes === before);
+  const fixture = serviceControllerFixture();
+  const before = fixture.serviceController.writes;
+  assert.throws(() => fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: { ...release(), applicationManifestFingerprint: 'not-hex' }, expectedCurrentSha256: null, siblings: [] }), (error) => error.code === 'SERVICE_INVALID' && error.writes === before);
   fixture.native.suppressStart = true;
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  await assert.rejects(fixture.driver.startTrial({}), (error) => error.code === 'SERVICE_TRIAL_NOT_OBSERVED' && error.reason === 'invocation-not-observed');
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  await assert.rejects(fixture.serviceController.startTrial({}), (error) => error.code === 'SERVICE_TRIAL_NOT_OBSERVED' && error.reason === 'invocation-not-observed');
 });
 
 test('same-content recreated unit identity refuses before native mutation', () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
   const item = fixture.native.mapFor('bot').get('bot-unit');
   item.identity = fakePhysicalIdentity('recreated-unit');
   const writes = fixture.native.writes;
   assert.throws(
-    () => fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] }),
+    () => fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] }),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource' && error.writes === writes,
   );
   assert.equal(fixture.native.writes, writes);
 });
 
 test('same-content recreation refuses before trial start', async () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
   fixture.native.mapFor('bot').get('bot-unit').identity = fakePhysicalIdentity('recreated-before-start');
   const writes = fixture.native.writes;
-  await assert.rejects(fixture.driver.startTrial({}),
+  await assert.rejects(fixture.serviceController.startTrial({}),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource' && error.writes === writes);
   assert.equal(fixture.native.writes, writes);
 });
 
 test('same-content recreation refuses before supervisor stop', async () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  await fixture.driver.startTrial({});
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  await fixture.serviceController.startTrial({});
   fixture.native.mapFor('bot').get('bot-unit').identity = fakePhysicalIdentity('recreated-before-stop');
   const writes = fixture.native.writes;
-  await assert.rejects(fixture.driver.stopAndQuiesce(),
+  await assert.rejects(fixture.serviceController.stopAndQuiesce(),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource' && error.writes === writes);
   assert.equal(fixture.native.writes, writes);
 });
 
 test('same-content recreation refuses before final enablement', async () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.driver.startTrial({});
-  await fixture.driver.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
-  fixture.driver.armFinalRestart({ release: release(), siblings: [] });
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await fixture.serviceController.startTrial({});
+  await fixture.serviceController.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
+  fixture.serviceController.armFinalRestart({ release: release(), siblings: [] });
   fixture.native.mapFor('bot').get('bot-unit').identity = fakePhysicalIdentity('recreated-before-enable');
   const writes = fixture.native.writes;
-  assert.throws(() => fixture.driver.enableFinal(),
+  assert.throws(() => fixture.serviceController.enableFinal(),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource' && error.writes === writes);
   assert.equal(fixture.native.writes, writes);
 });
 
 test('recreated primary caught by the fresh in-scope enable snapshot', async () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.driver.startTrial({});
-  await fixture.driver.runStartupGate({ trial,
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await fixture.serviceController.startTrial({});
+  await fixture.serviceController.runStartupGate({ trial,
     observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
-  fixture.driver.armFinalRestart({ release: release(), siblings: [] });
+  fixture.serviceController.armFinalRestart({ release: release(), siblings: [] });
   // The pre-probe has already read the old identity; mutate before its
   // manager read so only the fresh in-scope snapshot can reject the replay.
   fixture.native.afterManagerProbe = () => {
@@ -3012,13 +3012,13 @@ test('recreated primary caught by the fresh in-scope enable snapshot', async () 
     fixture.native.afterManagerProbe = null;
   };
   const writes = fixture.native.writes;
-  assert.throws(() => fixture.driver.enableFinal(),
+  assert.throws(() => fixture.serviceController.enableFinal(),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource' && error.writes === writes);
   assert.equal(fixture.native.writes, writes);
 });
 
 test('same-content adoption without a current-session identity receipt refuses', () => {
-  const fixture = driverFixture();
+  const fixture = serviceControllerFixture();
   const bytes = renderLinuxBotUnit(fakeTemplates(), {
     configuration: botConfiguration,
     entrypointPath: '/srv/releases/current/daemon.js',
@@ -3030,40 +3030,40 @@ test('same-content adoption without a current-session identity receipt refuses',
   });
   const writes = fixture.native.writes;
   assert.throws(
-    () => fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] }),
+    () => fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] }),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource' && error.writes === writes,
   );
   assert.equal(fixture.native.writes, writes);
 });
 
 test('journal phase regression is rejected before resource mutation', () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  fixture.driver.publishSuppressedResource({ phase: 'resource-published', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  fixture.serviceController.publishSuppressedResource({ phase: 'resource-published', release: release(), expectedCurrentSha256: null, siblings: [] });
   const writes = fixture.native.writes;
   assert.throws(
-    () => fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] }),
+    () => fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] }),
     (error) => error.code === 'SERVICE_PENDING' && error.writes === writes,
   );
   assert.equal(fixture.native.writes, writes);
 });
 
 test('same-content recreated shared template refuses before native mutation', () => {
-  const fixture = driverFixture({ component: 'daemon', serviceKey: `daemon-host-${'2'.repeat(64)}` });
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const fixture = serviceControllerFixture({ component: 'daemon', serviceKey: `daemon-host-${'2'.repeat(64)}` });
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
   const item = fixture.native.mapFor('__shared__').get('daemon-template');
   item.identity = fakePhysicalIdentity('recreated-template');
   const writes = fixture.native.writes;
   assert.throws(
-    () => fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] }),
+    () => fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] }),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource' && error.writes === writes,
   );
   assert.equal(fixture.native.writes, writes);
 });
 
 test('same-content recreated enablement link refuses before native mutation', () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
   fixture.native.mapFor('bot').set('enablement-link', {
     state: 'symlink',
     target: '/etc/systemd/system/gjc-remote-bot.service',
@@ -3071,59 +3071,59 @@ test('same-content recreated enablement link refuses before native mutation', ()
   });
   const writes = fixture.native.writes;
   assert.throws(
-    () => fixture.driver.publishSuppressedResource({ phase: 'resource-published', release: release(), expectedCurrentSha256: null, siblings: [] }),
+    () => fixture.serviceController.publishSuppressedResource({ phase: 'resource-published', release: release(), expectedCurrentSha256: null, siblings: [] }),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource' && error.writes === writes,
   );
   assert.equal(fixture.native.writes, writes);
 });
 
 test('same-content recreated daemon drop-in and directory refuse before native mutation', () => {
-  const fixture = driverFixture({ component: 'daemon', serviceKey: `daemon-host-${'3'.repeat(64)}` });
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const fixture = serviceControllerFixture({ component: 'daemon', serviceKey: `daemon-host-${'3'.repeat(64)}` });
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
   const map = fixture.native.mapFor(fixture.native.serviceKey);
   map.get('daemon-dropin').identity = fakePhysicalIdentity('recreated-dropin');
   const writesAfterDropin = fixture.native.writes;
   assert.throws(
-    () => fixture.driver.publishSuppressedResource({ phase: 'resource-published', release: release(), expectedCurrentSha256: null, siblings: [] }),
+    () => fixture.serviceController.publishSuppressedResource({ phase: 'resource-published', release: release(), expectedCurrentSha256: null, siblings: [] }),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource' && error.writes === writesAfterDropin,
   );
   assert.equal(fixture.native.writes, writesAfterDropin);
 
   // Restore the drop-in receipt by starting a fresh fixture, then recreate
   // only the parent directory to cover the directory identity boundary.
-  const second = driverFixture({ component: 'daemon', serviceKey: `daemon-host-${'4'.repeat(64)}` });
-  second.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const second = serviceControllerFixture({ component: 'daemon', serviceKey: `daemon-host-${'4'.repeat(64)}` });
+  second.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
   const shared = second.native.mapFor(second.native.serviceKey);
   shared.get('daemon-dropin-directory').identity = fakeParentIdentity('recreated-directory');
   const writesAfterDirectory = second.native.writes;
   assert.throws(
-    () => second.driver.publishSuppressedResource({ phase: 'resource-published', release: release(), expectedCurrentSha256: null, siblings: [] }),
+    () => second.serviceController.publishSuppressedResource({ phase: 'resource-published', release: release(), expectedCurrentSha256: null, siblings: [] }),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource' && error.writes === writesAfterDirectory,
   );
   assert.equal(second.native.writes, writesAfterDirectory);
 });
 
 test('recreated unit and drop-in refuse removal before native mutation', async () => {
-  const bot = driverFixture();
-  bot.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  await bot.driver.stopAndQuiesce();
+  const bot = serviceControllerFixture();
+  bot.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  await bot.serviceController.stopAndQuiesce();
   const botUnit = bot.native.mapFor('bot').get('bot-unit');
   botUnit.identity = fakePhysicalIdentity('recreated-unit-removal');
   const botWrites = bot.native.writes;
   assert.throws(
-    () => bot.driver.removeResource({ expectedCurrentSha256: hash(botUnit.bytes), siblings: [] }),
+    () => bot.serviceController.removeResource({ expectedCurrentSha256: hash(botUnit.bytes), siblings: [] }),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource' && error.writes === botWrites,
   );
   assert.equal(bot.native.writes, botWrites);
 
-  const daemon = driverFixture({ component: 'daemon', serviceKey: `daemon-host-${'5'.repeat(64)}` });
-  daemon.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  await daemon.driver.stopAndQuiesce();
+  const daemon = serviceControllerFixture({ component: 'daemon', serviceKey: `daemon-host-${'5'.repeat(64)}` });
+  daemon.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  await daemon.serviceController.stopAndQuiesce();
   const dropin = daemon.native.mapFor(daemon.native.serviceKey).get('daemon-dropin');
   dropin.identity = fakePhysicalIdentity('recreated-dropin-removal');
   const daemonWrites = daemon.native.writes;
   assert.throws(
-    () => daemon.driver.removeResource({ expectedCurrentSha256: hash(dropin.bytes), siblings: [] }),
+    () => daemon.serviceController.removeResource({ expectedCurrentSha256: hash(dropin.bytes), siblings: [] }),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource' && error.writes === daemonWrites,
   );
   assert.equal(daemon.native.writes, daemonWrites);
@@ -3144,13 +3144,13 @@ test('stopping action replay reconciles quiescence without a second systemctl st
       baseSession.appendJournal(entry);
     },
   };
-  const fixture = driverFixture({ native, transaction, sessionObject: session });
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  await fixture.driver.startTrial({});
-  await assert.rejects(fixture.driver.stopAndQuiesce(), /simulated crash after stop/);
+  const fixture = serviceControllerFixture({ native, transaction, sessionObject: session });
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  await fixture.serviceController.startTrial({});
+  await assert.rejects(fixture.serviceController.stopAndQuiesce(), /simulated crash after stop/);
   const stopCalls = () => native.calls.filter((call) => call[0] === 'invoke' && call[2] === 'stop').length;
   assert.equal(stopCalls(), 1);
-  await fixture.driver.stopAndQuiesce();
+  await fixture.serviceController.stopAndQuiesce();
   assert.equal(stopCalls(), 1);
 });
 
@@ -3170,21 +3170,21 @@ test('removal action replay preserves the exact absent primary tombstone', async
       baseSession.appendJournal(entry);
     },
   };
-  const fixture = driverFixture({ native, transaction, sessionObject: session });
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  await fixture.driver.stopAndQuiesce();
+  const fixture = serviceControllerFixture({ native, transaction, sessionObject: session });
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  await fixture.serviceController.stopAndQuiesce();
   const expectedCurrentSha256 = hash(native.mapFor('bot').get('bot-unit').bytes);
   await assert.rejects(
-    Promise.resolve().then(() => fixture.driver.removeResource({ expectedCurrentSha256, siblings: [] })),
+    Promise.resolve().then(() => fixture.serviceController.removeResource({ expectedCurrentSha256, siblings: [] })),
     /simulated crash after primary removal/,
   );
   assert.equal(native.mapFor('bot').has('bot-unit'), false);
-  const fresh = driverFixture({ native, transaction, sessionObject: session });
+  const fresh = serviceControllerFixture({ native, transaction, sessionObject: session });
   assert.throws(
-    () => fresh.driver.removeResource({ expectedCurrentSha256, siblings: [] }),
+    () => fresh.serviceController.removeResource({ expectedCurrentSha256, siblings: [] }),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource' && error.writes === 0,
   );
-  const recovered = fixture.driver.removeResource({ expectedCurrentSha256, siblings: [] });
+  const recovered = fixture.serviceController.removeResource({ expectedCurrentSha256, siblings: [] });
   assert.equal(recovered.platformPhase, 'absent');
 });
 
@@ -3207,16 +3207,16 @@ for (const [label, removalCount] of [['drop-in', 1], ['drop-in directory', 2]]) 
         baseSession.appendJournal(entry);
       },
     };
-    const fixture = driverFixture({ component: 'daemon', serviceKey, native, transaction, sessionObject: session });
-    fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-    await fixture.driver.stopAndQuiesce();
+    const fixture = serviceControllerFixture({ component: 'daemon', serviceKey, native, transaction, sessionObject: session });
+    fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+    await fixture.serviceController.stopAndQuiesce();
     const map = native.mapFor(serviceKey);
     const expectedCurrentSha256 = hash(map.get('daemon-dropin').bytes);
     await assert.rejects(
-      Promise.resolve().then(() => fixture.driver.removeResource({ expectedCurrentSha256, siblings: [] })),
+      Promise.resolve().then(() => fixture.serviceController.removeResource({ expectedCurrentSha256, siblings: [] })),
       new RegExp(`simulated crash after ${label} removal`),
     );
-    const replayed = fixture.driver.removeResource({ expectedCurrentSha256, siblings: [] });
+    const replayed = fixture.serviceController.removeResource({ expectedCurrentSha256, siblings: [] });
     assert.equal(replayed.platformPhase, 'absent');
   });
 }
@@ -3243,7 +3243,7 @@ test('link-removal replay keeps the old primary CAS state until replacement', ()
       baseSession.appendJournal(entry);
     },
   };
-  const fixture = driverFixture({ native, transaction, sessionObject: session });
+  const fixture = serviceControllerFixture({ native, transaction, sessionObject: session });
   const oldUnit = renderLinuxBotUnit(fakeTemplates(), {
     configuration: botConfiguration,
     entrypointPath: release(oldRelease).entrypointPath,
@@ -3259,14 +3259,14 @@ test('link-removal replay keeps the old primary CAS state until replacement', ()
   });
   admitPreparedBaseline(fixture);
   assert.throws(
-    () => fixture.driver.publishSuppressedResource({
+    () => fixture.serviceController.publishSuppressedResource({
       phase: 'transition-marker-intent', release: release(oldRelease),
       expectedCurrentSha256: hash(oldUnit), siblings: [],
     }),
     /simulated crash after link removal/,
   );
   assert.equal(native.mapFor('bot').has('enablement-link'), false);
-  const replayed = fixture.driver.publishSuppressedResource({
+  const replayed = fixture.serviceController.publishSuppressedResource({
     phase: 'transition-marker-intent', release: release(oldRelease),
     expectedCurrentSha256: hash(oldUnit), siblings: [],
   });
@@ -3288,20 +3288,20 @@ test('replacement action replay promotes the observed post-identity before reloa
       baseSession.appendJournal(entry);
     },
   };
-  const fixture = driverFixture({ native, transaction, sessionObject: session });
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.driver.startTrial({});
-  await fixture.driver.runStartupGate({
+  const fixture = serviceControllerFixture({ native, transaction, sessionObject: session });
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await fixture.serviceController.startTrial({});
+  await fixture.serviceController.runStartupGate({
     trial,
     observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }),
   });
   await assert.rejects(
-    Promise.resolve().then(() => fixture.driver.armFinalRestart({ release: release(), siblings: [] })),
+    Promise.resolve().then(() => fixture.serviceController.armFinalRestart({ release: release(), siblings: [] })),
     /simulated crash after replacement/,
   );
   const publishes = () => native.calls.filter((call) => call[0] === 'publish_linux_service_object').length;
   const beforeReplay = publishes();
-  fixture.driver.armFinalRestart({ release: release(), siblings: [] });
+  fixture.serviceController.armFinalRestart({ release: release(), siblings: [] });
   assert.equal(publishes(), beforeReplay);
 });
 
@@ -3322,19 +3322,19 @@ test('reload-arm replay accepts the exact final-restart-armed post-state', async
       baseSession.appendJournal(entry);
     },
   };
-  const fixture = driverFixture({ native, transaction, sessionObject: session });
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.driver.startTrial({});
-  await fixture.driver.runStartupGate({
+  const fixture = serviceControllerFixture({ native, transaction, sessionObject: session });
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await fixture.serviceController.startTrial({});
+  await fixture.serviceController.runStartupGate({
     trial,
     observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }),
 });
   await assert.rejects(
-    Promise.resolve().then(() => fixture.driver.armFinalRestart({ release: release(), siblings: [] })),
+    Promise.resolve().then(() => fixture.serviceController.armFinalRestart({ release: release(), siblings: [] })),
     /simulated crash after final restart reload/,
   );
   assert.equal(native.mapFor('bot').get('bot-unit').bytes.includes(Buffer.from('Restart=on-failure')), true);
-  const replayed = fixture.driver.armFinalRestart({ release: release(), siblings: [] });
+  const replayed = fixture.serviceController.armFinalRestart({ release: release(), siblings: [] });
   assert.equal(replayed.platformPhase, 'final-restart-armed');
 });
 
@@ -3354,15 +3354,15 @@ test('daemon template action replay resumes without a duplicate publish', async 
       baseSession.appendJournal(entry);
     },
   };
-  const fixture = driverFixture({ component: 'daemon', serviceKey, native, transaction, sessionObject: session });
+  const fixture = serviceControllerFixture({ component: 'daemon', serviceKey, native, transaction, sessionObject: session });
   await assert.rejects(
-    Promise.resolve().then(() => fixture.driver.publishSuppressedResource({
+    Promise.resolve().then(() => fixture.serviceController.publishSuppressedResource({
       phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [],
     })),
     /simulated daemon crash after template publish/,
   );
   const publishesBeforeReplay = native.calls.filter((call) => call[0] === 'publish_linux_service_object').length;
-  fixture.driver.publishSuppressedResource({
+  fixture.serviceController.publishSuppressedResource({
     phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [],
   });
   assert.equal(
@@ -3389,15 +3389,15 @@ test('daemon drop-in directory replay permits only the exact pre-drop-in gap', (
       baseSession.appendJournal(entry);
     },
   };
-  const fixture = driverFixture({ component: 'daemon', serviceKey, native, transaction, sessionObject: session });
+  const fixture = serviceControllerFixture({ component: 'daemon', serviceKey, native, transaction, sessionObject: session });
   assert.throws(
-    () => fixture.driver.publishSuppressedResource({
+    () => fixture.serviceController.publishSuppressedResource({
       phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [],
     }),
     /simulated crash after drop-in directory publish/,
   );
   assert.equal(native.mapFor(serviceKey).has('daemon-dropin'), false);
-  const replayed = fixture.driver.publishSuppressedResource({
+  const replayed = fixture.serviceController.publishSuppressedResource({
     phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [],
   });
   assert.equal(replayed.platformPhase, 'trial');
@@ -3405,14 +3405,14 @@ test('daemon drop-in directory replay permits only the exact pre-drop-in gap', (
 
 
 test('controller loss and reboot classify without claiming controller death stopped a tree', async () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.driver.startTrial({});
-  assert.deepEqual(fixture.driver.recoverTrialState(), { classification: 'stop-and-retrial', phase: 'trial-start-observed' });
-  await fixture.driver.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
-  assert.equal(fixture.driver.recoverTrialState().classification, 'resume-activation');
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await fixture.serviceController.startTrial({});
+  assert.deepEqual(fixture.serviceController.recoverTrialState(), { classification: 'stop-and-retrial', phase: 'trial-start-observed' });
+  await fixture.serviceController.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
+  assert.equal(fixture.serviceController.recoverTrialState().classification, 'resume-activation');
   fixture.native.boot = 'linux:00000000-0000-0000-0000-000000000002';
-  assert.equal(fixture.driver.recoverTrialState().classification, 'resuppress-and-retrial');
+  assert.equal(fixture.serviceController.recoverTrialState().classification, 'resuppress-and-retrial');
 });
 
 test('pre-suppression recovery refuses predecessor resource without live identity receipts', () => {
@@ -3423,7 +3423,7 @@ test('pre-suppression recovery refuses predecessor resource without live identit
     candidateFingerprint: hex('a'),
     predecessor: true,
   });
-  const fixture = driverFixture({ transaction });
+  const fixture = serviceControllerFixture({ transaction });
   const rendered = renderLinuxBotUnit(fakeTemplates(), {
     configuration: botConfiguration,
     entrypointPath: '/srv/releases/current/daemon.js',
@@ -3437,7 +3437,7 @@ test('pre-suppression recovery refuses predecessor resource without live identit
     target: '/etc/systemd/system/gjc-remote-bot.service',
     identity: fakePhysicalIdentity('old-link'),
   });
-  assert.deepEqual(fixture.driver.recoverTrialState(), {
+  assert.deepEqual(fixture.serviceController.recoverTrialState(), {
     classification: 'manual-cleanup',
     phase: 'transition-marker-intent',
     reason: 'recreated-resource',
@@ -3448,7 +3448,7 @@ test('pre-suppression recovery refuses predecessor resource without live identit
     restart: 'on-failure',
     releaseFingerprint: hex('c'),
   });
-  assert.deepEqual(fixture.driver.recoverTrialState(), {
+  assert.deepEqual(fixture.serviceController.recoverTrialState(), {
     classification: 'manual-cleanup',
     phase: 'transition-marker-intent',
     reason: 'recreated-resource',
@@ -3457,7 +3457,7 @@ test('pre-suppression recovery refuses predecessor resource without live identit
 
 test('daemon template fingerprint and active shared-template references refuse mutation', () => {
   const foreignFingerprint = hex('f');
-  const fixture = driverFixture({
+  const fixture = serviceControllerFixture({
     component: 'daemon',
     serviceKey: `daemon-host-${'1'.repeat(64)}`,
     session: {
@@ -3469,7 +3469,7 @@ test('daemon template fingerprint and active shared-template references refuse m
   });
   const templates = fakeTemplates();
   assert.equal(linuxDaemonTemplateFingerprint(templates.daemonTemplate), hash(templates.daemonTemplate));
-  assert.throws(() => fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] }), (error) => error.code === 'SERVICE_REFERENCED' && error.reason === 'template-referenced' && error.writes === 0);
+  assert.throws(() => fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] }), (error) => error.code === 'SERVICE_REFERENCED' && error.reason === 'template-referenced' && error.writes === 0);
   assert.equal(fixture.native.writes, 0);
 });
 
@@ -3486,7 +3486,7 @@ test('predecessor restoration trial requires an explicit old-resource fingerprin
   const candidateRelease = hex('a');
   const transaction = transactionFixture({ releaseFingerprint: oldRelease, trialReleaseFingerprint: oldRelease, candidateFingerprint: candidateRelease, predecessor: true });
   assert.equal(transaction.old.applicationManifestFingerprint, oldRelease);
-  const fixture = driverFixture({ transaction });
+  const fixture = serviceControllerFixture({ transaction });
   const oldUnit = renderLinuxBotUnit(fakeTemplates(), {
     configuration: botConfiguration,
     entrypointPath: release(oldRelease).entrypointPath,
@@ -3502,22 +3502,22 @@ test('predecessor restoration trial requires an explicit old-resource fingerprin
     identity: fakePhysicalIdentity('old-link'),
   });
   admitPreparedBaseline(fixture);
-  assert.equal(fixture.driver.probe().resourceFingerprint, transaction.transition.expectedBeforeResourceFingerprint);
-  fixture.driver.publishSuppressedResource({
+  assert.equal(fixture.serviceController.probe().resourceFingerprint, transaction.transition.expectedBeforeResourceFingerprint);
+  fixture.serviceController.publishSuppressedResource({
     phase: 'transition-marker-intent', release: release(oldRelease),
     expectedCurrentSha256: hash(oldUnit), siblings: [],
   });
-  await assert.rejects(fixture.driver.startTrial({}), (error) => error.code === 'SERVICE_INVALID');
+  await assert.rejects(fixture.serviceController.startTrial({}), (error) => error.code === 'SERVICE_INVALID');
   // The old release is a legal predecessor only when its exact T resource is pinned.
-  const trial = await fixture.driver.startTrial({ expectedResourceFingerprint: transaction.transition.platformResourceFingerprint });
+  const trial = await fixture.serviceController.startTrial({ expectedResourceFingerprint: transaction.transition.platformResourceFingerprint });
   assert.equal(trial.releaseFingerprint, oldRelease);
 });
 
-test('persisted predecessor startup proof resolves against transaction old release after driver recovery', async () => {
+test('persisted predecessor startup proof resolves against transaction old release after service controller recovery', async () => {
   const oldRelease = hex('9');
   const candidateRelease = hex('a');
   const transaction = transactionFixture({ releaseFingerprint: oldRelease, trialReleaseFingerprint: oldRelease, candidateFingerprint: candidateRelease, predecessor: true });
-  const first = driverFixture({ transaction });
+  const first = serviceControllerFixture({ transaction });
   const oldUnit = renderLinuxBotUnit(fakeTemplates(), {
     configuration: botConfiguration,
     entrypointPath: release(oldRelease).entrypointPath,
@@ -3532,26 +3532,26 @@ test('persisted predecessor startup proof resolves against transaction old relea
     identity: fakePhysicalIdentity('predecessor-link-recovery'),
   });
   admitPreparedBaseline(first);
-  assert.equal(first.driver.probe().resourceFingerprint, transaction.transition.expectedBeforeResourceFingerprint);
-  first.driver.publishSuppressedResource({
+  assert.equal(first.serviceController.probe().resourceFingerprint, transaction.transition.expectedBeforeResourceFingerprint);
+  first.serviceController.publishSuppressedResource({
     phase: 'transition-marker-intent', release: release(oldRelease),
     expectedCurrentSha256: hash(oldUnit), siblings: [],
   });
-  const trial = await first.driver.startTrial({ expectedResourceFingerprint: transaction.transition.platformResourceFingerprint });
-  await first.driver.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
-  const recovered = driverFixture({ transaction, native: first.native, sessionObject: first.session });
+  const trial = await first.serviceController.startTrial({ expectedResourceFingerprint: transaction.transition.platformResourceFingerprint });
+  await first.serviceController.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
+  const recovered = serviceControllerFixture({ transaction, native: first.native, sessionObject: first.session });
   assert.throws(
-    () => recovered.driver.armFinalRestart({ release: release(oldRelease), siblings: [] }),
+    () => recovered.serviceController.armFinalRestart({ release: release(oldRelease), siblings: [] }),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource',
   );
 });
 
 test('final startup observation refuses a boot epoch change after application evidence', async () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.driver.startTrial({});
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await fixture.serviceController.startTrial({});
   await assert.rejects(
-    fixture.driver.runStartupGate({
+    fixture.serviceController.runStartupGate({
       trial,
       observeApplication: async () => {
         fixture.native.boot = 'linux:00000000-0000-0000-0000-000000000002';
@@ -3563,22 +3563,22 @@ test('final startup observation refuses a boot epoch change after application ev
 });
 
 test('final activation observation refuses epoch drift after daemon reload', async () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.driver.startTrial({});
-  await fixture.driver.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await fixture.serviceController.startTrial({});
+  await fixture.serviceController.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
   fixture.native.mutateOnReload = true;
   assert.throws(
-    () => fixture.driver.armFinalRestart({ release: release(), siblings: [] }),
+    () => fixture.serviceController.armFinalRestart({ release: release(), siblings: [] }),
     (error) => error.code === 'SERVICE_STALE' && error.reason === 'boot-mismatch',
   );
 });
 
 test('final activation rechecks invocation after the manager probe', async () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.driver.startTrial({});
-  await fixture.driver.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await fixture.serviceController.startTrial({});
+  await fixture.serviceController.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
   const finalProbe = fixture.native.managerProbeCount + 2;
   fixture.native.afterManagerProbe = () => {
     if (fixture.native.managerProbeCount === finalProbe) {
@@ -3587,7 +3587,7 @@ test('final activation rechecks invocation after the manager probe', async () =>
     }
   };
   assert.throws(
-    () => fixture.driver.armFinalRestart({ release: release(), siblings: [] }),
+    () => fixture.serviceController.armFinalRestart({ release: release(), siblings: [] }),
     (error) => error.code === 'SERVICE_STALE' && error.reason === 'epoch-lost',
   );
   assert.equal(sessionHasActivationObserved(fixture.session), true);
@@ -3600,9 +3600,9 @@ for (const [label, mutate] of [
   ['required journal record', (native) => { native.journalEntries = []; }],
 ]) {
   test(`startup final policy probe rechecks mutated ${label} before publishing`, async () => {
-    const fixture = driverFixture();
-    fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-    const trial = await fixture.driver.startTrial({});
+    const fixture = serviceControllerFixture();
+    fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+    const trial = await fixture.serviceController.startTrial({});
     const finalPolicyProbe = fixture.native.managerProbeCount + 3;
     fixture.native.afterManagerProbe = () => {
       if (fixture.native.managerProbeCount === finalPolicyProbe) {
@@ -3611,7 +3611,7 @@ for (const [label, mutate] of [
       }
     };
     await assert.rejects(
-      fixture.driver.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) }),
+      fixture.serviceController.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) }),
       (error) => error.code === 'SERVICE_TRIAL_NOT_OBSERVED' && ['epoch-lost', 'boot-mismatch'].includes(error.reason),
     );
     assert.equal(fixture.session.state.entries.some((entry) => entry.phase === 'startup-observed'), false);
@@ -3625,10 +3625,10 @@ for (const [label, mutate] of [
   ['required journal record', (native) => { native.journalEntries = []; }],
 ]) {
   test(`activation final policy probe rechecks mutated ${label} before publishing`, async () => {
-    const fixture = driverFixture();
-    fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-    const trial = await fixture.driver.startTrial({});
-    await fixture.driver.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
+    const fixture = serviceControllerFixture();
+    fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+    const trial = await fixture.serviceController.startTrial({});
+    await fixture.serviceController.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
     const finalPolicyProbe = fixture.native.managerProbeCount + (label === 'required journal record' ? 6 : 5);
     fixture.native.afterManagerProbe = () => {
       if (fixture.native.managerProbeCount === finalPolicyProbe) {
@@ -3637,7 +3637,7 @@ for (const [label, mutate] of [
       }
     };
     assert.throws(
-      () => fixture.driver.armFinalRestart({ release: release(), siblings: [] }),
+      () => fixture.serviceController.armFinalRestart({ release: release(), siblings: [] }),
       (error) => error.code === 'SERVICE_STALE' && ['epoch-lost', 'boot-mismatch'].includes(error.reason),
     );
     assert.equal(sessionHasActivationObserved(fixture.session), true);
@@ -3650,13 +3650,13 @@ function sessionHasActivationObserved(session) {
 
 test('missing and unknown manager properties fail closed', () => {
   for (const omitted of [['NeedDaemonReload'], ['EnvironmentFiles'], ['EnvironmentFiles', 'ExecStart']]) {
-    const missing = driverFixture();
+    const missing = serviceControllerFixture();
     missing.native.managerMutator = (manager) => { for (const key of omitted) delete manager[key]; };
-    assert.throws(() => missing.driver.probe(), (error) => error.code === 'SERVICE_IO_FAILED' && error.writes === 0);
+    assert.throws(() => missing.serviceController.probe(), (error) => error.code === 'SERVICE_IO_FAILED' && error.writes === 0);
   }
-  const unknown = driverFixture();
+  const unknown = serviceControllerFixture();
   unknown.native.managerMutator = (manager) => { manager.ConditionResult = 'unknown'; };
-  assert.equal(unknown.driver.probe().platformPhase, null);
+  assert.equal(unknown.serviceController.probe().platformPhase, null);
 });
 
 for (const failingKeys of [['__shared__'], ['bot'], ['__shared__', 'bot']]) {
@@ -3678,8 +3678,8 @@ for (const failingKeys of [['__shared__'], ['bot'], ['__shared__', 'bot']]) {
         },
       });
       if (probeFails) native.managerMutator = (manager) => { delete manager.NeedDaemonReload; };
-      const { driver } = driverFixture({ native });
-      assert.throws(() => driver.probe(), (error) => {
+      const { serviceController } = serviceControllerFixture({ native });
+      assert.throws(() => serviceController.probe(), (error) => {
         assert.equal(error.code, probeFails ? 'SERVICE_IO_FAILED' : 'SERVICE_MANUAL_CLEANUP');
         assert.equal(error.writes, probeFails ? 0 : failingKeys.length);
         assert.equal(error.ambiguous, !probeFails);
@@ -3688,15 +3688,15 @@ for (const failingKeys of [['__shared__'], ['bot'], ['__shared__', 'bot']]) {
         return true;
       });
       assert.deepEqual(closed, ['__shared__', 'bot']);
-      assert.equal(driver.writes, failingKeys.length);
-      const evidence = getServiceCleanupEvidenceInternal(driver);
+      assert.equal(serviceController.writes, failingKeys.length);
+      const evidence = getServiceCleanupEvidenceInternal(serviceController);
       assert.equal(evidence.hasPrimary, probeFails);
       assert.equal(evidence.writes, failingKeys.length);
       assert.equal(evidence.cleanup.closed, 2 - failingKeys.length);
       assert.equal(evidence.cleanup.attemptedUnconfirmed, failingKeys.length);
       assert.ok(evidence.cleanup.failures.every((failure) => failure.resourceKind === 'LINUX_SCOPE'));
       assert.equal(JSON.stringify(evidence).includes('private'), false);
-      assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_PENDING');
+      assert.throws(() => serviceController.probe(), (error) => error.code === 'SERVICE_PENDING');
       assert.deepEqual(closed, ['__shared__', 'bot'], 'uncertain closes are never retried');
     });
   }
@@ -3710,8 +3710,8 @@ test('scope cleanup preserves the primary probe failure when all closes succeed'
     close_service_handle(handle) { closed.push(handle.key); return null; },
   });
   native.managerMutator = (manager) => { delete manager.NeedDaemonReload; };
-  const { driver } = driverFixture({ native });
-  assert.throws(() => driver.probe(), (error) => error.code === 'SERVICE_IO_FAILED' && error.writes === 0);
+  const { serviceController } = serviceControllerFixture({ native });
+  assert.throws(() => serviceController.probe(), (error) => error.code === 'SERVICE_IO_FAILED' && error.writes === 0);
   assert.deepEqual(closed, ['__shared__', 'bot']);
 });
 
@@ -3737,20 +3737,20 @@ test('partial scope acquisition closes only the owned instance and retains the o
       });
     },
   });
-  const { driver } = driverFixture({ native });
-  assert.throws(() => driver.probe(), (error) => {
+  const { serviceController } = serviceControllerFixture({ native });
+  assert.throws(() => serviceController.probe(), (error) => {
     assert.equal(error.code, 'SERVICE_STALE');
     assert.equal(error.operation, 'open_linux_service_scope');
     assert.equal(error.writes, 2);
     assert.equal(error.ambiguous, false);
     assert.equal(error.cause, primary);
-    const evidence = getServiceCleanupEvidenceInternal(driver);
+    const evidence = getServiceCleanupEvidenceInternal(serviceController);
     assert.equal(evidence.writes, 5);
     assert.equal(evidence.cleanup.attemptedUnconfirmed, 1);
     return true;
   });
   assert.deepEqual(closed, ['bot']);
-  assert.equal(driver.writes, 5);
+  assert.equal(serviceController.writes, 5);
 });
 
 test('zero-write cleanup failure remains a refusal without claiming a mutation', () => {
@@ -3767,67 +3767,67 @@ test('zero-write cleanup failure remains a refusal without claiming a mutation',
       }
     },
   });
-  const { driver } = driverFixture({ native });
-  assert.throws(() => driver.probe(), (error) =>
+  const { serviceController } = serviceControllerFixture({ native });
+  assert.throws(() => serviceController.probe(), (error) =>
     error.code === 'SERVICE_MANUAL_CLEANUP' && error.writes === 0 && error.ambiguous === true);
   assert.deepEqual(closed, ['__shared__', 'bot']);
-  assert.equal(driver.writes, 0);
-  assert.equal(getServiceCleanupEvidenceInternal(driver).cleanup.attemptedUnconfirmed, 1);
+  assert.equal(serviceController.writes, 0);
+  assert.equal(getServiceCleanupEvidenceInternal(serviceController).cleanup.attemptedUnconfirmed, 1);
 });
 
 test('missing effective policy properties fail closed before start', () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
   fixture.native.managerMutator = (manager) => { delete manager.WorkingDirectory; };
-  assert.throws(() => fixture.driver.probe(), (error) => error.code === 'SERVICE_IO_FAILED');
+  assert.throws(() => fixture.serviceController.probe(), (error) => error.code === 'SERVICE_IO_FAILED');
 });
 
 test('normalized manager policy accepts systemd ExecStart form but refuses partial cgroup facts', async () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
   fixture.native.managerMutator = (manager) => {
     manager.ExecStart = '{ path=/usr/bin/node ; argv[]=/usr/bin/node /srv/releases/current/daemon.js ; ignore_errors=no ; }';
   };
-  assert.equal(fixture.driver.probe().platformPhase, 'trial');
+  assert.equal(fixture.serviceController.probe().platformPhase, 'trial');
   fixture.native.managerMutator = null;
   fixture.native.cgroupPartial = true;
-  await assert.rejects(fixture.driver.startTrial({}), (error) => error.code === 'SERVICE_TRIAL_NOT_OBSERVED');
+  await assert.rejects(fixture.serviceController.startTrial({}), (error) => error.code === 'SERVICE_TRIAL_NOT_OBSERVED');
 });
 
 test('EnvironmentFiles requires the systemd a(sb) shape and non-optional files', () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
   fixture.native.managerMutator = (manager) => {
     manager.EnvironmentFiles = '{ path=/etc/gjc-remote/bot.env ; ignore_errors=yes ; }';
   };
-  assert.equal(fixture.driver.probe().platformPhase, null);
+  assert.equal(fixture.serviceController.probe().platformPhase, null);
 });
 
 test('activation refuses cgroup tree drift at the final observation boundary', async () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.driver.startTrial({});
-  await fixture.driver.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await fixture.serviceController.startTrial({});
+  await fixture.serviceController.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
   fixture.native.cgroupMutator = (native) => { native.cgroupTree = hex('d'); };
-  assert.throws(() => fixture.driver.armFinalRestart({ release: release(), siblings: [] }),
+  assert.throws(() => fixture.serviceController.armFinalRestart({ release: release(), siblings: [] }),
     (error) => error.code === 'SERVICE_STALE' && error.reason === 'epoch-lost');
   assert.equal(sessionHasActivationObserved(fixture.session), false);
 });
 
 test('activation refuses a startup receipt from another transaction', async () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.driver.startTrial({});
-  await fixture.driver.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await fixture.serviceController.startTrial({});
+  await fixture.serviceController.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
   fixture.session.state.proof = { ...fixture.session.state.proof, transactionId: 'tx-foreign' };
-  assert.throws(() => fixture.driver.armFinalRestart({ release: release(), siblings: [] }),
+  assert.throws(() => fixture.serviceController.armFinalRestart({ release: release(), siblings: [] }),
     (error) => error.code === 'SERVICE_STALE' && error.reason === 'startup-receipt-invalidated');
 });
 
 test('recovery refuses a resource fingerprint outside transaction T', async () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  await fixture.driver.startTrial({});
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  await fixture.serviceController.startTrial({});
   const map = fixture.native.mapFor(fixture.native.serviceKey);
   map.get('bot-unit').bytes = renderLinuxBotUnit(fakeTemplates(), {
     configuration: botConfiguration,
@@ -3835,20 +3835,20 @@ test('recovery refuses a resource fingerprint outside transaction T', async () =
     restart: 'no',
     releaseFingerprint: hex('c'),
   });
-  assert.deepEqual(fixture.driver.recoverTrialState(), {
+  assert.deepEqual(fixture.serviceController.recoverTrialState(), {
     classification: 'manual-cleanup',
     phase: 'trial-start-observed',
     reason: 'resource-drift',
   });
 });
 
-test('driver pins template bytes against caller mutation', () => {
+test('service controller pins template bytes against caller mutation', () => {
   const templates = fakeTemplates();
   const original = Buffer.from(templates.daemonTemplate);
-  const fixture = driverFixture({ component: 'daemon', serviceKey: `daemon-host-${'1'.repeat(64)}`, templates });
+  const fixture = serviceControllerFixture({ component: 'daemon', serviceKey: `daemon-host-${'1'.repeat(64)}`, templates });
   templates.daemonTemplate.fill(0);
-  assert.equal(linuxDaemonTemplateFingerprint(original), linuxDaemonTemplateFingerprint(fixture.driver.probe().objects.template?.bytes ?? original));
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  assert.equal(linuxDaemonTemplateFingerprint(original), linuxDaemonTemplateFingerprint(fixture.serviceController.probe().objects.template?.bytes ?? original));
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
   assert.equal(fixture.native.objects.get('__shared__').get('daemon-template').bytes.equals(original), true);
 });
 
@@ -3860,15 +3860,15 @@ test('unit path values containing spaces are explicitly refused', () => {
 });
 
 test('shared template removal requires the pending G004 opaque store receipt', () => {
-  const fixture = driverFixture({ component: 'daemon', serviceKey: `daemon-host-${'1'.repeat(64)}` });
-  assert.throws(() => fixture.driver.removeSharedTemplate({
+  const fixture = serviceControllerFixture({ component: 'daemon', serviceKey: `daemon-host-${'1'.repeat(64)}` });
+  assert.throws(() => fixture.serviceController.removeSharedTemplate({
     evidence: { kind: 'linux-shared-template-zero-references/v1', templateFingerprint: hash(fixture.native.sharedTemplate ?? fakeTemplates().daemonTemplate) },
   }), (error) => error.code === 'SERVICE_PENDING' && error.reason === 'template-referenced');
 });
 
 test('each publish mutation has an independent action edge', () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({
     phase: 'transition-marker-intent', release: release(),
     expectedCurrentSha256: null, siblings: [],
   });
@@ -3900,15 +3900,15 @@ test('a fresh controller refuses an action head without live action and identity
       session.appendJournal(entry);
     },
   };
-  const first = driverFixture({ native, transaction, sessionObject: faultySession });
-  assert.throws(() => first.driver.publishSuppressedResource({
+  const first = serviceControllerFixture({ native, transaction, sessionObject: faultySession });
+  assert.throws(() => first.serviceController.publishSuppressedResource({
     phase: 'transition-marker-intent', release: release(),
     expectedCurrentSha256: null, siblings: [],
   }), /simulated crash/);
   const publishesBeforeRecovery = native.calls.filter((call) => call[0] === 'publish_linux_service_object').length;
   native.mapFor('bot').get('bot-unit').identity = fakePhysicalIdentity('recreated-after-crash');
-  const recovered = driverFixture({ native, transaction, sessionObject: faultySession });
-  assert.throws(() => recovered.driver.publishSuppressedResource({
+  const recovered = serviceControllerFixture({ native, transaction, sessionObject: faultySession });
+  assert.throws(() => recovered.serviceController.publishSuppressedResource({
     phase: 'transition-marker-intent', release: release(),
     expectedCurrentSha256: null, siblings: [],
   }), (error) => error.code === 'SERVICE_MANUAL_CLEANUP' &&
@@ -3920,12 +3920,12 @@ test('a fresh controller refuses an action head without live action and identity
 });
 
 test('cgroup identity replacement invalidates the startup epoch before application evidence', async () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.driver.startTrial({});
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await fixture.serviceController.startTrial({});
   fixture.native.cgroupMutator = (native) => { native.cgroupIdentity = { device: 'foreign-device', inode: 'foreign-inode' }; };
   await assert.rejects(
-    fixture.driver.runStartupGate({
+    fixture.serviceController.runStartupGate({
       trial,
       observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }),
     }),
@@ -3934,16 +3934,16 @@ test('cgroup identity replacement invalidates the startup epoch before applicati
 });
 
 test('fresh recovery rejects platform evidence after a journal cursor drift', async () => {
-  const first = driverFixture();
-  first.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await first.driver.startTrial({});
-  await first.driver.runStartupGate({
+  const first = serviceControllerFixture();
+  first.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  const trial = await first.serviceController.startTrial({});
+  await first.serviceController.runStartupGate({
     trial,
     observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }),
   });
   first.native.cursor = 'fake-2';
-  const recovered = driverFixture({ native: first.native, transaction: first.transaction, sessionObject: first.session });
-  assert.deepEqual(recovered.driver.recoverTrialState(), {
+  const recovered = serviceControllerFixture({ native: first.native, transaction: first.transaction, sessionObject: first.session });
+  assert.deepEqual(recovered.serviceController.recoverTrialState(), {
     classification: 'manual-cleanup',
     phase: 'startup-observed',
     reason: 'recreated-resource',
@@ -3951,13 +3951,13 @@ test('fresh recovery rejects platform evidence after a journal cursor drift', as
 });
 
 test('fresh-controller probe does not mint receipts for subsequent recovery', async () => {
-  const first = driverFixture();
-  first.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  await first.driver.startTrial({});
-  const recovered = driverFixture({ native: first.native, transaction: first.transaction, sessionObject: first.session });
-  recovered.driver.probe();
+  const first = serviceControllerFixture();
+  first.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  await first.serviceController.startTrial({});
+  const recovered = serviceControllerFixture({ native: first.native, transaction: first.transaction, sessionObject: first.session });
+  recovered.serviceController.probe();
   const calls = recovered.native.calls.length;
-  assert.deepEqual(recovered.driver.recoverTrialState(), {
+  assert.deepEqual(recovered.serviceController.recoverTrialState(), {
     classification: 'manual-cleanup',
     phase: 'trial-start-observed',
     reason: 'recreated-resource',
@@ -3966,41 +3966,41 @@ test('fresh-controller probe does not mint receipts for subsequent recovery', as
 });
 
 test('caller expected resource cannot override transaction T', async () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({
     phase: 'transition-marker-intent', release: release(),
     expectedCurrentSha256: null, siblings: [],
   });
   const writes = fixture.native.writes;
   await assert.rejects(
-    fixture.driver.stopAndQuiesce({ expectedResourceFingerprint: hex('f') }),
+    fixture.serviceController.stopAndQuiesce({ expectedResourceFingerprint: hex('f') }),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'resource-drift',
   );
   assert.equal(fixture.native.writes, writes);
 });
 
 test('malformed Linux physical identity is rejected before mutation', () => {
-  const fixture = driverFixture();
-  fixture.driver.publishSuppressedResource({
+  const fixture = serviceControllerFixture();
+  fixture.serviceController.publishSuppressedResource({
     phase: 'transition-marker-intent', release: release(),
     expectedCurrentSha256: null, siblings: [],
   });
   fixture.native.mapFor('bot').get('bot-unit').identity.device = '01';
   const writes = fixture.native.writes;
   assert.throws(
-    () => fixture.driver.probe(),
+    () => fixture.serviceController.probe(),
     (error) => error.code === 'SERVICE_INVALID' && error.writes === writes,
   );
 });
 
 for (const component of ['bot', 'daemon']) {
   test(`first-install planner binds exact ${component} unit bytes and final enablement without side effects`, () => {
-    const { driver, native, configuration, session } = driverFixture({ component });
+    const { serviceController, native, configuration, session } = serviceControllerFixture({ component });
     const relative = `${component}/src/${component}.js`;
     const manifest = { manifestFingerprint: hex('b'), archive: { sha256: hex('a') }, entrypoints: { [component]: relative } };
     const release = { manifest, applicationManifestFingerprint: manifest.manifestFingerprint,
       entrypointPath: `/opt/gjc-remote/releases/${manifest.archive.sha256}/${relative}`, entrypointSha256: hex('c') };
-    const plan = driver.planFirstInstallResource(release);
+    const plan = serviceController.planFirstInstallResource(release);
     for (const [key, restart, link] of [['trial', 'no', 'absent'], ['final', 'on-failure', 'owned']]) {
       const input = { configuration, entrypointPath: release.entrypointPath, restart, releaseFingerprint: manifest.manifestFingerprint };
       const templates = loadLinuxServiceTemplates();
@@ -4011,7 +4011,7 @@ for (const component of ['bot', 'daemon']) {
     }
     for (const replacement of [{ entrypointPath: relative }, { entrypointPath: release.entrypointPath.toUpperCase() },
       { applicationManifestFingerprint: hex('c') }, { entrypointSha256: null }]) {
-      assert.throws(() => driver.planFirstInstallResource({ ...release, ...replacement }), { code: 'SERVICE_INVALID' });
+      assert.throws(() => serviceController.planFirstInstallResource({ ...release, ...replacement }), { code: 'SERVICE_INVALID' });
     }
     assert.equal(native.writes, 0); assert.equal(native.calls.length, 0);
   });

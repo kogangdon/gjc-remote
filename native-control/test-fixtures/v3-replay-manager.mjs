@@ -102,7 +102,7 @@ export function modeledManager({ native, store, request, binding, candidate, com
     model.dropin = renderLinuxDaemonDropin({ configuration: request.configuration, restart,
       entrypointPath: model.entrypointPath, releaseFingerprint: release.applicationManifestFingerprint });
   }
-  const driver = {
+  const serviceController = {
     writes: 0, // Modeled operations never mutate OS resources. Store writes are counted separately.
     probe() {
       if (['absent', 'published'].includes(model.phase)) return { platformPhase: 'absent' };
@@ -185,7 +185,7 @@ export function modeledManager({ native, store, request, binding, candidate, com
           final: resource(serviceKey, request.configuration, release, 'on-failure', 'owned') });
         return plan;
       },
-      createDriver({ session: opened }) { check(session === opened); return driver; },
+      createServiceController({ session: opened }) { check(session === opened); return serviceController; },
       compatibility({ session: opened, release }) {
         checkpoint();
         check(observer.prepareHost(), 'replay_prepare_host');
@@ -265,9 +265,9 @@ export function modeledManager({ native, store, request, binding, candidate, com
       template: model.template, dropin: model.dropin, entrypointPath: model.entrypointPath, trial, fault });
     let facts;
     const life = createServiceLifecycle({ platform, architecture, store: readStore, clock: () => boundary + 2,
-      createDriver({ session: reader, release, locks }) {
+      createServiceController({ session: reader, release, locks }) {
         facts = projection(reader, release);
-        return bracket.driver(reader, locks, facts);
+        return bracket.serviceController(reader, locks, facts);
       },
     });
     const result = await life.status({ schemaVersion: 1, target: request.target, roles: request.roles });

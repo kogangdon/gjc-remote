@@ -223,7 +223,7 @@ function createInvoke(fixed, spawn) {
  *
  * Only the trusted installer supplies { generation, target }; stdin cannot
  * select a binary, unit, environment or executor. Boot/invocation/PID/cursor
- * arguments are private driver observations; the driver, not this syntactic
+ * arguments are private service controller observations; the service controller, not this syntactic
  * dispatcher, binds them to its observed original lineage and journal proof.
  *
  * writes is a per-call count of CONFIRMED effectful command executions, not
@@ -231,7 +231,7 @@ function createInvoke(fixed, spawn) {
  * Unknown dispatch preserves its confirmed lower bound plus ambiguous:true.
  * Native errno is sanitized to a known positive value or null; exception text
  * and failed-command output never escape. Successful bounded output is private
- * driver input, not a log/receipt. stdout + stderr share one 64 KiB capture
+ * service controller input, not a log/receipt. stdout + stderr share one 64 KiB capture
  * bound. There are no retries or cleanup commands. Read-only failure cannot
  * mutate manager state, so its effect count is zero without effect ambiguity.
  *
