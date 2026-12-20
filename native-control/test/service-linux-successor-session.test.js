@@ -86,7 +86,12 @@ test('withLease keeps locks alive until async work settles and close rejection l
     return session.readRecord('startup');
   });
   await entered;
+  const activeCalls = fake.calls.length;
   assert.throws(() => session.close(), refused({ writes: 0, ambiguous: false }));
+  assert.throws(() => session.readRecord('startup'), refused({ writes: 0, ambiguous: false }));
+  assert.throws(() => session.publishRecord('startup', Buffer.from('other'), null), refused({ writes: 0, ambiguous: false }));
+  await assert.rejects(session.withLease(async () => {}), refused({ writes: 0, ambiguous: false }));
+  assert.equal(fake.calls.length, activeCalls, 'competing direct operations and leases do not reach native');
   assert.equal(closeCount(), beforeCloseCount);
   assert.equal(fake.openHandles(), beforeHandles);
   release();

@@ -12,6 +12,8 @@ import {
   buildServiceFloorWitness,
   buildServiceSequenceFloor,
   serviceNativeIdentityFingerprint,
+  validateServiceJournalHead,
+  validateServiceTransaction,
   validateServiceFloorHistoryIntent,
   validateServiceFloorHistoryState,
   validateServiceFloorWitness,
@@ -36,7 +38,7 @@ const LIMITS = Object.freeze({ maxBytes: 1024 * 1024, maxDepth: 64, maxNodes: 10
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const NONCE = /^[0-9a-f]{32}$/;
 const HISTORY_NAME = /^application-linux-x64-r(?:(0{16})-bootstrap|((?!0{16})[0-9]{16})-(reserve|commit|abandon)-([0-9a-f]{64})-(.+))$/;
-const SESSION_METHODS = ['readFloorBindings', 'readRecord', 'listFloorHistory', 'listFloorHistoryFiles',
+const SESSION_METHODS = ['readFloorBindings', 'readJournal', 'readRecord', 'listFloorHistory', 'listFloorHistoryFiles',
   'readFloorHistory', 'createFloorHistory', 'publishRecord', 'publishFloorHistory'];
 
 class Failure extends Error {}
@@ -140,6 +142,34 @@ function readFloorBindings(run, session) {
   return bindings;
 }
 
+function readG1Journal(run, session) {
+  const journal = call(run, () => session.readJournal());
+  check(exactData(journal, ['head', 'entries', 'pending']) && journal.pending === null &&
+    Array.isArray(journal.entries) && !types.isProxy(journal.entries) && journal.entries.length === 2);
+
+  const readRecord = (record, validator) => {
+    check(exactData(record, ['bytes', 'facts']) && Buffer.isBuffer(record.bytes));
+    validateServiceNativeFileFacts(record.facts, 'linux');
+    check(record.facts.size === record.bytes.length && record.facts.sha256 === sha256(record.bytes));
+    const value = parseCanonicalJsonBytes(record.bytes, LIMITS);
+    validator(value);
+    return value;
+  };
+  const transactions = journal.entries.map((entry, index) => {
+    check(exactData(entry, ['sequence', 'bytes', 'facts']) && entry.sequence === index + 1);
+    return readRecord({ bytes: entry.bytes, facts: entry.facts }, validateServiceTransaction);
+  });
+  const head = readRecord(journal.head, validateServiceJournalHead);
+  check(head.sequence === transactions.length);
+  const latest = transactions.at(-1);
+  check(head.serviceKey === latest.serviceKey && head.component === latest.component &&
+    head.platform === latest.platform && head.architecture === latest.architecture &&
+    head.serviceGeneration === latest.serviceGeneration && head.transactionId === latest.transactionId &&
+    head.transactionNonce === latest.transactionNonce && head.transactionFingerprint === latest.transactionFingerprint &&
+    head.previousJournalFingerprint === latest.previousJournalFingerprint);
+  return transactions;
+}
+
 function readRecord(run, session, name, validator) {
   const read = fileResult(call(run, () => session.readRecord(name)));
   return parseRead(read, validator);
@@ -187,7 +217,7 @@ function checkRecordFacts(facts, value) {
   check(facts.size === bytes.length && facts.sha256 === sha256(bytes));
 }
 
-function checkEntries(entries, floor, witness, bindings) {
+function checkEntries(entries, floor, witness, bindings, journal) {
   check(entries.length > 0);
   const first = entries[0].state.value;
   check(first.rootBindingFingerprint === bindings.rootBindingFingerprint &&
@@ -302,9 +332,56 @@ function checkEntries(entries, floor, witness, bindings) {
   const newest = entries.at(-1);
   const recorded = newest.state.value;
   const intended = newest.intent.value;
+  const [prepared, reserved] = journal;
+  const reserveIntent = entries[1].intent.value;
+  const commitIntent = entries[2].intent.value;
+  const transactionMatches = (record, transaction) => record.component === transaction.component &&
+    record.serviceKey === transaction.serviceKey && record.transactionId === transaction.transactionId &&
+    record.transactionNonce === transaction.transactionNonce &&
+    record.transactionFingerprint === transaction.transactionFingerprint;
+  check(prepared.phase === 'prepared' && prepared.substep === 'none' && prepared.operation === 'install' &&
+    prepared.serviceGeneration === 1 && prepared.platform === 'linux' && prepared.architecture === 'x64' &&
+    prepared.previousJournalFingerprint === null && reserved.phase === 'sequence-reserved' &&
+    reserved.substep === 'observed' && reserved.previousJournalFingerprint === prepared.transactionFingerprint &&
+    reserved.schemaVersion === prepared.schemaVersion &&
+    reserved.transactionId === prepared.transactionId && reserved.transactionNonce === prepared.transactionNonce &&
+    reserved.component === prepared.component && reserved.serviceKey === prepared.serviceKey &&
+    reserved.operation === prepared.operation && reserved.platform === prepared.platform &&
+    reserved.architecture === prepared.architecture && reserved.serviceGeneration === prepared.serviceGeneration &&
+    same(reserved.old, prepared.old) && same(reserved.candidate, prepared.candidate) &&
+    same(reserved.transition, prepared.transition) && same(reserved.final, prepared.final) &&
+    (prepared.schemaVersion !== 3 || (reserved.evidenceProfile === prepared.evidenceProfile &&
+      same(reserved.publicationEvidence, prepared.publicationEvidence))));
+  check(prepared.candidate.releaseSequence === COMMITTED_SEQUENCE &&
+    isHex64(prepared.candidate.applicationManifestFingerprint) &&
+    reserveIntent.action === 'reserve' && transactionMatches(reserveIntent, prepared) &&
+    reserveIntent.intendedFloor.activeReservation !== null &&
+    transactionMatches(reserveIntent.intendedFloor.activeReservation, prepared) &&
+    reserveIntent.intendedFloor.activeReservation.sequence === prepared.candidate.releaseSequence &&
+    reserveIntent.intendedFloor.activeReservation.manifestFingerprint === prepared.candidate.applicationManifestFingerprint &&
+    reserveIntent.intendedFloor.highestReservedSequence === prepared.candidate.releaseSequence &&
+    reserveIntent.intendedFloor.highestReservedManifestFingerprint === prepared.candidate.applicationManifestFingerprint &&
+    reserveIntent.intendedFloor.committedSequence === 0);
+  check(commitIntent.action === 'commit' && transactionMatches(commitIntent, reserved) &&
+    commitIntent.previousFloorFingerprint === reserveIntent.intendedFloor.floorFingerprint &&
+    commitIntent.intendedFloor.highestReservedSequence === reserveIntent.intendedFloor.highestReservedSequence &&
+    commitIntent.intendedFloor.highestReservedManifestFingerprint === reserveIntent.intendedFloor.highestReservedManifestFingerprint &&
+    commitIntent.intendedFloor.committedSequence === reserveIntent.intendedFloor.highestReservedSequence &&
+    commitIntent.intendedFloor.committedManifestFingerprint === reserveIntent.intendedFloor.highestReservedManifestFingerprint &&
+    commitIntent.intendedFloor.committedTransactionId === reserved.transactionId &&
+    commitIntent.intendedFloor.committedTransactionNonce === reserved.transactionNonce &&
+    commitIntent.intendedFloor.committedTransactionFingerprint === reserved.transactionFingerprint);
   check(floor.value.scope === SCOPE && floor.value.revision === newest.revision &&
     floor.value.historyEntryIdentityFingerprint === recorded.historyEntryIdentityFingerprint &&
-    floor.value.previousHistoryStateFingerprint === recorded.previousHistoryStateFingerprint);
+    floor.value.previousHistoryStateFingerprint === recorded.previousHistoryStateFingerprint &&
+    floor.value.highestReservedSequence === commitIntent.intendedFloor.highestReservedSequence &&
+    floor.value.highestReservedManifestFingerprint === commitIntent.intendedFloor.highestReservedManifestFingerprint &&
+    floor.value.committedSequence === commitIntent.intendedFloor.committedSequence &&
+    floor.value.committedManifestFingerprint === commitIntent.intendedFloor.committedManifestFingerprint &&
+    floor.value.committedPublicationFingerprint === commitIntent.intendedFloor.committedPublicationFingerprint &&
+    floor.value.committedTransactionId === commitIntent.intendedFloor.committedTransactionId &&
+    floor.value.committedTransactionNonce === commitIntent.intendedFloor.committedTransactionNonce &&
+    floor.value.committedTransactionFingerprint === commitIntent.intendedFloor.committedTransactionFingerprint);
   check(witness.value.rootBindingFingerprint === bindings.rootBindingFingerprint &&
     witness.value.platform === 'linux' && witness.value.architecture === 'x64' &&
     witness.value.revision === newest.revision &&
@@ -332,7 +409,8 @@ function load(run, session, actions) {
     entry.intent = readHistoryFile(run, session, entry.name, 'intent.json', validateServiceFloorHistoryIntent);
     entry.state = readHistoryFile(run, session, entry.name, 'state.json', validateServiceFloorHistoryState);
   }
-  checkEntries(entries, floor, witness, bindings);
+  const journal = readG1Journal(run, session);
+  checkEntries(entries, floor, witness, bindings, journal);
   return { floor, witness, entries };
 }
 

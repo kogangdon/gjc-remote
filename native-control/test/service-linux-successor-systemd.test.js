@@ -707,3 +707,43 @@ test('systemd scopes are registered by the session and released in reverse order
   assert.deepEqual(closed, [...opened].reverse());
   assert.equal(store.openHandles(), 0);
 });
+
+test('a delayed observe show excludes start, stop and direct session operations until cgroup is read', async () => {
+  let enterShow;
+  let releaseShow;
+  const entered = new Promise((resolve) => { enterShow = resolve; });
+  const delayed = new Promise((resolve) => { releaseShow = resolve; });
+  const invoked = [];
+  const r = configuredRig({ invoke: async (argv) => {
+    invoked.push(argv[1]);
+    if (argv[1] === 'show') {
+      enterShow();
+      await delayed;
+      return { code: 0, stdout: showText(LOADED), stderr: '', writes: 0 };
+    }
+    return { code: 0, stdout: '', stderr: '', writes: 1 };
+  } });
+  const observing = r.driver.observe();
+  await entered;
+  const nativeCalls = r.fake.calls.length;
+  const storeCalls = r.store.calls.length;
+  const rejectedByActiveLease = (error) => {
+    assert.equal(error.code, 'SERVICE_LINUX_SUCCESSOR_SESSION_REFUSED');
+    assert.equal(error.writes, 0);
+    assert.equal(error.ambiguous, false);
+    return true;
+  };
+  await assert.rejects(r.driver.start(), rejectedByActiveLease);
+  await assert.rejects(r.driver.stop(), rejectedByActiveLease);
+  assert.throws(() => r.session.readRecord('startup'), rejectedByActiveLease);
+  assert.equal(r.fake.calls.length, nativeCalls, 'direct session calls cannot race systemd observation');
+  assert.equal(r.store.calls.length, storeCalls, 'direct session calls cannot reach store native exports');
+  assert.deepEqual(invoked, ['show'], 'competing public operations do not invoke systemctl');
+
+  releaseShow();
+  const view = await observing;
+  assert.equal(view.manager.ActiveState, 'active');
+  assert.equal(r.fake.calls.filter((call) => call.name === 'read_linux_service_cgroup').length, 1);
+  assert.deepEqual(invoked, ['show']);
+  assert.deepEqual(r.session.close(), { released: true });
+});

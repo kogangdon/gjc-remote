@@ -457,8 +457,10 @@ export async function publishLinuxSuccessorRelease(input) {
   if (typeof withLease !== 'function') throw refusal(ctx.state);
   ctx.session = session;
   ctx.withLease = withLease;
+  let entered = false;
   try {
     return await Reflect.apply(ctx.withLease, ctx.session, [async () => {
+      entered = true;
       let outcome = null;
       let failed = false;
       try {
@@ -470,7 +472,10 @@ export async function publishLinuxSuccessorRelease(input) {
       if (failed || closeFailure !== null) throw refusal(ctx.state);
       return Object.freeze({ ...outcome, writes: ctx.state.writes });
     }]);
-  } catch {
+  } catch (error) {
+    // A lease can reject before invoking the callback (for example, an unusable session).
+    // Preserve its write and ambiguity evidence without counting callback failures twice.
+    if (!entered) account(ctx.state, error);
     throw refusal(ctx.state);
   }
 }

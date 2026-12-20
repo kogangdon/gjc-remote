@@ -9,10 +9,17 @@ import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { canonicalJsonBytes, canonicalJsonHash } from '@gjc-remote/shared/strict-json';
 import {
+  buildServiceCandidateProof,
+  buildServiceFinalProof,
   buildServiceFloorHistoryIntent,
   buildServiceFloorHistoryState,
   buildServiceFloorWitness,
+  buildServiceJournalHead,
+  buildServiceOldProof,
+  buildServicePlatformState,
   buildServiceSequenceFloor,
+  buildServiceTransaction,
+  buildServiceTransitionProof,
   serviceNativeIdentityFingerprint,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { commitLinuxSuccessorFloor, reserveLinuxSuccessorFloor } from '../src/service-linux-successor-floor.js';
@@ -22,6 +29,7 @@ const bytesOf = (value) => canonicalJsonBytes(value);
 const jsonHash = (value) => canonicalJsonHash(value);
 const SEC = '1'.repeat(64);
 const SCOPE = 'application:linux:x64';
+const COMMITTED_SEQUENCE = 15;
 const KEY = 'gjc-first-install-daemon-16ea138cc41a90c78d3a0fbea270c0df7b512cbdfcb441879ec7cca455022134';
 const ROOT = sha('root binding');
 const REGISTRATION = sha('registration');
@@ -29,8 +37,33 @@ const MANIFEST_A = sha('manifest A');
 const MANIFEST_B = sha('manifest B');
 const BINDING_A = sha('binding A');
 const BINDING_B = sha('binding B');
-const G1_RESERVE = { transactionId: 'tx-first', transactionNonce: '1'.repeat(32), transactionFingerprint: sha('g1 prepared') };
-const G1_COMMIT = { ...G1_RESERVE, transactionFingerprint: sha('g1 sequence-reserved') };
+function g1JournalTransactions({ transactionId = 'tx-first', transactionNonce = '1'.repeat(32),
+  releaseSequence = COMMITTED_SEQUENCE, manifestFingerprint = MANIFEST_A } = {}) {
+  const old = buildServiceOldProof({ disposition: 'absent', manifestFingerprint: null, resourceProof: null,
+    applicationManifestFingerprint: null, shawlManifestFingerprint: null, serviceGeneration: 0,
+    activation: 'disabled-not-startable' }, 'linux');
+  const candidate = buildServiceCandidateProof({ disposition: 'release', applicationManifestFingerprint: manifestFingerprint,
+    shawlManifestFingerprint: null, releaseSequence, releaseTreeFingerprint: sha('G1 release tree'),
+    compatibilityFingerprint: sha('G1 compatibility') }, 'linux');
+  const transition = buildServiceTransitionProof({ oldFingerprint: old.oldFingerprint,
+    candidateFingerprint: candidate.candidateFingerprint, expectedBeforeResourceFingerprint: null,
+    expectedAfterResourceFingerprint: sha('G1 after resource'), platformResourceFingerprint: sha('G1 platform resource'),
+    platformState: buildServicePlatformState('linux', 'trial') }, 'linux');
+  const final = buildServiceFinalProof({ disposition: 'stable', manifestFingerprint: sha('G1 final manifest'),
+    resourceProof: sha('G1 final resource'), applicationManifestFingerprint: manifestFingerprint,
+    shawlManifestFingerprint: null, serviceGeneration: 1, activation: 'enabled' }, 'linux');
+  const prepared = buildServiceTransaction({ transactionId, transactionNonce, operation: 'install', component: 'daemon',
+    serviceKey: KEY, platform: 'linux', architecture: 'x64', serviceGeneration: 1, old, candidate, transition, final,
+    phase: 'prepared', substep: 'none', previousJournalFingerprint: null });
+  const reserved = buildServiceTransaction({ ...prepared, phase: 'sequence-reserved', substep: 'observed',
+    previousJournalFingerprint: prepared.transactionFingerprint });
+  return [prepared, reserved];
+}
+const [G1_PREPARED, G1_SEQUENCE_RESERVED] = g1JournalTransactions();
+const G1_RESERVE = { transactionId: G1_PREPARED.transactionId, transactionNonce: G1_PREPARED.transactionNonce,
+  transactionFingerprint: G1_PREPARED.transactionFingerprint };
+const G1_COMMIT = { transactionId: G1_SEQUENCE_RESERVED.transactionId, transactionNonce: G1_SEQUENCE_RESERVED.transactionNonce,
+  transactionFingerprint: G1_SEQUENCE_RESERVED.transactionFingerprint };
 const UPDATE_RESERVE = { transactionId: 'tx-update', transactionNonce: '2'.repeat(32), transactionFingerprint: sha('update prepared') };
 const UPDATE_COMMIT = { ...UPDATE_RESERVE, transactionFingerprint: sha('update commit-floor intent') };
 const CANDIDATE = { applicationManifestFingerprint: MANIFEST_B, releaseSequence: 16 };
@@ -103,6 +136,20 @@ function makeWorld() {
   world.put = (name, bytes) => { const entry = { bytes: Buffer.from(bytes), facts: world.facts(bytes) }; world.files.set(name, entry); return entry; };
   world.putFile = (dir, file, bytes) => { const entry = { bytes: Buffer.from(bytes), facts: world.facts(bytes) }; dir.files.set(file, entry); return entry; };
   world.addDirectory = (name) => { const dir = { identity: world.identity(), files: new Map() }; world.dirs.set(name, dir); return dir; };
+  world.setJournal = (transactions) => {
+    const entries = transactions.map((value, index) => {
+      const bytes = bytesOf(value);
+      return { sequence: index + 1, bytes, facts: world.facts(bytes) };
+    });
+    const latest = transactions.at(-1);
+    const head = buildServiceJournalHead({ serviceKey: latest.serviceKey, component: latest.component,
+      platform: latest.platform, architecture: latest.architecture, sequence: entries.length,
+      serviceGeneration: latest.serviceGeneration, transactionId: latest.transactionId,
+      transactionNonce: latest.transactionNonce, transactionFingerprint: latest.transactionFingerprint,
+      previousJournalFingerprint: latest.previousJournalFingerprint });
+    const bytes = bytesOf(head);
+    world.journal = { head: { bytes, facts: world.facts(bytes) }, entries, pending: null };
+  };
 
   world.bootstrap = () => {
     const identity = world.identity();
@@ -169,6 +216,13 @@ function makeWorld() {
   const fileIdentity = (facts) => ({ profile: 'service-control-file', kind: 'linux-service-object-v1', device: facts.device,
     inode: facts.inode, mode: facts.mode, owner: facts.owner, securitySha256: facts.securitySha256 });
   world.session = {
+    readJournal() {
+      world.log.push({ op: 'readJournal' });
+      const copyRecord = (record) => ({ bytes: Buffer.from(record.bytes), facts: structuredClone(record.facts) });
+      const journal = { head: copyRecord(world.journal.head),
+        entries: world.journal.entries.map((entry) => ({ sequence: entry.sequence, ...copyRecord(entry) })), pending: world.journal.pending };
+      return read('readJournal', [], journal);
+    },
     readFloorBindings() {
       world.log.push({ op: 'readFloorBindings' });
       return read('readFloorBindings', [], structuredClone(world.bindings));
@@ -234,6 +288,7 @@ function installed({ sequence = 15 } = {}) {
   world.bootstrap();
   world.install('reserve', G1_RESERVE, (head) => reserveFields(head, G1_RESERVE, sequence, MANIFEST_A));
   world.install('commit', G1_COMMIT, (head) => commitFields(head, G1_COMMIT, BINDING_A));
+  world.setJournal([G1_PREPARED, G1_SEQUENCE_RESERVED]);
   return world;
 }
 
@@ -400,7 +455,7 @@ test('reserve reads before it writes and re-reads floor, witness and history aft
   const world = installed();
   reserveLinuxSuccessorFloor(reserveInput(world));
   const ops = world.log.map((entry) => entry.op);
-  const reads = ['readFloorBindings', 'readRecord', 'listFloorHistory', 'listFloorHistoryFiles', 'readFloorHistory'];
+  const reads = ['readFloorBindings', 'readJournal', 'readRecord', 'listFloorHistory', 'listFloorHistoryFiles', 'readFloorHistory'];
   const first = ops.findIndex((op) => !reads.includes(op));
   const last = ops.length - 1 - [...ops].reverse().findIndex((op) => !reads.includes(op));
   assert.deepEqual(ops.slice(0, 3), ['readFloorBindings', 'readRecord', 'readRecord']);
@@ -411,6 +466,7 @@ test('reserve reads before it writes and re-reads floor, witness and history aft
   assert.equal(tail[0].op, 'readFloorBindings');
   assert.deepEqual(tail.slice(1, 3).map((entry) => entry.name), ['floor', 'floor-witness']);
   assert.equal(tail.filter((entry) => entry.op === 'readFloorHistory').length, 8);
+  assert.equal(tail.at(-1).op, 'readJournal');
   assert.ok(tail.some((entry) => entry.op === 'readFloorHistory' && entry.name === nameOf(3, 'reserve', UPDATE_RESERVE) && entry.file === 'state.json'));
 });
 
@@ -530,6 +586,7 @@ test('reserve refuses malformed inputs without touching the session', async (t) 
     'transaction extra key': { transaction: { ...UPDATE_RESERVE, extra: 1 } },
     'session without independent floor bindings': { session: { ...world.session, readFloorBindings: undefined } },
     'session without history file listing': { session: { ...world.session, listFloorHistoryFiles: undefined } },
+    'session without journal read': { session: { ...world.session, readJournal: undefined } },
     'session missing a member': { session: { ...world.session, publishFloorHistory: undefined } },
     'session absent': { session: null },
   };
@@ -1096,6 +1153,46 @@ test('reserve checks the committed sequence and the high-water mark independentl
 test('commit checks the committed sequence of the floor it extends', () => {
   const world = customInstalled(15, { committedSequence: 14 });
   world.install('reserve', UPDATE_RESERVE, (head) => reserveFields(head, UPDATE_RESERVE, 16, MANIFEST_B));
+  world.reset();
+  assertNoWrites(world, () => commitLinuxSuccessorFloor(commitInput(world)));
+});
+
+test('rejects r1 reserve and r2 commit histories with divergent high-water manifest tuples', () => {
+  const otherManifest = sha('divergent G1 manifest');
+  const world = customInstalled(15, { highestReservedSequence: 14, highestReservedManifestFingerprint: otherManifest,
+    committedSequence: 14, committedManifestFingerprint: otherManifest });
+  world.reset();
+  assertNoWrites(world, () => reserveLinuxSuccessorFloor(reserveInput(world)));
+});
+
+test('binds the r1 reservation to both G1 prepared and sequence-reserved journal entries', () => {
+  for (const journal of [
+    g1JournalTransactions({ transactionId: 'tx-foreign' }),
+    g1JournalTransactions({ releaseSequence: 14 }),
+    g1JournalTransactions({ manifestFingerprint: sha('foreign G1 manifest') }),
+  ]) {
+    const world = installed();
+    world.setJournal(journal);
+    world.reset();
+    assertNoWrites(world, () => reserveLinuxSuccessorFloor(reserveInput(world)));
+  }
+});
+
+test('the r3 reservation preserves the r2 G1 committed tuple', () => {
+  const world = reserved();
+  const priorDirectory = world.dirs.get(nameOf(2, 'commit', G1_COMMIT));
+  const priorState = JSON.parse(priorDirectory.files.get('state.json').bytes);
+  const priorIntent = JSON.parse(priorDirectory.files.get('intent.json').bytes);
+  const previous = { state: priorState, floor: priorIntent.intendedFloor, witness: priorIntent.stableWitness,
+    floorFacts: priorState.floorFileFacts, witnessFacts: priorState.witnessFileFacts };
+  const directory = world.dirs.get(nameOf(3, 'reserve', UPDATE_RESERVE));
+  const fields = { ...reserveFields(previous, UPDATE_RESERVE, 16, MANIFEST_B), committedTransactionId: 'tx-other' };
+  const records = revisionRecords({ previous, action: 'reserve', tx: UPDATE_RESERVE, fields, identity: directory.identity });
+  world.putFile(directory, 'intent.json', bytesOf(records.intent));
+  const witnessEntry = world.put('floor-witness', bytesOf(records.stableWitness));
+  const floorEntry = world.put('floor', bytesOf(records.floor));
+  const state = records.stateFor(floorEntry.facts, witnessEntry.facts);
+  world.putFile(directory, 'state.json', bytesOf(state));
   world.reset();
   assertNoWrites(world, () => commitLinuxSuccessorFloor(commitInput(world)));
 });

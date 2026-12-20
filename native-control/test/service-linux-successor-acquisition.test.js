@@ -10,12 +10,14 @@ import { test } from 'node:test';
 import { APPLICATION_BUNDLE_INVENTORY_PATH, bundleTreeFingerprint } from '@gjc-remote/shared/deployment-envelope';
 import { validateServiceArtifactBinding } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { utf8Compare } from '@gjc-remote/shared/strict-json';
+import { LINUX_SUCCESSOR_SESSION_REFUSED, openLinuxSuccessorSession } from '../src/service-linux-successor-session.js';
 import { publishLinuxSuccessorRelease } from '../src/service-linux-successor-acquisition.js';
 import {
   ARTIFACT_NATIVE_METHODS,
   MUTATING_METHODS,
   createSuccessorArtifactNative,
 } from '../test-fixtures/successor-artifact-native.mjs';
+import { SUCCESSOR_FAKE_KEY, createSuccessorStoreNative } from '../test-fixtures/successor-store-native.mjs';
 
 const CODE = 'SERVICE_LINUX_SUCCESSOR_ACQUISITION_REFUSED';
 const SERVICE_KEY = 'gjc-first-install-daemon-16ea138cc41a90c78d3a0fbea270c0df7b512cbdfcb441879ec7cca455022134';
@@ -139,6 +141,39 @@ function setup({ fakeOptions, sourceOptions, spec } = {}) {
     original: releaseOf(fake),
   };
   return { fake, built, source, input, lease };
+}
+
+function setupWithRealSession(options) {
+  const context = setup(options);
+  const store = createSuccessorStoreNative();
+  store.seedFile(['transaction', SUCCESSOR_FAKE_KEY, 'head.json'], Buffer.from('{"sequence":1}'));
+  store.seedFile(['transaction', SUCCESSOR_FAKE_KEY, 'entry-0000000000000001.json'], Buffer.from('{"entry":1}'));
+  const session = openLinuxSuccessorSession({ native: store.native, ...store.openInput() });
+  const artifact = context.fake;
+  const artifactNative = artifact.native;
+  context.input.session = session;
+  context.input.native = {
+    ...artifactNative,
+    open_successor_artifact_root(_control, kind) {
+      return artifactNative.open_successor_artifact_root(artifact.control, kind);
+    },
+    open_service_directory(parent, name, access, expected, _lock) {
+      return artifactNative.open_service_directory(parent, name, access, expected, artifact.locks.artifact);
+    },
+    list_service_directory(directory, maximum, _lock) {
+      return artifactNative.list_service_directory(directory, maximum, artifact.locks.artifact);
+    },
+    begin_service_artifact_write(parent, name, size, digest, _lock) {
+      return artifactNative.begin_service_artifact_write(parent, name, size, digest, artifact.locks.artifact);
+    },
+    seal_service_directory(handle, identity, _lock) {
+      return artifactNative.seal_service_directory(handle, identity, artifact.locks.artifact);
+    },
+    publish_service_directory_no_replace(candidate, releases, name, identity, _lock) {
+      return artifactNative.publish_service_directory_no_replace(candidate, releases, name, identity, artifact.locks.artifact);
+    },
+  };
+  return { ...context, store, session };
 }
 
 async function capture(promise) {
@@ -390,6 +425,50 @@ test('ledger cleanup after a native failure stays inside the session lease', asy
   assert.deepEqual(closesDuringLease, [1]);
   assert.equal(lease.active(), 0);
   assertAllHandlesRetiredOnce(fake);
+});
+
+test('an unusable real session rejects publish with its zero-write ambiguity preserved', async () => {
+  const { fake, source, input, session, store } = setupWithRealSession();
+  store.failCall('read_service_file', 1, { code: 'SERVICE_IO_FAILED', writes: 0, ambiguous: true });
+  const prior = await capture(session.withLease(() => session.readJournal()));
+  assert.equal(prior.error?.code, LINUX_SUCCESSOR_SESSION_REFUSED);
+  assert.equal(prior.error.writes, 0);
+  assert.equal(prior.error.ambiguous, true);
+
+  const { error } = await capture(publishLinuxSuccessorRelease(input));
+  assert.equal(error?.code, CODE);
+  assert.equal(error.writes, 0);
+  assert.equal(error.ambiguous, true, 'the rejected lease entry reported an ambiguous session state');
+  assert.equal(error.published, false);
+  assert.equal(fake.log.length, 0, 'an unusable lease rejects before artifact native calls');
+  assert.equal(source.calls.consume, 0);
+  assert.throws(() => session.close(), (closeError) => closeError.code === LINUX_SUCCESSOR_SESSION_REFUSED &&
+    closeError.ambiguous === true);
+  assert.equal(store.openHandles(), 0, 'close drains session handles even when it reports prior uncertainty');
+});
+
+test('a delayed publish holds a real session lease against close until artifact cleanup finishes', async () => {
+  const { fake, source, input, session, store } = setupWithRealSession();
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  let resume;
+  const paused = new Promise((resolve) => { resume = resolve; });
+  input.source = { ...source.source, async consume(onFile) {
+    entered();
+    await paused;
+    await Reflect.apply(source.source.consume, source.source, [onFile]);
+  } };
+
+  const pending = publishLinuxSuccessorRelease(input);
+  await started;
+  assert.throws(() => session.close(), (error) => error.code === LINUX_SUCCESSOR_SESSION_REFUSED &&
+    error.ambiguous === false);
+  resume();
+  const result = await pending;
+  assert.equal(result.binding.artifactFingerprint, ARCHIVE);
+  assertAllHandlesRetiredOnce(fake);
+  assert.deepEqual(session.close(), { released: true });
+  assert.equal(store.openHandles(), 0);
 });
 
 test('a source chunk larger than the native limit is split into contiguous writes of at most 1 MiB', async () => {

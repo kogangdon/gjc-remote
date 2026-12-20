@@ -5,6 +5,7 @@
 // close(), and never creates a root or a lock, repairs a head, retries a native
 // call or calls an export outside successorNativeContract.capabilities.
 import { createHash } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual, types } from 'node:util';
 import { isHex64, parseCanonicalJsonBytes, parseStrictJsonBytes } from '@gjc-remote/shared/strict-json';
 import { validateServiceStoreRegistration } from '@gjc-remote/shared/service-lifecycle-envelope';
@@ -178,7 +179,9 @@ export function openLinuxSuccessorSession(input) {
   let phase = 'open';
   let total = 0;
   let call = { writes: 0 };
-  let activeLeases = 0;
+  let activeLease = false;
+  const leaseContext = new AsyncLocalStorage();
+  const leaseToken = Object.freeze({});
   const stack = [];
   const floorNames = new Set();
   const namespaces = new Map();
@@ -249,6 +252,9 @@ export function openLinuxSuccessorSession(input) {
 
   function op(fn) {
     if (phase !== 'open') throw refusal(phase === 'closed' ? 'session closed' : 'session unusable', 0, phase === 'unusable');
+    if (activeLease && leaseContext.getStore() !== leaseToken) {
+      throw refusal('session lease is active', 0, false);
+    }
     call = { writes: 0 };
     try {
       return scoped(fn);
@@ -261,7 +267,9 @@ export function openLinuxSuccessorSession(input) {
 
   function requireLease() {
     if (phase !== 'open') throw refusal(phase === 'closed' ? 'session closed' : 'session unusable', 0, phase === 'unusable');
-    if (activeLeases === 0) throw refusal('session operation requires an active lease', 0, false);
+    if (!activeLease || leaseContext.getStore() !== leaseToken) {
+      throw refusal('session operation requires the active lease', 0, false);
+    }
   }
 
   function leasedInvoke(name, ...args) {
@@ -319,11 +327,12 @@ export function openLinuxSuccessorSession(input) {
   async function withLease(callback) {
     if (typeof callback !== 'function' || types.isProxy(callback)) throw refusal('lease callback', 0, false);
     if (phase !== 'open') throw refusal(phase === 'closed' ? 'session closed' : 'session unusable', 0, phase === 'unusable');
-    activeLeases += 1;
+    if (activeLease) throw refusal('session lease is active', 0, false);
+    activeLease = true;
     try {
-      return await callback();
+      return await leaseContext.run(leaseToken, callback);
     } finally {
-      activeLeases -= 1;
+      activeLease = false;
     }
   }
 
@@ -680,7 +689,7 @@ export function openLinuxSuccessorSession(input) {
   }
 
   function close() {
-    if (activeLeases > 0) throw refusal('session lease is active', 0, false);
+    if (activeLease) throw refusal('session lease is active', 0, false);
     if (phase === 'closed') throw refusal('session closed', 0, false);
     const uncertain = phase === 'unusable';
     phase = 'closed';
