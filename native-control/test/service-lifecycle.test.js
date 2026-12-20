@@ -4,7 +4,7 @@ import { Writable } from 'node:stream';
 import { createServiceLifecycle } from '../src/service-lifecycle.js';
 import { observeLinuxServiceAbsence } from '../src/service-linux-status.js';
 import { serviceCapabilities } from '../src/capabilities.js';
-import { createServiceDriverCallsInternal, getServiceCleanupEvidenceInternal, recordServiceCleanupOutcomeInternal } from '../src/service-store.js';
+import { createServiceControllerCallsInternal, getServiceCleanupEvidenceInternal, recordServiceCleanupOutcomeInternal } from '../src/service-store.js';
 import { runServiceCli, serviceReceiptBytes } from '../src/service-cli.js';
 import { EXIT_CODES, runServiceEntrypoint } from '../src/service-entrypoint-runtime.js';
 import {
@@ -89,7 +89,7 @@ function installedLinuxStatusFixture(architecture = 'x64', component = 'bot') {
   const retained = retainedApplicationMetadata(manifest.applicationManifestFingerprint, architecture);
   Object.assign(fixture.session, {
     architecture, component, serviceKey,
-    handoffDriverLocks: () => Object.freeze({ kind: 'driver-locks' }),
+    handoffServiceControllerLocks: () => Object.freeze({ kind: 'service controller-locks' }),
     readManifest: () => ({ present: true, value: manifest }),
     readResourceProof: () => ({ present: true, value: { resourceProof: manifest.resourceProof, platformResourceFingerprint: 'c'.repeat(64) } }),
     readJournal: () => ({ entries: [{ phase: 'committed' }], pending: null }),
@@ -352,14 +352,14 @@ function readOnlyFixture({ target = { component: 'bot' }, architecture = 'x64', 
   };
   return {
     calls, managerCalls, observeLinuxAbsence, session, store: { openReadOnly: () => absentStore ? null : session },
-    driver: { probe: () => { calls.push('probe'); return { platformPhase: 'absent' }; } },
+    serviceController: { probe: () => { calls.push('probe'); return { platformPhase: 'absent' }; } },
   };
 }
 
 test('status is read-only, bounded, and reports an absent service', async () => {
   const fixture = readOnlyFixture();
   const lifecycle = createServiceLifecycle({
-    platform: 'linux', architecture: 'x64', store: fixture.store, driver: fixture.driver,
+    platform: 'linux', architecture: 'x64', store: fixture.store, serviceController: fixture.serviceController,
     observeLinuxAbsence: fixture.observeLinuxAbsence,
   });
   const receipt = await lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles });
@@ -372,12 +372,12 @@ test('status is read-only, bounded, and reports an absent service', async () => 
   assert.equal(fixture.session.writes, 0);
 });
 
-test('status does not construct a mutation driver when the store is absent', async () => {
+test('status does not construct a mutation service controller when the store is absent', async () => {
   const fixture = readOnlyFixture({ absentStore: true });
   const lifecycle = createServiceLifecycle({
     platform: 'linux', architecture: 'x64', store: fixture.store,
     observeLinuxAbsence: fixture.observeLinuxAbsence,
-    createDriver: () => assert.fail('absence must not construct a mutation driver'),
+    createServiceController: () => assert.fail('absence must not construct a mutation service controller'),
   });
   const receipt = await lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles });
   assert.equal(receipt.ownership, 'absent');
@@ -396,7 +396,7 @@ for (const absentStore of [false, true]) {
         const lifecycle = createServiceLifecycle({
           platform: 'linux', architecture, store: fixture.store,
           observeLinuxAbsence: fixture.observeLinuxAbsence,
-          createDriver: () => assert.fail('absence must not acquire mutation-driver authority'),
+          createServiceController: () => assert.fail('absence must not acquire mutation-service controller authority'),
           acquisition: () => assert.fail('absence must not acquire release authority'),
         });
         const receipt = await lifecycle.status({ schemaVersion: 1, target, roles });
@@ -422,7 +422,7 @@ for (const absentStore of [false, true]) {
     let closes = 0;
     fixture.session.close = () => { closes += 1; };
     const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store: fixture.store,
-      driver: fixture.driver });
+      serviceController: fixture.serviceController });
     await assert.rejects(lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles }),
       (error) => error.code === 'SERVICE_PENDING' && error.writes === 0);
     assert.equal(closes, absentStore ? 0 : 1);
@@ -515,7 +515,7 @@ for (const absentStore of [false, true]) {
         fixture.session.close = () => { closes += 1; };
         const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store: fixture.store,
           observeLinuxAbsence: fixture.observeLinuxAbsence,
-          createDriver: () => assert.fail('unknown/foreign units must not reach a mutation driver') });
+          createServiceController: () => assert.fail('unknown/foreign units must not reach a mutation service controller') });
         const receipt = await runServiceCli({
           argv: ['status'], input: canonicalJsonBytes({ schemaVersion: 1, target: { component: 'bot' }, roles }),
           platform: 'linux', architecture: 'x64', lifecycle,
@@ -566,7 +566,7 @@ for (const absentStore of [false, true]) {
     fixture.session.platform = 'win32';
     const lifecycle = createServiceLifecycle({ platform: 'win32', architecture: 'x64', store: fixture.store,
       observeLinuxAbsence: () => assert.fail('Windows must not query Linux manager'),
-      createDriver: () => assert.fail('Windows empty-store behavior is unchanged') });
+      createServiceController: () => assert.fail('Windows empty-store behavior is unchanged') });
     const receipt = await lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles: windowsRoles });
     assert.equal(receipt.ownership, 'absent');
     assert.equal(receipt.service, 'missing');
@@ -666,7 +666,7 @@ test('status derives owned state from matching durable metadata and never reads 
   };
   const lifecycle = createServiceLifecycle({
     platform: 'linux', architecture: 'x64', store: { openReadOnly: () => session },
-    driver: { probe: () => ({ platformPhase: 'final', resourceFingerprint: platformResourceFingerprint, service: 'stopped', activation: 'enabled', tree: 'empty' }) },
+    serviceController: { probe: () => ({ platformPhase: 'final', resourceFingerprint: platformResourceFingerprint, service: 'stopped', activation: 'enabled', tree: 'empty' }) },
   });
   const receipt = await lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles });
   assert.equal(receipt.ownership, 'owned');
@@ -710,7 +710,7 @@ test('status does not promote persisted startup proof when the live service is s
   const lifecycle = createServiceLifecycle({
     platform: 'linux', architecture: 'x64', clock: () => 100,
     store: { openReadOnly: () => session },
-    driver: { probe: () => ({ platformPhase: 'final', resourceFingerprint: platformResourceFingerprint, bootId: 'boot-1', service: 'stopped', activation: 'enabled', tree: 'empty' }) },
+    serviceController: { probe: () => ({ platformPhase: 'final', resourceFingerprint: platformResourceFingerprint, bootId: 'boot-1', service: 'stopped', activation: 'enabled', tree: 'empty' }) },
   });
   const receipt = await lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles });
   assert.equal(receipt.service, 'stopped');
@@ -723,8 +723,8 @@ for (const [component, architecture] of [['bot', 'x64'], ['bot', 'arm64'], ['dae
     const fixture = installedLinuxStatusFixture(architecture, component);
     const lifecycle = createServiceLifecycle({
       platform: 'linux', architecture, store: fixture.store,
-      createDriver: (input) => {
-        fixture.calls.push('driver');
+      createServiceController: (input) => {
+        fixture.calls.push('service-controller');
         assert.deepEqual(Object.keys(input.release).sort(), ['applicationManifestFingerprint', 'manifest']);
         assert.equal(Object.isFrozen(input.release), true);
         assert.equal(input.release.manifest, fixture.retained.manifest);
@@ -744,7 +744,7 @@ for (const [component, architecture] of [['bot', 'x64'], ['bot', 'arm64'], ['dae
     assert.equal(receipt.ownership, 'owned');
     assert.equal(receipt.writes, 0);
     assert.equal(fixture.session.writes, 0);
-    assert.deepEqual(fixture.calls, ['retained', 'driver', 'probe', 'probe', 'close']);
+    assert.deepEqual(fixture.calls, ['retained', 'service-controller', 'probe', 'probe', 'close']);
   });
 }
 
@@ -768,12 +768,12 @@ for (const [name, change, code] of [
   ['protected platform mismatch', (f) => { f.manifest.platform = 'win32'; }, 'SERVICE_SCOPE_MISMATCH'],
   ['protected architecture mismatch', (f) => { f.manifest.architecture = 'arm64'; }, 'SERVICE_SCOPE_MISMATCH'],
 ]) {
-  test(`Linux status refuses ${name} before driver construction and closes without writes`, async () => {
+  test(`Linux status refuses ${name} before service controller construction and closes without writes`, async () => {
     const fixture = installedLinuxStatusFixture();
     change(fixture);
     const lifecycle = createServiceLifecycle({
       platform: 'linux', architecture: 'x64', store: fixture.store,
-      createDriver: () => assert.fail('unauthenticated metadata must not reach a driver'),
+      createServiceController: () => assert.fail('unauthenticated metadata must not reach a service controller'),
     });
     await assert.rejects(lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles }),
       (error) => error.code === code && error.writes === 0);
@@ -794,7 +794,7 @@ for (const cleanupFails of [false, true]) {
     };
     const lifecycle = createServiceLifecycle({
       platform: 'linux', architecture: 'x64', store: fixture.store,
-      createDriver: () => assert.fail('signature-reader refusal must precede the driver'),
+      createServiceController: () => assert.fail('signature-reader refusal must precede the service controller'),
     });
     await assert.rejects(lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles }), (error) => error === primary);
     assert.deepEqual(Object.getOwnPropertyDescriptors(primary), descriptors);
@@ -814,7 +814,7 @@ for (const changeBytes of [false, true]) {
     let probes = 0;
     const lifecycle = createServiceLifecycle({
       platform: 'linux', architecture: 'x64', store: fixture.store,
-      createDriver: ({ release }) => {
+      createServiceController: ({ release }) => {
         assert.equal(release.manifest, fixture.retained.manifest);
         return { probe: async () => {
           probes += 1;
@@ -838,7 +838,7 @@ for (const platformPhase of ['final', 'trial', 'final-restart-armed']) {
     fixture.session.readJournal = () => ({ entries: [{ phase: 'committed' }], pending: null });
     const lifecycle = createServiceLifecycle({
       platform: 'linux', architecture: 'x64', store: fixture.store,
-      driver: { probe: () => ({ platformPhase }) },
+      serviceController: { probe: () => ({ platformPhase }) },
     });
     const result = await runServiceCli({
       argv: ['status'], input: canonicalJsonBytes({ schemaVersion: 1, target: { component: 'bot' }, roles }),
@@ -853,7 +853,7 @@ for (const platformPhase of ['final', 'trial', 'final-restart-armed']) {
   });
 }
 
-test('rollback refuses before driver construction when retained publication authority is unavailable', async () => {
+test('rollback refuses before service controller construction when retained publication authority is unavailable', async () => {
   const calls = [];
   const currentManifestFingerprint = '4'.repeat(64);
   const predecessorManifestFingerprint = '5'.repeat(64);
@@ -888,7 +888,7 @@ test('rollback refuses before driver construction when retained publication auth
   };
   const lifecycle = createServiceLifecycle({
     platform: 'linux', architecture: 'x64', native: {}, store: { openMutation: () => session },
-    driver: { probe: () => calls.push('probe') }, observeApplication: () => {}, planResource: () => { calls.push('plan'); },
+    serviceController: { probe: () => calls.push('probe') }, observeApplication: () => {}, planResource: () => { calls.push('plan'); },
   });
   const request = {
     schemaVersion: 1, target: { component: 'bot' }, roles,
@@ -903,7 +903,7 @@ test('rollback refuses before driver construction when retained publication auth
 test('unknown operation and extra status fields refuse before opening the store', async () => {
   let opened = false;
   const lifecycle = createServiceLifecycle({
-    platform: 'linux', architecture: 'x64', store: { openReadOnly: () => { opened = true; throw new Error('unexpected'); } }, driver: { probe: () => ({ platformPhase: 'absent' }) },
+    platform: 'linux', architecture: 'x64', store: { openReadOnly: () => { opened = true; throw new Error('unexpected'); } }, serviceController: { probe: () => ({ platformPhase: 'absent' }) },
   });
   await assert.rejects(lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles, extra: true }), (error) => error.code === 'SERVICE_INVALID');
   await assert.rejects(lifecycle.run('bogus', {}), (error) => error.code === 'SERVICE_INVALID');
@@ -975,7 +975,7 @@ test('Windows rollback retains its authenticated Shawl publication through relea
   };
   const lifecycle = createServiceLifecycle({
     platform: 'win32', architecture: 'x64', native: {}, store: { openMutation: () => session },
-    driver: { probe: () => assert.fail('fixture stops before the driver') },
+    serviceController: { probe: () => assert.fail('fixture stops before the service controller') },
     observeApplication: () => assert.fail('fixture stops before startup'),
     planResource: ({ release }) => {
       assert.equal(release.shawlManifest, shawl);
@@ -1067,7 +1067,7 @@ function windowsCandidateFixture(signedEntrypoint, store = null, acquisitionOver
     store: store ?? { openMutation: () => session }, acquisition: acquisitionOverride ?? acquisition,
     compatibility: () => assert.fail('must not continue past planning'),
     observeApplication: () => assert.fail('must not start'),
-    driver: () => assert.fail('must not construct a driver before planning'),
+    serviceController: () => assert.fail('must not construct a service controller before planning'),
     planResource: ({ release }) => {
       assert.equal(session.writes, 0);
       assert.equal(release.shawlManifest, shawl);
@@ -1157,7 +1157,7 @@ function linuxExistingPublicationFixture(firstInstallChecks, fresh = false) {
     readManualCleanup: absent, readStartupProof: absent,
     readSiblingReferences: () => [], // The store does not forward bot references as systemd siblings.
     readJournal: () => ({ entries, head: entries.length ? { present: true, value: entries.at(-1) } : absent(), pending: null }),
-    handoffDriverLocks: () => Object.freeze({ kind: 'fixture-driver-locks' }),
+    handoffServiceControllerLocks: () => Object.freeze({ kind: 'fixture-service-controller-locks' }),
     assertFloorCas(input) {
       assert.deepEqual(input, { applicationSequenceFloor: application.releaseSequence });
       return { application: { floor: { committedSequence: application.releaseSequence } } };
@@ -1213,7 +1213,7 @@ function linuxExistingPublicationFixture(firstInstallChecks, fresh = false) {
     },
     close: () => calls.push('acquisition-close'),
   };
-  const driver = {
+  const serviceController = {
     writes: 0,
     probeInitialInstall() {
       assert.equal(entries.length, 0);
@@ -1236,12 +1236,12 @@ function linuxExistingPublicationFixture(firstInstallChecks, fresh = false) {
   const lifecycle = createServiceLifecycle({
     platform: 'linux', architecture: 'x64', native: {}, acquisition, firstInstallChecks,
     store: { openMutation() { storeCalls.push('open'); return session; }, bootstrap() { storeCalls.push('bootstrap'); } },
-    driver: ({ release, publicationReceipts }) => {
+    serviceController: ({ release, publicationReceipts }) => {
       assert.equal(release.entrypointPath, daemonLocation.absolutePath);
       assert.equal(release.entrypointSha256, signedEntrypoint.sha256);
       assert.equal(publicationReceipts?.application?.publication, fresh ? undefined : applicationPublication);
-      calls.push('driver');
-      return driver;
+      calls.push('service-controller');
+      return serviceController;
     },
     compatibility: () => calls.push('compatibility'),
     observeApplication: () => assert.fail('fixture stops before startup'),
@@ -1263,12 +1263,12 @@ function linuxExistingPublicationFixture(firstInstallChecks, fresh = false) {
     source: { kind: 'offline', applicationManifestPath: '/m', applicationSignaturePath: '/s', applicationArchivePath: '/a' },
     expected: { serviceGeneration: 0, resourceProof: null, applicationSequenceFloor: application.releaseSequence },
   };
-  return { lifecycle, request, session, storeCalls, acquisition, driver, application, applicationPublication, finalPublication, botPublication, botReferences, calls, entries, locationPlans, manualRecords, boundary };
+  return { lifecycle, request, session, storeCalls, acquisition, serviceController, application, applicationPublication, finalPublication, botPublication, botReferences, calls, entries, locationPlans, manualRecords, boundary };
 }
 
 function linuxDaemonReferenceCommitFixture(firstInstallChecks, fresh = false) {
   const fixture = linuxExistingPublicationFixture(firstInstallChecks, fresh);
-  const { session, driver, entries, application, calls } = fixture;
+  const { session, serviceController, entries, application, calls } = fixture;
   const absent = () => ({ present: false, value: null });
   const present = (value) => ({ present: true, value });
   const trial = { resourceFingerprint: 'd'.repeat(64), resourceDescriptor: { name: session.serviceKey, phase: 'trial' } };
@@ -1326,13 +1326,13 @@ function linuxDaemonReferenceCommitFixture(firstInstallChecks, fresh = false) {
     resource = present(input.resource);
     this.writes += 1;
   };
-  driver.publishSuppressedResource = function () {
+  serviceController.publishSuppressedResource = function () {
     assert.equal(references.present, false);
     this.writes += 1;
     append('resource-published');
     return trial;
   };
-  driver.startTrial = function () {
+  serviceController.startTrial = function () {
     assert.equal(references.present, true);
     assert.equal(references.value.current, null);
     assert.ok(references.value.provisional);
@@ -1340,9 +1340,9 @@ function linuxDaemonReferenceCommitFixture(firstInstallChecks, fresh = false) {
     append('trial-start-observed');
     return trial;
   };
-  driver.runStartupGate = () => append('startup-observed');
-  driver.armFinalRestart = () => append('activation-observed');
-  driver.enableFinal = () => { calls.push('enable-final'); return final; };
+  serviceController.runStartupGate = () => append('startup-observed');
+  serviceController.armFinalRestart = () => append('activation-observed');
+  serviceController.enableFinal = () => { calls.push('enable-final'); return final; };
   return { ...fixture, referenceWrites, replaceTemplate() { templateFingerprint = '8'.repeat(64); } };
 }
 
@@ -1462,7 +1462,7 @@ test('Linux first daemon install records application/template provisional refs b
 
 test('a foreign unit is refused before host-state preparation or a prepared journal write', async () => {
   const fixture = linuxDaemonReferenceCommitFixture({ checkpoint() {}, revalidateCompatibility: () => assert.fail('foreign unit') });
-  fixture.driver.probeInitialInstall = () => ({ platformPhase: 'foreign' });
+  fixture.serviceController.probeInitialInstall = () => ({ platformPhase: 'foreign' });
   await assert.rejects(fixture.lifecycle.install(fixture.request), { code:'SERVICE_STALE', writes:0 });
   assert.equal(fixture.calls.includes('compatibility'), false);
   assert.equal(fixture.entries.length, 0);
@@ -1476,7 +1476,7 @@ test('Linux first install requires the final SDK check before any mutation', asy
   });
   assert.deepEqual(fixture.storeCalls, []);
   assert.deepEqual(fixture.entries, []);
-  assert.equal(fixture.session.writes + fixture.driver.writes, 0);
+  assert.equal(fixture.session.writes + fixture.serviceController.writes, 0);
 });
 
 for (const outcome of ['verified', 'drift', 'false', 'missing-result']) {
@@ -1502,7 +1502,7 @@ for (const outcome of ['verified', 'drift', 'false', 'missing-result']) {
     } else {
       const expectedCode = outcome === 'drift' ? 'SERVICE_COMPATIBILITY_SDK_DRIFT' : 'SERVICE_STALE';
       await assert.rejects(pending, error => error.code === expectedCode &&
-        error.writes > 0 && error.writes === fixture.session.writes + fixture.driver.writes);
+        error.writes > 0 && error.writes === fixture.session.writes + fixture.serviceController.writes);
       assert.equal(fixture.session.readManifest().present, false);
       assert.equal(fixture.session.readResourceProof().present, false);
       assert.equal(fixture.referenceWrites.length, 1);
@@ -1531,15 +1531,15 @@ for (const boundary of ['afterPublication', 'armWitness', 'trial', 'final-restar
       async revalidateCompatibility() { await pauseAt('sdk-check'); return true; },
     });
     let enabled = false;
-    const enable = fixture.driver.enableFinal;
-    fixture.driver.enableFinal = () => { enabled = true; return enable(); };
+    const enable = fixture.serviceController.enableFinal;
+    fixture.serviceController.enableFinal = () => { enabled = true; return enable(); };
     await assert.rejects(fixture.lifecycle.install(fixture.request), error =>
-      error.code === 'SERVICE_ABORTED' && error.writes === fixture.session.writes + fixture.driver.writes);
+      error.code === 'SERVICE_ABORTED' && error.writes === fixture.session.writes + fixture.serviceController.writes);
     assert.ok(edges.includes(boundary));
     assert.equal(enabled, boundary === 'sdk-check');
     assert.equal(fixture.session.readManifest().present, false);
     assert.equal(fixture.entries.some(x => x.phase === 'committed'),false);
-    if (boundary === 'afterPublication') assert.equal(fixture.driver.writes,0);
+    if (boundary === 'afterPublication') assert.equal(fixture.serviceController.writes,0);
     if (boundary === 'armWitness') assert.equal(fixture.calls.includes('start-trial'),false);
     if (boundary === 'trial') assert.equal(fixture.entries.some(x => x.phase === 'activation-observed'),false);
   });
@@ -1549,17 +1549,17 @@ for (const failure of ['after-provisional', 'replaced-template']) {
   test(`Linux daemon reference composition ${failure} cannot commit or discard provisional writes`, async () => {
     const fixture = linuxDaemonReferenceCommitFixture();
     if (failure === 'after-provisional') {
-      fixture.driver.startTrial = () => {
+      fixture.serviceController.startTrial = () => {
         assert.ok(fixture.session.readReferences().value.provisional);
         throw lifecycleStoreError('SERVICE_PENDING', 'start_trial', fixture.session.writes);
       };
     } else {
-      const arm = fixture.driver.armFinalRestart;
-      fixture.driver.armFinalRestart = () => { arm(); fixture.replaceTemplate(); };
+      const arm = fixture.serviceController.armFinalRestart;
+      fixture.serviceController.armFinalRestart = () => { arm(); fixture.replaceTemplate(); };
     }
     await assert.rejects(fixture.lifecycle.install(fixture.request), (error) => {
       assert.equal(error.code, failure === 'after-provisional' ? 'SERVICE_PENDING' : 'SERVICE_SCOPE_MISMATCH');
-      assert.equal(error.writes, fixture.session.writes + fixture.driver.writes);
+      assert.equal(error.writes, fixture.session.writes + fixture.serviceController.writes);
       assert.ok(error.writes > 0);
       return true;
     });
@@ -1605,13 +1605,13 @@ test('Linux second-component same-archive reuse admits the verified daemon locat
   assert.deepEqual(fixture.locationPlans, []);
   assert.deepEqual(fixture.manualRecords, []);
   assert.equal(fixture.session.writes, 8);
-  assert.equal(fixture.driver.writes, 0);
+  assert.equal(fixture.serviceController.writes, 0);
   assert.equal(canonicalJsonHash(fixture.botReferences), referenceFingerprint);
   assert.deepEqual(fixture.entries.map((entry) => entry.phase), [
     'prepared', 'sequence-reserved', 'release-published', 'transition-marker-intent',
   ]);
   assert.deepEqual(fixture.calls, [
-    'read-manifests', 'plan', 'compatibility', 'driver', 'initial-absence', 'prepared', 'metadata',
+    'read-manifests', 'plan', 'compatibility', 'service-controller', 'initial-absence', 'prepared', 'metadata',
     'reserve', 'sequence-reserved', 'publish', 'release-published', 'transition-marker-intent',
     'publish-suppressed', 'acquisition-close', 'session-close',
   ]);
@@ -1673,7 +1673,7 @@ for (const variant of ['bindingFingerprint', 'directoryIdentityFingerprint', 'si
     assert.deepEqual(fixture.entries, []);
     assert.deepEqual(fixture.manualRecords, []);
     assert.equal(fixture.session.writes, 0);
-    assert.equal(fixture.driver.writes, 0);
+    assert.equal(fixture.serviceController.writes, 0);
     assert.deepEqual(fixture.calls, ['read-manifests', 'acquisition-close', 'session-close']);
   });
 }
@@ -1699,7 +1699,7 @@ for (const variant of [
     });
     assert.deepEqual(fixture.locationPlans, []);
     assert.equal(fixture.session.writes, 8, 'the retained manual marker adds one separately counted write');
-    assert.equal(fixture.driver.writes, 0);
+    assert.equal(fixture.serviceController.writes, 0);
     const cleanup = getServiceCleanupEvidenceInternal(fixture.lifecycle);
     assert.equal(cleanup.writes, 8);
     assert.equal(cleanup.hasPrimary, true);
@@ -1716,7 +1716,7 @@ for (const variant of [
       observedDisposition: 'torn', observedFingerprint: null, blockedUntilOperatorAction: true,
     }));
     assert.deepEqual(fixture.calls, [
-      'read-manifests', 'plan', 'compatibility', 'driver', 'initial-absence', 'prepared', 'metadata',
+      'read-manifests', 'plan', 'compatibility', 'service-controller', 'initial-absence', 'prepared', 'metadata',
       'reserve', 'sequence-reserved', 'publish', 'release-published', 'probe', 'manual-marker',
       'acquisition-close', 'session-close',
     ]);
@@ -2080,7 +2080,7 @@ test('mutation dependency gaps refuse before opening or bootstrapping the store'
       openMutation: () => { calls.push('open'); throw new Error('must not open'); },
       bootstrap: () => { calls.push('bootstrap'); throw new Error('must not bootstrap'); },
     },
-    driver: {},
+    serviceController: {},
   });
   const request = {
     schemaVersion: 1, target: { component: 'bot' }, roles,
@@ -2131,7 +2131,7 @@ function initialLinuxInstallFixture() {
     readApplicationFloor: () => { throw boundary; },
     close: () => calls.push('session-close'),
   };
-  const driver = {
+  const serviceController = {
     writes: 0,
     probeInitialInstall() {
       assert.equal(entries.length, 0);
@@ -2142,7 +2142,7 @@ function initialLinuxInstallFixture() {
     probe: () => assert.fail('a successful initial absence must not be followed by a full absent-unit probe'),
   };
   const lifecycle = createServiceLifecycle({
-    platform: 'linux', architecture: 'x64', native: {}, store: { openMutation: () => session }, driver,
+    platform: 'linux', architecture: 'x64', native: {}, store: { openMutation: () => session }, serviceController,
     acquisition: {
       readManifests: () => ({ application,
         signedEntrypoint: Object.freeze({ path: application.entrypoints.bot, sha256: '3'.repeat(64), size: 42 }) }),
@@ -2161,7 +2161,7 @@ function initialLinuxInstallFixture() {
     source: { kind: 'offline', applicationManifestPath: '/m', applicationSignaturePath: '/s', applicationArchivePath: '/a' },
     expected: { serviceGeneration: 0, resourceProof: null, applicationSequenceFloor: 0 },
   };
-  return { lifecycle, session, driver, request, calls, entries, boundary };
+  return { lifecycle, session, serviceController, request, calls, entries, boundary };
 }
 
 test('Linux initial absence precedes prepared and its observation replaces the later full absent read', async () => {
@@ -2176,13 +2176,13 @@ for (const variant of ['foreign', 'partial', 'positive-writes', 'non-absent-resu
   test(`Linux initial ${variant} refusal leaves no prepared head or provisional metadata`, async () => {
     const fixture = initialLinuxInstallFixture();
     let code = variant === 'foreign' || variant === 'non-absent-result' ? 'SERVICE_STALE' : 'SERVICE_IO_FAILED';
-    if (variant === 'non-absent-result') fixture.driver.probeInitialInstall = () => ({ platformPhase: 'final' });
+    if (variant === 'non-absent-result') fixture.serviceController.probeInitialInstall = () => ({ platformPhase: 'final' });
     else if (variant === 'missing-probe') {
-      delete fixture.driver.probeInitialInstall;
+      delete fixture.serviceController.probeInitialInstall;
       code = 'SERVICE_INVALID';
-    } else fixture.driver.probeInitialInstall = () => {
-      fixture.driver.writes = variant === 'positive-writes' ? 3 : 0;
-      throw Object.assign(new Error('test absence refusal'), { code, writes: fixture.driver.writes, ambiguous: fixture.driver.writes > 0 });
+    } else fixture.serviceController.probeInitialInstall = () => {
+      fixture.serviceController.writes = variant === 'positive-writes' ? 3 : 0;
+      throw Object.assign(new Error('test absence refusal'), { code, writes: fixture.serviceController.writes, ambiguous: fixture.serviceController.writes > 0 });
     };
     await assert.rejects(fixture.lifecycle.install(fixture.request), (error) =>
       error.code === code && error.writes === (variant === 'positive-writes' ? 3 : 0));
@@ -2253,7 +2253,7 @@ for (const markerPersists of [true, false]) {
         platform, architecture: 'x64', native: {}, store: { openMutation: () => session },
         acquisition, compatibility: () => { calls.push('compatibility'); },
         observeApplication: () => assert.fail('must not start a failed mutation'),
-        driver: {
+        serviceController: {
           probeInitialInstall: () => { assert.equal(entries.length, 0); return { platformPhase: 'absent' }; },
           probe: () => ({ platformPhase: 'absent' }),
         },
@@ -2347,7 +2347,7 @@ test('a compatibility refusal precedes the transaction, journal head, provisiona
     platform, architecture: 'x64', native: {}, store: { openMutation: () => session },
     acquisition, compatibility: () => { throw Object.assign(new Error('retained envelope drift'), { code: 'SERVICE_STALE', ambiguous: true, writes: 0 }); },
     observeApplication: () => assert.fail('must not start a failed mutation'),
-    driver: {
+    serviceController: {
       probeInitialInstall: () => assert.fail('compatibility refusal must precede initial absence'),
       probe: () => ({ platformPhase: 'absent' }),
     },
@@ -2496,7 +2496,7 @@ function ownedMutationFixture(platform) {
     },
     close: () => calls.push('session-close'),
   };
-  const driver = {
+  const serviceController = {
     writes: 0,
     probe() {
       assert.equal(entries.at(-1).phase, 'prepared');
@@ -2527,18 +2527,18 @@ function ownedMutationFixture(platform) {
       ...(platform === 'win32' ? { shawlSequenceFloor: 1 } : {}),
     },
   };
-  const lifecycle = createServiceLifecycle({ platform, architecture: 'x64', native: {}, store: { openMutation: () => session }, driver });
-  return { lifecycle, session, driver, request, application, current, resource, entries, calls };
+  const lifecycle = createServiceLifecycle({ platform, architecture: 'x64', native: {}, store: { openMutation: () => session }, serviceController });
+  return { lifecycle, session, serviceController, request, application, current, resource, entries, calls };
 }
 
 for (const platform of ['linux', 'win32']) {
   test(`${platform} owned uninstall commits an absent generation-zero final proof and an incremented transaction`, async () => {
     const fixture = ownedMutationFixture(platform);
-    const { current, session, driver, entries, calls } = fixture;
+    const { current, session, serviceController, entries, calls } = fixture;
     const receipt = await fixture.lifecycle.uninstall(fixture.request);
     assert.equal(receipt.serviceGeneration, current.serviceGeneration + 1);
-    assert.equal(receipt.writes, session.writes + driver.writes);
-    assert.equal(driver.writes, 2);
+    assert.equal(receipt.writes, session.writes + serviceController.writes);
+    assert.equal(serviceController.writes, 2);
     const final = buildServiceFinalProof({
       disposition: 'absent', manifestFingerprint: null, resourceProof: null,
       applicationManifestFingerprint: null, shawlManifestFingerprint: null,
@@ -2567,7 +2567,7 @@ for (const platform of ['linux', 'win32']) {
   });
 
   for (const variant of ['stale-generation', 'stale-resource', 'stale-manifest', 'stale-floor', 'foreign-roles', 'resource-roles', 'configuration', 'pending-journal']) {
-    test(`${platform} uninstall refuses ${variant} before journal writes or driver mutation`, async () => {
+    test(`${platform} uninstall refuses ${variant} before journal writes or service controller mutation`, async () => {
       const fixture = ownedMutationFixture(platform);
       const { request, session, current, resource, entries } = fixture;
       let code = 'SERVICE_STALE';
@@ -2594,7 +2594,7 @@ for (const platform of ['linux', 'win32']) {
       }
       await assert.rejects(fixture.lifecycle.uninstall(request), { code });
       assert.equal(session.writes, 0);
-      assert.equal(fixture.driver.writes, 0);
+      assert.equal(fixture.serviceController.writes, 0);
       assert.equal(entries.length, 1);
       assert.deepEqual(fixture.calls, ['floor-cas', 'session-close']);
     });
@@ -2606,7 +2606,7 @@ for (const operation of ['install', 'update', 'rollback']) test(`${operation} bi
   // deployment-manifest fingerprint into final.manifestFingerprint while the
   // store guard (service-store.js accept_provisional_metadata) requires the
   // service manifest self-fingerprint — every genuine install/update/rollback
-  // died with SERVICE_SCOPE_MISMATCH before driver.probe.  Store unit tests
+  // died with SERVICE_SCOPE_MISMATCH before service controller.probe.  Store unit tests
   // construct `final` in the correct domain and cannot see this coupling
   // defect, so this session doubles the guard's seven comparisons exactly;
   // the fixture keeps both fingerprint domains distinct so the wrong domain
@@ -2704,7 +2704,7 @@ for (const operation of ['install', 'update', 'rollback']) test(`${operation} bi
     platform, architecture: 'x64', native: {}, store: { openMutation: () => session },
     acquisition, compatibility: () => {},
     observeApplication: () => assert.fail('probe stop precedes application observation'),
-    driver: {
+    serviceController: {
       probeInitialInstall: () => { assert.equal(entries.length, 0); return { platformPhase: 'absent' }; },
       probe: () => { throw probeStop; },
     },
@@ -2805,7 +2805,7 @@ for (const variant of ['durable-phase', 'missing-phase', 'mismatched-phase', 'pe
     const lifecycle = createServiceLifecycle({
       platform: 'win32', architecture: 'x64', native: {}, store: { openRecovery: () => session },
       observeApplication: () => assert.fail('false recovery must not replay a startup observer'),
-      driver: {
+      serviceController: {
         recoverTrialState: () => {
           calls.push('classify');
           if (variant === 'boundary-prefix') {
@@ -2865,10 +2865,10 @@ for (const variant of ['durable-phase', 'missing-phase', 'mismatched-phase', 'pe
 }
 
 // In-memory Linux contract fixtures only: the real lifecycle performs recovery,
-// while explicit session/driver doubles model durable writes and phase receipts.
+// while explicit session/service controller doubles model durable writes and phase receipts.
 // They do not qualify native locks, filesystem CAS, startup epochs, or systemd.
 function recoverySuccessFixture(classifier, recoveryClassification = classifier === 'uninstall' ? 'continue' : classifier, options = {}) {
-  const { session, driver, application: oldApplication, current, resource, entries, calls } = ownedMutationFixture('linux');
+  const { session, serviceController, application: oldApplication, current, resource, entries, calls } = ownedMutationFixture('linux');
   const seed = recoveryTransaction('prepared');
   const uninstall = classifier === 'uninstall';
   const operation = uninstall ? 'uninstall' : 'update';
@@ -3012,7 +3012,7 @@ function recoverySuccessFixture(classifier, recoveryClassification = classifier 
       calls.push('publish-current');
     };
   }
-  const appendDriverPhase = (phase, substep = 'observed') => {
+  const appendServiceControllerPhase = (phase, substep = 'observed') => {
     const previous = entries.at(-1);
     session.appendJournal(buildServiceTransaction({
       ...previous, phase, substep, previousJournalFingerprint: previous.transactionFingerprint,
@@ -3020,44 +3020,44 @@ function recoverySuccessFixture(classifier, recoveryClassification = classifier 
   };
   const trial = { resourceFingerprint: transition.platformResourceFingerprint };
   const observeApplication = () => { calls.push('observe-application'); return { ready: true }; };
-  driver.recoverTrialState = () => {
+  serviceController.recoverTrialState = () => {
     calls.push('classify');
     return { classification: recoveryClassification, phase: head.phase, trial };
   };
-  driver.probe = () => {
+  serviceController.probe = () => {
     calls.push('probe');
     return { platformPhase: 'trial', resourceFingerprint: transition.platformResourceFingerprint, resourceDescriptor: { botUnitSha256: 'f'.repeat(64) } };
   };
   if (uninstall) {
-    driver.publishSuppressedResource = () => assert.fail('uninstall recovery must not publish a candidate resource');
-    driver.stopAndQuiesce = function (input) {
+    serviceController.publishSuppressedResource = () => assert.fail('uninstall recovery must not publish a candidate resource');
+    serviceController.stopAndQuiesce = function (input) {
       assert.equal(recoveryClassification, 'stop-and-continue');
       assert.equal(entries.at(-1).phase, 'quiescent');
       assert.deepEqual(input, { expectedResourceFingerprint: transition.platformResourceFingerprint });
-      appendDriverPhase('stopping', 'intent');
+      appendServiceControllerPhase('stopping', 'intent');
       this.writes += 1;
       calls.push('stop');
-      appendDriverPhase('quiescent');
+      appendServiceControllerPhase('quiescent');
     };
   }
-  driver.startTrial = function (input) {
+  serviceController.startTrial = function (input) {
     assert.equal(uninstall || classifier === 'resume-activation', false);
     assert.deepEqual(input, { expectedResourceFingerprint: transition.platformResourceFingerprint });
-    if (classifier === 'retrial') appendDriverPhase('trial-start-intent', 'intent');
-    appendDriverPhase('trial-start-observed');
+    if (classifier === 'retrial') appendServiceControllerPhase('trial-start-intent', 'intent');
+    appendServiceControllerPhase('trial-start-observed');
     this.writes += 1;
     calls.push('start-trial');
     return trial;
   };
-  driver.runStartupGate = async ({ trial: suppliedTrial, observeApplication: observe }) => {
+  serviceController.runStartupGate = async ({ trial: suppliedTrial, observeApplication: observe }) => {
     assert.equal(uninstall, false);
     assert.equal(suppliedTrial, trial);
     assert.equal(observe, observeApplication);
     assert.deepEqual(await observe(), { ready: true });
-    if (classifier !== 'resume-activation') appendDriverPhase('startup-observed');
+    if (classifier !== 'resume-activation') appendServiceControllerPhase('startup-observed');
     calls.push('startup-gate');
   };
-  driver.armFinalRestart = function (input) {
+  serviceController.armFinalRestart = function (input) {
     assert.equal(uninstall, false);
     assert.equal(entries.at(-1).phase, 'startup-observed');
     assert.deepEqual(input, {
@@ -3067,10 +3067,10 @@ function recoverySuccessFixture(classifier, recoveryClassification = classifier 
     this.writes += 1;
     calls.push('arm-final');
   };
-  driver.enableFinal = function (input) {
+  serviceController.enableFinal = function (input) {
     assert.equal(uninstall, false);
     assert.deepEqual(input, { siblings: [] });
-    appendDriverPhase('activation-observed');
+    appendServiceControllerPhase('activation-observed');
     this.writes += 1;
     calls.push('enable-final');
     return { resourceFingerprint: finalResource.platformResourceFingerprint };
@@ -3078,7 +3078,7 @@ function recoverySuccessFixture(classifier, recoveryClassification = classifier 
   const lifecycle = createServiceLifecycle({
     platform: 'linux', architecture: 'x64', native: {},
     store: { openRecovery: () => { calls.push('open-recovery'); return session; } },
-    driver, observeApplication,
+    serviceController, observeApplication,
     ...options.lifecycleOptions,
   });
   const request = {
@@ -3086,7 +3086,7 @@ function recoverySuccessFixture(classifier, recoveryClassification = classifier 
     expected: { transactionId: head.transactionId, journalFingerprint: head.transactionFingerprint },
     acceptServiceDisruption: true,
   };
-  return { lifecycle, request, session, driver, entries, initialEntries, head, current, finalManifest, finalResource, calls };
+  return { lifecycle, request, session, serviceController, entries, initialEntries, head, current, finalManifest, finalResource, calls };
 }
 
 async function publicRecovery(fixture, boundary) {
@@ -3109,13 +3109,13 @@ for (const classifier of ['resume', 'retrial', 'resume-activation', 'uninstall']
   for (const boundary of ['cli', 'entrypoint']) {
     test(`real lifecycle ${classifier} recovery exposes exact public success through ${boundary}`, async () => {
       const fixture = recoverySuccessFixture(classifier);
-      const { session, driver, entries, initialEntries, head, calls } = fixture;
+      const { session, serviceController, entries, initialEntries, head, calls } = fixture;
       const result = await publicRecovery(fixture, boundary);
       assert.equal(result.receipt.status, 'ok', canonicalJson(result.receipt));
       if (boundary === 'entrypoint') assert.equal(result.exitCode, EXIT_CODES.ok);
       assert.ok(session.writes > 0);
-      assert.equal(driver.writes, classifier === 'uninstall' ? 1 : classifier === 'resume-activation' ? 2 : 3);
-      const writes = session.writes + driver.writes;
+      assert.equal(serviceController.writes, classifier === 'uninstall' ? 1 : classifier === 'resume-activation' ? 2 : 3);
+      const writes = session.writes + serviceController.writes;
       const expected = {
         status: 'ok', operation: 'recover', writes,
         receipt: { operation: 'recover', transactionId: head.transactionId, transactionFingerprint: entries.at(-1).transactionFingerprint, writes },
@@ -3177,7 +3177,7 @@ for (const classifier of ['resume', 'retrial', 'resume-activation', 'uninstall']
         code: refusal === 'missing-disruption' ? 'SERVICE_INVALID' : 'SERVICE_STALE', writes: 0,
       });
       assert.equal(fixture.session.writes, 0);
-      assert.equal(fixture.driver.writes, 0);
+      assert.equal(fixture.serviceController.writes, 0);
       assert.deepEqual(fixture.entries, fixture.initialEntries);
       assert.deepEqual(fixture.calls, refusal === 'missing-disruption' ? [] : ['open-recovery', 'session-close']);
     });
@@ -3187,13 +3187,13 @@ for (const classifier of ['resume', 'retrial', 'resume-activation', 'uninstall']
 for (const boundary of ['cli', 'entrypoint']) {
   test(`real lifecycle uninstall stop-and-continue preserves stop without candidate replay through ${boundary}`, async () => {
     const fixture = recoverySuccessFixture('uninstall', 'stop-and-continue');
-    const { session, driver, entries, head, calls, initialEntries } = fixture;
+    const { session, serviceController, entries, head, calls, initialEntries } = fixture;
     const result = await publicRecovery(fixture, boundary);
     assert.equal(result.receipt.status, 'ok', canonicalJson(result.receipt));
     if (boundary === 'entrypoint') assert.equal(result.exitCode, EXIT_CODES.ok);
-    assert.equal(driver.writes, 2);
+    assert.equal(serviceController.writes, 2);
     assert.ok(session.writes > 0);
-    const writes = session.writes + driver.writes;
+    const writes = session.writes + serviceController.writes;
     const expected = {
       status: 'ok', operation: 'recover', writes,
       receipt: { operation: 'recover', transactionId: head.transactionId, transactionFingerprint: entries.at(-1).transactionFingerprint, writes },
@@ -3244,7 +3244,7 @@ for (const classifier of ['resume', 'uninstall']) {
     const before = fixture.entries.slice();
     await assert.rejects(fixture.lifecycle.recover(fixture.request), { code: 'SERVICE_PENDING', writes: 0 });
     assert.equal(fixture.session.writes, 0);
-    assert.equal(fixture.driver.writes, 0);
+    assert.equal(fixture.serviceController.writes, 0);
     assert.deepEqual(fixture.entries, before);
     assert.deepEqual(fixture.calls, ['open-recovery', 'classify', 'session-close']);
   });
@@ -3262,7 +3262,7 @@ test('recovery refuses an unknown classifier without replay or synthetic proof',
   const lifecycle = createServiceLifecycle({
     platform: 'linux', architecture: 'x64', native: {},
     store: { openRecovery: () => session },
-    driver: { recoverTrialState: () => { calls.push('classify'); return { classification: 'unknown', phase: head.phase }; } },
+    serviceController: { recoverTrialState: () => { calls.push('classify'); return { classification: 'unknown', phase: head.phase }; } },
   });
   const request = {
     schemaVersion: 1, target: { component: 'bot' }, roles,
@@ -3286,7 +3286,7 @@ test('recovery refuses not-in-trial before any replay write', async () => {
   const lifecycle = createServiceLifecycle({
     platform: 'linux', architecture: 'x64', native: {},
     store: { openRecovery: () => session },
-    driver: { recoverTrialState: () => { calls.push('classify'); return { classification: 'not-in-trial', phase: head.phase }; } },
+    serviceController: { recoverTrialState: () => { calls.push('classify'); return { classification: 'not-in-trial', phase: head.phase }; } },
   });
   const request = {
     schemaVersion: 1, target: { component: 'bot' }, roles,
@@ -3299,7 +3299,7 @@ test('recovery refuses not-in-trial before any replay write', async () => {
 });
 
 for (const refusal of ['a relative publication root', 'a missing retained candidate reference']) {
-  test(`prepared recovery rejects ${refusal} before driver construction`, async () => {
+  test(`prepared recovery rejects ${refusal} before service controller construction`, async () => {
     const calls = [];
     const head = recoveryTransaction('prepared');
     const application = linuxApplicationManifest({
@@ -3340,7 +3340,7 @@ for (const refusal of ['a relative publication root', 'a missing retained candid
     };
     const lifecycle = createServiceLifecycle({
       platform: 'linux', architecture: 'x64', native: {}, store: { openRecovery: () => session },
-      driver: () => { calls.push('driver'); assert.fail('invalid publication authority must precede driver construction'); },
+      serviceController: () => { calls.push('service-controller'); assert.fail('invalid publication authority must precede service controller construction'); },
     });
     const request = {
       schemaVersion: 1, target: { component: 'bot' }, roles,
@@ -3366,7 +3366,7 @@ test('recovery refuses a named continuation when the journal head is not a compl
   const lifecycle = createServiceLifecycle({
     platform: 'linux', architecture: 'x64', native: {},
     store: { openRecovery: () => session },
-    driver: { recoverTrialState: () => { calls.push('classify'); return { classification: 'continue', phase: head.phase }; } },
+    serviceController: { recoverTrialState: () => { calls.push('classify'); return { classification: 'continue', phase: head.phase }; } },
   });
   const request = {
     schemaVersion: 1, target: { component: 'bot' }, roles,
@@ -3387,7 +3387,7 @@ test('recovery refuses a prepared continuation without acquisition and compatibi
   };
   const lifecycle = createServiceLifecycle({
     platform: 'linux', architecture: 'x64', native: {}, store: { openRecovery: () => session },
-    driver: { recoverTrialState: () => ({ classification: 'continue', phase: 'prepared' }) },
+    serviceController: { recoverTrialState: () => ({ classification: 'continue', phase: 'prepared' }) },
   });
   const request = {
     schemaVersion: 1, target: { component: 'bot' }, roles,
@@ -3416,10 +3416,10 @@ test('windows status authenticates the SCM resource fingerprint, never a Linux b
   });
   const applicationPublication = windowsApplicationPublication(retainedApplication);
   const shawlPublication = windowsShawlPublication(retainedShawl);
-  const driverLocks = Object.freeze({ kind: 'driver-locks' });
+  const serviceControllerLocks = Object.freeze({ kind: 'service controller-locks' });
   const session = {
     platform: 'win32', architecture: 'x64', component: 'bot', serviceKey: 'bot', writes: 0,
-    handoffDriverLocks: () => driverLocks,
+    handoffServiceControllerLocks: () => serviceControllerLocks,
     readManifest: () => ({ present: true, value: manifest }),
     readResourceProof: () => ({ present: true, value: { resourceProof, platformResourceFingerprint, rolesFingerprint: manifest.rolesFingerprint } }),
     readStartupProof: () => ({ present: false, value: null }), readManualCleanup: () => ({ present: false, value: null }),
@@ -3435,8 +3435,8 @@ test('windows status authenticates the SCM resource fingerprint, never a Linux b
   };
   const lifecycle = createServiceLifecycle({
     platform: 'win32', architecture: 'x64', store: { openReadOnly: () => session },
-    driver: ({ release, publicationReceipts, locks }) => {
-      assert.equal(locks, driverLocks);
+    serviceController: ({ release, publicationReceipts, locks }) => {
+      assert.equal(locks, serviceControllerLocks);
       assert.equal(release.entrypointPath, applicationPublication.locations[0].absolutePath);
       assert.equal(release.entrypointSha256, applicationPublication.locations[0].fileSha256);
       assert.equal(release.supervisorPath, shawlPublication.locations[0].absolutePath);
@@ -3457,7 +3457,7 @@ test('windows status authenticates the SCM resource fingerprint, never a Linux b
   };
   const wrappedLifecycle = createServiceLifecycle({
     platform: 'win32', architecture: 'x64', store: { openReadOnly: () => wrappedSession },
-    driver: { probe: () => ({ platformPhase: 'final', resourceFingerprint: platformResourceFingerprint, resourceDescriptor: { botUnitSha256: 'f'.repeat(64) }, service: 'stopped', activation: 'enabled', tree: 'empty' }) },
+    serviceController: { probe: () => ({ platformPhase: 'final', resourceFingerprint: platformResourceFingerprint, resourceDescriptor: { botUnitSha256: 'f'.repeat(64) }, service: 'stopped', activation: 'enabled', tree: 'empty' }) },
   });
   await assert.rejects(
     wrappedLifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles: windowsRoles }),
@@ -3522,7 +3522,7 @@ for (const failProbe of [0, 1, 2]) {
     fixture.session.close = () => { closes += 1; throw cleanup; };
     const lifecycle = createServiceLifecycle({
       platform: 'linux', architecture: 'x64', store: fixture.store,
-      driver: { probe: async () => {
+      serviceController: { probe: async () => {
         probes += 1;
         await Promise.resolve();
         if (probes === failProbe) throw primary;
@@ -3710,14 +3710,14 @@ for (const primary of [Object.freeze(Object.assign(new Error('frozen first prima
   });
 }
 
-test('absent status closes once without constructing a driver; cleanup writes refuse prepared success', async () => {
+test('absent status closes once without constructing a service controller; cleanup writes refuse prepared success', async () => {
   for (const cleanupWrites of [0, 3]) {
     const fixture = readOnlyFixture();
     let closes = 0;
     fixture.session.close = () => { closes += 1; fixture.session.writes += cleanupWrites; };
     const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store: fixture.store,
       observeLinuxAbsence: fixture.observeLinuxAbsence,
-      createDriver: () => assert.fail('absent status must not construct a driver') });
+      createServiceController: () => assert.fail('absent status must not construct a service controller') });
     const pending = lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles });
     if (cleanupWrites) await assert.rejects(pending, (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.writes === cleanupWrites);
     else assert.equal((await pending).ownership, 'absent');
@@ -3762,7 +3762,7 @@ for (const existingLifecycleError of [false, true]) {
       Object.freeze(original);
     }
     let beforeCleanup;
-    fixture.driver.startTrial = () => { beforeCleanup = fixture.session.writes + fixture.driver.writes; throw original; };
+    fixture.serviceController.startTrial = () => { beforeCleanup = fixture.session.writes + fixture.serviceController.writes; throw original; };
     fixture.session.close = () => { fixture.calls.push('session-close'); fixture.session.writes += 4; throw new Error('secondary close'); };
     await assert.rejects(fixture.lifecycle.recover(fixture.request), (error) => {
       assert.notEqual(beforeCleanup, undefined, 'reach the classified recovery edge');
@@ -3788,14 +3788,14 @@ function forbidRecoveryContinuation(fixture) {
     fixture.calls.push(`forbidden:${name}`);
     assert.fail(`unapproved recovery entered ${name}`);
   };
-  for (const name of recoveryActions) fixture.driver[name] = forbidden(name);
+  for (const name of recoveryActions) fixture.serviceController[name] = forbidden(name);
   for (const name of ['readApplicationFloor', 'publishTombstone']) fixture.session[name] = forbidden(name);
 }
 
 // Model a virtual pending head: the journal reader includes it, but the
 // classifier must append those exact bytes to the physical fixture journal.
 function resolveRecoveryPending(fixture, result) {
-  const { session, driver, entries, head, calls } = fixture;
+  const { session, serviceController, entries, head, calls } = fixture;
   assert.equal(entries.pop(), head);
   const readJournal = session.readJournal;
   let pending = head;
@@ -3803,7 +3803,7 @@ function resolveRecoveryPending(fixture, result) {
     ...readJournal(), entries: [...entries, pending],
     head: { present: true, value: pending }, pending,
   };
-  driver.recoverTrialState = () => {
+  serviceController.recoverTrialState = () => {
     calls.push('classify');
     session.appendJournal(pending);
     pending = null;
@@ -3849,7 +3849,7 @@ for (const [classification, phase, firstAction, operation] of disruptiveRecovery
       });
       fixture.request.acceptServiceDisruption = accepted;
       if (accepted) {
-        for (const name of recoveryActions) fixture.driver[name] = enter(name);
+        for (const name of recoveryActions) fixture.serviceController[name] = enter(name);
         fixture.session.readApplicationFloor = () => ({ floor: {
           committedSequence: fixture.head.candidate.releaseSequence,
           committedManifestFingerprint: fixture.head.candidate.applicationManifestFingerprint,
@@ -3868,7 +3868,7 @@ for (const [classification, phase, firstAction, operation] of disruptiveRecovery
         assert.deepEqual(entered, []);
         assert.deepEqual(fixture.entries, fixture.initialEntries);
         assert.equal(fixture.session.writes, 0);
-        assert.equal(fixture.driver.writes, 0);
+        assert.equal(fixture.serviceController.writes, 0);
         assert.deepEqual(fixture.calls, ['open-recovery', 'classify', 'session-close']);
       }
     });
@@ -3887,7 +3887,7 @@ for (const accepted of [false, true]) {
         ...(variant === 'conflicting' ? { recovery: 'retrial' } : {}),
       };
       if (counted) resolveRecoveryPending(fixture, result);
-      else fixture.driver.recoverTrialState = () => { fixture.calls.push('classify'); return result; };
+      else fixture.serviceController.recoverTrialState = () => { fixture.calls.push('classify'); return result; };
       if (variant === 'null-transaction') {
         // Deliberately malformed reader view, not a native-store reachability
         // claim. The optional pending append still uses the valid original
@@ -3909,7 +3909,7 @@ for (const accepted of [false, true]) {
         code: 'SERVICE_PENDING', operation: 'recover', writes: counted ? 1 : 0,
       });
       assert.equal(fixture.session.writes, counted ? 1 : 0);
-      assert.equal(fixture.driver.writes, 0);
+      assert.equal(fixture.serviceController.writes, 0);
       assert.equal(fixture.session.readJournal().pending, null);
       assert.deepEqual(fixture.entries, fixture.initialEntries);
       assert.deepEqual(fixture.calls, ['open-recovery', 'classify', ...(counted ? [fixture.head.phase] : []), 'session-close']);
@@ -3924,7 +3924,7 @@ for (const accepted of [false, true]) {
       code: 'SERVICE_STALE', operation: 'recover', writes: 0,
     });
     assert.equal(fixture.session.writes, 0);
-    assert.equal(fixture.driver.writes, 0);
+    assert.equal(fixture.serviceController.writes, 0);
     assert.deepEqual(fixture.calls, ['open-recovery', 'session-close']);
   });
 }
@@ -3933,8 +3933,8 @@ for (const boundary of ['cli', 'entrypoint']) {
   test(`recovery false exposes exact absorbing manual evidence through ${boundary}`, async () => {
     const fixture = recoverySuccessFixture('resume', 'manual-cleanup');
     fixture.request.acceptServiceDisruption = false;
-    const classify = fixture.driver.recoverTrialState;
-    fixture.driver.recoverTrialState = () => ({ ...classify(), reason: 'platform-evidence-gap' });
+    const classify = fixture.serviceController.recoverTrialState;
+    fixture.serviceController.recoverTrialState = () => ({ ...classify(), reason: 'platform-evidence-gap' });
     let manual = { present: false, value: null };
     fixture.session.readManualCleanup = () => manual;
     fixture.session.publishManualCleanup = (value, expected) => {
@@ -3964,7 +3964,7 @@ for (const boundary of ['cli', 'entrypoint']) {
       blockedUntilOperatorAction: true,
     }));
     assert.equal(fixture.session.writes, 1);
-    assert.equal(fixture.driver.writes, 0);
+    assert.equal(fixture.serviceController.writes, 0);
     assert.deepEqual(fixture.entries, fixture.initialEntries);
     assert.deepEqual(fixture.calls, ['open-recovery', 'classify', 'probe', 'manual-marker', 'session-close']);
   });
@@ -4017,7 +4017,7 @@ for (const boundary of ['cli', 'entrypoint']) {
       assert.equal(result.receipt.status, 'ok', canonicalJson(result.receipt));
       if (boundary === 'entrypoint') assert.equal(result.exitCode, EXIT_CODES.ok);
       assert.equal(result.receipt.writes, fixture.session.writes);
-      assert.equal(fixture.driver.writes, 0);
+      assert.equal(fixture.serviceController.writes, 0);
       assert.equal(result.serialized, `${canonicalJson(result.receipt)}\n`);
       assert.equal(fixture.entries.at(-1).phase, 'committed');
       assert.deepEqual(fixture.entries.slice(fixture.initialEntries.length).map(entry => entry.phase),
@@ -4051,8 +4051,8 @@ for (const classification of ['stop-and-continue', 'retrial', 'resume-activation
 test('recovery captures false before a classifier mutates the caller request', async () => {
   const fixture = recoverySuccessFixture('resume');
   fixture.request.acceptServiceDisruption = false;
-  const classify = fixture.driver.recoverTrialState;
-  fixture.driver.recoverTrialState = () => {
+  const classify = fixture.serviceController.recoverTrialState;
+  fixture.serviceController.recoverTrialState = () => {
     fixture.request.acceptServiceDisruption = true;
     return classify();
   };
@@ -4065,7 +4065,7 @@ test('recovery captures false before a classifier mutates the caller request', a
 test('recovery false counts classifier phase promotion without adopting the advanced route', async () => {
   const fixture = recoverySuccessFixture('resume', 'resume', { substep: 'action' });
   fixture.request.acceptServiceDisruption = false;
-  fixture.driver.recoverTrialState = () => {
+  fixture.serviceController.recoverTrialState = () => {
     fixture.calls.push('classify');
     for (const phase of ['trial-start-intent', 'trial-start-observed']) {
       const previous = fixture.entries.at(-1);
@@ -4083,15 +4083,15 @@ test('recovery false counts classifier phase promotion without adopting the adva
 });
 
 for (const closeFails of [false, true]) {
-  test(`recovery false counts aliased session/driver once with cleanup failure=${closeFails}`, async () => {
+  test(`recovery false counts aliased session/service controller once with cleanup failure=${closeFails}`, async () => {
     const fixture = recoverySuccessFixture('resume');
     fixture.request.acceptServiceDisruption = false;
     resolveRecoveryPending(fixture, { classification: 'resume', phase: fixture.head.phase });
     forbidRecoveryContinuation(fixture);
-    Object.assign(fixture.session, fixture.driver);
+    Object.assign(fixture.session, fixture.serviceController);
     const lifecycle = createServiceLifecycle({
       platform: 'linux', architecture: 'x64', native: {},
-      store: { openRecovery: () => fixture.session }, driver: fixture.session,
+      store: { openRecovery: () => fixture.session }, serviceController: fixture.session,
       observeApplication: () => assert.fail('false must not observe startup'),
     });
     let closes = 0;
@@ -4120,12 +4120,12 @@ for (const closeFails of [false, true]) {
 }
 
 for (const unknownWrites of [false, true]) {
-  test(`status refuses prepared success when a driver suppresses its cleanup refusal (unknown=${unknownWrites})`, async () => {
+  test(`status refuses prepared success when a service controller suppresses its cleanup refusal (unknown=${unknownWrites})`, async () => {
     const fixture = readOnlyFixture();
     fixture.session.readJournal = () => ({ entries: [{ phase: 'committed' }], pending: null });
     let probes = 0;
     let closes = 0;
-    const driver = { get writes() { return calls.writes; }, probe() {
+    const serviceController = { get writes() { return calls.writes; }, probe() {
       probes += 1;
       if (probes === 1) {
         assert.throws(() => calls.withScopeSpan('probe', () => calls.invoke('open_linux_service_scope')),
@@ -4133,13 +4133,13 @@ for (const unknownWrites of [false, true]) {
       }
       return { platformPhase: 'absent' };
     } };
-    const calls = createServiceDriverCallsInternal({
+    const calls = createServiceControllerCallsInternal({
       open_linux_service_scope() { return { handle: {}, writes: 0 }; },
       close_service_handle() { closes += 1; throw Object.assign(new Error('private close'), {
         code: 'SERVICE_IO_FAILED', writes: unknownWrites ? undefined : 0,
       }); },
-    }, driver);
-    const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store: fixture.store, driver });
+    }, serviceController);
+    const lifecycle = createServiceLifecycle({ platform: 'linux', architecture: 'x64', store: fixture.store, serviceController });
     await assert.rejects(lifecycle.status({ schemaVersion: 1, target: { component: 'bot' }, roles }),
       (error) => error.code === 'SERVICE_MANUAL_CLEANUP');
     assert.equal(probes, 2);

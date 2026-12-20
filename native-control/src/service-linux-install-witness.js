@@ -474,7 +474,7 @@ function validateJournal(value, trial, binding, resourceFingerprint, requireReco
 }
 
 /**
- * arm() precedes systemctl start. observeApplication is the driver's existing
+ * arm() precedes systemctl start. observeApplication is the service controller's existing
  * callback; null means only "still waiting for this operation's PONG".
  * revalidate(trial, 'trial'|'final-restart-armed') is awaited immediately before
  * restart-policy publication and enablement respectively. close() retires only

@@ -122,7 +122,7 @@ original-process stop policy are not activated by this step.
 
 **Network choice for this test only.** No production service requires a
 network namespace, a local registry, or a loopback-only endpoint. In a fresh
-test input retain both original systemd sources (the driver reads both, but
+test input retain both original systemd sources (the service controller reads both, but
 does not install a bot). Before discovery, set
 `controller/native-control/src/service-linux-first-install-network.js` (0444)
 to exactly one of these single lines with a final LF:
@@ -340,7 +340,7 @@ the last epoch checks, and `journal` the retained log boundary or records.
 value. Missing or partial lines are inconclusive. A diagnostic is not proof
 of daemon state, rollback, or permission to retry.
 
-The private first-install driver treats an initial Linux `D` (uninterruptible
+The private first-install service controller treats an initial Linux `D` (uninterruptible
 wait) sample as inconclusive only for the daemon it just started. It waits
 100 ms between observations, sharing the 30 start polls and the original
 60-second startup deadline. It does not issue another start. Only `R` or
@@ -351,7 +351,7 @@ identity drift cannot produce an observed trial. `start.process-time`
 identifies a clock or deadline refusal during the wait or its final checks;
 `start.process-state` identifies exhausted or invalid state samples.
 A temporary `D` alone is not a terminal diagnostic. This allowance does not apply to a pending action,
-recovery, subsequent startup checks or the stock driver.
+recovery, subsequent startup checks or the stock service controller.
 
 **V3 protected evidence.** Require a fresh measurement and matching candidate
 `evidenceProfile`. Package transactions, application bindings, external report
@@ -632,7 +632,7 @@ when sealing directories or publishing the release.
 
 When the internal lifecycle finds a managed service manifest, it reads the
 retained, signed application metadata from the protected store before
-constructing the Linux driver. The fingerprint, service identity, target
+constructing the Linux service controller. The fingerprint, service identity, target
 architecture and component entrypoint must match. This check neither starts
 a service nor enables the standalone CLI's systemd lookup.
 
@@ -729,7 +729,7 @@ root: the loader and the exact inventory bytes still require independent
 authentication and lifetime protection before use. Neither tool enables
 `status` or changes systemd.
 
-**Managed-unit compatibility:** The managed driver requires all 45 requested properties
+**Managed-unit compatibility:** The managed service controller requires all 45 requested properties
 from `systemctl show`. On the Ubuntu 26.04.1 WSL test host (systemd 259),
 `systemd-journald.service` returned 44: `EnvironmentFiles` was omitted even
 with `--all`. A separate D-Bus read confirmed that this property existed as
@@ -838,4 +838,4 @@ follow-up is **not a veto of the current turn** and is not a branch-protection
 rule. For a process that consumes completion (e.g. an external pipeline), use
 the host command's exit status, not the agent's final text.
 
-Native inventory/serving remains fail-closed: native serving is off by default and becomes eligible only when `GJC_NATIVE_WORKSPACE_SERVING` is exactly `"1"` **and** a receipt capability is advertised. That condition is not live serving-on evidence. G003's fake-native driver and modeled tests are contract evidence only; they are not disposable-host systemd, ACL, boot/readiness, journald, or relay proof. Platform evidence remains limited until a separately authorized disposable Linux host supplies those artifacts. See [native-control](../../../native-control/README.md) and [deployment verification](../../daemon-workspace-verification.md).
+Native inventory/serving remains fail-closed: native serving is off by default and becomes eligible only when `GJC_NATIVE_WORKSPACE_SERVING` is exactly `"1"` **and** a receipt capability is advertised. That condition is not live serving-on evidence. G003's fake-native service controller and modeled tests are contract evidence only; they are not disposable-host systemd, ACL, boot/readiness, journald, or relay proof. Platform evidence remains limited until a separately authorized disposable Linux host supplies those artifacts. See [native-control](../../../native-control/README.md) and [deployment verification](../../daemon-workspace-verification.md).

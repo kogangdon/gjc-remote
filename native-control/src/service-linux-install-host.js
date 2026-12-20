@@ -9,7 +9,7 @@ import { createLinuxInstallStoreInternal, observeServiceCleanupOutcomeInternal }
 import { createServiceLifecycle } from './service-lifecycle.js';
 import { createLinuxPackageAcquisitionInternal } from './service-acquisition.js';
 import { LINUX_PACKAGE_PROFILE } from '@gjc-remote/shared/service-lifecycle-envelope';
-import { createLinuxFirstInstallDriver, linuxServiceResourceFingerprint } from './service-linux.js';
+import { createLinuxFirstInstallController, linuxServiceResourceFingerprint } from './service-linux.js';
 import {
   FIRST_INSTALL_MANIFEST, verifyLinuxFirstInstallCandidate,
   closeLinuxFirstInstallCandidate,
@@ -103,9 +103,9 @@ const trialLabels = new Set([
     'order', 'prefix'].map((key) => `journal.${key}`),
 ]);
 
-function reportTrialFailure(driver) {
+function reportTrialFailure(serviceController) {
   try {
-    const label = driver?.firstInstallTrialDiagnostic();
+    const label = serviceController?.firstInstallTrialDiagnostic();
     if (!trialLabels.has(label)) return;
     // The operator owns the redirection. Never create/open a diagnostic path
     // or send to a terminal, pipe, other file or aliased receipt descriptor.
@@ -145,7 +145,7 @@ export function createLinuxFirstInstallHost({ installation, context }) {
   return Object.freeze({ async install(request) {
     if (used || context.request !== request) throw installRefusal();
     used = true;
-    let writes = 0, ambiguous = false, invoked = false, lifecycleWrites = 0, result, primary, observation, candidate, driver;
+    let writes = 0, ambiguous = false, invoked = false, lifecycleWrites = 0, result, primary, observation, candidate, serviceController;
     const checkpoint = () => { if (context.signal?.aborted) throw installRefusal('SERVICE_ABORTED'); };
     try {
       if (!acceptedRequest.equals(canonicalJsonBytes(request))) throw installRefusal('SERVICE_STALE');
@@ -165,35 +165,35 @@ export function createLinuxFirstInstallHost({ installation, context }) {
       const { createLinuxFirstInstallInvoke } = await import('./service-linux-install-command.js');
       checkpoint();
       const invoke = createLinuxFirstInstallInvoke({generation:binding.generation,target:binding.target});
-      let driverSession, hostState;
+      let serviceControllerSession, hostState;
       const store = createLinuxInstallStoreInternal({
         native, roles: binding.roles, target: binding.target, platform: 'linux', architecture: 'x64',
       }, authority.installSession, Object.freeze({
         candidate, compatibility, binding, request, checkpoint,
         preparedState(session) {
-          if (!hostState || session !== driverSession) throw installRefusal('SERVICE_STALE');
+          if (!hostState || session !== serviceControllerSession) throw installRefusal('SERVICE_STALE');
           return hostState;
         },
       }));
-      const driverFor = ({ session, locks, release }) => {
+      const serviceControllerFor = ({ session, locks, release }) => {
         if (!release || release.applicationManifestFingerprint !== FIRST_INSTALL_MANIFEST || session.serviceKey !== binding.serviceKey ||
-            (driverSession && session !== driverSession)) throw installRefusal('SERVICE_SCOPE_MISMATCH');
-        if (!driver) {
-          driverSession = session;
-          driver = createLinuxFirstInstallDriver({ native,session,locks,invoke,roles:binding.roles,configuration:binding.configuration,
+            (serviceControllerSession && session !== serviceControllerSession)) throw installRefusal('SERVICE_SCOPE_MISMATCH');
+        if (!serviceController) {
+          serviceControllerSession = session;
+          serviceController = createLinuxFirstInstallController({ native,session,locks,invoke,roles:binding.roles,configuration:binding.configuration,
             clock:undefined,sleep:undefined,templates:undefined }, checkpoint);
         }
-        return driver;
+        return serviceController;
       };
       const life = createServiceLifecycle({ native,store,platform:'linux',architecture:'x64',
         acquisition: ({session}) => createLinuxPackageAcquisitionInternal({session,native,source:binding.source}, candidate),
-        createDriver: driverFor,
-        planResource({session,release}) { checkpoint(); return driverFor({session,release,locks:session.handoffDriverLocks()}).planFirstInstallResource(release); },
+        createServiceController: serviceControllerFor,
+        planResource({session,release}) { checkpoint(); return serviceControllerFor({session,release,locks:session.handoffServiceControllerLocks()}).planFirstInstallResource(release); },
         async compatibility({session,release}) {
           checkpoint(); if (release.applicationManifestFingerprint !== candidate.manifest.manifestFingerprint) throw installRefusal('SERVICE_SCOPE_MISMATCH');
-          // The lifecycle owns the guarded driver and has obtained the initial
+          // The lifecycle owns the guarded service controller and has obtained the initial
           // manager/native absence evidence before calling this hook.
-          if (driverSession !== session) throw installRefusal('SERVICE_STALE');
+          if (serviceControllerSession !== session) throw installRefusal('SERVICE_STALE');
           checkpoint();
           try {
             hostState = prepareHostState.prepare(session);
@@ -222,7 +222,7 @@ export function createLinuxFirstInstallHost({ installation, context }) {
             await witness.arm({ ...info, daemonImage, restartArmedResourceFingerprint,
               captureTrialEvidence(trial, query) {
                 if (query?.signal?.aborted) throw installRefusal('SERVICE_ABORTED');
-                return driver.captureFirstInstallTrialEvidence(trial, query.phase);
+                return serviceController.captureFirstInstallTrialEvidence(trial, query.phase);
               } });
             checkpoint();
           },
@@ -270,7 +270,7 @@ export function createLinuxFirstInstallHost({ installation, context }) {
       try { await witness.close(); } catch { ambiguous = true; primary ??= installRefusal('SERVICE_MANUAL_CLEANUP'); }
     }
     const total = writes + lifecycleWrites;
-    if (primary) reportTrialFailure(driver);
+    if (primary) reportTrialFailure(serviceController);
     if (!validCount(total)) throw installRefusal('SERVICE_MANUAL_CLEANUP', Math.max(writes,lifecycleWrites), true);
     if (primary) throw installRefusal(primary.code,total,ambiguous);
     return Object.freeze({...result,writes:total});

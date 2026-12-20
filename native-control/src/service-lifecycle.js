@@ -60,18 +60,18 @@ function required(object, name, operation, ...args) {
 async function requiredAsync(object, name, operation, ...args) {
   return Promise.resolve(required(object, name, operation, ...args));
 }
-function writesOf(session, driver) {
+function writesOf(session, serviceController) {
   return (Number.isSafeInteger(session?.writes) ? session.writes : 0) +
-    (driver !== session && Number.isSafeInteger(driver?.writes) ? driver.writes : 0);
+    (serviceController !== session && Number.isSafeInteger(serviceController?.writes) ? serviceController.writes : 0);
 }
-async function settleLifecycleCleanup(subject, session, acquisition, primary, operation, driver) {
+async function settleLifecycleCleanup(subject, session, acquisition, primary, operation, serviceController) {
   const failures = [];
   try { await acquisition?.close?.(); } catch (error) { failures.push(error); }
   try { required(session, 'close', 'close_service_store'); } catch (error) { failures.push(error); }
-  const evidence = recordServiceCleanupOutcomeInternal(subject, primary.hasPrimary, primary.value, failures, session, writesOf(session, driver), driver);
+  const evidence = recordServiceCleanupOutcomeInternal(subject, primary.hasPrimary, primary.value, failures, session, writesOf(session, serviceController), serviceController);
   if (!primary.hasPrimary && (failures.length !== 0 || evidence.writes === null ||
       evidence.cleanup?.blockedUnattempted > 0 || evidence.cleanup?.attemptedUnconfirmed > 0)) {
-    fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, driver));
+    fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, serviceController));
   }
 }
 function nonce() { return randomBytes(16).toString('hex'); }
@@ -195,7 +195,7 @@ function bootFingerprint(platform, bootId) {
 }
 
 // Linux's native resource fingerprint is a hash of the complete descriptor
-// (unit/drop-in bytes, enablement link, and manager state).  The Linux driver
+// (unit/drop-in bytes, enablement link, and manager state).  The Linux service controller
 // also needs the hash of the primary unit/drop-in bytes for its on-disk CAS;
 // these are deliberately different authorities.
 function rawResourceSha256(probe, component) {
@@ -705,8 +705,8 @@ export class ServiceLifecycle {
   #preflight(operation, request) {
     if (!this.#options.store) fail('SERVICE_INVALID', 'open_service_store');
     // Status is probe-only. Linux absence uses its narrow manager observer;
-    // mutation-driver construction still requires existing durable evidence.
-    if (operation !== 'status' && !this.#options.driver && typeof this.#options.createDriver !== 'function') fail('SERVICE_INVALID', 'create_service_driver');
+    // mutation service controller construction still requires existing durable evidence.
+    if (operation !== 'status' && !this.#options.serviceController && typeof this.#options.createServiceController !== 'function') fail('SERVICE_INVALID', 'create_service_driver');
     if (MUTATIONS.has(operation)) {
       if (!this.#options.native) fail('SERVICE_INVALID', 'create_service_driver');
       if (operation !== 'uninstall' && typeof this.#options.observeApplication !== 'function') fail('SERVICE_INVALID', 'run_startup_gate');
@@ -772,20 +772,20 @@ export class ServiceLifecycle {
       return session;
     }
   }
-  async #driver(session, request, release) {
-    if (!this.#options.driver && typeof this.#options.createDriver !== 'function') fail('SERVICE_INVALID', 'create_service_driver');
+  async #serviceController(session, request, release) {
+    if (!this.#options.serviceController && typeof this.#options.createServiceController !== 'function') fail('SERVICE_INVALID', 'create_service_driver');
     const context = {
       session, request, release, native: this.#options.native,
       publicationReceipts: release?.publicationReceipts ?? null,
     };
-    if (typeof session?.handoffDriverLocks === 'function') {
-      context.locks = required(session, 'handoffDriverLocks', 'handoff_driver_locks');
-    } else if (typeof this.#options.createDriver === 'function' || typeof this.#options.driver === 'function') {
+    if (typeof session?.handoffServiceControllerLocks === 'function') {
+      context.locks = required(session, 'handoffServiceControllerLocks', 'handoff_driver_locks');
+    } else if (typeof this.#options.createServiceController === 'function' || typeof this.#options.serviceController === 'function') {
       fail('SERVICE_INVALID', 'handoff_driver_locks');
     }
-    const driver = typeof this.#options.driver === 'function' ? await this.#options.driver(context) : this.#options.driver ?? await this.#options.createDriver(context);
-    if (!driver || typeof driver !== 'object') fail('SERVICE_INVALID', 'create_service_driver');
-    return driver;
+    const serviceController = typeof this.#options.serviceController === 'function' ? await this.#options.serviceController(context) : this.#options.serviceController ?? await this.#options.createServiceController(context);
+    if (!serviceController || typeof serviceController !== 'object') fail('SERVICE_INVALID', 'create_service_driver');
+    return serviceController;
   }
   async #acquisition(session, request) {
     const sourceDescription = request.source ?? this.#options.recoverySource;
@@ -810,7 +810,7 @@ export class ServiceLifecycle {
     const previous = journal.entries.at(-1);
     return required(session, 'appendJournal', 'append_service_journal', buildServiceTransaction({ ...tx, phase, substep, previousJournalFingerprint: previous?.transactionFingerprint ?? tx.previousJournalFingerprint ?? null }));
   }
-  async #persistManual(session, tx, operation, error, driver) {
+  async #persistManual(session, tx, operation, error, serviceController) {
     // A failed manual marker publication leaves the transaction ambiguous. Do
     // not let that secondary failure disappear behind the original error: the
     // caller must receive a bounded manual-cleanup refusal instead.
@@ -819,14 +819,14 @@ export class ServiceLifecycle {
       sanitized.name = 'ServiceLifecycleError';
       sanitized.code = 'SERVICE_MANUAL_CLEANUP';
       sanitized.operation = operation;
-      sanitized.writes = writesOf(session, driver);
+      sanitized.writes = writesOf(session, serviceController);
       sanitized.ambiguous = true;
       throw sanitized;
     };
     if (!tx || typeof session?.publishManualCleanup !== 'function') return persistFailure();
     const code = safeErrorCode(error);
     const requestedReason = safeErrorReason(error);
-    // Native drivers use more detailed drift labels than the shared envelope
+    // Native service controllers use more detailed drift labels than the shared envelope
     // permits. Preserve recognized reasons and classify every other mismatch
     // as an evidence gap rather than constructing an invalid record.
     let reason = 'platform-evidence-gap';
@@ -843,7 +843,7 @@ export class ServiceLifecycle {
             ? 'restore-recorded-predecessor'
             : 'repair-protected-control-store';
     try {
-      const observed = typeof driver?.probe === 'function' ? driver.probe() : null;
+      const observed = typeof serviceController?.probe === 'function' ? serviceController.probe() : null;
       const latest = session.readJournal().entries.at(-1) ?? tx;
       const observedFingerprint = validHash(observed?.resourceFingerprint) ? observed.resourceFingerprint : null;
       const observedDisposition = observed?.ownership === 'foreign' ? 'foreign'
@@ -878,7 +878,7 @@ export class ServiceLifecycle {
           request.source.kind !== 'offline' || request.expected.applicationSequenceFloor !== 0))) {
       fail('SERVICE_INVALID', 'recheck_install_compatibility');
     }
-    const session = this.#openMutation(operation, request, platform); let driver = null; let acquisition = null; let tx = null;
+    const session = this.#openMutation(operation, request, platform); let serviceController = null; let acquisition = null; let tx = null;
     let finalCompatibilityPending = false;
     const checkInstallWork = () => {
       if (installChecks !== undefined) required(installChecks, 'checkpoint', 'check_first_install');
@@ -893,7 +893,7 @@ export class ServiceLifecycle {
       const manual = required(session, 'readManualCleanup', 'read_manual_cleanup');
       const startup = required(session, 'readStartupProof', 'read_startup_proof');
       // Compare both sequence floors while the session still has the
-      // artifact fence and before constructing a driver or appending the
+      // artifact fence and before constructing a service controller or appending the
       // prepared journal edge.
       // Rollback has no caller-supplied floor CAS: its retained publication
       // and the current stable floor witness are admitted together by the
@@ -921,14 +921,14 @@ export class ServiceLifecycle {
       }
       if (manual.present || journal.pending !== null || (journal.entries.at(-1) && journal.entries.at(-1).phase !== 'committed')) fail(manual.present ? 'SERVICE_MANUAL_CLEANUP' : 'SERVICE_PENDING', operation);
       // The store binds roles/configuration in every durable manifest.  Check
-      // that authority before constructing a driver or appending `prepared`.
+      // that authority before constructing a service controller or appending `prepared`.
       const requestedRolesFingerprint = serviceRolesFingerprint(request.roles, platform);
       if (current.present && (current.value.rolesFingerprint !== requestedRolesFingerprint ||
           !same(current.value.roles, request.roles))) fail('SERVICE_SCOPE_MISMATCH', operation);
       const oldManifest = current.present ? current.value : { serviceGeneration: 0, manifestFingerprint: null, applicationManifestFingerprint: null, shawlManifestFingerprint: null, component: request.target.component, serviceKey: session.serviceKey, platform, architecture, configuration: request.configuration };
-      const driverRequest = request.configuration ? request : { ...request, configuration: oldManifest.configuration };
-      if (!driverRequest.configuration) fail('SERVICE_SCOPE_MISMATCH', operation);
-      const boundConfigurationFingerprint = serviceConfigurationFingerprint(driverRequest.configuration, { component: request.target.component, platform });
+      const serviceControllerRequest = request.configuration ? request : { ...request, configuration: oldManifest.configuration };
+      if (!serviceControllerRequest.configuration) fail('SERVICE_SCOPE_MISMATCH', operation);
+      const boundConfigurationFingerprint = serviceConfigurationFingerprint(serviceControllerRequest.configuration, { component: request.target.component, platform });
       if (current.present && current.value.configurationFingerprint !== boundConfigurationFingerprint) fail('SERVICE_SCOPE_MISMATCH', operation);
       if (currentResource.present && (currentResource.value.rolesFingerprint !== requestedRolesFingerprint || currentResource.value.configurationFingerprint !== boundConfigurationFingerprint)) fail('SERVICE_SCOPE_MISMATCH', operation);
       const oldResource = currentResource.present ? currentResource.value : { resourceProof: null, platformResourceFingerprint: null };
@@ -948,7 +948,7 @@ export class ServiceLifecycle {
           required(session, 'assertApplicationRollback', 'assert_application_rollback', { manifest: retainedManifest, publication: previousApplicationPublication });
         } catch (error) {
           if (['SERVICE_SCOPE_MISMATCH', 'SERVICE_STALE'].includes(error?.code)) throw error;
-          fail('SERVICE_PENDING', operation, writesOf(session, driver), error);
+          fail('SERVICE_PENDING', operation, writesOf(session, serviceController), error);
         }
         let retainedShawlManifest = null;
         let previousShawlPublication = null;
@@ -961,7 +961,7 @@ export class ServiceLifecycle {
             required(session, 'assertShawlRollback', 'assert_shawl_rollback', { manifest: retainedShawlManifest, publication: previousShawlPublication });
           } catch (error) {
             if (['SERVICE_SCOPE_MISMATCH', 'SERVICE_STALE'].includes(error?.code)) throw error;
-            fail('SERVICE_PENDING', operation, writesOf(session, driver), error);
+            fail('SERVICE_PENDING', operation, writesOf(session, serviceController), error);
           }
         }
         release = normalizeRelease({ manifest: retainedManifest, shawlManifest: retainedShawlManifest, applicationManifestFingerprint: retainedManifest.manifestFingerprint, shawlManifestFingerprint: retainedShawlManifest?.manifestFingerprint ?? (platform === 'win32' ? old.shawlManifestFingerprint : null), releaseSequence: retainedManifest.releaseSequence, releaseTreeFingerprint: retainedManifest.inventory?.treeFingerprint ?? retainedManifest.releaseTreeFingerprint, compatibilityFingerprint: retainedManifest.compatibilityFingerprint ?? hash(retainedManifest.compatibility ?? {}), entrypointPath: retainedManifest.entrypointPath ?? retainedManifest.entrypoints?.[request.target.component] }, request, platform);
@@ -1032,13 +1032,13 @@ export class ServiceLifecycle {
       if (operation !== 'uninstall' && (!plain(planned) || Object.keys(planned).length !== 2 || !validPlanPart(planned.trial) || !validPlanPart(planned.final))) fail('SERVICE_INVALID', 'plan_resource');
       const trialResource = operation === 'uninstall' ? beforeResource : planned.trial.resourceFingerprint;
       const finalResource = operation === 'uninstall' ? null : planned.final.resourceFingerprint;
-      // Own the driver (and its cleanup ledger) before the first pre-host-state
+      // Own the service controller (and its cleanup ledger) before the first pre-host-state
       // scope acquisition. A failure here cannot create the daemon directory.
       if (installChecks !== undefined) {
-        driver = await this.#driver(session, driverRequest, release);
+        serviceController = await this.#serviceController(session, serviceControllerRequest, release);
         checkInstallWork();
-        const baseline = required(driver, 'probeInitialInstall', 'probe_initial_install');
-        if (!plain(baseline) || baseline.platformPhase !== 'absent') fail('SERVICE_STALE', operation, writesOf(session, driver));
+        const baseline = required(serviceController, 'probeInitialInstall', 'probe_initial_install');
+        if (!plain(baseline) || baseline.platformPhase !== 'absent') fail('SERVICE_STALE', operation, writesOf(session, serviceController));
       }
       // No prepared journal or provisional metadata yet. An admitted host can
       // already have counted its separate daemon-state initialization writes.
@@ -1064,20 +1064,20 @@ export class ServiceLifecycle {
         substep: 'none', previousJournalFingerprint: journal.head?.present ? journal.head.value.transactionFingerprint : null,
       });
       if (platform !== 'linux' || operation !== 'install') tx = prepared;
-      const driverRelease = release ?? (operation === 'uninstall'
+      const serviceControllerRelease = release ?? (operation === 'uninstall'
         ? authenticatedOldRelease(session, current, platform, operation)
         : null);
-      if (platform === 'win32' && (!driverRelease || !validAbsoluteEntrypoint(driverRelease.entrypointPath, platform) || !validHash(driverRelease.applicationManifestFingerprint))) {
+      if (platform === 'win32' && (!serviceControllerRelease || !validAbsoluteEntrypoint(serviceControllerRelease.entrypointPath, platform) || !validHash(serviceControllerRelease.applicationManifestFingerprint))) {
         fail('SERVICE_PENDING', operation);
       }
-      driver ??= await this.#driver(session, driverRequest, driverRelease);
-      if (typeof driver.probe !== 'function') fail('SERVICE_INVALID', 'probe_mutation');
+      serviceController ??= await this.#serviceController(session, serviceControllerRequest, serviceControllerRelease);
+      if (typeof serviceController.probe !== 'function') fail('SERVICE_INVALID', 'probe_mutation');
       // A genuinely absent systemd unit has no complete managed property
       // view. Admit Linux's scoped physical/manager absence before prepared;
-      // the driver rechecks it at the native publication CAS. All managed
+      // the service controller rechecks it at the native publication CAS. All managed
       // and Windows probes retain their prepared journal authority.
       const initial = platform === 'linux' && operation === 'install'
-        ? required(driver, 'probeInitialInstall', 'probe_initial_install') : null;
+        ? required(serviceController, 'probeInitialInstall', 'probe_initial_install') : null;
       if (platform === 'linux' && operation === 'install' &&
           (!plain(initial) || initial.platformPhase !== 'absent')) fail('SERVICE_STALE', operation);
       tx = prepared;
@@ -1090,7 +1090,7 @@ export class ServiceLifecycle {
           resource: predictedResource,
         });
       }
-      const observed = initial ?? required(driver, 'probe', 'probe_mutation');
+      const observed = initial ?? required(serviceController, 'probe', 'probe_mutation');
       // Linux publication/removal uses the raw unit/drop-in CAS; Windows
       // authenticates the complete SCM resource fingerprint instead.
       const expectedCurrentResource = operation === 'install'
@@ -1110,12 +1110,12 @@ export class ServiceLifecycle {
         const reservedJournal = required(session, 'readJournal', 'read_service_journal');
         const reserved = reservedJournal.entries.at(-1);
         try { validateServiceTransaction(reserved); }
-        catch (error) { fail('SERVICE_PENDING', operation, writesOf(session, driver), error); }
+        catch (error) { fail('SERVICE_PENDING', operation, writesOf(session, serviceController), error); }
         if (reservedJournal.pending !== null || reserved.phase !== 'sequence-reserved' || reserved.substep !== 'observed' ||
             reservedJournal.head?.present !== true || reservedJournal.head.value.transactionFingerprint !== reserved.transactionFingerprint ||
             reserved.previousJournalFingerprint !== tx.transactionFingerprint ||
             !same(reserved, buildServiceTransaction({ ...tx, phase: 'sequence-reserved', substep: 'observed', previousJournalFingerprint: reserved.previousJournalFingerprint }))) {
-          fail('SERVICE_PENDING', operation, writesOf(session, driver));
+          fail('SERVICE_PENDING', operation, writesOf(session, serviceController));
         }
         publicationResult = await requiredAsync(acquisition, 'publish', 'publish_service_acquisition', { transaction: reserved });
         checkInstallWork();
@@ -1129,7 +1129,7 @@ export class ServiceLifecycle {
             validateServiceTransaction(observed);
             validateServiceArtifactBinding(binding, platform);
           } catch (error) {
-            fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, driver), error);
+            fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, serviceController), error);
           }
           const publicationEvidence = intent.publicationEvidence;
           if (settled.pending !== null || settled.head?.present !== true || settled.entries.length !== 4 ||
@@ -1145,7 +1145,7 @@ export class ServiceLifecycle {
               publicationEvidence.archiveSha256 !== binding.artifactFingerprint ||
               publicationEvidence.layoutSha256 !== binding.layoutSha256 ||
               !same(publicationEvidence.sourceIdentity, binding.directoryIdentity)) {
-            fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, driver));
+            fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, serviceController));
           }
         }
         this.#append(session, tx, 'release-published', 'observed');
@@ -1165,7 +1165,7 @@ export class ServiceLifecycle {
             );
           }
         } catch (error) {
-          fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, driver), error);
+          fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, serviceController), error);
         }
         if (bound.entrypointSha256 !== release.entrypointSha256 ||
             !sameArtifactPath(bound.entrypointPath, release.entrypointPath, platform) ||
@@ -1175,7 +1175,7 @@ export class ServiceLifecycle {
                 bound.publicationReceipts.application.publication)) ||
             (platform === 'win32' && (bound.supervisorSha256 !== release.supervisorSha256 ||
               !sameWindowsPath(bound.supervisorPath, release.supervisorPath)))) {
-          fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, driver));
+          fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, serviceController));
         }
         release = bound;
         if (installChecks !== undefined) {
@@ -1187,11 +1187,11 @@ export class ServiceLifecycle {
       checkInstallWork();
       this.#append(session, tx, 'transition-marker-intent', 'intent');
       if (operation === 'uninstall') {
-        await requiredAsync(driver, 'stopAndQuiesce', 'stop_and_quiesce', { expectedResourceFingerprint: beforeResource });
+        await requiredAsync(serviceController, 'stopAndQuiesce', 'stop_and_quiesce', { expectedResourceFingerprint: beforeResource });
         this.#append(session, tx, 'tombstoned', 'intent');
         const tombstone = buildServiceTombstone({ component: request.target.component, serviceKey: session.serviceKey, platform, architecture, serviceGeneration: generation, transactionId: tx.transactionId, transactionFingerprint: session.readJournal().entries.at(-1).transactionFingerprint, resourceProof: old.resourceProof, currentManifestFingerprint: old.manifestFingerprint, applicationSequenceFloor: floorCas.application.floor.committedSequence, shawlSequenceFloor: platform === 'win32' ? floorCas.shawl.floor.committedSequence : null });
         required(session, 'publishTombstone', 'publish_tombstone', tombstone, required(session, 'readTombstone', 'read_tombstone'));
-        await requiredAsync(driver, 'removeResource', 'remove_resource', platform === 'linux' ? { expectedCurrentSha256: expectedCurrentResource, siblings } : { expectedResourceFingerprint: beforeResource });
+        await requiredAsync(serviceController, 'removeResource', 'remove_resource', platform === 'linux' ? { expectedCurrentSha256: expectedCurrentResource, siblings } : { expectedResourceFingerprint: beforeResource });
         if (startup.present) required(session, 'removeStartupProof', 'remove_startup_proof', startup);
         const empty = buildServiceReferenceRecord({ serviceKey: session.serviceKey, component: request.target.component, platform, architecture, serviceGeneration: generation, current: null, previous: null, provisional: null });
         required(session, 'publishReferences', 'publish_references', empty, references);
@@ -1200,7 +1200,7 @@ export class ServiceLifecycle {
       } else {
         const suppressed = { phase: 'transition-marker-intent', release: { entrypointPath: release.entrypointPath, applicationManifestFingerprint: release.applicationManifestFingerprint }, expectedCurrentSha256: expectedCurrentResource };
         if (platform === 'linux') suppressed.siblings = siblings;
-        const published = await requiredAsync(driver, 'publishSuppressedResource', 'publish_suppressed_resource', suppressed);
+        const published = await requiredAsync(serviceController, 'publishSuppressedResource', 'publish_suppressed_resource', suppressed);
         if (!plain(published) || published.resourceFingerprint !== trialResource || !same(published.resourceDescriptor, planned.trial.resourceDescriptor)) fail('SERVICE_MANUAL_CLEANUP', operation);
         if (platform === 'linux' && request.target.component === 'daemon' && operation === 'install') {
           // The suppressed resource has now established the shared template.
@@ -1217,23 +1217,23 @@ export class ServiceLifecycle {
             serviceGeneration: old.serviceGeneration, current: null, previous: null, provisional,
           }), references);
         }
-        if (operation !== 'install') await requiredAsync(driver, 'stopAndQuiesce', 'stop_and_quiesce', { expectedResourceFingerprint: beforeResource });
+        if (operation !== 'install') await requiredAsync(serviceController, 'stopAndQuiesce', 'stop_and_quiesce', { expectedResourceFingerprint: beforeResource });
         if (installChecks !== undefined) await requiredAsync(installChecks, 'armWitness', 'arm_install_witness', { session, request, release, planned, tx });
         checkInstallWork();
-        const trial = await requiredAsync(driver, 'startTrial', 'start_trial', { expectedResourceFingerprint: trialResource });
+        const trial = await requiredAsync(serviceController, 'startTrial', 'start_trial', { expectedResourceFingerprint: trialResource });
         if (!plain(trial) || trial.resourceFingerprint !== trialResource) fail('SERVICE_MANUAL_CLEANUP', operation);
-        await requiredAsync(driver, 'runStartupGate', 'run_startup_gate', { trial, observeApplication: this.#options.observeApplication });
+        await requiredAsync(serviceController, 'runStartupGate', 'run_startup_gate', { trial, observeApplication: this.#options.observeApplication });
         if (installChecks !== undefined) await requiredAsync(installChecks, 'revalidateWitness', 'recheck_install_witness', trial, 'trial');
         checkInstallWork();
-        if (platform === 'linux') await requiredAsync(driver, 'armFinalRestart', 'arm_final_restart', { release: { entrypointPath: release.entrypointPath, applicationManifestFingerprint: release.applicationManifestFingerprint }, siblings });
+        if (platform === 'linux') await requiredAsync(serviceController, 'armFinalRestart', 'arm_final_restart', { release: { entrypointPath: release.entrypointPath, applicationManifestFingerprint: release.applicationManifestFingerprint }, siblings });
         let activation;
         if (platform === 'linux') {
           if (installChecks !== undefined) await requiredAsync(installChecks, 'revalidateWitness', 'recheck_install_witness', trial, 'final-restart-armed');
           checkInstallWork();
-          activation = await requiredAsync(driver, 'enableFinal', 'enable_final');
+          activation = await requiredAsync(serviceController, 'enableFinal', 'enable_final');
         } else {
-          await requiredAsync(driver, 'armFinalRestart', 'arm_final_restart');
-          activation = await requiredAsync(driver, 'enableFinal', 'enable_final');
+          await requiredAsync(serviceController, 'armFinalRestart', 'arm_final_restart');
+          activation = await requiredAsync(serviceController, 'enableFinal', 'enable_final');
         }
         finalCompatibilityPending = installChecks !== undefined;
         checkInstallWork();
@@ -1244,7 +1244,7 @@ export class ServiceLifecycle {
           // Enablement follows the last witness phase. Recheck the published SDK
           // after that mutation, before committing any current metadata.
           if (await requiredAsync(installChecks, 'revalidateCompatibility', 'recheck_install_compatibility') !== true) {
-            fail('SERVICE_STALE', 'recheck_install_compatibility', writesOf(session, driver));
+            fail('SERVICE_STALE', 'recheck_install_compatibility', writesOf(session, serviceController));
           }
           checkInstallWork();
           finalCompatibilityPending = false;
@@ -1274,17 +1274,17 @@ export class ServiceLifecycle {
         required(session, 'publishReferences', 'publish_references', refs, initialDaemonReferences ?? references);
       }
       this.#append(session, tx, 'committed', 'observed');
-      return Object.freeze({ operation, transactionId: tx.transactionId, transactionFingerprint: tx.transactionFingerprint, serviceGeneration: generation, writes: writesOf(session, driver) });
+      return Object.freeze({ operation, transactionId: tx.transactionId, transactionFingerprint: tx.transactionFingerprint, serviceGeneration: generation, writes: writesOf(session, serviceController) });
     } catch (error) {
       try {
       const errorCode = safeErrorCode(error);
-      if (tx && (finalCompatibilityPending || safeErrorAmbiguous(error) || errorCode === 'SERVICE_MANUAL_CLEANUP' || errorCode === 'SERVICE_SCOPE_MISMATCH' || errorCode === 'SERVICE_STALE')) await this.#persistManual(session, tx, operation, error, driver);
+      if (tx && (finalCompatibilityPending || safeErrorAmbiguous(error) || errorCode === 'SERVICE_MANUAL_CLEANUP' || errorCode === 'SERVICE_SCOPE_MISMATCH' || errorCode === 'SERVICE_STALE')) await this.#persistManual(session, tx, operation, error, serviceController);
       if (!finalCompatibilityPending && error?.name === 'ServiceLifecycleError') throw error;
       const wrapped = new Error(`${operation} failed`);
       wrapped.name = 'ServiceLifecycleError';
       if (errorCode !== null) wrapped.code = errorCode;
       wrapped.operation = operation;
-      wrapped.writes = writesOf(session, driver);
+      wrapped.writes = writesOf(session, serviceController);
       const ambiguous = safeErrorAmbiguity(error);
       if (ambiguous !== null) wrapped.ambiguous = ambiguous;
       Object.defineProperty(wrapped, 'cause', { value: error });
@@ -1293,7 +1293,7 @@ export class ServiceLifecycle {
         primary.hasPrimary = true; primary.value = delivered;
         throw delivered;
       }
-    } finally { await settleLifecycleCleanup(this, session, acquisition, primary, operation, driver); }
+    } finally { await settleLifecycleCleanup(this, session, acquisition, primary, operation, serviceController); }
   }
   async install(request) { return this.#mutate('install', request); }
   async update(request) { return this.#mutate('update', request); }
@@ -1357,7 +1357,7 @@ export class ServiceLifecycle {
         recordServiceCleanupOutcomeInternal(this, hasPrimary, primary, [], evidence === null ? null : this.#options.store, evidence === null ? 0 : evidence.writes);
       }
     }
-    let hasPrimary = false; let primary; let driver = null;
+    let hasPrimary = false; let primary; let serviceController = null;
     try {
       if (session.component !== request.target.component || session.platform !== platform || session.architecture !== architecture || session.serviceKey !== serviceKeyForTarget(request.target)) fail('SERVICE_SCOPE_MISMATCH', 'status');
       const manifest = required(session, 'readManifest', 'read_manifest', 'current');
@@ -1370,7 +1370,7 @@ export class ServiceLifecycle {
       const manual = typeof session.readManualCleanup === 'function' ? session.readManualCleanup() : { present: false, value: null };
       // Empty protected state is not manager absence. Linux must query the
       // exact target even after bootstrap, without constructing a mutation
-      // driver or acquiring configuration/launch authority.
+      // service controller or acquiring configuration/launch authority.
       if (!manifest.present && !resource.present &&
           journal.entries.length === 0 && journal.pending === null) {
         if (platform === 'linux' && (manual.present || startup.present)) fail(manual.present ? 'SERVICE_MANUAL_CLEANUP' : 'SERVICE_PENDING', 'status');
@@ -1386,11 +1386,11 @@ export class ServiceLifecycle {
       const statusRequest = persistedConfiguration && !request.configuration
         ? { ...request, configuration: persistedConfiguration }
         : request;
-      driver = await this.#driver(session, statusRequest, statusRelease);
+      serviceController = await this.#serviceController(session, statusRequest, statusRelease);
       // Pin the first byte/identity evidence before awaiting another probe:
       // Buffer-bearing native snapshots are not themselves deeply immutable.
-      const firstFingerprint = statusProbeFingerprint(await requiredAsync(driver, 'probe', 'probe_status'), platform);
-      const second = await requiredAsync(driver, 'probe', 'probe_status');
+      const firstFingerprint = statusProbeFingerprint(await requiredAsync(serviceController, 'probe', 'probe_status'), platform);
+      const second = await requiredAsync(serviceController, 'probe', 'probe_status');
       if (firstFingerprint === null || firstFingerprint !== statusProbeFingerprint(second, platform)) fail('SERVICE_PENDING', 'status');
       const fallback = { component: request.target.component, serviceKey: session.serviceKey, serviceGeneration: 0, manifestFingerprint: null };
       const currentManifest = manifest.present ? manifest.value : fallback;
@@ -1409,13 +1409,13 @@ export class ServiceLifecycle {
       try { required(session, 'close', 'close_service_store'); } catch (error) {
         cleanupFailed = true; cleanupError = error;
       }
-      const evidence = recordServiceCleanupOutcomeInternal(this, hasPrimary, primary, cleanupFailed ? [cleanupError] : [], session, writesOf(session, driver), driver);
+      const evidence = recordServiceCleanupOutcomeInternal(this, hasPrimary, primary, cleanupFailed ? [cleanupError] : [], session, writesOf(session, serviceController), serviceController);
       if (!hasPrimary) {
         if (cleanupFailed || evidence.writes === null || evidence.cleanup?.blockedUnattempted > 0 ||
-            evidence.cleanup?.attemptedUnconfirmed > 0) fail('SERVICE_MANUAL_CLEANUP', 'status', writesOf(session, driver));
+            evidence.cleanup?.attemptedUnconfirmed > 0) fail('SERVICE_MANUAL_CLEANUP', 'status', writesOf(session, serviceController));
         // Status may never return its prepared zero-write receipt after a
-        // store/driver (including cleanup) actually recorded protected writes.
-        if (writesOf(session, driver) !== 0) fail('SERVICE_MANUAL_CLEANUP', 'status', writesOf(session, driver));
+        // store/service controller (including cleanup) actually recorded protected writes.
+        if (writesOf(session, serviceController) !== 0) fail('SERVICE_MANUAL_CLEANUP', 'status', writesOf(session, serviceController));
       }
     }
   }
@@ -1423,7 +1423,7 @@ export class ServiceLifecycle {
     const platform = this.#platform(request); const architecture = this.#architecture(request);
     try { validateServiceLifecycleRequest('recover', request, { platform, architecture }); } catch (error) { fail('SERVICE_INVALID', 'recover', 0, error); }
     const acceptServiceDisruption = request.acceptServiceDisruption;
-    this.#preflight('recover', request); const session = this.#open('recovery', request); let driver = null; let replayAcquisition = null; let classified = false;
+    this.#preflight('recover', request); const session = this.#open('recovery', request); let serviceController = null; let replayAcquisition = null; let classified = false;
     const primary = { hasPrimary: false, value: undefined };
     try {
       const journal = required(session, 'readJournal', 'read_service_journal'); const head = journal.entries.at(-1); if (!head || head.transactionId !== request.expected.transactionId || head.transactionFingerprint !== request.expected.journalFingerprint) fail('SERVICE_STALE', 'recover');
@@ -1447,9 +1447,9 @@ export class ServiceLifecycle {
         : null;
       if (platform === 'win32' && manifest.present && (!release || !validAbsoluteEntrypoint(release.entrypointPath, platform) || !validHash(release.applicationManifestFingerprint))) fail('SERVICE_PENDING', 'recover');
       // Authenticate the retained candidate, publication root, and protected
-      // configuration before constructing a driver.  A prepared first install
+      // configuration before constructing a service controller.  A prepared first install
       // has no current manifest, so blindly constructing a Linux/Windows
-      // driver here would pass null configuration/release into platform code.
+      // service controller here would pass null configuration/release into platform code.
       let candidateRelease = null;
       let retainedManifest = null;
       let candidatePublication = null;
@@ -1547,16 +1547,16 @@ export class ServiceLifecycle {
         if (!validHash(authenticatedFingerprint) || authenticatedFingerprint !== configurationFingerprint) fail('SERVICE_PENDING', 'recover');
       }
       const recoveryRequest = recoveryConfiguration ? { ...request, configuration: recoveryConfiguration } : request;
-      // Bind a fresh driver to the authenticated candidate release. Passing
+      // Bind a fresh service controller to the authenticated candidate release. Passing
       // the persisted predecessor would make SCM/ExecStart probes authenticate
       // the wrong transition state.
-      const driverRelease = candidateRelease ?? release;
+      const serviceControllerRelease = candidateRelease ?? release;
       if (transaction && transaction.operation !== 'uninstall' && transaction.operation !== 'rollback' &&
           (!candidateRelease || !recoveryConfiguration)) fail('SERVICE_PENDING', 'recover');
-      driver = await this.#driver(session, recoveryRequest, driverRelease);
+      serviceController = await this.#serviceController(session, recoveryRequest, serviceControllerRelease);
       let classification;
       try {
-        classification = required(driver, 'recoverTrialState', 'recover_trial_state');
+        classification = required(serviceController, 'recoverTrialState', 'recover_trial_state');
       } catch (error) {
         // Native classifiers intentionally expose only trial/activation
         // heads.  The earlier acquisition heads have their own journal/floor
@@ -1565,29 +1565,29 @@ export class ServiceLifecycle {
           classification = { classification: 'not-in-trial', phase: head.phase };
         } else throw error;
       }
-      if (!plain(classification)) fail('SERVICE_PENDING', 'recover', writesOf(session, driver));
+      if (!plain(classification)) fail('SERVICE_PENDING', 'recover', writesOf(session, serviceController));
       const recovery = classification.recovery;
       const named = classification.classification;
-      if (recovery !== undefined && named !== undefined && recovery !== named) fail('SERVICE_PENDING', 'recover', writesOf(session, driver));
+      if (recovery !== undefined && named !== undefined && recovery !== named) fail('SERVICE_PENDING', 'recover', writesOf(session, serviceController));
       const classifier = recovery ?? named;
       const known = new Set(['manual-cleanup', 'resume-activation', 'stop-and-continue', 'resuppress-and-retrial', 'retrial', 'stop-and-retrial', 'continue', 'resume', 'not-in-trial']);
-      if (!known.has(classifier) || classification.phase !== head.phase) fail('SERVICE_PENDING', 'recover', writesOf(session, driver));
+      if (!known.has(classifier) || classification.phase !== head.phase) fail('SERVICE_PENDING', 'recover', writesOf(session, serviceController));
       // `not-in-trial` is an observation, not permission to replay a journal
       // edge. Refuse orchestration replay; classification itself may already
       // have reconciled protected journal or trial-boundary metadata.
-      if (classifier === 'not-in-trial') fail('SERVICE_PENDING', 'recover', writesOf(session, driver));
+      if (classifier === 'not-in-trial') fail('SERVICE_PENDING', 'recover', writesOf(session, serviceController));
       this.#recoveryAuthorities(classifier, head.phase, transaction?.operation ?? null);
       classified = true;
       if (classifier === 'manual-cleanup') {
         const error = Object.assign(new Error('manual cleanup required'), { code: 'SERVICE_MANUAL_CLEANUP', ambiguous: true, reason: classification.reason });
-        await this.#persistManual(session, head, 'recover', error, driver);
-        fail('SERVICE_MANUAL_CLEANUP', 'recover', writesOf(session, driver));
+        await this.#persistManual(session, head, 'recover', error, serviceController);
+        fail('SERVICE_MANUAL_CLEANUP', 'recover', writesOf(session, serviceController));
       }
-      if (transaction === null) fail('SERVICE_PENDING', 'recover', writesOf(session, driver));
+      if (transaction === null) fail('SERVICE_PENDING', 'recover', writesOf(session, serviceController));
 
       const operation = transaction.operation;
       const requireDisruptionAcceptance = () => {
-        if (!acceptServiceDisruption) fail('SERVICE_PENDING', 'recover', writesOf(session, driver));
+        if (!acceptServiceDisruption) fail('SERVICE_PENDING', 'recover', writesOf(session, serviceController));
       };
       // Manual handling above and this already-removed uninstall tail are
       // the existing metadata-only continuations. Earlier classifier branches
@@ -1597,7 +1597,7 @@ export class ServiceLifecycle {
         (classifier === 'continue' || classifier === 'resume') &&
         (head.phase === 'resource-removed' || head.phase === 'references-released');
       if (!metadataOnly) requireDisruptionAcceptance();
-      let releaseForDriver = candidateRelease
+      let releaseForServiceController = candidateRelease
         ? { entrypointPath: candidateRelease.entrypointPath, applicationManifestFingerprint: candidateRelease.applicationManifestFingerprint }
         : release;
       if ((head.phase === 'prepared' || head.phase === 'sequence-reserved') &&
@@ -1607,7 +1607,7 @@ export class ServiceLifecycle {
         }));
       }
       const expectedResource = transaction.transition.platformResourceFingerprint;
-      const probe = () => required(driver, 'probe', 'probe_recovery');
+      const probe = () => required(serviceController, 'probe', 'probe_recovery');
       const siblings = platform === 'linux' && typeof session.readSiblingReferences === 'function'
         ? required(session, 'readSiblingReferences', 'read_sibling_references') : [];
       let currentHead = head;
@@ -1627,20 +1627,20 @@ export class ServiceLifecycle {
       };
       const stop = async () => {
         requireDisruptionAcceptance();
-        if (typeof driver.stopAndQuiesce !== 'function') fail('SERVICE_PENDING', 'recover');
+        if (typeof serviceController.stopAndQuiesce !== 'function') fail('SERVICE_PENDING', 'recover');
         const observed = probe();
         const fingerprint = observed?.resourceFingerprint;
         if (!validHash(fingerprint) || (transaction.old.disposition !== 'absent' && fingerprint !== transaction.transition.expectedBeforeResourceFingerprint && fingerprint !== expectedResource)) fail('SERVICE_PENDING', 'recover');
         // stopAndQuiesce authenticates the live service resource fingerprint
-        // on both drivers. Raw unit/drop-in bytes are reserved for Linux
+        // on both service controllers. Raw unit/drop-in bytes are reserved for Linux
         // publication/removal CAS below.
-        const result = await requiredAsync(driver, 'stopAndQuiesce', 'stop_and_quiesce', { expectedResourceFingerprint: fingerprint });
+        const result = await requiredAsync(serviceController, 'stopAndQuiesce', 'stop_and_quiesce', { expectedResourceFingerprint: fingerprint });
         refresh();
         return result;
       };
       const publishSuppressed = async () => {
         requireDisruptionAcceptance();
-        if (!releaseForDriver || typeof driver.publishSuppressedResource !== 'function') fail('SERVICE_PENDING', 'recover');
+        if (!releaseForServiceController || typeof serviceController.publishSuppressedResource !== 'function') fail('SERVICE_PENDING', 'recover');
         const observed = probe();
         const expectedCurrentResource = transaction.operation === 'install'
           ? null
@@ -1648,38 +1648,38 @@ export class ServiceLifecycle {
             ? rawResourceSha256(observed, transaction.component)
             : observed?.resourceFingerprint;
         if (transaction.operation !== 'install' && !validHash(expectedCurrentResource)) fail('SERVICE_PENDING', 'recover');
-        const input = { phase: 'transition-marker-intent', release: releaseForDriver, expectedCurrentSha256: expectedCurrentResource };
+        const input = { phase: 'transition-marker-intent', release: releaseForServiceController, expectedCurrentSha256: expectedCurrentResource };
         if (platform === 'linux') input.siblings = siblings;
-        const result = await requiredAsync(driver, 'publishSuppressedResource', 'publish_suppressed_resource', input);
+        const result = await requiredAsync(serviceController, 'publishSuppressedResource', 'publish_suppressed_resource', input);
         refresh();
         return result;
       };
       const start = async () => {
         requireDisruptionAcceptance();
-        if (typeof driver.startTrial !== 'function') fail('SERVICE_PENDING', 'recover');
-        const trial = await requiredAsync(driver, 'startTrial', 'start_trial', { expectedResourceFingerprint: expectedResource });
+        if (typeof serviceController.startTrial !== 'function') fail('SERVICE_PENDING', 'recover');
+        const trial = await requiredAsync(serviceController, 'startTrial', 'start_trial', { expectedResourceFingerprint: expectedResource });
         refresh();
         if (!plain(trial) || trial.resourceFingerprint !== expectedResource) fail('SERVICE_PENDING', 'recover');
-        if (typeof driver.runStartupGate !== 'function' || typeof this.#options.observeApplication !== 'function') fail('SERVICE_PENDING', 'recover');
-        const result = await requiredAsync(driver, 'runStartupGate', 'run_startup_gate', { trial, observeApplication: this.#options.observeApplication });
+        if (typeof serviceController.runStartupGate !== 'function' || typeof this.#options.observeApplication !== 'function') fail('SERVICE_PENDING', 'recover');
+        const result = await requiredAsync(serviceController, 'runStartupGate', 'run_startup_gate', { trial, observeApplication: this.#options.observeApplication });
         refresh();
         return result;
       };
       const activate = async () => {
         requireDisruptionAcceptance();
-        if (typeof driver.armFinalRestart !== 'function' || typeof driver.enableFinal !== 'function') fail('SERVICE_PENDING', 'recover');
+        if (typeof serviceController.armFinalRestart !== 'function' || typeof serviceController.enableFinal !== 'function') fail('SERVICE_PENDING', 'recover');
         if (platform === 'linux') {
-          await requiredAsync(driver, 'armFinalRestart', 'arm_final_restart', { release: releaseForDriver, siblings });
+          await requiredAsync(serviceController, 'armFinalRestart', 'arm_final_restart', { release: releaseForServiceController, siblings });
           refresh();
           requireDisruptionAcceptance();
-          const result = await requiredAsync(driver, 'enableFinal', 'enable_final', { siblings });
+          const result = await requiredAsync(serviceController, 'enableFinal', 'enable_final', { siblings });
           refresh();
           return result;
         }
-        await requiredAsync(driver, 'armFinalRestart', 'arm_final_restart');
+        await requiredAsync(serviceController, 'armFinalRestart', 'arm_final_restart');
         refresh();
         requireDisruptionAcceptance();
-        const result = await requiredAsync(driver, 'enableFinal', 'enable_final');
+        const result = await requiredAsync(serviceController, 'enableFinal', 'enable_final');
         refresh();
         return result;
       };
@@ -1736,12 +1736,12 @@ export class ServiceLifecycle {
         const activation = await activate();
         await finishMetadata(activation);
         append('committed');
-        return Object.freeze({ operation: 'recover', transactionId: transaction.transactionId, transactionFingerprint: transaction.transactionFingerprint, writes: writesOf(session, driver) });
+        return Object.freeze({ operation: 'recover', transactionId: transaction.transactionId, transactionFingerprint: transaction.transactionFingerprint, writes: writesOf(session, serviceController) });
       };
       const transitionObserved = () => currentHead.phase === 'transition-marker-intent' && currentHead.substep === 'observed';
 
       // The classifier names the only admissible native edge.  Every edge is
-      // idempotent in the concrete driver/store and independently rechecks
+      // idempotent in the concrete service controller/store and independently rechecks
       // the transaction head, receipts, locks, and platform CAS.
       if (['prepared', 'sequence-reserved'].includes(head.phase)) {
         // Rollback and uninstall have no acquisition edge.  Replaying an
@@ -1792,7 +1792,7 @@ export class ServiceLifecycle {
                 replayed.entrypointSha256 !== candidateRelease.entrypointSha256) {
               fail('SERVICE_STALE', 'recover');
             }
-            releaseForDriver = {
+            releaseForServiceController = {
               entrypointPath: candidateRelease.entrypointPath,
               applicationManifestFingerprint: candidateRelease.applicationManifestFingerprint,
             };
@@ -1839,13 +1839,13 @@ export class ServiceLifecycle {
         return await completeTrial();
       } else if (classifier === 'resume-activation') {
         if (head.phase === 'startup-observed') {
-          if (typeof driver.runStartupGate !== 'function' || !classification.trial) fail('SERVICE_PENDING', 'recover');
-          await requiredAsync(driver, 'runStartupGate', 'run_startup_gate', { trial: classification.trial, observeApplication: this.#options.observeApplication });
+          if (typeof serviceController.runStartupGate !== 'function' || !classification.trial) fail('SERVICE_PENDING', 'recover');
+          await requiredAsync(serviceController, 'runStartupGate', 'run_startup_gate', { trial: classification.trial, observeApplication: this.#options.observeApplication });
         }
         const activation = await activate();
         await finishMetadata(activation);
         append('committed');
-        return Object.freeze({ operation: 'recover', transactionId: transaction.transactionId, transactionFingerprint: transaction.transactionFingerprint, writes: writesOf(session, driver) });
+        return Object.freeze({ operation: 'recover', transactionId: transaction.transactionId, transactionFingerprint: transaction.transactionFingerprint, writes: writesOf(session, serviceController) });
       }
       if (operation !== 'uninstall' && (currentHead.phase === 'stopping' || currentHead.phase === 'quiescent')) {
         if (currentHead.phase === 'stopping') await stop();
@@ -1865,7 +1865,7 @@ export class ServiceLifecycle {
           }
           if (head.phase !== 'resource-removed' && head.phase !== 'references-released') {
             requireDisruptionAcceptance();
-            await requiredAsync(driver, 'removeResource', 'remove_resource', platform === 'linux' ? { expectedCurrentSha256: rawResourceSha256(probe(), transaction.component), siblings } : { expectedResourceFingerprint: transaction.transition.platformResourceFingerprint });
+            await requiredAsync(serviceController, 'removeResource', 'remove_resource', platform === 'linux' ? { expectedCurrentSha256: rawResourceSha256(probe(), transaction.component), siblings } : { expectedResourceFingerprint: transaction.transition.platformResourceFingerprint });
             append('resource-removed');
           }
           const startup = typeof session.readStartupProof === 'function' ? required(session, 'readStartupProof', 'read_startup_proof') : { present: false, value: null };
@@ -1877,10 +1877,10 @@ export class ServiceLifecycle {
           }
           for (const slot of ['current', 'previous']) { const m = required(session, 'readManifest', 'read_manifest', slot); const r = required(session, 'readResourceProof', 'read_resource_proof', slot); if (m.present) required(session, 'removeManifest', 'remove_manifest', slot, m); if (r.present) required(session, 'removeResourceProof', 'remove_resource_proof', slot, r); }
           append('committed');
-          return Object.freeze({ operation: 'recover', transactionId: transaction.transactionId, transactionFingerprint: transaction.transactionFingerprint, writes: writesOf(session, driver) });
+          return Object.freeze({ operation: 'recover', transactionId: transaction.transactionId, transactionFingerprint: transaction.transactionFingerprint, writes: writesOf(session, serviceController) });
         }
       }
-      fail('SERVICE_PENDING', 'recover', writesOf(session, driver));
+      fail('SERVICE_PENDING', 'recover', writesOf(session, serviceController));
     } catch (error) {
       try {
       if (!classified || error?.name === 'ServiceLifecycleError') throw error;
@@ -1888,14 +1888,14 @@ export class ServiceLifecycle {
       sanitized.name = 'ServiceLifecycleError';
       sanitized.code = error?.code === 'SERVICE_MANUAL_CLEANUP' ? 'SERVICE_MANUAL_CLEANUP' : 'SERVICE_PENDING';
       sanitized.operation = 'recover';
-      sanitized.writes = writesOf(session, driver);
+      sanitized.writes = writesOf(session, serviceController);
       if (sanitized.code === 'SERVICE_MANUAL_CLEANUP') sanitized.ambiguous = true;
       throw sanitized;
       } catch (delivered) {
         primary.hasPrimary = true; primary.value = delivered;
         throw delivered;
       }
-    } finally { await settleLifecycleCleanup(this, session, replayAcquisition, primary, 'recover', driver); }
+    } finally { await settleLifecycleCleanup(this, session, replayAcquisition, primary, 'recover', serviceController); }
   }
   async run(operation, request) { if (!SERVICE_OPERATIONS.includes(operation)) fail('SERVICE_INVALID', operation); return this[operation](request); }
 }

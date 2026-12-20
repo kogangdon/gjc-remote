@@ -2,7 +2,7 @@ import { createServiceNative, createDefaultWindowsHostOperation } from './servic
 import { types } from 'node:util';
 import { createHash } from 'node:crypto';
 import { canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
-import { createLinuxPackageStatusDriver, createLinuxServiceDriver } from './service-linux.js';
+import { createLinuxPackageStatusController, createLinuxServiceController } from './service-linux.js';
 import { observeLinuxServiceAbsence } from './service-linux-status.js';
 import { createServiceAcquisition } from './service-acquisition.js';
 import { createServiceLifecycle } from './service-lifecycle.js';
@@ -441,14 +441,14 @@ function composeLifecycle({ options, operation, request, platform, architecture 
   if (mutation && operation !== 'uninstall' && typeof options.planResource !== 'function') {
     unavailable('release resource planner authority is unavailable');
   }
-  // Windows drivers are bound to a per-release Launch derived by the host
+  // Windows service controllers are bound to a per-release Launch derived by the host
   // producer (service-windows-host.js); there is no static release/shawl.
-  if (platform === 'win32' && typeof options.createWindowsDriver !== 'function') {
-    unavailable('windows service driver authority is unavailable');
+  if (platform === 'win32' && typeof options.createWindowsServiceController !== 'function') {
+    unavailable('windows service controller authority is unavailable');
   }
   // This is the sole production composition boundary.  Each layer receives
   // the concrete authority produced by the preceding layer; no empty facade,
-  // store, acquisition, or driver is ever substituted.
+  // store, acquisition, or service controller is ever substituted.
   let native;
   try {
     native = options.native ?? createServiceNative({ roles });
@@ -482,22 +482,22 @@ function composeLifecycle({ options, operation, request, platform, architecture 
       });
     }
     : undefined;
-  const createDriver = ({ session, request, release, locks }) => {
+  const createServiceController = ({ session, request, release, locks }) => {
     const common = { native, session, locks, roles, configuration: request.configuration ?? configuration };
     if (platform === 'linux') {
-      if (typeof options.invoke !== 'function') unavailable('linux service driver authority is unavailable');
-      const driverOptions = {
+      if (typeof options.invoke !== 'function') unavailable('linux service controller authority is unavailable');
+      const serviceControllerOptions = {
         ...common, invoke: options.invoke, clock: options.clock, sleep: options.sleep,
         templates: options.templates ?? undefined,
       };
       return storeFactory === createLinuxPackageStatusStoreInternal
-        ? createLinuxPackageStatusDriver(driverOptions, statusSlot.matchesRunningProjection)
-        : createLinuxServiceDriver(driverOptions);
+        ? createLinuxPackageStatusController(serviceControllerOptions, statusSlot.matchesRunningProjection)
+        : createLinuxServiceController(serviceControllerOptions);
     }
-    return options.createWindowsDriver({ session, request, release, locks });
+    return options.createWindowsServiceController({ session, request, release, locks });
   };
   const composed = createServiceLifecycle({
-    platform, architecture, native, store, acquisition, createDriver,
+    platform, architecture, native, store, acquisition, createServiceController,
     ...(platform === 'linux' && operation === 'status' ? {
       observeLinuxAbsence: ({ component, serviceKey }) => observeLinuxServiceAbsence({
         invoke: options.invoke, component, serviceKey,

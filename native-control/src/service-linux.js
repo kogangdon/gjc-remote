@@ -1,6 +1,6 @@
-// Issue #240 slice 9: Linux systemd service driver.
+// Issue #240 slice 9: Linux systemd service controller.
 //
-// This driver implements the Linux half of the approved service-lifecycle
+// This service controller implements the Linux half of the approved service-lifecycle
 // plan on top of the G001 native facade and the G002 protected store:
 //
 //   - release-independent true gjc-remote-daemon@.service template plus a
@@ -30,7 +30,7 @@
 // unit/drop-in/enablement state (open_linux_service_scope,
 // read/publish/remove_linux_service_object) and process/cgroup facts, and
 // (b) fixed-argv systemctl/journalctl invocation through the injected runner.
-// The driver never builds shell strings and never touches the filesystem
+// The service controller never builds shell strings and never touches the filesystem
 // directly. Every durable intent/action/observed boundary is journaled through
 // the store session transaction journal around the OS calls.
 //
@@ -47,14 +47,14 @@
 // as `locks`; this module never acquires or releases them (slice-11 store
 // accessor integration point).
 //
-// The driver never sees a raw HOST_ID: daemon instance identity is the
+// The service controller never sees a raw HOST_ID: daemon instance identity is the
 // derived service key. Runtime binaries, accounts, configuration, homes,
 // logs, and env files are preprovisioned external state and are only
 // referenced, never created or rewritten here.
 
 import { createHash } from 'node:crypto';
 import { types } from 'node:util';
-import { createServiceDriverCallsInternal } from './service-store.js';
+import { createServiceControllerCallsInternal } from './service-store.js';
 import { linuxServiceAbsenceArgv, parseLinuxServiceAbsenceResult } from './service-linux-absence-probe.js';
 import {
   FIRST_INSTALL_KEY, FIRST_INSTALL_NETWORK, FIRST_INSTALL_CONFIGURATION, renderFirstInstallNetworkTemplate,
@@ -82,7 +82,7 @@ import {
   validateServiceTransaction,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
 
-export const LINUX_DRIVER_LIMITS = Object.freeze({
+export const LINUX_SERVICE_CONTROLLER_LIMITS = Object.freeze({
   showBytes: 64 * 1024,
   journalCursorBytes: 16 * 1024,
   journalRecords: 256,
@@ -94,7 +94,7 @@ export const LINUX_DRIVER_LIMITS = Object.freeze({
   startPollAttempts: 30,
 });
 
-// Closed driver error code set. Native codes pass through unchanged; the two
+// Closed service controller error code set. Native codes pass through unchanged; the two
 // trial-specific codes name a refused/invalidated trial start and a startup
 // gate deadline, neither of which is an I/O, CAS, or ambiguity failure.
 export const LINUX_SERVICE_ERROR_CODES = Object.freeze([
@@ -116,7 +116,7 @@ export const LINUX_SERVICE_ERROR_CODES = Object.freeze([
 
 // Closed sanitized classification tags. Never raw paths, unit contents,
 // environment values, or identity material.
-export const LINUX_DRIVER_REASONS = Object.freeze([
+export const LINUX_SERVICE_CONTROLLER_REASONS = Object.freeze([
   'absent-expected',
   'activation-drift',
   'boot-mismatch',
@@ -256,7 +256,7 @@ const SIBLING_STABLE_KEYS = Object.freeze([
   'Slice',
 ]);
 
-// Unit values the driver renders use a closed charset so published bytes
+// Unit values the service controller renders use a closed charset so published bytes
 // never need systemd quoting/escaping and compare byte-exact.
 const UNIT_VALUE = /^[A-Za-z0-9_./:@+-]+$/;
 const RESTART_POLICIES = new Set(['no', 'on-failure']);
@@ -273,7 +273,7 @@ const FORBIDDEN_UNIT_DIRECTIVE = /^(?:Condition[A-Za-z]*|Assert[A-Za-z]*|RefuseM
 const SHOW_PID = /^(0|[1-9][0-9]{0,9})$/;
 const ARGV_ELEMENT = /^[A-Za-z0-9_./:@+,=-]+$/;
 
-const DRIVER_NATIVE = Object.freeze([
+const SERVICE_CONTROLLER_NATIVE = Object.freeze([
   'open_linux_service_scope',
   'read_linux_service_object',
   'publish_linux_service_object',
@@ -347,10 +347,10 @@ const LATE_STOP_PHASES = new Set([
 
 function fail(code, operation, writes, ambiguous = false, reason = undefined, cause = undefined) {
   if (!LINUX_SERVICE_ERROR_CODES.includes(code)) {
-    throw new Error(`unknown driver error code: ${code}`);
+    throw new Error(`unknown service controller error code: ${code}`);
   }
-  if (reason !== undefined && !LINUX_DRIVER_REASONS.includes(reason)) {
-    throw new Error(`unknown driver error reason: ${reason}`);
+  if (reason !== undefined && !LINUX_SERVICE_CONTROLLER_REASONS.includes(reason)) {
+    throw new Error(`unknown service controller error reason: ${reason}`);
   }
   const error = new Error(`${operation} failed`);
   Object.defineProperties(error, {
@@ -494,7 +494,7 @@ const BOT_TOKENS = Object.freeze([
   '@GJC_REMOTE_PROOF_FINGERPRINT@',
 ]);
 
-function validateDriverConfiguration(configuration, component) {
+function validateServiceControllerConfiguration(configuration, component) {
   const common = ['runtimePath', 'workingDirectory', 'homeDirectory', 'logDirectory'];
   const keys = component === 'bot'
     ? [...common, 'channelsConfig', 'expectedHostSetFingerprint', 'expectedHostCount']
@@ -526,7 +526,7 @@ export function renderLinuxBotUnit(templates, input) {
     fail('SERVICE_INVALID', operation, 0);
   }
   if (!exactKeys(input, ['configuration', 'entrypointPath', 'restart', 'releaseFingerprint']) ||
-      !validateDriverConfiguration(input.configuration, 'bot') ||
+      !validateServiceControllerConfiguration(input.configuration, 'bot') ||
       !absoluteUnitPath(input.entrypointPath) ||
       !RESTART_POLICIES.has(input.restart) ||
       !isHex64(input.releaseFingerprint)) {
@@ -562,7 +562,7 @@ export function renderLinuxBotUnit(templates, input) {
 export function renderLinuxDaemonDropin(input) {
   const operation = 'render_linux_daemon_dropin';
   if (!exactKeys(input, ['configuration', 'entrypointPath', 'restart', 'releaseFingerprint']) ||
-      !validateDriverConfiguration(input.configuration, 'daemon') ||
+      !validateServiceControllerConfiguration(input.configuration, 'daemon') ||
       !absoluteUnitPath(input.entrypointPath) ||
       !RESTART_POLICIES.has(input.restart) ||
       !isHex64(input.releaseFingerprint)) {
@@ -617,7 +617,7 @@ export function linuxServiceResourceFingerprint(descriptor) {
 }
 
 function parseShowOutput(text, operation, writes, keys = SHOW_PROPERTY_SET) {
-  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > LINUX_DRIVER_LIMITS.showBytes) {
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > LINUX_SERVICE_CONTROLLER_LIMITS.showBytes) {
     fail('SERVICE_IO_FAILED', operation, writes);
   }
   const result = Object.create(null);
@@ -782,7 +782,7 @@ function parseExecTimestamp(value) {
 
 function parseJournalCursor(stdout, operation, writes) {
   if (typeof stdout !== 'string' ||
-      Buffer.byteLength(stdout, 'utf8') > LINUX_DRIVER_LIMITS.journalCursorBytes) {
+      Buffer.byteLength(stdout, 'utf8') > LINUX_SERVICE_CONTROLLER_LIMITS.journalCursorBytes) {
     fail('SERVICE_IO_FAILED', operation, writes);
   }
   const lines = stdout.split('\n').filter((line) => line.length > 0);
@@ -807,15 +807,15 @@ function installSequenceMatches(record) {
 }
 
 function parseJournalRecords(stdout, operation, writes, firstInstall) {
-  if (typeof stdout !== 'string' || Buffer.byteLength(stdout, 'utf8') > LINUX_DRIVER_LIMITS.showBytes) {
+  if (typeof stdout !== 'string' || Buffer.byteLength(stdout, 'utf8') > LINUX_SERVICE_CONTROLLER_LIMITS.showBytes) {
     fail('SERVICE_IO_FAILED', operation, writes);
   }
   const lines = stdout === '' ? [] : (stdout.endsWith('\n') ? stdout.slice(0, -1) : stdout).split('\n');
-  if (lines.length > LINUX_DRIVER_LIMITS.journalRecords) fail('SERVICE_IO_FAILED', operation, writes);
+  if (lines.length > LINUX_SERVICE_CONTROLLER_LIMITS.journalRecords) fail('SERVICE_IO_FAILED', operation, writes);
   const cursors = new Set();
   return lines.map((line) => {
     let record;
-    try { record = parseStrictJson(line, { maxBytes: LINUX_DRIVER_LIMITS.showBytes, maxDepth: 2, maxNodes: 32 }); }
+    try { record = parseStrictJson(line, { maxBytes: LINUX_SERVICE_CONTROLLER_LIMITS.showBytes, maxDepth: 2, maxNodes: 32 }); }
     catch { fail('SERVICE_IO_FAILED', operation, writes); }
     if (firstInstall) {
       // systemd 255 includes both fields even with --output-fields. The
@@ -826,7 +826,7 @@ function parseJournalRecords(stdout, operation, writes, firstInstall) {
     }
     if (!plain(record) || JOURNAL_REQUIRED_KEYS.some((key) => !Object.hasOwn(record, key)) ||
         Object.entries(record).some(([key, value]) => !JOURNAL_ALLOWED_KEYS.has(key) || typeof value !== 'string') ||
-        !CURSOR_VALUE.test(record.__CURSOR) || record.__CURSOR.length > LINUX_DRIVER_LIMITS.argvElementBytes - 16 ||
+        !CURSOR_VALUE.test(record.__CURSOR) || record.__CURSOR.length > LINUX_SERVICE_CONTROLLER_LIMITS.argvElementBytes - 16 ||
         cursors.has(record.__CURSOR) || !/^[0-9a-f]{32}$/.test(record._BOOT_ID) ||
         !canonicalUint64(record.__REALTIME_TIMESTAMP) || !canonicalUint64(record.__MONOTONIC_TIMESTAMP)) {
       fail('SERVICE_IO_FAILED', operation, writes);
@@ -1260,13 +1260,13 @@ function evaluatePlatformState(names, objects, manager, policy, installObservati
   return { phase: null, state: null, reasons: [...new Set(reasons)] };
 }
 
-export function createLinuxServiceDriver(options) {
-  return createDriverWithTemplates(options, loadLinuxServiceTemplates());
+export function createLinuxServiceController(options) {
+  return createServiceControllerWithTemplates(options, loadLinuxServiceTemplates());
 }
 
 // The first-install artifact retains the shipping template verbatim and one
 // separately measured variant. No request field can select a directive or path.
-export function createLinuxFirstInstallDriver(options, checkpoint) {
+export function createLinuxFirstInstallController(options, checkpoint) {
   const original = loadLinuxServiceTemplates();
   if (sha256hex(original.daemonTemplate) !== FIRST_INSTALL_SYSTEMD_255_ORIGINAL_SHA256) {
     fail('SERVICE_STALE', 'create_linux_first_install_driver', 0);
@@ -1283,17 +1283,17 @@ export function createLinuxFirstInstallDriver(options, checkpoint) {
   }
   // Publish this verified immutable byte copy. Staging still separately binds
   // its template artifact; runtime needs no second pathname read or selector.
-  return createDriverWithTemplates(options, templates, checkpoint);
+  return createServiceControllerWithTemplates(options, templates, checkpoint);
 }
 
 // Only W in the separately composed V2 status package uses this view. B must
 // independently prove the typed condition lists before sealing W's result.
-export function createLinuxPackageStatusDriver(options, matchesRunningProjection) {
+export function createLinuxPackageStatusController(options, matchesRunningProjection) {
   if (typeof matchesRunningProjection !== 'function') fail('SERVICE_UNSUPPORTED', 'create_linux_package_status_driver', 0);
-  return createDriverWithTemplates(options, loadLinuxServiceTemplates(), null, matchesRunningProjection);
+  return createServiceControllerWithTemplates(options, loadLinuxServiceTemplates(), null, matchesRunningProjection);
 }
 
-function createDriverWithTemplates(options, canonicalTemplates, installCheckpoint = null, matchesRunningProjection = null) {
+function createServiceControllerWithTemplates(options, canonicalTemplates, installCheckpoint = null, matchesRunningProjection = null) {
   const firstInstall = installCheckpoint !== null;
   const operation = 'create_linux_service_driver';
   if (!exactKeys(options, ['native', 'session', 'locks', 'invoke', 'roles', 'configuration', 'clock', 'sleep', 'templates'])) {
@@ -1320,7 +1320,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       !suppliedTemplates.daemonTemplate.equals(canonicalTemplates.daemonTemplate)) {
     fail('SERVICE_INVALID', operation, 0);
   }
-  // Native callers may retain and mutate their input buffers after driver
+  // Native callers may retain and mutate their input buffers after service controller
   // construction.  Pin a private byte copy (and its source identity) so all
   // subsequent renders and fingerprints remain bound to construction-time
   // checked-in/template bytes.
@@ -1357,7 +1357,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
   } catch {
     fail('SERVICE_INVALID', operation, 0);
   }
-  if (!validateDriverConfiguration(configuration, component)) {
+  if (!validateServiceControllerConfiguration(configuration, component)) {
     fail('SERVICE_INVALID', operation, 0);
   }
   if (!exactKeys(locks, LOCK_KEYS) ||
@@ -1369,7 +1369,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
   }
   const descriptors = Object.getOwnPropertyDescriptors(native);
   const captured = Object.create(null);
-  for (const name of DRIVER_NATIVE) {
+  for (const name of SERVICE_CONTROLLER_NATIVE) {
     const descriptor = descriptors[name];
     if (!descriptor || descriptor.get !== undefined || descriptor.set !== undefined ||
         !Object.hasOwn(descriptor, 'value') || typeof descriptor.value !== 'function') {
@@ -1384,10 +1384,10 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     : null;
   const expectedOwner = roles[component].value;
   let calls;
-  // Read-only mirror for the driver's existing validation errors. Calls alone
+  // Read-only mirror for the service controller's existing validation errors. Calls alone
   // owns accounting, including commands and independent close failures.
-  let driverWrites = 0;
-  // The raw startup epoch is retained only for the lifetime of this driver.
+  let serviceControllerWrites = 0;
+  // The raw startup epoch is retained only for the lifetime of this service controller.
   // The durable receipt intentionally stores fingerprints, not process
   // identity fields; keeping this context lets the final activation boundary
   // compare those fields without widening the shared receipt schema.
@@ -1404,12 +1404,12 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     if (firstInstall && trialDiagnostic === null && code === 'SERVICE_TRIAL_NOT_OBSERVED') {
       trialDiagnostic = `${phase}.${check}`;
     }
-    fail(code, op, driverWrites, ambiguous, reason);
+    fail(code, op, serviceControllerWrites, ambiguous, reason);
   }
   // Same-content replay is valid only for the exact physical object that
   // this transaction already observed. Bytes alone cannot distinguish a
   // deleted/recreated path, so retain the native identity/container/link
-  // receipt for the lifetime of this driver.
+  // receipt for the lifetime of this service controller.
   const objectIdentityReceipts = new Map();
   const receiptActionBindings = new Map();
   let activeReceiptDiscriminator = null;
@@ -1436,12 +1436,12 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       unitTemplates.botUnit,
       unitTemplates.daemonTemplate,
     ]));
-    if (current !== templateSourceIdentity) fail('SERVICE_INVALID', op, driverWrites);
+    if (current !== templateSourceIdentity) fail('SERVICE_INVALID', op, serviceControllerWrites);
   }
 
   function nativeCall(name, ...args) {
     try { return calls.invoke(name, ...args); }
-    finally { driverWrites = calls.writes; }
+    finally { serviceControllerWrites = calls.writes; }
   }
 
   function identityReceipt(snapshot) {
@@ -1480,7 +1480,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     if (current === null || recorded === undefined || current !== recorded ||
         (activeReceiptDiscriminator !== null && bound !== undefined &&
           bound !== activeReceiptDiscriminator)) {
-      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'recreated-resource');
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'recreated-resource');
     }
   }
 
@@ -1505,7 +1505,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       const attempt = publicationAttempts.get(journalState().latest.transactionFingerprint);
       if (!attempt?.nativeEntered || attempt.objectKind !== objectKind ||
           attempt.receipt === null || attempt.receipt !== receipt) {
-        fail('SERVICE_MANUAL_CLEANUP', 'observe_linux_service_publication', driverWrites, true, 'recreated-resource');
+        fail('SERVICE_MANUAL_CLEANUP', 'observe_linux_service_publication', serviceControllerWrites, true, 'recreated-resource');
       }
     }
     if (receipt !== null) pendingActionReceipts.set(objectKind, receipt);
@@ -1555,10 +1555,10 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
   function assertCompleteResourceReceipts(componentForAssertion, operationName,
     { capture = false, objects = null, replayTarget = null, resolvedRemoval = null,
       removalTombstones: tombstones = removalTombstones } = {}) {
-    if (componentForAssertion !== component) fail('SERVICE_INVALID', operationName, driverWrites);
+    if (componentForAssertion !== component) fail('SERVICE_INVALID', operationName, serviceControllerWrites);
     const { latest } = journalState();
     if (capture && !(latest.phase === 'prepared' && latest.substep === 'none')) {
-      fail('SERVICE_PENDING', operationName, driverWrites);
+      fail('SERVICE_PENDING', operationName, serviceControllerWrites);
     }
     const source = objects ?? {};
     const activeAction = latest.substep === 'action'
@@ -1604,7 +1604,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         if (exactRemoval || exactRetainedRemoval || exactDirectoryPublishGap || exactTemplatePublishGap) continue;
         if (targetOwnsObject(objectKind) && snapshot !== undefined &&
             objectIdentityReceipts.has(objectKind) && activeTarget?.endsWith('-remove')) continue;
-        fail('SERVICE_MANUAL_CLEANUP', operationName, driverWrites, true, 'recreated-resource');
+        fail('SERVICE_MANUAL_CLEANUP', operationName, serviceControllerWrites, true, 'recreated-resource');
       }
       if (capture) captureBaselineReceipt(objectKind, snapshot);
       if (targetOwnsObject(objectKind) && objectIdentityReceipts.has(objectKind) &&
@@ -1626,7 +1626,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
 
   function requireLiveIdentityReceipts(op) {
     if (objectIdentityReceipts.size === 0) {
-      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'recreated-resource');
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'recreated-resource');
     }
   }
 
@@ -1635,24 +1635,24 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     const latest = journalState().latest;
     const replay = latest.phase === phase && latest.substep === 'action' &&
       actionDiscriminators.get(latest.transactionFingerprint) === discriminator;
-    if (!replay) fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+    if (!replay) fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
   }
 
   function runArgv(argv, op) {
     if (!Array.isArray(argv) || argv.length === 0 ||
         argv.some((element) => typeof element !== 'string' || element.length === 0 ||
-          Buffer.byteLength(element, 'utf8') > LINUX_DRIVER_LIMITS.argvElementBytes ||
+          Buffer.byteLength(element, 'utf8') > LINUX_SERVICE_CONTROLLER_LIMITS.argvElementBytes ||
           (!ARGV_ELEMENT.test(element) && !/^--(?:after-)?cursor=[A-Za-z0-9_.:,;+/=-]+$/.test(element)))) {
-      fail('SERVICE_INVALID', op, driverWrites);
+      fail('SERVICE_INVALID', op, serviceControllerWrites);
     }
     const result = nativeCall('invoke_linux_service_command', Object.freeze([...argv]));
     if (!exactKeys(result, ['code', 'stdout', 'stderr', 'writes']) ||
         !Number.isSafeInteger(result.code) || result.code < 0 || result.code > 255 ||
         typeof result.stdout !== 'string' || typeof result.stderr !== 'string' ||
         !validWrites(result.writes) ||
-        Buffer.byteLength(result.stdout, 'utf8') > LINUX_DRIVER_LIMITS.showBytes ||
-        Buffer.byteLength(result.stderr, 'utf8') > LINUX_DRIVER_LIMITS.showBytes) {
-      fail('SERVICE_IO_FAILED', op, driverWrites, true);
+        Buffer.byteLength(result.stdout, 'utf8') > LINUX_SERVICE_CONTROLLER_LIMITS.showBytes ||
+        Buffer.byteLength(result.stderr, 'utf8') > LINUX_SERVICE_CONTROLLER_LIMITS.showBytes) {
+      fail('SERVICE_IO_FAILED', op, serviceControllerWrites, true);
     }
     return result;
   }
@@ -1662,14 +1662,14 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     if (!exactKeys(result, ['handle', 'parentIdentity', 'writes']) ||
         result.handle === null || typeof result.handle !== 'object' || result.writes !== 0 ||
         !validLinuxParentIdentity(result.parentIdentity)) {
-      fail('SERVICE_INVALID', 'open_linux_service_scope', driverWrites, true);
+      fail('SERVICE_INVALID', 'open_linux_service_scope', serviceControllerWrites, true);
     }
     return result.handle;
   }
 
   function withScopeSpan(op, fn) {
     try { return calls.withScopeSpan(op, fn); }
-    finally { driverWrites = calls.writes; }
+    finally { serviceControllerWrites = calls.writes; }
   }
 
   function validateObjectSnapshot(snapshot, objectKind, op) {
@@ -1682,20 +1682,20 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         !validLinuxContainerIdentity(snapshot.containerIdentity) ||
         !validLinuxFacts(snapshot.state, snapshot.facts) ||
         (snapshot.state !== 'symlink' && snapshot.target !== null)) {
-      fail('SERVICE_INVALID', op, driverWrites, true);
+      fail('SERVICE_INVALID', op, serviceControllerWrites, true);
     }
     if (snapshot.state === 'symlink' && objectKind === 'enablement-link' &&
         snapshot.target !== names.linkTarget) {
       // A foreign enablement target is inbound-activation drift and is never
       // silently removed or adopted.
-      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'activation-drift');
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'activation-drift');
     }
   }
 
   function readObject(scope, objectKind, op) {
     const result = nativeCall('read_linux_service_object', scope, objectKind);
     if (!exactKeys(result, ['snapshot', 'writes']) || result.writes !== 0) {
-      fail('SERVICE_INVALID', op, driverWrites, true);
+      fail('SERVICE_INVALID', op, serviceControllerWrites, true);
     }
     validateObjectSnapshot(result.snapshot, objectKind, op);
     captureActionReceipt(objectKind, result.snapshot);
@@ -1716,7 +1716,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     const latest = journalState().latest;
     if (latest.substep !== 'action' ||
         publishedObjectKind(actionDiscriminators.get(latest.transactionFingerprint)) !== objectKind) {
-      fail('SERVICE_PENDING', op, driverWrites);
+      fail('SERVICE_PENDING', op, serviceControllerWrites);
     }
     const attempt = { objectKind, nativeEntered: false, receipt: null };
     publicationAttempts.set(latest.transactionFingerprint, attempt);
@@ -1729,11 +1729,11 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       );
     } finally { activePublicationAttempt = null; }
     if (!exactKeys(result, ['snapshot', 'writes']) || result.writes < 1) {
-      fail('SERVICE_INVALID', op, driverWrites, true);
+      fail('SERVICE_INVALID', op, serviceControllerWrites, true);
     }
     validateObjectSnapshot(result.snapshot, objectKind, op);
     const receipt = identityReceipt(result.snapshot);
-    if (!attempt.nativeEntered || receipt === null) fail('SERVICE_INVALID', op, driverWrites, true);
+    if (!attempt.nativeEntered || receipt === null) fail('SERVICE_INVALID', op, serviceControllerWrites, true);
     // Keep the native result only as a comparison bound. Promotion still
     // requires a separate postcondition read, including on a live retry.
     attempt.receipt = receipt;
@@ -1750,7 +1750,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     );
     if (!exactKeys(result, ['snapshot', 'writes']) || result.writes < 1 ||
         (result.snapshot.state !== 'absent' && result.snapshot.state !== 'parent-absent')) {
-      fail('SERVICE_INVALID', op, driverWrites, true);
+      fail('SERVICE_INVALID', op, serviceControllerWrites, true);
     }
     return result.snapshot;
   }
@@ -1759,9 +1759,9 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     if (firstInstall && unitName === names.unitName) return showInstallUnit(op);
     const result = runArgv(linuxServiceShowArgv(unitName), op);
     if (result.code !== 0 || result.writes !== 0) {
-      fail('SERVICE_IO_FAILED', op, driverWrites, true);
+      fail('SERVICE_IO_FAILED', op, serviceControllerWrites, true);
     }
-    return parseShowOutput(result.stdout, op, driverWrites);
+    return parseShowOutput(result.stdout, op, serviceControllerWrites);
   }
 
   function showInstallUnit(op, checkTime) {
@@ -1769,16 +1769,16 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       const result = runArgv(argv, op);
       checkTime?.();
       if (result.code !== 0 || result.writes !== 0 || result.stderr !== '') {
-        fail('SERVICE_IO_FAILED', op, driverWrites, driverWrites > 0);
+        fail('SERVICE_IO_FAILED', op, serviceControllerWrites, serviceControllerWrites > 0);
       }
       return result.stdout;
     };
     const show = () => parseShowOutput(read(linuxFirstInstallShowArgv(names.unitName)),
-      op, driverWrites, INSTALL_SHOW_PROPERTIES);
+      op, serviceControllerWrites, INSTALL_SHOW_PROPERTIES);
     const before = show();
-    checkInstallProperties(read(linuxFirstInstallConditionsArgv(names.unitName)), before, op, driverWrites);
+    checkInstallProperties(read(linuxFirstInstallConditionsArgv(names.unitName)), before, op, serviceControllerWrites);
     const manager = show();
-    const drift = () => fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+    const drift = () => fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
     if (!sameJson(stableInstallManager(before), stableInstallManager(manager)) ||
         manager.Id !== names.unitName || manager.LoadState !== 'loaded' ||
         manager.NRestarts !== '0' || manager.User !== 'gjc-daemon') drift();
@@ -1797,7 +1797,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
            manager.Restart !== 'no' || manager.DropInPaths !== names.dropinPath)) drift();
       const cgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
       if (cgroup !== null && (cgroupMemberFingerprint(cgroup) === null || cgroup.processCount !== 0)) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'tree-not-quiescent');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'tree-not-quiescent');
       }
     } else {
       if (trialJournalContext === null || manager.ActiveState !== 'active' || manager.SubState !== 'running' ||
@@ -1814,7 +1814,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
 
   function daemonReload(op) {
     const result = runArgv([SYSTEMCTL, 'daemon-reload'], op);
-    if (result.code !== 0) fail('SERVICE_IO_FAILED', op, driverWrites, true);
+    if (result.code !== 0) fail('SERVICE_IO_FAILED', op, serviceControllerWrites, true);
   }
 
   function journalCursor(unitName, op) {
@@ -1824,9 +1824,9 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       op,
     );
     if (result.code !== 0 || result.writes !== 0) {
-      fail('SERVICE_IO_FAILED', op, driverWrites, true);
+      fail('SERVICE_IO_FAILED', op, serviceControllerWrites, true);
     }
-    return parseJournalCursor(result.stdout, op, driverWrites);
+    return parseJournalCursor(result.stdout, op, serviceControllerWrites);
   }
 
   function journalRecords(bootId, selectors, op) {
@@ -1836,9 +1836,9 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       ...selectors,
     ], op);
     if (result.code !== 0 || result.writes !== 0 || result.stderr !== '') {
-      fail('SERVICE_IO_FAILED', op, driverWrites, driverWrites > 0);
+      fail('SERVICE_IO_FAILED', op, serviceControllerWrites, serviceControllerWrites > 0);
     }
-    return parseJournalRecords(result.stdout, op, driverWrites, firstInstall);
+    return parseJournalRecords(result.stdout, op, serviceControllerWrites, firstInstall);
   }
 
   function originalJournalRecord(bootId, cursor, op, errorCode = 'SERVICE_STALE') {
@@ -1866,7 +1866,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       `_SYSTEMD_UNIT=${names.unitName}`, `_SYSTEMD_INVOCATION_ID=${trial.invocationId}`, `_PID=${trial.mainPid}`,
       trial.preStartCursor === '' ? `--since=@${Math.floor(trial.boundaryMs / 1000)}`
         : `--after-cursor=${trial.preStartCursor}`,
-      `--lines=+${LINUX_DRIVER_LIMITS.journalRecords + 1}`,
+      `--lines=+${LINUX_SERVICE_CONTROLLER_LIMITS.journalRecords + 1}`,
     ], op);
     const boot = trial.bootId.slice('linux:'.length).replaceAll('-', '');
     let previous = boundary === null ? null : BigInt(boundary.__MONOTONIC_TIMESTAMP);
@@ -1896,7 +1896,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
   function journalState() {
     const journal = session.readJournal();
     const latest = journal.entries.at(-1);
-    if (!latest) fail('SERVICE_PENDING', 'read_service_journal', driverWrites);
+    if (!latest) fail('SERVICE_PENDING', 'read_service_journal', serviceControllerWrites);
     return { journal, latest };
   }
 
@@ -1904,9 +1904,9 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     const journal = session.readJournal();
     if (!plain(journal) || !Array.isArray(journal.entries) ||
         !Object.hasOwn(journal, 'pending')) {
-      fail('SERVICE_INVALID', 'read_service_journal', driverWrites, true);
+      fail('SERVICE_INVALID', 'read_service_journal', serviceControllerWrites, true);
     }
-    if (journal.pending !== null) fail('SERVICE_PENDING', op, driverWrites);
+    if (journal.pending !== null) fail('SERVICE_PENDING', op, serviceControllerWrites);
   }
 
   function assertJournalTransition(previous, phase, substep, op) {
@@ -1917,22 +1917,22 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       (previous.substep === 'observed' ||
         (previous.phase === 'starting' && previous.substep === 'intent'));
     if (previousIndex < 0 || nextIndex < 0 || (nextIndex < previousIndex && !lateStop)) {
-      fail('SERVICE_PENDING', op, driverWrites);
+      fail('SERVICE_PENDING', op, serviceControllerWrites);
     }
     if (previous.phase !== phase) return;
     if (phase === 'prepared') {
-      if (substep !== 'none') fail('SERVICE_PENDING', op, driverWrites);
+      if (substep !== 'none') fail('SERVICE_PENDING', op, serviceControllerWrites);
       return;
     }
     const order = { intent: 0, action: 1, observed: 2 };
     if (!Object.hasOwn(order, previous.substep) || !Object.hasOwn(order, substep)) {
-      fail('SERVICE_PENDING', op, driverWrites);
+      fail('SERVICE_PENDING', op, serviceControllerWrites);
     }
     // Recovery intentionally re-enters an observed phase at intent. Repeated
     // action/observed records are also legal replay edges. Other backward
     // substep transitions are rejected before any native mutation.
     if (substep === previous.substep || (previous.substep === 'observed' && substep === 'intent')) return;
-    if (order[substep] < order[previous.substep]) fail('SERVICE_PENDING', op, driverWrites);
+    if (order[substep] < order[previous.substep]) fail('SERVICE_PENDING', op, serviceControllerWrites);
   }
 
   function journalAppend(phase, substep, delayedStart = null) {
@@ -1945,10 +1945,10 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       // A crash between the journal entry write and the head write completes
       // only by replaying the byte-identical record.
       if (journal.pending.phase !== phase || journal.pending.substep !== substep) {
-        fail('SERVICE_PENDING', op, driverWrites);
+        fail('SERVICE_PENDING', op, serviceControllerWrites);
       }
       const committed = journal.entries.at(-2);
-      if (!committed) fail('SERVICE_PENDING', op, driverWrites);
+      if (!committed) fail('SERVICE_PENDING', op, serviceControllerWrites);
       assertJournalTransition(committed, phase, substep, op);
       let replay;
       try {
@@ -1959,9 +1959,9 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           previousJournalFingerprint: committed.transactionFingerprint,
         });
       } catch {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
-      if (!sameJson(replay, journal.pending)) fail('SERVICE_PENDING', op, driverWrites);
+      if (!sameJson(replay, journal.pending)) fail('SERVICE_PENDING', op, serviceControllerWrites);
       session.appendJournal(replay);
       return replay;
     }
@@ -1975,7 +1975,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         previousJournalFingerprint: latest.transactionFingerprint,
       });
     } catch {
-      fail('SERVICE_INVALID', op, driverWrites);
+      fail('SERVICE_INVALID', op, serviceControllerWrites);
     }
     delayedStart?.checkTime();
     session.appendJournal(record);
@@ -1992,14 +1992,14 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     let latest = journalState().latest;
     const replaying = latest.phase === phase && latest.substep === 'action';
     if (replaying && actionDiscriminators.get(latest.transactionFingerprint) !== discriminator) {
-      fail('SERVICE_PENDING', op, driverWrites);
+      fail('SERVICE_PENDING', op, serviceControllerWrites);
     }
     const publicationKind = publishedObjectKind(discriminator);
     if (replaying && publicationKind !== null) {
       const attempt = publicationAttempts.get(latest.transactionFingerprint);
       if (!attempt?.nativeEntered || attempt.objectKind !== publicationKind ||
           attempt.receipt === null) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'recreated-resource');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'recreated-resource');
       }
     }
     if (!(latest.phase === phase && (latest.substep === 'intent' || latest.substep === 'action'))) {
@@ -2037,7 +2037,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     } finally {
       activeReceiptDiscriminator = null;
     }
-    if (!observed) fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+    if (!observed) fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
     promoteActionReceipts(discriminator);
     journalAppend(phase, 'observed');
     clearRemovalReceipt(discriminator);
@@ -2091,10 +2091,10 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     if (latest.substep !== 'action') return null;
     const discriminator = actionDiscriminators.get(latest.transactionFingerprint);
     if (typeof discriminator !== 'string' || discriminator.length === 0) {
-      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'recreated-resource');
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'recreated-resource');
     }
     const target = actionTarget(discriminator);
-    if (target === null || !allowedTargets.has(target)) fail('SERVICE_PENDING', op, driverWrites);
+    if (target === null || !allowedTargets.has(target)) fail('SERVICE_PENDING', op, serviceControllerWrites);
     return Object.freeze({ discriminator, target });
   }
 
@@ -2157,7 +2157,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         actionMutation(phase, op, () => {}, () => showUnit(names.unitName, op).NeedDaemonReload === 'no', discriminator);
         break;
       default:
-        fail('SERVICE_PENDING', op, driverWrites);
+        fail('SERVICE_PENDING', op, serviceControllerWrites);
     }
     return target;
   }
@@ -2165,10 +2165,10 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
 
   function assertHead(op, allowed, discriminatorMatcher = null) {
     const { journal, latest } = journalState();
-    if (journal.pending !== null) fail('SERVICE_PENDING', op, driverWrites);
+    if (journal.pending !== null) fail('SERVICE_PENDING', op, serviceControllerWrites);
     const ok = allowed.some((entry) => entry.phase === latest.phase &&
       (entry.substep === undefined || entry.substep === latest.substep));
-    if (!ok) fail('SERVICE_PENDING', op, driverWrites);
+    if (!ok) fail('SERVICE_PENDING', op, serviceControllerWrites);
     if (latest.substep === 'action') {
       // Journal records intentionally carry no operation discriminator.  A
       // fresh controller therefore cannot safely replay an action edge: it
@@ -2176,10 +2176,10 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       // controller's discriminator is the only authority for this boundary.
       const discriminator = actionDiscriminators.get(latest.transactionFingerprint);
       if (typeof discriminator !== 'string' || discriminator.length === 0) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'recreated-resource');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'recreated-resource');
       }
       if (discriminatorMatcher !== null && !discriminatorMatcher(discriminator)) {
-        fail('SERVICE_PENDING', op, driverWrites);
+        fail('SERVICE_PENDING', op, serviceControllerWrites);
       }
     }
     return latest;
@@ -2187,11 +2187,11 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
 
   function assertActionReplayGate(op) {
     const { journal, latest } = journalState();
-    if (journal.pending !== null) fail('SERVICE_PENDING', op, driverWrites);
+    if (journal.pending !== null) fail('SERVICE_PENDING', op, serviceControllerWrites);
     if (latest.substep !== 'action') return latest;
     const discriminator = actionDiscriminators.get(latest.transactionFingerprint);
     if (typeof discriminator !== 'string' || discriminator.length === 0) {
-      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'recreated-resource');
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'recreated-resource');
     }
     return latest;
   }
@@ -2324,7 +2324,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         template?.state !== 'file' || template.facts.sha256 !== FIRST_INSTALL_SYSTEMD_255_TEMPLATE_SHA256 ||
         !template.bytes.equals(firstInstall ? unitTemplates.daemonTemplate : firstInstallTemplates(unitTemplates).daemonTemplate) ||
         template.facts.size !== template.bytes.length || objects.dropin?.state !== 'file') {
-      fail('SERVICE_PENDING', op, driverWrites, false, 'template-drift');
+      fail('SERVICE_PENDING', op, serviceControllerWrites, false, 'template-drift');
     }
     const marker = parseReleaseFingerprint(objects, component);
     const launch = managerExecArgv(unitDirective(objects.dropin.bytes, 'ExecStart'));
@@ -2334,44 +2334,44 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         !RESTART_POLICIES.has(restart) || !objects.dropin.bytes.equals(renderLinuxDaemonDropin({
           configuration, entrypointPath: launch[1], releaseFingerprint: marker, restart,
         }))) {
-      fail('SERVICE_PENDING', op, driverWrites, false, 'resource-drift');
+      fail('SERVICE_PENDING', op, serviceControllerWrites, false, 'resource-drift');
     }
     const descriptor = observedDescriptor(objects);
     const resourceFingerprint = linuxServiceResourceFingerprint(descriptor);
     const journal = session.readJournal();
     const latest = journal.entries.at(-1);
     try { validateServiceTransaction(latest); }
-    catch { fail('SERVICE_PENDING', op, driverWrites); }
+    catch { fail('SERVICE_PENDING', op, serviceControllerWrites); }
     if (journal.pending !== null || latest.operation !== 'install' || latest.serviceGeneration !== 1 ||
         latest.platform !== 'linux' || latest.architecture !== 'x64' || latest.component !== component ||
         latest.serviceKey !== serviceKey || latest.old.disposition !== 'absent' ||
         latest.candidate.applicationManifestFingerprint !== marker) {
-      fail('SERVICE_PENDING', op, driverWrites, false, 'resource-drift');
+      fail('SERVICE_PENDING', op, serviceControllerWrites, false, 'resource-drift');
     }
     if (firstInstall && latest.phase !== 'committed') {
-      // Before commit, only the private fixed-install driver and its exact
+      // Before commit, only the private fixed-install service controller and its exact
       // transaction CAS may bind the measured generation. Default/status
-      // drivers never infer that authority from bytes or a manager report.
+      // service controllers never infer that authority from bytes or a manager report.
       const trial = restart === 'no' && descriptor.enablementLink === 'absent' &&
         resourceFingerprint === latest.transition.platformResourceFingerprint;
       const final = restart === 'on-failure' &&
         linuxServiceResourceFingerprint({ ...descriptor, enablementLink: 'owned' }) ===
           latest.transition.expectedAfterResourceFingerprint;
-      if (!trial && !final) fail('SERVICE_PENDING', op, driverWrites, false, 'resource-drift');
+      if (!trial && !final) fail('SERVICE_PENDING', op, serviceControllerWrites, false, 'resource-drift');
       if (descriptor.enablementLink === 'owned') requireIdentityReceipt('enablement-link', objects.enablementLink, op);
       return true;
     }
     if (latest.phase !== 'committed' || latest.substep !== 'observed' ||
-        typeof session.readResourceProof !== 'function') fail('SERVICE_PENDING', op, driverWrites);
+        typeof session.readResourceProof !== 'function') fail('SERVICE_PENDING', op, serviceControllerWrites);
     const current = session.readResourceProof('current');
     const references = retainedReferences;
-    if (current?.present !== true || references?.present !== true) fail('SERVICE_PENDING', op, driverWrites);
+    if (current?.present !== true || references?.present !== true) fail('SERVICE_PENDING', op, serviceControllerWrites);
     const resource = current.value;
     const reference = references.value;
     try {
       validateServiceResourceProof(resource);
       validateServiceReferenceRecord(reference);
-    } catch { fail('SERVICE_PENDING', op, driverWrites); }
+    } catch { fail('SERVICE_PENDING', op, serviceControllerWrites); }
     const slot = reference.current;
     const shared = slot?.artifacts.find((artifact) => artifact.artifactKind === 'shared-template');
     const application = slot?.artifacts.find((artifact) => artifact.artifactKind === 'application');
@@ -2391,7 +2391,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         application?.manifestFingerprint !== resource.applicationManifestFingerprint ||
         shared?.artifactFingerprint !== template.facts.sha256 ||
         descriptor.enablementLink !== 'owned' || restart !== 'on-failure') {
-      fail('SERVICE_PENDING', op, driverWrites, false, 'resource-drift');
+      fail('SERVICE_PENDING', op, serviceControllerWrites, false, 'resource-drift');
     }
     return true;
   }
@@ -2422,7 +2422,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
   }
 
   function trustedInitialSiblings(op) {
-    if (typeof session.readSiblingReferences !== 'function') fail('SERVICE_INVALID', op, driverWrites);
+    if (typeof session.readSiblingReferences !== 'function') fail('SERVICE_INVALID', op, serviceControllerWrites);
     const siblings = validateSiblings(session.readSiblingReferences(), op);
     return siblings.map(({ serviceKey }) => ({ serviceKey }));
   }
@@ -2438,10 +2438,10 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       try { snapshot = readObject(scope, objectKind, op); }
       catch (error) {
         if (!['ServiceLinuxError', 'ServiceStoreError'].includes(error?.name) || error.code === 'SERVICE_ABORTED') throw error;
-        fail('SERVICE_PENDING', op, driverWrites, driverWrites > 0 || error.ambiguous === true, undefined, error);
+        fail('SERVICE_PENDING', op, serviceControllerWrites, serviceControllerWrites > 0 || error.ambiguous === true, undefined, error);
       }
       if (snapshot.state !== 'absent' || snapshot.containerIdentity !== null) {
-        fail('SERVICE_PENDING', op, driverWrites, driverWrites > 0);
+        fail('SERVICE_PENDING', op, serviceControllerWrites, serviceControllerWrites > 0);
       }
       snapshots.push(snapshot);
     }
@@ -2456,19 +2456,19 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     if (!linkAbsent(primary) || !linkAbsent(objects.enablementLink) ||
         (component === 'daemon' && !linkAbsent(directory) && !ownedDirectory) ||
         (!linkAbsent(objects.enablementDirectory) && objects.enablementDirectory.state !== 'directory')) {
-      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'recreated-resource');
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'recreated-resource');
     }
     if (component !== 'daemon') return;
     if (ownedDirectory) requireIdentityReceipt('daemon-dropin-directory', directory, op);
     const template = objects.template;
     if (linkAbsent(template)) {
-      if (siblings.length !== 0) fail('SERVICE_STALE', op, driverWrites, false, 'template-drift');
+      if (siblings.length !== 0) fail('SERVICE_STALE', op, serviceControllerWrites, false, 'template-drift');
       return;
     }
     const ownTemplate = receiptActionBindings.get('daemon-template') === 'transition-marker-intent:template';
     if ((siblings.length === 0 && !ownTemplate) || template.state !== 'file' ||
         !template.bytes.equals(unitTemplates.daemonTemplate)) {
-      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'template-drift');
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'template-drift');
     }
     if (ownTemplate) requireIdentityReceipt('daemon-template', template, op);
   }
@@ -2492,7 +2492,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
             loadedTemplate = true;
             break;
           }
-          fail(error.code, op, driverWrites, driverWrites > 0, undefined, error);
+          fail(error.code, op, serviceControllerWrites, serviceControllerWrites > 0, undefined, error);
         }
       }
       if (!loadedTemplate) return manager;
@@ -2516,7 +2516,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
             manager.WantedBy !== '' || manager.RequiredBy !== '' ||
             (previous !== null && !sameJson(firstInstall ? stableInstallManager(previous) : { ...previous },
               firstInstall ? stableInstallManager(manager) : { ...manager }))) {
-          fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+          fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
         }
         if (firstInstall) {
           // No per-instance WorkingDirectory yet, hence no implicit -.mount.
@@ -2524,7 +2524,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           const sentinel = { ...policy, Environment: [], WorkingDirectory: '', DropInPaths: [],
             After: policy.After.filter((unit) => unit !== '-.mount') };
           if (!ownNewTemplate || loadedPolicyMismatch(manager, sentinel, true, true)) {
-            fail('SERVICE_STALE', op, driverWrites, false, 'template-drift');
+            fail('SERVICE_STALE', op, serviceControllerWrites, false, 'template-drift');
           }
         }
         previous = manager;
@@ -2545,7 +2545,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       if (sibling.dropinSha256 === null || sibling.manager.LoadState !== 'loaded' ||
           sibling.manager.FragmentPath !== siblingNames.fragmentPath ||
           sibling.manager.DropInPaths !== siblingNames.dropinPath) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'sibling-drift');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'sibling-drift');
       }
     }
     const before = readAllObjects(scopes, op);
@@ -2557,12 +2557,12 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     if (!sameJson(overrideBefore, overrideAfter) ||
         (initialInstallBaseline !== null &&
           initialInstallBaseline.overrideFingerprint !== canonicalJsonHash(overrideAfter))) {
-      fail('SERVICE_PENDING', op, driverWrites, driverWrites > 0);
+      fail('SERVICE_PENDING', op, serviceControllerWrites, serviceControllerWrites > 0);
     }
     assertInitialObjects(objects, siblings, op);
     if (fingerprint !== initialObjectsFingerprint(objects) ||
         (initialInstallBaseline !== null && !sameJson(initialInstallBaseline.siblings, siblings))) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
     }
     if (initialInstallBaseline !== null) {
       for (const [key, snapshot] of Object.entries(objects)) {
@@ -2577,7 +2577,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         const bound = snapshot === null ? null : receiptActionBindings.get(snapshot.objectKind);
         if ((key !== 'template' || bound !== 'transition-marker-intent:template') &&
             (key !== 'dropinDirectory' || bound !== 'transition-marker-intent:publish:daemon-dropin-directory')) {
-          fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+          fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
         }
         requireIdentityReceipt(snapshot.objectKind, snapshot, op);
       }
@@ -2589,7 +2589,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     }
     const bootId = nativeCall('read_boot_id');
     if (typeof bootId !== 'string' || !BOOT_ID.test(bootId)) {
-      fail('SERVICE_IO_FAILED', 'read_boot_id', driverWrites, true);
+      fail('SERVICE_IO_FAILED', 'read_boot_id', serviceControllerWrites, true);
     }
     if (initialInstallBaseline === null) {
       initialInstallBaseline = {
@@ -2628,7 +2628,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           marker !== transaction.old.applicationManifestFingerprint ||
           linuxServiceResourceFingerprint(oldDescriptor) !==
             transition.expectedBeforeResourceFingerprint) {
-        fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+        fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
       }
       return;
     }
@@ -2640,7 +2640,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           descriptor.templateSha256 !== templateFingerprint || descriptor.dropinSha256 !== null ||
           descriptor.enablementLink !== 'absent' || expectedCurrentSha256 !== null ||
           objects.dropinDirectory?.state !== 'directory') {
-        fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+        fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
       }
       return;
     }
@@ -2652,7 +2652,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       const fingerprint = linuxServiceResourceFingerprint(descriptor);
       if (!transactionResourcePredicate(transaction, 'resource-published', fingerprint, undefined) ||
           marker !== release.applicationManifestFingerprint) {
-        fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+        fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
       }
       return;
     }
@@ -2663,7 +2663,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       if (component !== 'daemon' || transition.expectedBeforeResourceFingerprint !== null ||
           descriptor.templateSha256 !== templateFingerprint || descriptor.dropinSha256 !== null ||
           descriptor.enablementLink !== 'absent' || expectedCurrentSha256 !== null) {
-        fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+        fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
       }
       return;
     }
@@ -2671,7 +2671,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       const observed = isAbsentResourceDescriptor(descriptor) ? null :
         linuxServiceResourceFingerprint(descriptor);
       if (!transactionResourcePredicate(transaction, phase, observed, undefined)) {
-        fail('SERVICE_STALE', op, driverWrites, false,
+        fail('SERVICE_STALE', op, serviceControllerWrites, false,
           observed === null ? 'absent-expected' : 'resource-drift');
       }
       if (transition.expectedBeforeResourceFingerprint === null) {
@@ -2679,28 +2679,28 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         // is not authority for changing that transaction-bound pre-state.
         if (!isAbsentResourceDescriptor(descriptor) || !allDeclaredObjectsAbsent(objects) ||
             expectedCurrentSha256 !== null) {
-          fail('SERVICE_STALE', op, driverWrites, false, 'absent-expected');
+          fail('SERVICE_STALE', op, serviceControllerWrites, false, 'absent-expected');
         }
       } else {
         if (linuxServiceResourceFingerprint(descriptor) !== transition.expectedBeforeResourceFingerprint ||
             marker !== transaction.old.applicationManifestFingerprint ||
             expectedCurrentSha256 === null) {
-          fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+          fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
         }
       }
     } else if (phase === 'resource-published') {
       if (!transactionResourcePredicate(transaction, phase,
         linuxServiceResourceFingerprint(descriptor), undefined)) {
-        fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+        fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
       }
       if (marker !== release.applicationManifestFingerprint || expectedCurrentSha256 !== null) {
-        fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+        fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
       }
     }
     const currentBytes = component === 'bot' ? objects.botUnit?.bytes : objects.dropin?.bytes;
     if (expectedCurrentSha256 !== null &&
         (!Buffer.isBuffer(currentBytes) || sha256hex(currentBytes) !== expectedCurrentSha256)) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
     }
   }
 
@@ -2728,13 +2728,13 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       }
       const bootId = nativeCall('read_boot_id');
       if (typeof bootId !== 'string' || !BOOT_ID.test(bootId)) {
-        fail('SERVICE_IO_FAILED', 'read_boot_id', driverWrites, true);
+        fail('SERVICE_IO_FAILED', 'read_boot_id', serviceControllerWrites, true);
       }
       let policyManager = manager;
       let stoppedProjection = false;
       if (matchesRunningProjection !== null) {
         if (!systemd255ProfileFor(objects, op) ||
-            matchesRunningProjection(latest, bootId, manager) !== true) fail('SERVICE_STALE', op, driverWrites);
+            matchesRunningProjection(latest, bootId, manager) !== true) fail('SERVICE_STALE', op, serviceControllerWrites);
         // Keep raw values in both probe fingerprints. This projection is
         // conditional on B's independent bracket, never the pre-start exception.
         stoppedProjection = manager.ActiveState === 'inactive';
@@ -2763,7 +2763,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         .filter((value) => value !== null),
     );
     if (!declared.has(release.applicationManifestFingerprint)) {
-      fail('SERVICE_INVALID', op, driverWrites);
+      fail('SERVICE_INVALID', op, serviceControllerWrites);
     }
     return renderRelease(restart, release, op);
   }
@@ -2782,7 +2782,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         : { dropin: renderLinuxDaemonDropin(input) };
     } catch (error) {
       if (error?.name === 'ServiceLinuxError') {
-        fail(error.code, op, driverWrites, error.ambiguous, error.reason);
+        fail(error.code, op, serviceControllerWrites, error.ambiguous, error.reason);
       }
       throw error;
     }
@@ -2790,32 +2790,32 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
 
   function verifyExactState(observation, expectedPhase, declaredFingerprint, op) {
     if (observation.platformPhase === null) {
-      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true,
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true,
         observation.driftReasons[0] ?? 'resource-drift');
     }
     if (observation.platformPhase !== expectedPhase) {
       // A clean but different closed phase is a declared before/after
       // counterpart for replay, never an adoptable state.
-      fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
     }
     if (declaredFingerprint !== undefined &&
         observation.resourceFingerprint !== declaredFingerprint) {
-      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
     }
   }
 
   function validateSiblings(siblings, op) {
-    if (!Array.isArray(siblings)) fail('SERVICE_INVALID', op, driverWrites);
+    if (!Array.isArray(siblings)) fail('SERVICE_INVALID', op, serviceControllerWrites);
     const seen = new Set();
     for (const sibling of siblings) {
-      if (!exactKeys(sibling, ['serviceKey'])) fail('SERVICE_INVALID', op, driverWrites);
+      if (!exactKeys(sibling, ['serviceKey'])) fail('SERVICE_INVALID', op, serviceControllerWrites);
       try {
         validateServiceKey(sibling.serviceKey, 'daemon');
       } catch {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
       if (sibling.serviceKey === serviceKey || seen.has(sibling.serviceKey)) {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
       seen.add(sibling.serviceKey);
     }
@@ -2833,7 +2833,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         const stable = Object.create(null);
         for (const key of SIBLING_STABLE_KEYS) stable[key] = manager[key] ?? '';
         const execStart = managerExecArgv(manager.ExecStart);
-        if (execStart === null) fail('SERVICE_IO_FAILED', op, driverWrites);
+        if (execStart === null) fail('SERVICE_IO_FAILED', op, serviceControllerWrites);
         // ExecStart's display also carries invocation timestamps/PID/results.
         // Only the exact executable argv belongs to configuration invariance.
         stable.ExecStart = canonicalJson(execStart);
@@ -2851,14 +2851,14 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       const current = after.get(key);
       if (!current || current.dropinSha256 !== prior.dropinSha256 ||
           SIBLING_STABLE_KEYS.some((name) => current.manager[name] !== prior.manager[name])) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'sibling-drift');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'sibling-drift');
       }
     }
   }
 
   function assertTemplateReferencedNowhere(op) {
     // A different shared-template fingerprint is refused while any instance
-    // reference exists. This driver only ever publishes the invariant
+    // reference exists. This service controller only ever publishes the invariant
     // checked-in template, so a mismatching reference binding is a
     // generation conflict, never something to repair.
     const references = session.readReferences();
@@ -2867,7 +2867,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       for (const artifact of references.value[slot]?.artifacts ?? []) {
         if (artifact.artifactKind === 'shared-template' &&
             artifact.artifactFingerprint !== templateFingerprint) {
-          fail('SERVICE_REFERENCED', op, driverWrites, false, 'template-referenced');
+          fail('SERVICE_REFERENCED', op, serviceControllerWrites, false, 'template-referenced');
         }
       }
     }
@@ -2896,7 +2896,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       return;
     }
     // Foreign or drifted template bytes are never adopted or repaired by name.
-    fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'template-drift');
+    fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'template-drift');
   }
 
   function ensureEnablementDirectory(scopes, phase, op) {
@@ -2910,7 +2910,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       return;
     }
     if (before.state !== 'absent') {
-      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
     }
     assertIntentionalAbsence(
       'enablement-directory', phase, `${phase}:enablement-directory`, op,
@@ -2933,7 +2933,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       if (expectedCurrentSha256 === null || sha256hex(before.bytes) !== expectedCurrentSha256) {
         // On-disk bytes are neither the declared current bytes nor a clean
         // replay of this transaction: hybrid or foreign, never adopted.
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
       }
       requireIdentityReceipt(objectKind, before, op);
       actionMutation(phase, op,
@@ -2947,7 +2947,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     if (before.state === 'absent' || before.state === 'parent-absent') {
       assertIntentionalAbsence(objectKind, phase, `${phase}:publish:${objectKind}`, op);
       if (expectedCurrentSha256 !== null) {
-        fail('SERVICE_STALE', op, driverWrites, false, 'absent-expected');
+        fail('SERVICE_STALE', op, serviceControllerWrites, false, 'absent-expected');
       }
       actionMutation(phase, op,
         () => publishObject(scope, objectKind, bytes, null, op, beforePublish),
@@ -2957,7 +2957,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         }, `${phase}:publish:${objectKind}`);
       return;
     }
-    fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+    fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
   }
 
   function removeUnitBytes(scope, phase, objectKind, before, expectedCurrentSha256, op) {
@@ -2968,11 +2968,11 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       return;
     }
     if (before.state !== 'file') {
-      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
     }
     if (expectedCurrentSha256 === null || sha256hex(before.bytes) !== expectedCurrentSha256) {
       // A recreated or different-proof same-name object is never removed.
-      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
     }
     requireIdentityReceipt(objectKind, before, op);
     actionMutation(phase, op,
@@ -2997,13 +2997,13 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         !isHex64(trial.treeFingerprint) || !isHex64(trial.cgroupTreeFingerprint) ||
         !isHex64(trial.cgroupMemberFingerprint) || !isHex64(trial.transactionFingerprint) ||
         !isHex64(trial.resourceFingerprint) || !isHex64(trial.releaseFingerprint)) {
-      fail('SERVICE_INVALID', op, driverWrites);
+      fail('SERVICE_INVALID', op, serviceControllerWrites);
     }
   }
 
   // Live epoch query: returns null only for a cleanly absent process (unit
   // inactive, no invocation, or the main PID no longer exists). Ambiguous
-  // native evidence propagates as an ambiguous driver error.
+  // native evidence propagates as an ambiguous service controller error.
   function liveEpoch(op) {
     const manager = showUnit(names.unitName, op);
     const mainPid = parseShowPid(manager.MainPID);
@@ -3014,14 +3014,14 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     const facts = nativeCall('read_process_facts', mainPid);
     if (facts === null) return null;
     if (!exactKeys(facts, PROCESS_FACTS_KEYS) || facts.pid !== mainPid || processFactsFingerprint([facts]) === null) {
-      fail('SERVICE_INVALID', op, driverWrites, true);
+      fail('SERVICE_INVALID', op, serviceControllerWrites, true);
     }
     const tree = nativeCall('enumerate_process_tree', mainPid, facts.startTime, facts.executable, facts.owner);
     if (!exactKeys(tree, ['processes', 'treeFingerprint', 'processCount']) ||
         !Array.isArray(tree.processes) || tree.processCount !== tree.processes.length ||
         tree.processes[0]?.pid !== mainPid || !isHex64(tree.treeFingerprint) ||
         processFactsFingerprint(tree.processes) === null) {
-      fail('SERVICE_INVALID', op, driverWrites, true);
+      fail('SERVICE_INVALID', op, serviceControllerWrites, true);
     }
     return {
       manager,
@@ -3048,14 +3048,14 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       : latest.phase === 'activation-observed' && ['intent', 'action', 'observed'].includes(latest.substep);
     if (transaction === undefined || latest.transactionFingerprint !== transaction.transactionFingerprint ||
         !receiptPhase) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
     }
     const receipt = session.readStartupProof();
     if (!receipt.present) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
     }
     const proof = receipt.value;
-    // Recovery may instantiate a fresh driver after a persisted predecessor
+    // Recovery may instantiate a fresh service controller after a persisted predecessor
     // trial.  Resolve the proof's release against this transaction rather
     // than silently defaulting to the candidate when the in-memory context is
     // absent.
@@ -3068,7 +3068,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       ? transaction.final.resourceProof
       : transaction.old.resourceProof;
     if (!bindsCandidate && !bindsOld) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
     }
     if (!plain(proof) || proof.transactionId !== transaction.transactionId ||
         proof.component !== component || proof.serviceKey !== serviceKey ||
@@ -3077,15 +3077,15 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         proof.applicationManifestFingerprint !== expectedApplication ||
         proof.resourceProof !== expectedResourceProof ||
         proof.platformState?.phase !== 'trial') {
-      fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
     }
     const live = liveEpoch(op);
     if (live === null || !lineageMatches(live) ||
         proof.processEpochFingerprint !== processEpochFingerprint(live)) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
     if (proof.bootFingerprint !== bootFingerprint(nativeCall('read_boot_id'))) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'boot-mismatch');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'boot-mismatch');
     }
     // Recompute the durable platform-evidence preimage from the journaled
     // trial edge and current native epoch.  A fresh controller must not trust
@@ -3101,7 +3101,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     if (startupContext === null || !trialEntry ||
         trialEntry.transactionFingerprint !== startupContext.transactionFingerprint || currentCgroup === null ||
         !cgroupMatchesTree(currentCgroup, currentTree, live.mainPid)) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
     assertTrialJournal(startupContext, op);
     if (proof.platformEvidenceFingerprint !== platformEvidenceFingerprint({
@@ -3115,16 +3115,16 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           cgroupMemberFingerprint: cgroupMemberFingerprint(currentCgroup),
           preStartCursor: startupContext.preStartCursor,
         })) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
     }
     const now = nowMs();
     if (!Number.isSafeInteger(now) || now > proof.expiresAtMs) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
     }
     if (expectedResourceFingerprint !== undefined && latest.phase === 'startup-observed') {
       const observation = probeWith(op, false);
       if (observation.resourceFingerprint !== expectedResourceFingerprint) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
       }
     }
     return proof;
@@ -3184,11 +3184,11 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
 
   function captureFirstInstallTrialEvidence(trial, phase) {
     const op = 'capture_first_install_trial_evidence';
-    if (!['trial', 'final-restart-armed'].includes(phase)) fail('SERVICE_INVALID', op, driverWrites);
+    if (!['trial', 'final-restart-armed'].includes(phase)) fail('SERVICE_INVALID', op, serviceControllerWrites);
     validateTrialContext(trial, op);
     const context = trialJournalContext;
     if (context === null || context.trial === null || context.trialFingerprint !== canonicalJsonHash(trial)) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
     }
     const retained = context.trial;
     const transaction = assertHead(op, phase === 'trial' ? [
@@ -3205,11 +3205,11 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         transaction.transactionNonce !== trialEntry.transactionNonce ||
         !sameJson(transaction.transition, trialEntry.transition) || !sameJson(transaction.final, trialEntry.final) ||
         !sameJson(transaction.candidate, trialEntry.candidate) || !sameJson(transaction.old, trialEntry.old)) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
     }
     const configurationFingerprint = serviceConfigurationFingerprint(configuration, { component, platform: 'linux' });
     if (configurationFingerprint !== context.configurationFingerprint) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
     }
     const rendered = renderFor(phase === 'trial' ? 'no' : 'on-failure', {
       entrypointPath: context.entrypointPath, applicationManifestFingerprint: retained.releaseFingerprint,
@@ -3221,7 +3221,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         !sameJson(descriptor, context.resourceDescriptor)
       : linuxServiceResourceFingerprint({ ...descriptor, enablementLink: 'owned' }) !==
         transaction.transition.expectedAfterResourceFingerprint) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
     }
     requireLiveIdentityReceipts(op);
     const observeResource = () => {
@@ -3230,7 +3230,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       verifyExactState(observation, phase, resourceFingerprint, op);
       if (!sameJson(observation.resourceDescriptor, descriptor) ||
           parseReleaseFingerprint(observation.objects, component) !== retained.releaseFingerprint) {
-        fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+        fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
       }
       return observation;
     };
@@ -3253,7 +3253,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         cgroupMemberFingerprint(cgroup) !== retained.cgroupMemberFingerprint ||
         !cgroupMatchesTree(cgroup, { processes: live.treeProcesses, treeFingerprint: live.treeFingerprint,
           processCount: live.treeProcesses.length }, live.mainPid)) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
     const manager = live.manager;
     const evaluation = evaluatePlatformState(names, observation.objects, manager,
@@ -3263,11 +3263,11 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     if (observation.bootId !== context.bootId || manager.InvocationID !== retained.invocationId ||
         parseShowPid(manager.MainPID) !== retained.mainPid || manager.ActiveState !== 'active' ||
         manager.SubState !== 'running' || `${CGROUP_ROOT}${manager.ControlGroup}` !== retained.cgroupPath) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
     assertNoPendingTail(op);
     if (journalState().latest.transactionFingerprint !== transaction.transactionFingerprint) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
     }
     return freezeDeep({
       manager: {
@@ -3295,36 +3295,36 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     // stale startup receipt to be journaled as final activation.
     const observation = probeWith(op, false);
     const receipt = session.readStartupProof();
-    if (!receipt.present) fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
-    if (startupContext === null) fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
+    if (!receipt.present) fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
+    if (startupContext === null) fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
     const manager = observation.manager;
     const mainPid = parseShowPid(manager.MainPID);
     if (!INVOCATION_ID.test(manager.InvocationID) || mainPid === null || mainPid === 0 ||
         manager.ActiveState !== 'active') {
-      fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
     const live = liveEpoch(op);
     if (live === null || !lineageMatches(live) || live.invocationId !== manager.InvocationID ||
         live.mainPid !== mainPid) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
     const facts = nativeCall('read_process_facts', mainPid);
     if (facts === null || !exactKeys(facts, PROCESS_FACTS_KEYS) || facts.pid !== mainPid ||
         processFactsFingerprint([facts]) === null) {
-      fail('SERVICE_STALE', op, driverWrites, true, 'epoch-lost');
+      fail('SERVICE_STALE', op, serviceControllerWrites, true, 'epoch-lost');
     }
     if (live.mainStartTime !== facts.startTime || live.executable !== facts.executable ||
         live.owner !== facts.owner) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
     const tree = nativeCall('enumerate_process_tree', mainPid, facts.startTime, facts.executable, facts.owner);
     if (!exactKeys(tree, ['processes', 'treeFingerprint', 'processCount']) ||
         !Array.isArray(tree.processes) || tree.processCount !== tree.processes.length ||
         tree.processes[0]?.pid !== mainPid || !isHex64(tree.treeFingerprint)) {
-      fail('SERVICE_STALE', op, driverWrites, true, 'epoch-lost');
+      fail('SERVICE_STALE', op, serviceControllerWrites, true, 'epoch-lost');
     }
     if (live.treeFingerprint !== tree.treeFingerprint) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
     const cgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
     if (cgroup === null || !exactKeys(cgroup, CGROUP_KEYS) ||
@@ -3334,16 +3334,16 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         (startupContext !== null && (cgroup.treeFingerprint !== startupContext.cgroupTreeFingerprint ||
           cgroupMemberFingerprint(cgroup) !== startupContext.cgroupMemberFingerprint)) ||
         !cgroupMatchesTree(cgroup, tree, mainPid)) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
     assertTrialJournal(startupContext, op);
     const bootId = nativeCall('read_boot_id');
     if (typeof bootId !== 'string' || !BOOT_ID.test(bootId) ||
         observation.bootId !== bootId) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
     if (startupContext !== null && observation.bootId !== startupContext.bootId) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'boot-mismatch');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'boot-mismatch');
     }
 
     // The receipt's epoch and boot fingerprints must describe the exact live
@@ -3352,11 +3352,11 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     if (proof.processEpochFingerprint !== processEpochFingerprint({
       mainPid, mainStartTime: facts.startTime, executable: facts.executable, owner: facts.owner,
     }) || proof.bootFingerprint !== bootFingerprint(bootId)) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
     const now = nowMs();
     if (!Number.isSafeInteger(now) || now > proof.expiresAtMs) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
     }
     if (startupContext !== null &&
         (manager.InvocationID !== startupContext.invocationId || mainPid !== startupContext.mainPid ||
@@ -3375,7 +3375,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
            cgroupMemberFingerprint: cgroupMemberFingerprint(cgroup),
            preStartCursor: startupContext.preStartCursor,
          }))) {
-      fail('SERVICE_STALE', op, driverWrites, false, 'epoch-lost');
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
     // Epoch checks above intentionally precede this probe. Re-read the full
     // normalized manager/resource view immediately before activation is
@@ -3384,11 +3384,11 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     verifyExactState(finalObservation, expectedPhase, undefined, op);
     if (expectedResourceFingerprint !== undefined &&
         finalObservation.resourceFingerprint !== expectedResourceFingerprint) {
-      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
     }
     if (!transactionResourcePredicate(journalState().latest, 'activation-observed',
       finalObservation.resourceFingerprint, undefined, expectedResourceFingerprint)) {
-      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
     }
     // The final normalized policy/resource snapshot is only a configuration
     // observation.  Re-read the startup epoch, exact lineage, cgroup/tree
@@ -3422,11 +3422,11 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       allowedActionTargets.has(actionTarget(discriminator)));
     const pending = pendingAction(op, allowedActionTargets);
     if (phase === 'transition-marker-intent' && transaction.phase !== 'transition-marker-intent') {
-      fail('SERVICE_PENDING', op, driverWrites);
+      fail('SERVICE_PENDING', op, serviceControllerWrites);
     }
     if (phase === 'resource-published' &&
         transaction.phase !== 'transition-marker-intent' && transaction.phase !== 'resource-published') {
-      fail('SERVICE_PENDING', op, driverWrites);
+      fail('SERVICE_PENDING', op, serviceControllerWrites);
     }
     validateSiblings(siblings, op);
     assertTemplateReferencedNowhere(op);
@@ -3443,7 +3443,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       if (initialPublication) {
         observeInitialInstall(scopes, op);
         if (component === 'daemon' && !sameJson(siblings, initialInstallBaseline.siblings)) {
-          fail('SERVICE_INVALID', op, driverWrites);
+          fail('SERVICE_INVALID', op, serviceControllerWrites);
         }
       }
       // Recheck after each action edge, immediately before every initial
@@ -3473,7 +3473,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           () => linkAbsent(readObject(scopes.instanceScope, 'enablement-link', op)),
           `${phase}:remove:enablement-link`);
       } else if (!linkAbsent(link)) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'activation-drift');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'activation-drift');
       } else {
         assertIntentionalAbsence('enablement-link', phase,
           `${phase}:remove:enablement-link`, op);
@@ -3491,7 +3491,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
             () => readObject(scopes.instanceScope, 'daemon-dropin-directory', op).state === 'directory',
             `${phase}:publish:daemon-dropin-directory`);
         } else if (directory.state !== 'directory') {
-          fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+          fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
         } else {
           requireIdentityReceipt('daemon-dropin-directory', directory, op);
         }
@@ -3515,7 +3515,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       'absent',
     );
     if (observation.resourceFingerprint !== linuxServiceResourceFingerprint(descriptor)) {
-      fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
     }
     if (restart === 'no') {
       // The journal-declared platformResourceFingerprint pins the candidate's
@@ -3542,7 +3542,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         transaction.transition.expectedBeforeResourceFingerprint,
       ];
       if (!declaredEnds.includes(finalFingerprint)) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
       }
     }
     return observation;
@@ -3567,10 +3567,10 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
   async function waitForStartProcess(op, observed, initial, actionFingerprint, bootId, boundaryMs, lastTime) {
     const { pid, managerAfter, polls } = observed;
     const manager = stableInstallManager(managerAfter);
-    const deadline = boundaryMs + LINUX_DRIVER_LIMITS.startupWindowMs;
+    const deadline = boundaryMs + LINUX_SERVICE_CONTROLLER_LIMITS.startupWindowMs;
     const exhausted = () => trialFailure('start', 'process-state', op, true);
     const timeRefusal = () => trialFailure('start', 'process-time', op, true);
-    const drift = () => fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'epoch-lost');
+    const drift = () => fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'epoch-lost');
     if (initial.pid !== pid || initial.parentPid !== 1 || initial.depth !== 0 ||
         !canonicalUint64(initial.startTime) || initial.startTime === '0' ||
         initial.executable !== configuration.runtimePath || initial.owner !== expectedOwner) drift();
@@ -3587,7 +3587,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       if (journal.pending !== null || latest.phase !== 'trial-start-intent' || latest.substep !== 'action' ||
           latest.transactionFingerprint !== actionFingerprint ||
           actionDiscriminators.get(actionFingerprint) !== 'trial-start-intent:start_trial') {
-        fail('SERVICE_PENDING', op, driverWrites, true);
+        fail('SERVICE_PENDING', op, serviceControllerWrites, true);
       }
       checkTime();
     }
@@ -3603,9 +3603,9 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           facts.parentPid !== initial.parentPid || facts.depth !== initial.depth) drift();
     }
 
-    for (let attempt = polls; attempt < LINUX_DRIVER_LIMITS.startPollAttempts; attempt++) {
-      if (checkTime() <= LINUX_DRIVER_LIMITS.startPollMs) timeRefusal();
-      await sleepMs(LINUX_DRIVER_LIMITS.startPollMs);
+    for (let attempt = polls; attempt < LINUX_SERVICE_CONTROLLER_LIMITS.startPollAttempts; attempt++) {
+      if (checkTime() <= LINUX_SERVICE_CONTROLLER_LIMITS.startPollMs) timeRefusal();
+      await sleepMs(LINUX_SERVICE_CONTROLLER_LIMITS.startPollMs);
       checkTime();
       const { journal, latest } = journalState();
       checkHead(journal, latest);
@@ -3638,7 +3638,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           release.applicationManifestFingerprint !== manifest.manifestFingerprint ||
           typeof relative !== 'string' || relative.split('/').some((s) => !s || s === '.' || s === '..' || /[\\:\0]/.test(s)) ||
           release.entrypointPath !== `/opt/gjc-remote/releases/${manifest.archive.sha256}/${relative}`) {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
       const part = (restart, link) => {
         const rendered = renderRelease(restart, release, op);
@@ -3657,7 +3657,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       assertNoPendingTail(op);
       const journal = session.readJournal();
       if (journal.entries.length !== 0 && journal.entries.at(-1).phase !== 'committed') {
-        fail('SERVICE_PENDING', op, driverWrites);
+        fail('SERVICE_PENDING', op, serviceControllerWrites);
       }
       return withScopes('read-existing', op, (scopes) => observeInitialInstall(scopes, op));
     },
@@ -3690,7 +3690,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     publishSuppressedResource(input) {
       const op = 'publish_suppressed_resource';
       if (!exactKeys(input, ['phase', 'release', 'expectedCurrentSha256', 'siblings'])) {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
       const { phase, release, expectedCurrentSha256, siblings } = input;
       if ((phase !== 'transition-marker-intent' && phase !== 'resource-published') ||
@@ -3698,7 +3698,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           !exactKeys(release, ['entrypointPath', 'applicationManifestFingerprint']) ||
           !absoluteUnitPath(release.entrypointPath) ||
           !isHex64(release.applicationManifestFingerprint)) {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
       return publishResource({ phase, restart: 'no', release, expectedCurrentSha256, siblings }, op);
     },
@@ -3714,11 +3714,11 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       const op = 'start_trial';
       if (!plain(input) ||
           Reflect.ownKeys(input).some((key) => key !== 'expectedResourceFingerprint')) {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
       if (Object.hasOwn(input, 'expectedResourceFingerprint') &&
           !isHex64(input.expectedResourceFingerprint)) {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
       const transaction = assertHead(op, [
         { phase: 'transition-marker-intent', substep: 'observed' },
@@ -3731,7 +3731,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       const pendingStartAction = transaction.phase === 'trial-start-intent' && transaction.substep === 'action';
       if (pendingStartAction &&
           actionDiscriminators.get(transaction.transactionFingerprint) !== 'trial-start-intent:start_trial') {
-        fail('SERVICE_PENDING', op, driverWrites);
+        fail('SERVICE_PENDING', op, serviceControllerWrites);
       }
       const before = probeWith(op);
       assertCompleteResourceReceipts(component, op, { objects: before.objects });
@@ -3740,7 +3740,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       if (releaseFingerprint === null ||
           (releaseFingerprint !== transaction.candidate.applicationManifestFingerprint &&
             releaseFingerprint !== transaction.old.applicationManifestFingerprint)) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
       }
       // Candidate trials bind the journal-declared T fingerprint; predecessor
       // restoration trials the old release under the identical suppressed
@@ -3749,41 +3749,41 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       if (releaseFingerprint === transaction.old.applicationManifestFingerprint &&
           releaseFingerprint !== transaction.candidate.applicationManifestFingerprint &&
           !Object.hasOwn(input, 'expectedResourceFingerprint')) {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
       if (Object.hasOwn(input, 'expectedResourceFingerprint') &&
           input.expectedResourceFingerprint !== expectedResource) {
-        fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+        fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
       }
       if (!transactionResourcePredicate(transaction, 'trial', before.resourceFingerprint,
         Object.hasOwn(input, 'expectedResourceFingerprint')
           ? input.expectedResourceFingerprint : undefined)) {
-        fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+        fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
       }
       verifyExactState(before, 'trial', expectedResource, op);
       const manager = before.manager;
       const preMainPid = parseShowPid(manager.MainPID);
       if ((!pendingStartAction && manager.ActiveState !== 'inactive' && manager.ActiveState !== 'failed') ||
           (!pendingStartAction && preMainPid !== 0)) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'activation-drift');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'activation-drift');
       }
       const cgroupBefore = nativeCall('read_linux_service_cgroup', names.cgroupPath);
       if (!pendingStartAction && cgroupBefore !== null &&
           (cgroupMemberFingerprint(cgroupBefore) === null || cgroupBefore.processCount !== 0)) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'tree-not-quiescent');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'tree-not-quiescent');
       }
       const bootId = before.bootId;
       if (pendingStartAction) {
         if (trialJournalContext === null || trialJournalContext.transactionId !== transaction.transactionId ||
             trialJournalContext.bootId !== bootId || trialJournalContext.resourceFingerprint !== expectedResource) {
-          fail('SERVICE_PENDING', op, driverWrites, false, 'startup-receipt-invalidated');
+          fail('SERVICE_PENDING', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
         }
       } else {
         const cursor = journalCursor(names.unitName, op);
         const boundaryMs = nowMs();
         if (!Number.isSafeInteger(boundaryMs) || boundaryMs < 0 ||
-            (cursor !== '' && (!CURSOR_VALUE.test(cursor) || cursor.length > LINUX_DRIVER_LIMITS.argvElementBytes - 16))) {
-          fail('SERVICE_INVALID', op, driverWrites);
+            (cursor !== '' && (!CURSOR_VALUE.test(cursor) || cursor.length > LINUX_SERVICE_CONTROLLER_LIMITS.argvElementBytes - 16))) {
+          fail('SERVICE_INVALID', op, serviceControllerWrites);
         }
         trialJournalContext = {
           transactionId: transaction.transactionId, resourceFingerprint: expectedResource, bootId,
@@ -3814,11 +3814,11 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         }
         const started = runArgv([SYSTEMCTL, 'start', names.unitName], op);
         if (started.code !== 0) {
-          fail('SERVICE_IO_FAILED', op, driverWrites, false, 'invocation-not-observed');
+          fail('SERVICE_IO_FAILED', op, serviceControllerWrites, false, 'invocation-not-observed');
         }
       }
       let observed = null;
-      for (let attempt = 0; attempt < LINUX_DRIVER_LIMITS.startPollAttempts; attempt += 1) {
+      for (let attempt = 0; attempt < LINUX_SERVICE_CONTROLLER_LIMITS.startPollAttempts; attempt += 1) {
         const managerAfter = showUnit(names.unitName, op);
         const pid = parseShowPid(managerAfter.MainPID);
         if (managerAfter.InvocationID !== undefined &&
@@ -3828,7 +3828,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           observed = { managerAfter, pid, polls: attempt + 1 };
           break;
         }
-        await sleepMs(LINUX_DRIVER_LIMITS.startPollMs);
+        await sleepMs(LINUX_SERVICE_CONTROLLER_LIMITS.startPollMs);
       }
       if (observed === null) {
         // Zero exit without a new invocation is a failed trial (for example a
@@ -3865,7 +3865,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         trialFailure('start', 'process-facts', op, true);
       }
       if (facts.executable !== configuration.runtimePath || facts.owner !== expectedOwner) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
       }
       const tree = nativeCall('enumerate_process_tree', pid, facts.startTime, facts.executable, facts.owner);
       delayedStart?.checkTime();
@@ -3873,7 +3873,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           !Array.isArray(tree.processes) || tree.processCount !== tree.processes.length ||
           tree.processes[0]?.pid !== pid || !isHex64(tree.treeFingerprint) ||
           processFactsFingerprint(tree.processes) === null) {
-        fail('SERVICE_INVALID', op, driverWrites, true);
+        fail('SERVICE_INVALID', op, serviceControllerWrites, true);
       }
       const cgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
       delayedStart?.checkTime();
@@ -3914,7 +3914,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       });
       const launch = managerExecArgv(managerAfter.ExecStart);
       if (launch === null || launch.length !== 2 || launch[0] !== configuration.runtimePath ||
-          !absoluteUnitPath(launch[1])) fail('SERVICE_INVALID', op, driverWrites);
+          !absoluteUnitPath(launch[1])) fail('SERVICE_INVALID', op, serviceControllerWrites);
       trialJournalContext.trial = trial;
       trialJournalContext.entrypointPath = launch[1];
       trialJournalContext.configurationFingerprint = serviceConfigurationFingerprint(configuration, { component, platform: 'linux' });
@@ -3934,24 +3934,24 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     async runStartupGate(input) {
       const op = 'run_startup_gate';
       if (!exactKeys(input, ['trial', 'observeApplication'])) {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
       const { trial, observeApplication } = input;
-      if (typeof observeApplication !== 'function') fail('SERVICE_INVALID', op, driverWrites);
+      if (typeof observeApplication !== 'function') fail('SERVICE_INVALID', op, serviceControllerWrites);
       const transaction = assertHead(op, [
         { phase: 'trial-start-observed', substep: 'observed' },
         { phase: 'starting', substep: 'intent' },
       ]);
       validateTrialContext(trial, op);
       if (trialJournalContext === null || trialJournalContext.trialFingerprint !== canonicalJsonHash(trial)) {
-        fail('SERVICE_STALE', op, driverWrites, false, 'startup-receipt-invalidated');
+        fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
       }
       if (trial.transactionFingerprint !== transaction.transactionFingerprint ||
           trial.resourceFingerprint !== transaction.transition.platformResourceFingerprint) {
-        fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+        fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
       }
       journalAppend('starting', 'intent');
-      const deadline = trial.boundaryMs + LINUX_DRIVER_LIMITS.startupWindowMs;
+      const deadline = trial.boundaryMs + LINUX_SERVICE_CONTROLLER_LIMITS.startupWindowMs;
       let evidence = null;
       const reject = (check) => trialFailure('startup', check, op, false, 'epoch-lost');
       for (;;) {
@@ -3971,21 +3971,21 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           if (!exactKeys(observed, ['applicationEvidenceFingerprint', 'connectivityObservation']) ||
               !isHex64(observed.applicationEvidenceFingerprint) ||
               !SERVICE_STATUS_VALUES.connectivityObservation.includes(observed.connectivityObservation)) {
-            fail('SERVICE_INVALID', op, driverWrites);
+            fail('SERVICE_INVALID', op, serviceControllerWrites);
           }
           evidence = observed;
           break;
         }
         const now = nowMs();
         if (!Number.isSafeInteger(now) || now >= deadline) {
-          fail('SERVICE_STARTUP_TIMEOUT', op, driverWrites, false, 'startup-receipt-invalidated');
+          fail('SERVICE_STARTUP_TIMEOUT', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
         }
-        await sleepMs(LINUX_DRIVER_LIMITS.stopPollMs);
+        await sleepMs(LINUX_SERVICE_CONTROLLER_LIMITS.stopPollMs);
       }
       const observedAtMs = nowMs();
       if (!Number.isSafeInteger(observedAtMs) || observedAtMs < trial.boundaryMs ||
           observedAtMs > deadline) {
-        fail('SERVICE_STARTUP_TIMEOUT', op, driverWrites, false, 'startup-receipt-invalidated');
+        fail('SERVICE_STARTUP_TIMEOUT', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
       }
       // Final linearization check: the observer may have awaited while the
       // service restarted or the host rebooted.  Never publish its evidence
@@ -4011,7 +4011,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           transaction.candidate.applicationManifestFingerprint;
         const bindsOld = transaction.old.applicationManifestFingerprint !== null &&
           trial.releaseFingerprint === transaction.old.applicationManifestFingerprint;
-        if (!bindsCandidate && !bindsOld) fail('SERVICE_INVALID', op, driverWrites);
+        if (!bindsCandidate && !bindsOld) fail('SERVICE_INVALID', op, serviceControllerWrites);
         proof = buildServiceStartupProof({
           component,
           serviceKey,
@@ -4045,7 +4045,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           connectivityObservation: evidence.connectivityObservation,
         });
       } catch {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
       session.publishStartupProof(proof, session.readStartupProof());
       startupContext = freezeDeep({ ...trial });
@@ -4063,12 +4063,12 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     armFinalRestart(input) {
       const op = 'arm_final_restart';
       removalTombstones = new Map();
-      if (!exactKeys(input, ['release', 'siblings'])) fail('SERVICE_INVALID', op, driverWrites);
+      if (!exactKeys(input, ['release', 'siblings'])) fail('SERVICE_INVALID', op, serviceControllerWrites);
       const { release, siblings } = input;
       if (!exactKeys(release, ['entrypointPath', 'applicationManifestFingerprint']) ||
           !absoluteUnitPath(release.entrypointPath) ||
           !isHex64(release.applicationManifestFingerprint)) {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
       const allowedActionTargets = new Set(['template',
         component === 'bot' ? 'bot-unit-publish' : 'dropin-publish', 'reload-arm']);
@@ -4110,12 +4110,12 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           ));
         if (!(replayTarget === 'bot-unit-publish' || replayTarget === 'dropin-publish') &&
             !trialResource && !replayedFinalReload) {
-          fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+          fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
         }
         ensureTemplateExact(scopes, 'activation-observed', op);
         const link = readObject(scopes.instanceScope, 'enablement-link', op);
         if (!linkAbsent(link)) {
-          fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'activation-drift');
+          fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'activation-drift');
         }
         if (replayTarget !== 'reload-arm') {
           if (component === 'bot') {
@@ -4145,7 +4145,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         transaction.transition.expectedAfterResourceFingerprint,
         transaction.transition.expectedBeforeResourceFingerprint,
       ].includes(finalFingerprint)) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
       }
       const finalObservation = assertFinalActivation(
         op, 'final-restart-armed', linuxServiceResourceFingerprint(expectedDescriptor(
@@ -4188,15 +4188,15 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       const pre = probeWith(op);
       assertCompleteResourceReceipts(component, op, { objects: pre.objects });
       if (pre.platformPhase === null) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true,
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true,
           pre.driftReasons[0] ?? 'resource-drift');
       }
       if (pre.platformPhase !== 'final-restart-armed' && pre.platformPhase !== 'final') {
-        fail('SERVICE_STALE', op, driverWrites, false, 'resource-drift');
+        fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
       }
       if (!transactionResourcePredicate(transaction, 'final', pre.resourceFingerprint, undefined,
         pre.resourceFingerprint)) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
       }
       withScopes('mutate', op, (scopes) => {
         const current = readAllObjects(scopes, op);
@@ -4218,7 +4218,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
               return after.state === 'symlink' && after.target === names.linkTarget;
             }, 'activation-observed:publish:enablement-link');
         } else if (link.state !== 'symlink') {
-          fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'activation-drift');
+          fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'activation-drift');
         } else {
           // A same-target link is still a physical object. Never treat a
           // recreated link as an idempotent enablement success.
@@ -4245,7 +4245,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         transaction.transition.expectedBeforeResourceFingerprint,
       ].filter((value) => isHex64(value));
       if (!declaredEnds.includes(observation.resourceFingerprint)) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
       }
       return observation;
     },
@@ -4261,14 +4261,14 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       removalTombstones = new Map();
       if (!plain(input) ||
           Reflect.ownKeys(input).some((key) => key !== 'deadlineMs' && key !== 'expectedResourceFingerprint')) {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
-      const deadlineMs = input.deadlineMs ?? LINUX_DRIVER_LIMITS.stopDeadlineMs;
+      const deadlineMs = input.deadlineMs ?? LINUX_SERVICE_CONTROLLER_LIMITS.stopDeadlineMs;
       if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 ||
-          deadlineMs > LINUX_DRIVER_LIMITS.stopDeadlineMs ||
+          deadlineMs > LINUX_SERVICE_CONTROLLER_LIMITS.stopDeadlineMs ||
           (Object.hasOwn(input, 'expectedResourceFingerprint') &&
             !isHex64(input.expectedResourceFingerprint))) {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
       const transaction = assertHead(op, STOPPABLE_HEADS,
         (discriminator) => discriminator.startsWith('stopping:'));
@@ -4280,13 +4280,13 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       if (pendingStopAction &&
           pendingStopDiscriminator !== 'stopping:stop_and_quiesce' &&
           pendingStopDiscriminator !== 'stopping:terminate-cgroup') {
-        fail('SERVICE_PENDING', op, driverWrites);
+        fail('SERVICE_PENDING', op, serviceControllerWrites);
       }
       if (!pendingStopAction) journalAppend('stopping', 'intent');
       const before = probeWith(op);
       assertCompleteResourceReceipts(component, op, { objects: before.objects });
       if (before.platformPhase === null) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true,
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true,
           before.driftReasons[0] ?? 'resource-drift');
       }
       // The stopped resource must be the exact T state: the
@@ -4297,7 +4297,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       if (!transactionResourcePredicate(transaction, 'stopping', before.resourceFingerprint,
         Object.hasOwn(input, 'expectedResourceFingerprint')
           ? input.expectedResourceFingerprint : undefined)) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
       }
       const live = liveEpoch(op);
       // A stopping/action head means systemctl stop may already have run.
@@ -4308,17 +4308,17 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
         : null;
       if (pendingStopAction && pendingCgroup !== null &&
           cgroupMemberFingerprint(pendingCgroup) === null) {
-        fail('SERVICE_PENDING', op, driverWrites, true, 'tree-not-quiescent');
+        fail('SERVICE_PENDING', op, serviceControllerWrites, true, 'tree-not-quiescent');
       }
       if (pendingStopAction &&
           (live !== null || before.manager.ActiveState === 'active' ||
             parseShowPid(before.manager.MainPID) > 0 ||
             (pendingCgroup !== null && pendingCgroup.processCount > 0))) {
-        fail('SERVICE_PENDING', op, driverWrites, true, 'tree-not-quiescent');
+        fail('SERVICE_PENDING', op, serviceControllerWrites, true, 'tree-not-quiescent');
       }
       if (live !== null && !lineageMatches(live)) {
         // Never stop a tree that is not the exact T-bound lineage.
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
       }
       const beforeCgroup = live === null
         ? pendingCgroup
@@ -4326,7 +4326,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       if (live !== null && (beforeCgroup === null || cgroupMemberFingerprint(beforeCgroup) === null ||
           !beforeCgroup.processes.some((process) => process.pid === live.mainPid) ||
           processFactsFingerprint(live.treeProcesses ?? []) !== processFactsFingerprint(beforeCgroup.processes))) {
-        fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
       }
       let forced = false;
       let terminated = 0;
@@ -4353,17 +4353,17 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
           );
         }
         const stopped = runArgv([SYSTEMCTL, 'stop', names.unitName], op);
-        if (stopped.code !== 0) fail('SERVICE_IO_FAILED', op, driverWrites, true);
+        if (stopped.code !== 0) fail('SERVICE_IO_FAILED', op, serviceControllerWrites, true);
         const start = nowMs();
         for (;;) {
           const manager = showUnit(names.unitName, op);
           const cgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
           if (cgroup !== null && cgroupMemberFingerprint(cgroup) === null) {
-            fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'tree-not-quiescent');
+            fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'tree-not-quiescent');
           }
           if (cgroup !== null && cgroup.processCount > 0 && beforeCgroup !== null &&
               cgroupMemberFingerprint(cgroup) !== cgroupMemberFingerprint(beforeCgroup)) {
-            fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'tree-not-quiescent');
+            fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'tree-not-quiescent');
           }
           const quiet = (manager.ActiveState === 'inactive' || manager.ActiveState === 'failed') &&
             (cgroup === null || cgroup.processCount === 0);
@@ -4372,14 +4372,14 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
             const exact = nativeCall('read_linux_service_cgroup', names.cgroupPath);
             if (exact === null) break;
             if (cgroupMemberFingerprint(exact) === null) {
-              fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'tree-not-quiescent');
+              fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'tree-not-quiescent');
             }
             if (exact.processCount === 0) break;
             if (!exactKeys(exact, CGROUP_KEYS) ||
                 !exactKeys(exact.identity, ['device', 'inode']) ||
                 !isHex64(exact.treeFingerprint) || cgroupMemberFingerprint(exact) === null ||
                 (beforeCgroup !== null && cgroupMemberFingerprint(exact) !== cgroupMemberFingerprint(beforeCgroup))) {
-              fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'tree-not-quiescent');
+              fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'tree-not-quiescent');
             }
             // The stop action has an exact (still-live) observation.  Force
             // termination is a separate native action, never grouped under
@@ -4409,23 +4409,23 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
                 killed.tree !== 'empty' || killed.forced !== true ||
                 !Number.isSafeInteger(killed.terminated) || killed.terminated < 0 ||
                 killed.terminated > exact.processCount) {
-              fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'tree-not-quiescent');
+              fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'tree-not-quiescent');
             }
             forced = true;
             terminated = killed.terminated;
             break;
           }
-          await sleepMs(LINUX_DRIVER_LIMITS.stopPollMs);
+          await sleepMs(LINUX_SERVICE_CONTROLLER_LIMITS.stopPollMs);
         }
       }
       const finalManager = showUnit(names.unitName, op);
       const finalCgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
       if (finalCgroup !== null && cgroupMemberFingerprint(finalCgroup) === null) {
-        fail('SERVICE_TREE_SURVIVOR', op, driverWrites, true, 'tree-not-quiescent');
+        fail('SERVICE_TREE_SURVIVOR', op, serviceControllerWrites, true, 'tree-not-quiescent');
       }
       if ((finalManager.ActiveState !== 'inactive' && finalManager.ActiveState !== 'failed') ||
           (finalCgroup !== null && finalCgroup.processCount !== 0)) {
-        fail('SERVICE_TREE_SURVIVOR', op, driverWrites, true, 'tree-not-quiescent');
+        fail('SERVICE_TREE_SURVIVOR', op, serviceControllerWrites, true, 'tree-not-quiescent');
       }
       journalAppend('stopping', 'observed');
       journalAppend('quiescent', 'intent');
@@ -4441,7 +4441,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
     removeResource(input) {
       const op = 'remove_linux_resource';
       if (!exactKeys(input, ['expectedCurrentSha256', 'siblings'])) {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
       const removalHead = journalState().latest;
       if (!(removalHead.phase === 'resource-removed' && removalHead.substep === 'action')) {
@@ -4449,7 +4449,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
       }
       const { expectedCurrentSha256, siblings } = input;
       if (expectedCurrentSha256 !== null && !isHex64(expectedCurrentSha256)) {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
       const allowedActionTargets = new Set(['link-remove',
         component === 'bot' ? 'bot-unit-remove' : 'dropin-remove',
@@ -4488,7 +4488,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
               : false;
         if (!transactionResourcePredicate(journalState().latest, 'resource-removed',
           currentFingerprint, undefined) && !removalReplayState) {
-          fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+          fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
         }
         const link = readObject(scopes.instanceScope, 'enablement-link', op);
         if (link.state === 'symlink') {
@@ -4497,7 +4497,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
             () => linkAbsent(readObject(scopes.instanceScope, 'enablement-link', op)),
             'resource-removed:remove:enablement-link');
         } else if (!linkAbsent(link)) {
-          fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'activation-drift');
+          fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'activation-drift');
         } else {
           assertIntentionalAbsence('enablement-link', 'resource-removed',
             'resource-removed:remove:enablement-link', op);
@@ -4518,7 +4518,7 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
               () => linkAbsent(readObject(scopes.instanceScope, 'daemon-dropin-directory', op)),
               'resource-removed:remove:daemon-dropin-directory');
           } else if (directory.state !== 'absent') {
-            fail('SERVICE_MANUAL_CLEANUP', op, driverWrites, true, 'resource-drift');
+            fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
         } else {
             reconcilePendingAction('resource-removed', op,
               () => linkAbsent(readObject(scopes.instanceScope, 'daemon-dropin-directory', op)),
@@ -4550,16 +4550,16 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
      */
     removeSharedTemplate(input) {
       const op = 'remove_shared_template';
-      if (!exactKeys(input, ['evidence'])) fail('SERVICE_INVALID', op, driverWrites);
+      if (!exactKeys(input, ['evidence'])) fail('SERVICE_INVALID', op, serviceControllerWrites);
       // G004 integration seam: this slice has no store-issued opaque
       // zero-reference receipt/revision.  A caller-shaped {kind,
       // templateFingerprint} object is not authority and must never authorize
       // deleting the shared template.  Keep the operation pending/manual
       // until the store accessor supplies that opaque receipt.
       if (component !== 'daemon') {
-        fail('SERVICE_INVALID', op, driverWrites);
+        fail('SERVICE_INVALID', op, serviceControllerWrites);
       }
-      fail('SERVICE_PENDING', op, driverWrites, false, 'template-referenced');
+      fail('SERVICE_PENDING', op, serviceControllerWrites, false, 'template-referenced');
     },
 
     /**
@@ -4775,11 +4775,11 @@ function createDriverWithTemplates(options, canonicalTemplates, installCheckpoin
   };
 
   // The lifecycle looks up cleanup evidence by the returned object's identity.
-  // Register the restricted view itself, not the full driver behind that view.
+  // Register the restricted view itself, not the full service controller behind that view.
   const subject = matchesRunningProjection === null ? api : {
     probe: api.probe, get writes() { return calls.writes; },
   };
-  calls = createServiceDriverCallsInternal(Object.freeze({
+  calls = createServiceControllerCallsInternal(Object.freeze({
     ...nativeCalls,
     publish_linux_service_object(...args) {
       if (activePublicationAttempt === null || activePublicationAttempt.objectKind !== args[1]) {

@@ -5,7 +5,7 @@ import { buildServiceStatusReceipt, serviceKeyForTarget } from '@gjc-remote/shar
 import { canonicalServiceReceipt } from '../src/service-cli.js';
 import { createServiceLifecycle } from '../src/service-lifecycle.js';
 import { observeLinuxServiceAbsence } from '../src/service-linux-status.js';
-import { createServiceStore, createServiceDriverCallsInternal } from '../src/service-store.js';
+import { createServiceStore, createServiceControllerCallsInternal } from '../src/service-store.js';
 import { runServiceStatusWorkerInternal } from '../src/service-status-worker.js';
 
 // In-memory W/bridge model proof ONLY: no real NAPI, CLOCK_MONOTONIC, Linux
@@ -125,7 +125,7 @@ function actualAbsentLifecycle(context, open, close) {
   return createServiceLifecycle({
     native, store, platform: context.platform, architecture: context.architecture, clock: () => 1,
     observeLinuxAbsence: (binding) => observeLinuxServiceAbsence({ ...binding, invoke: context.options.invoke }),
-    createDriver: () => assert.fail('absent status cannot construct any Linux driver'),
+    createServiceController: () => assert.fail('absent status cannot construct any Linux service controller'),
   });
 }
 
@@ -477,7 +477,7 @@ for (const [fields, expected] of [
   [{ kind: 2, code: 0xffffffff, signal: 10 }, 138],
   [{ kind: 2, code: 0xffffffff, signal: 64 }, 192],
 ]) {
-  test(`model: synchronous INVOKE decodes settled H exit ${expected} into exact Linux driver shape`, async () => {
+  test(`model: synchronous INVOKE decodes settled H exit ${expected} into exact Linux service controller shape`, async () => {
     const bridge = modelBridge({ onRequest({ type, payload, reply }) {
       if (type === 1) return reply;
       assert.deepEqual(decodeArgv(payload), COMMAND);
@@ -663,7 +663,7 @@ test('model: canceled INVOKE without STOP aborts, latches, and cannot issue anot
 test('model with real Calls: all CHECK and INVOKE IDs share one strictly increasing bigint sequence', async () => {
   const bridge = modelBridge();
   const outcome = await run(bridge, ({ options }) => {
-    const calls = createServiceDriverCallsInternal({ read_linux_service_object: () => ({ writes: 0 }) }, {});
+    const calls = createServiceControllerCallsInternal({ read_linux_service_object: () => ({ writes: 0 }) }, {});
     return { status() {
       for (let index = 0; index < 130; ++index) calls.invoke('read_linux_service_object');
       options.invoke(COMMAND);

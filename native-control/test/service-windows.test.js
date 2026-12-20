@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import {
-  WINDOWS_DRIVER_LIMITS,
+  WINDOWS_SERVICE_CONTROLLER_LIMITS,
   WINDOWS_SERVICE_ERROR_CODES,
   buildWindowsShawlArgv,
-  createWindowsServiceDriver,
+  createWindowsServiceController,
   serializeWindowsCommandLine,
   windowsServiceLaunchFingerprint,
   windowsServiceName,
@@ -176,7 +176,7 @@ class FakeWindowsNative {
       } else service.runtime = { ...service.runtime, state: 'running', processId: this.process.pid, startTime: this.process.startTime, fingerprint: service.runtime.fingerprint };
     } else if (service.runtime.processId > 0) {
       // The SCM snapshot reports the wrapper as stopped after controller loss;
-      // retain no stale PID that would make the driver demand process facts.
+      // retain no stale PID that would make the service controller demand process facts.
       service.runtime = { ...service.runtime, state: 'stopped', processId: 0, startTime: '', fingerprint: hash('runtime') };
     }
     delete service.runtime.startTime;
@@ -347,7 +347,7 @@ function sessionFixture(transaction, references = { present: false, value: null 
 
 const expectedStateFor = (component) => component === 'bot' ? { expectedHostSetFingerprint: hex('8'), expectedHostCount: 2 } : { targetFingerprint: hex('9') };
 // Production shape: the entrypoint injects a factory that binds the canonical
-// startup observer to the driver's protected trial observation.
+// startup observer to the service controller's protected trial observation.
 const observeWith = (component = 'bot') => (trialObservation) => createServiceStartupObserver({ trialObservation, expectedState: expectedStateFor(component) }).observeApplication;
 
 function serviceMetadataFor(transaction) {
@@ -413,27 +413,27 @@ function fixture(options = {}) {
   const session = sessionFixture(transaction, options.references);
   let now = 1_000_000;
   const launch = launchFor(component, serviceKey, configuration, options.entrypointPath ?? (component === 'bot' ? release().entrypointPath : 'C:\\ProgramData\\GJC\\releases\\current\\daemon.js'));
-  const driver = createWindowsServiceDriver({ native: native.facade, session, roles, configuration, launch, shawl, servicePassword: options.servicePassword, servicePasswordRequired: options.servicePasswordRequired, clock: () => now, sleep: async (ms) => { now += ms; } });
-  return { driver, native, session, transaction, advance: (ms) => { now += ms; } };
+  const serviceController = createWindowsServiceController({ native: native.facade, session, roles, configuration, launch, shawl, servicePassword: options.servicePassword, servicePasswordRequired: options.servicePasswordRequired, clock: () => now, sleep: async (ms) => { now += ms; } });
+  return { serviceController, native, session, transaction, advance: (ms) => { now += ms; } };
 }
 
-function freshDriver(f, { component = f.session.component, serviceKey = f.session.serviceKey, configuration = component === 'bot' ? botConfiguration : daemonConfiguration, applicationManifestFingerprint = hex('d'), entrypointPath = 'C:\\ProgramData\\GJC\\releases\\current\\bot.js' } = {}) {
+function freshServiceController(f, { component = f.session.component, serviceKey = f.session.serviceKey, configuration = component === 'bot' ? botConfiguration : daemonConfiguration, applicationManifestFingerprint = hex('d'), entrypointPath = 'C:\\ProgramData\\GJC\\releases\\current\\bot.js' } = {}) {
   const launch = launchFor(component, serviceKey, configuration, entrypointPath);
-  return createWindowsServiceDriver({ native: f.native.facade, session: f.session, roles, configuration, launch, shawl, clock: () => 1_000_000, sleep: async () => {} });
+  return createWindowsServiceController({ native: f.native.facade, session: f.session, roles, configuration, launch, shawl, clock: () => 1_000_000, sleep: async () => {} });
 }
 
 // All tests below use only the injected fake facade. No SCM, services, files, or native platform state are touched.
 test('C1 suppressed publication accepts distinct planner trial and final resource identities', () => {
   const f = fixture();
-  const trial = f.driver.planResource({ phase: 'trial', applicationManifestFingerprint: hex('d') });
-  const final = f.driver.planResource({ phase: 'final', applicationManifestFingerprint: hex('d') });
+  const trial = f.serviceController.planResource({ phase: 'trial', applicationManifestFingerprint: hex('d') });
+  const final = f.serviceController.planResource({ phase: 'final', applicationManifestFingerprint: hex('d') });
   assert.notEqual(trial.resourceFingerprint, final.resourceFingerprint);
   assert.equal(trial.resourceDescriptor.startType, 'demand');
   assert.equal(final.resourceDescriptor.startType, 'auto');
   const transaction = transactionFixture({ expectedAfterResourceFingerprint: final.resourceFingerprint });
   assert.equal(transaction.transition.platformResourceFingerprint, trial.resourceFingerprint);
   f.session.state.entries = [transaction];
-  const published = f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  const published = f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
   assert.equal(published.resourceFingerprint, trial.resourceFingerprint);
   assert.equal(published.platformPhase, 'trial');
   assert.equal(f.native.service.startType, 'demand');
@@ -443,27 +443,27 @@ test('C1 suppressed publication accepts distinct planner trial and final resourc
 test('C1 distinct final identity does not bypass wrong trial identity or absent-resource CAS', () => {
   for (const wrongTrial of [true, false]) {
     const f = fixture();
-    const final = f.driver.planResource({ phase: 'final', applicationManifestFingerprint: hex('d') });
+    const final = f.serviceController.planResource({ phase: 'final', applicationManifestFingerprint: hex('d') });
     const transaction = transactionFixture({ expectedAfterResourceFingerprint: final.resourceFingerprint });
     const transition = buildServiceTransitionProof({ oldFingerprint: transaction.old.oldFingerprint, candidateFingerprint: transaction.candidate.candidateFingerprint,
       expectedBeforeResourceFingerprint: null, expectedAfterResourceFingerprint: final.resourceFingerprint,
       platformResourceFingerprint: wrongTrial ? hex('0') : transaction.transition.platformResourceFingerprint,
       platformState: buildServicePlatformState('win32', 'trial') }, 'win32');
     f.session.state.entries = [buildServiceTransaction({ ...transaction, transition })];
-    assert.throws(() => f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: wrongTrial ? null : hex('1') }),
+    assert.throws(() => f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: wrongTrial ? null : hex('1') }),
       (error) => error.code === (wrongTrial ? 'SERVICE_STALE' : 'SERVICE_MANUAL_CLEANUP') && error.reason === (wrongTrial ? 'resource-drift' : 'recreated-resource'));
-    assert.equal(f.driver.writes, 0);
+    assert.equal(f.serviceController.writes, 0);
     assert.equal(f.native.service, null);
   }
 });
 
 test('C1 suppressed publication refuses a wrong final identity despite a valid trial identity', () => {
   const f = fixture({ transaction: transactionFixture({ expectedAfterResourceFingerprint: hex('0') }) });
-  const trial = f.driver.planResource({ phase: 'trial', applicationManifestFingerprint: hex('d') });
+  const trial = f.serviceController.planResource({ phase: 'trial', applicationManifestFingerprint: hex('d') });
   assert.equal(trial.resourceFingerprint, f.transaction.transition.platformResourceFingerprint);
-  assert.throws(() => f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }),
+  assert.throws(() => f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }),
     (error) => error.code === 'SERVICE_STALE' && error.reason === 'resource-drift');
-  assert.equal(f.driver.writes, 0);
+  assert.equal(f.serviceController.writes, 0);
   assert.equal(f.native.service, null);
 });
 
@@ -472,20 +472,20 @@ test('C2 publication separates authenticated Shawl manifest identity from execut
   const f = fixture({ transaction: transactionFixture({ shawlManifestFingerprint: manifestFingerprint }) });
   const launch = launchFor();
   assert.notEqual(manifestFingerprint, launch.supervisorSha256);
-  const driver = createWindowsServiceDriver({ native: f.native.facade, session: f.session, roles, configuration: botConfiguration, launch,
+  const serviceController = createWindowsServiceController({ native: f.native.facade, session: f.session, roles, configuration: botConfiguration, launch,
     shawl: { ...shawl, manifestFingerprint }, clock: () => 1_000_000, sleep: async () => {} });
-  const published = driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  const published = serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
   assert.equal(published.platformPhase, 'trial');
   assert.equal(f.native.service.binaryPath, serializeWindowsCommandLine(buildWindowsShawlArgv({ component: 'bot', serviceKey: 'bot', launch })));
 });
 
 test('C2 publication rejects wrong Shawl manifest even when executable digest matches', () => {
   const f = fixture({ transaction: transactionFixture({ shawlManifestFingerprint: hex('7') }) });
-  const driver = createWindowsServiceDriver({ native: f.native.facade, session: f.session, roles, configuration: botConfiguration, launch: launchFor(),
+  const serviceController = createWindowsServiceController({ native: f.native.facade, session: f.session, roles, configuration: botConfiguration, launch: launchFor(),
     shawl: { ...shawl, manifestFingerprint: hex('8') }, clock: () => 1_000_000, sleep: async () => {} });
-  assert.throws(() => driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }),
+  assert.throws(() => serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }),
     (error) => error.code === 'SERVICE_STALE' && error.reason === 'resource-drift');
-  assert.equal(driver.writes, 0);
+  assert.equal(serviceController.writes, 0);
   assert.equal(f.native.service, null);
 });
 
@@ -494,14 +494,14 @@ test('C2 executable-only authority is rejected at construction before native eff
   const { manifestFingerprint, ...executableOnly } = shawl;
   assert.equal(manifestFingerprint, hex('7'));
   const before = f.native.calls.length;
-  assert.throws(() => createWindowsServiceDriver({ native: f.native.facade, session: f.session, roles, configuration: botConfiguration, launch: launchFor(),
+  assert.throws(() => createWindowsServiceController({ native: f.native.facade, session: f.session, roles, configuration: botConfiguration, launch: launchFor(),
     shawl: executableOnly, clock: () => 1_000_000, sleep: async () => {} }),
     (error) => error.code === 'SERVICE_INVALID' && error.operation === 'create_windows_service_driver' && error.writes === 0);
   assert.equal(f.native.calls.length, before);
-  assert.equal(f.driver.writes, 0);
+  assert.equal(f.serviceController.writes, 0);
 });
 
-test('opaque store locks are not driver authority and lock-free resource planning is write-free', () => {
+test('opaque store locks are not service controller authority and lock-free resource planning is write-free', () => {
   const f = fixture();
   const opaqueLocks = Object.freeze({
     artifact: Object.freeze({}),
@@ -516,15 +516,15 @@ test('opaque store locks are not driver authority and lock-free resource plannin
   };
   const callsBeforeRejectedLockInput = f.native.calls.length;
   for (const locks of [{}, opaqueLocks]) {
-    assert.throws(() => createWindowsServiceDriver({ ...options, locks }), (error) =>
+    assert.throws(() => createWindowsServiceController({ ...options, locks }), (error) =>
       error.code === 'SERVICE_INVALID' && error.operation === 'create_windows_service_driver' && error.writes === 0);
   }
   assert.equal(f.native.calls.length, callsBeforeRejectedLockInput, 'neither arbitrary bags nor opaque handles bypass session authority');
-  const driver = createWindowsServiceDriver(options);
-  const plan = driver.planResource({ phase: 'trial', applicationManifestFingerprint: hex('d') });
+  const serviceController = createWindowsServiceController(options);
+  const plan = serviceController.planResource({ phase: 'trial', applicationManifestFingerprint: hex('d') });
   assert.equal(plan.resourceDescriptor.startType, 'demand');
   assert.equal(plan.resourceDescriptor.failurePolicy, 'none');
-  assert.equal(driver.writes, 0);
+  assert.equal(serviceController.writes, 0);
   assert.deepEqual(f.native.calls.filter(([name]) => name === 'plan_win32_service_resource').map(([name]) => name), ['plan_win32_service_resource']);
 });
 
@@ -533,7 +533,7 @@ test('projected Windows facade uses public arities and injects roles exactly onc
   assert.equal(f.native.facade.open_win32_service.length, 3);
   assert.equal(f.native.facade.plan_win32_service_resource.length, 5);
   assert.equal(f.native.facade.create_win32_service_disabled.length, 4);
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
   const open = f.native.calls.find(([name]) => name === 'open_win32_service');
   const plan = f.native.calls.find(([name]) => name === 'plan_win32_service_resource');
   const create = f.native.calls.find(([name]) => name === 'create_win32_service_disabled');
@@ -607,7 +607,7 @@ test('resource identity excludes runtime fingerprints and nested SCM runtime fac
 
 test('disabled first-create is protected, marked, demand-startable, and has empty failure actions', () => {
   const f = fixture();
-  const result = f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  const result = f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
 
   assert.equal(result.platformPhase, 'trial');
   assert.equal(f.native.service.startType, 'demand');
@@ -615,7 +615,7 @@ test('disabled first-create is protected, marked, demand-startable, and has empt
   assert.match(f.native.service.description, /^gjc-remote:v1:[0-9a-f]{64}$/);
   assert.deepEqual(f.native.service.failureActions, []);
   assert.deepEqual(f.native.service.dependencies, []);
-  assert.ok(f.driver.writes >= 5);
+  assert.ok(f.serviceController.writes >= 5);
   const mutations = f.native.calls.filter(([name]) => ['create_win32_service_disabled', 'protect_win32_service', 'set_win32_service_start_type', 'set_win32_service_failure_actions', 'set_win32_service_failure_actions_flag'].includes(name)).map(([name]) => name);
   assert.deepEqual(mutations, ['create_win32_service_disabled', 'protect_win32_service', 'set_win32_service_start_type', 'set_win32_service_failure_actions', 'set_win32_service_failure_actions_flag']);
 });
@@ -623,29 +623,29 @@ test('disabled first-create is protected, marked, demand-startable, and has empt
 test('same-name foreign or unmarked resources are never adopted', () => {
   const existing = { name: 'GJCRemoteBot', serviceRole: roles.management.value, startType: 'auto', failureActions: [], failurePolicy: 'none', dependencies: [], binaryPath: 'C:/foreign.exe', description: 'foreign service', configFingerprint: hex('1'), runtimeFingerprint: hex('2'), runtime: { state: 'stopped', processId: 0, startTime: '', fingerprint: hex('3') } };
   const f = fixture({ existing });
-  assert.throws(() => f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (e) => e.code === 'SERVICE_ACCESS_DENIED');
+  assert.throws(() => f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (e) => e.code === 'SERVICE_ACCESS_DENIED');
   const foreign = { ...existing, serviceRole: 'bot' }; const g = fixture({ existing: foreign });
-  assert.throws(() => g.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (e) => e.code === 'SERVICE_MANUAL_CLEANUP' && e.reason === 'foreign-resource' && e.writes === 0);
+  assert.throws(() => g.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (e) => e.code === 'SERVICE_MANUAL_CLEANUP' && e.reason === 'foreign-resource' && e.writes === 0);
   const unmarked = { ...existing, serviceRole: 'bot', description: '' }; const j = fixture({ existing: unmarked });
-  assert.throws(() => j.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (e) => e.code === 'SERVICE_MANUAL_CLEANUP' && e.reason === 'unmarked-resource');
+  assert.throws(() => j.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (e) => e.code === 'SERVICE_MANUAL_CLEANUP' && e.reason === 'unmarked-resource');
   const ownedByOther = { ...existing, description: `gjc-remote:v1:${hex('4')}` };
   const h = fixture({ existing: ownedByOther });
-  assert.throws(() => h.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (e) => e.code === 'SERVICE_ACCESS_DENIED');
+  assert.throws(() => h.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (e) => e.code === 'SERVICE_ACCESS_DENIED');
 });
 
 test('trial start requires a fresh wrapper PID, start time, and running state', async () => {
-  const f = fixture(); f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  const f = fixture(); f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
   const beforePid = f.native.service.runtime.processId;
-  const trial = await f.driver.startTrial({});
+  const trial = await f.serviceController.startTrial({});
   assert.ok(trial.wrapper.pid > beforePid); assert.equal(trial.process.facts.startTime, `start-${trial.wrapper.pid}`); assert.equal(f.native.service.runtime.state, 'running');
   assert.equal(f.native.calls.filter(([name]) => name === 'start_win32_service').length, 1);
-  const g = fixture(); g.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }); g.native.fault('start_win32_service', { code: 'SERVICE_IO_FAILED', writes: 0 });
-  await assert.rejects(g.driver.startTrial({}), (e) => e.code === 'SERVICE_IO_FAILED');
+  const g = fixture(); g.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }); g.native.fault('start_win32_service', { code: 'SERVICE_IO_FAILED', writes: 0 });
+  await assert.rejects(g.serviceController.startTrial({}), (e) => e.code === 'SERVICE_IO_FAILED');
 });
 
 test('startup gate reduces native observer pages and refuses foreign epochs, epoch changes, and timeouts', async () => {
-  const publish = (x) => x.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  const f = fixture(); publish(f); const trial = await f.driver.startTrial({});
+  const publish = (x) => x.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  const f = fixture(); publish(f); const trial = await f.serviceController.startTrial({});
   const boundary = f.session.state.boundary;
   assert.equal(boundary.phase, 'observed'); assert.equal(boundary.revision, 2); assert.equal(boundary.boundaryFingerprint, trial.boundaryFingerprint);
   assert.equal(boundary.initialCursor.families[1].files.length, 0); assert.equal(boundary.wrapperEpochFingerprint, f.native.process.wrapperEpoch);
@@ -653,28 +653,28 @@ test('startup gate reduces native observer pages and refuses foreign epochs, epo
   // The boundary cursor is captured before StartService; the budget begins there.
   assert.ok(names.indexOf('open_win32_service_log_observer') < names.indexOf('start_win32_service'));
   f.native.pageBytes = 16;
-  const proof = await f.driver.runStartupGate({ trial, observeApplication: observeWith() });
+  const proof = await f.serviceController.runStartupGate({ trial, observeApplication: observeWith() });
   assert.equal(proof.clockKind, 'windows-boot-tick'); assert.equal(proof.boundaryFingerprint, boundary.boundaryFingerprint);
   assert.equal(proof.deadlineTickMs, boundary.deadlineTickMs); assert.equal(proof.bootFingerprint, boundary.bootFingerprint);
   assert.ok(f.native.calls.filter(([name]) => name === 'read_win32_service_log_observer').length > 2);
-  assert.ok(f.native.calls.every(([name, ...args]) => name !== 'read_win32_service_log_observer' || args[2] === WINDOWS_DRIVER_LIMITS.logReadBytes));
+  assert.ok(f.native.calls.every(([name, ...args]) => name !== 'read_win32_service_log_observer' || args[2] === WINDOWS_SERVICE_CONTROLLER_LIMITS.logReadBytes));
 
-  const g = fixture(); g.native.readyMode = 'foreign'; publish(g); const gt = await g.driver.startTrial({});
-  await assert.rejects(g.driver.runStartupGate({ trial: gt, observeApplication: observeWith() }), (e) => e.code === 'SERVICE_STARTUP_TIMEOUT' && e.reason === 'log-epoch-invalid');
+  const g = fixture(); g.native.readyMode = 'foreign'; publish(g); const gt = await g.serviceController.startTrial({});
+  await assert.rejects(g.serviceController.runStartupGate({ trial: gt, observeApplication: observeWith() }), (e) => e.code === 'SERVICE_STARTUP_TIMEOUT' && e.reason === 'log-epoch-invalid');
   assert.equal(g.session.state.proof, null); assert.equal(g.native.calls.at(-1)[0], 'close_service_handle');
 
-  const h = fixture(); publish(h); const ht = await h.driver.startTrial({}); h.native.process.childEpoch = hex('0');
-  await assert.rejects(h.driver.runStartupGate({ trial: ht, observeApplication: observeWith() }), (e) => e.code === 'SERVICE_STARTUP_TIMEOUT' && e.reason === 'process-epoch-changed');
+  const h = fixture(); publish(h); const ht = await h.serviceController.startTrial({}); h.native.process.childEpoch = hex('0');
+  await assert.rejects(h.serviceController.runStartupGate({ trial: ht, observeApplication: observeWith() }), (e) => e.code === 'SERVICE_STARTUP_TIMEOUT' && e.reason === 'process-epoch-changed');
 
-  const t = fixture(); t.native.readyMode = 'none'; publish(t); const tt = await t.driver.startTrial({});
-  await assert.rejects(t.driver.runStartupGate({ trial: tt, observeApplication: observeWith() }), (e) => e.code === 'SERVICE_STARTUP_TIMEOUT' && e.reason === 'startup-receipt-invalidated');
+  const t = fixture(); t.native.readyMode = 'none'; publish(t); const tt = await t.serviceController.startTrial({});
+  await assert.rejects(t.serviceController.runStartupGate({ trial: tt, observeApplication: observeWith() }), (e) => e.code === 'SERVICE_STARTUP_TIMEOUT' && e.reason === 'startup-receipt-invalidated');
   assert.ok(t.native.tick >= t.session.state.boundary.deadlineTickMs);
 
-  const n = fixture(); publish(n); const nt = await n.driver.startTrial({});
-  await assert.rejects(n.driver.runStartupGate({ trial: nt, observeApplication: () => null }), (e) => e.code === 'SERVICE_INVALID');
+  const n = fixture(); publish(n); const nt = await n.serviceController.startTrial({});
+  await assert.rejects(n.serviceController.runStartupGate({ trial: nt, observeApplication: () => null }), (e) => e.code === 'SERVICE_INVALID');
 });
 
-test('Windows driver startup output binds the service proof, never either platform configuration hash', async () => {
+test('Windows service controller startup output binds the service proof, never either platform configuration hash', async () => {
   for (const component of ['bot', 'daemon']) {
     const f = fixture({ component });
     const metadata = serviceMetadataFor(f.transaction);
@@ -685,9 +685,9 @@ test('Windows driver startup output binds the service proof, never either platfo
     assert.equal(f.transaction.final.resourceProof, metadata.resource.resourceProof);
     assert.equal(new Set([trialPlatform, finalPlatform, metadata.resource.resourceProof]).size, 3);
     const entrypointPath = launchFor(component, f.session.serviceKey).entrypointPath;
-    f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(hex('d'), entrypointPath), expectedCurrentSha256: null });
-    const trial = await f.driver.startTrial({});
-    const proof = await f.driver.runStartupGate({ trial, observeApplication: observeWith(component) });
+    f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(hex('d'), entrypointPath), expectedCurrentSha256: null });
+    const trial = await f.serviceController.startTrial({});
+    const proof = await f.serviceController.runStartupGate({ trial, observeApplication: observeWith(component) });
     assert.equal(proof.resourceProof, metadata.resource.resourceProof);
     assert.notEqual(proof.resourceProof, trialPlatform);
     assert.notEqual(proof.resourceProof, finalPlatform);
@@ -713,25 +713,25 @@ test('Windows driver startup output binds the service proof, never either platfo
 
 test('fault injection preserves closed error codes and cumulative native writes', () => {
   const f = fixture(); f.native.fault('create_win32_service_disabled', { code: 'SERVICE_IO_FAILED', writes: 3, ambiguous: true });
-  assert.throws(() => f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (e) => e.code === 'SERVICE_IO_FAILED' && e.writes === 3 && e.ambiguous === true);
-  const before = f.driver.writes; assert.equal(before, 3);
-  assert.throws(() => f.driver.publishSuppressedResource({ phase: 'bad', release: release(), expectedCurrentSha256: null }), (e) => e.code === 'SERVICE_INVALID' && e.writes === before);
+  assert.throws(() => f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (e) => e.code === 'SERVICE_IO_FAILED' && e.writes === 3 && e.ambiguous === true);
+  const before = f.serviceController.writes; assert.equal(before, 3);
+  assert.throws(() => f.serviceController.publishSuppressedResource({ phase: 'bad', release: release(), expectedCurrentSha256: null }), (e) => e.code === 'SERVICE_INVALID' && e.writes === before);
 });
 
 test('raw native create handle contributes exactly one effect before publication setters', () => {
   const f = fixture();
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
   assert.equal(f.native.writes, 5);
-  assert.equal(f.driver.writes, f.native.writes);
+  assert.equal(f.serviceController.writes, f.native.writes);
   assert.equal(f.native.calls.filter(([method]) => method === 'create_win32_service_disabled').length, 1);
 });
 
 test('raw native create effect survives failure of the first post-create query', () => {
   const f = fixture();
   f.native.fault('query_win32_service', { code: 'SERVICE_IO_FAILED', writes: 0, ambiguous: false });
-  assert.throws(() => f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }),
+  assert.throws(() => f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }),
     (error) => error.code === 'SERVICE_IO_FAILED' && error.writes === 1 && error.ambiguous === false);
-  assert.equal(f.driver.writes, 1);
+  assert.equal(f.serviceController.writes, 1);
   assert.equal(f.native.writes, 1);
   assert.equal(f.native.calls.some(([method]) => method === 'protect_win32_service'), false);
   assert.equal(f.native.calls.at(-1)[0], 'close_win32_service');
@@ -743,9 +743,9 @@ test('raw native create effect accumulates reported and unknown setter failures 
     const failure = { code: 'SERVICE_IO_FAILED', ambiguous: false };
     if (reported !== undefined) failure.writes = reported;
     f.native.fault('protect_win32_service', failure);
-    assert.throws(() => f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }),
+    assert.throws(() => f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }),
       (error) => error.code === 'SERVICE_IO_FAILED' && error.writes === 1 + (reported ?? 0) && error.ambiguous === (reported === undefined));
-    assert.equal(f.driver.writes, 1 + (reported ?? 0));
+    assert.equal(f.serviceController.writes, 1 + (reported ?? 0));
     assert.equal(f.native.calls.filter(([method]) => method === 'create_win32_service_disabled').length, 1);
     assert.equal(f.native.calls.at(-1)[0], 'close_win32_service');
   }
@@ -753,9 +753,9 @@ test('raw native create effect accumulates reported and unknown setter failures 
 
 test('C4 callable recovery carries the durable journal phase rather than the platform phase', async () => {
   const f = fixture();
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  await f.driver.startTrial({});
-  const recovery = freshDriver(f).recoverTrialState();
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  await f.serviceController.startTrial({});
+  const recovery = freshServiceController(f).recoverTrialState();
   assert.equal(recovery.recovery, 'resume');
   assert.ok(recovery.trial, 'resume must carry an actually reconstructed callable trial');
   assert.equal(recovery.platformPhase, 'trial');
@@ -766,12 +766,12 @@ test('C4 callable recovery carries the durable journal phase rather than the pla
 
 test('C4 action recovery reports its classified input phase after promoting the journal head', async () => {
   const f = fixture();
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  await f.driver.startTrial({});
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  await f.serviceController.startTrial({});
   const previous = f.session.state.entries.at(-1);
   const action = buildServiceTransaction({ ...previous, phase: 'trial-start-intent', substep: 'action', previousJournalFingerprint: previous.transactionFingerprint });
   f.session.state.entries.push(action);
-  const recovery = freshDriver(f).recoverTrialState();
+  const recovery = freshServiceController(f).recoverTrialState();
   assert.equal(recovery.recovery, 'resume');
   assert.ok(recovery.trial);
   assert.equal(f.session.state.entries.at(-1).phase, 'trial-start-observed');
@@ -781,9 +781,9 @@ test('C4 action recovery reports its classified input phase after promoting the 
 
 test('C4 manual-cleanup recovery carries the durable journal phase without authorizing replay', () => {
   const f = fixture();
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
   f.native.service.startType = 'disabled';
-  const fresh = freshDriver(f);
+  const fresh = freshServiceController(f);
   const before = fresh.writes;
   const recovery = fresh.recoverTrialState();
   assert.equal(recovery.recovery, 'manual-cleanup');
@@ -794,12 +794,12 @@ test('C4 manual-cleanup recovery carries the durable journal phase without autho
 
 test('C4 final-looking recovery remains pending with its durable phase and never claims resume', async () => {
   const f = fixture();
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  const trial = await f.driver.startTrial({});
-  await f.driver.runStartupGate({ trial, observeApplication: observeWith() });
-  f.driver.armFinalRestart();
-  f.driver.enableFinal();
-  const fresh = freshDriver(f);
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  const trial = await f.serviceController.startTrial({});
+  await f.serviceController.runStartupGate({ trial, observeApplication: observeWith() });
+  f.serviceController.armFinalRestart();
+  f.serviceController.enableFinal();
+  const fresh = freshServiceController(f);
   const before = fresh.writes;
   const recovery = fresh.recoverTrialState();
   assert.equal(recovery.platformPhase, 'final');
@@ -812,12 +812,12 @@ test('C4 final-looking recovery remains pending with its durable phase and never
 
 test('C1 final resource binding prefers its observed identity over the same release projected trial', async () => {
   const f = fixture();
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  const trial = await f.driver.startTrial({});
-  await f.driver.runStartupGate({ trial, observeApplication: observeWith() });
-  f.driver.armFinalRestart();
-  f.driver.enableFinal();
-  const observed = freshDriver(f).probe();
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  const trial = await f.serviceController.startTrial({});
+  await f.serviceController.runStartupGate({ trial, observeApplication: observeWith() });
+  f.serviceController.armFinalRestart();
+  f.serviceController.enableFinal();
+  const observed = freshServiceController(f).probe();
   assert.equal(observed.platformPhase, 'final');
   assert.equal(observed.resourceFingerprint, f.transaction.transition.expectedAfterResourceFingerprint);
   assert.equal(observed.releaseBinding.applicationManifestFingerprint, hex('d'));
@@ -825,13 +825,13 @@ test('C1 final resource binding prefers its observed identity over the same rele
 
 test('C1 final resource binding refuses when observed and projected identities are both undeclared', async () => {
   const f = fixture();
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  const trial = await f.driver.startTrial({});
-  await f.driver.runStartupGate({ trial, observeApplication: observeWith() });
-  f.driver.armFinalRestart();
-  f.driver.enableFinal();
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  const trial = await f.serviceController.startTrial({});
+  await f.serviceController.runStartupGate({ trial, observeApplication: observeWith() });
+  f.serviceController.armFinalRestart();
+  f.serviceController.enableFinal();
   f.native.service.configFingerprint = hex('0');
-  const fresh = freshDriver(f);
+  const fresh = freshServiceController(f);
   const before = f.native.calls.length;
   assert.throws(() => fresh.probe(),
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'resource-drift');
@@ -840,82 +840,82 @@ test('C1 final resource binding refuses when observed and projected identities a
 });
 
 test('controller loss, reboot, and changed process epochs classify as retrial', async () => {
-  const f = fixture(); f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }); const trial = await f.driver.startTrial({});
-  f.native.process = null; assert.equal(f.driver.recoverTrialState().recovery, 'retrial'); assert.equal(f.driver.recoverTrialState().reason, 'controller-loss');
-  const g = fixture(); g.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }); const gt = await g.driver.startTrial({});
-  await g.driver.runStartupGate({ trial: gt, observeApplication: observeWith() }); g.native.boot = 'win32:2'; assert.equal(g.driver.recoverTrialState().reason, 'reboot');
+  const f = fixture(); f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }); const trial = await f.serviceController.startTrial({});
+  f.native.process = null; assert.equal(f.serviceController.recoverTrialState().recovery, 'retrial'); assert.equal(f.serviceController.recoverTrialState().reason, 'controller-loss');
+  const g = fixture(); g.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }); const gt = await g.serviceController.startTrial({});
+  await g.serviceController.runStartupGate({ trial: gt, observeApplication: observeWith() }); g.native.boot = 'win32:2'; assert.equal(g.serviceController.recoverTrialState().reason, 'reboot');
 });
 
 test('final activation rechecks the native observer before AUTO and failure actions', async () => {
-  const publish = (x) => x.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  const f = fixture(); publish(f); const trial = await f.driver.startTrial({});
-  await f.driver.runStartupGate({ trial, observeApplication: observeWith() });
+  const publish = (x) => x.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  const f = fixture(); publish(f); const trial = await f.serviceController.startTrial({});
+  await f.serviceController.runStartupGate({ trial, observeApplication: observeWith() });
   f.native.appendLog('child', 'bot: steady\n');
-  f.driver.armFinalRestart(); assert.equal(f.native.service.startType, 'auto');
-  f.driver.enableFinal(); assert.notEqual(f.native.service.failurePolicy, 'none');
+  f.serviceController.armFinalRestart(); assert.equal(f.native.service.startType, 'auto');
+  f.serviceController.enableFinal(); assert.notEqual(f.native.service.failurePolicy, 'none');
 
-  const g = fixture(); publish(g); const gt = await g.driver.startTrial({});
-  await g.driver.runStartupGate({ trial: gt, observeApplication: observeWith() });
-  assert.throws(() => freshDriver(g).armFinalRestart(), (e) => e.code === 'SERVICE_PENDING' && e.reason === 'log-cursor-invalid');
+  const g = fixture(); publish(g); const gt = await g.serviceController.startTrial({});
+  await g.serviceController.runStartupGate({ trial: gt, observeApplication: observeWith() });
+  assert.throws(() => freshServiceController(g).armFinalRestart(), (e) => e.code === 'SERVICE_PENDING' && e.reason === 'log-cursor-invalid');
   assert.equal(g.native.service.startType, 'demand');
 
-  const h = fixture(); publish(h); const ht = await h.driver.startTrial({});
-  await h.driver.runStartupGate({ trial: ht, observeApplication: observeWith() });
+  const h = fixture(); publish(h); const ht = await h.serviceController.startTrial({});
+  await h.serviceController.runStartupGate({ trial: ht, observeApplication: observeWith() });
   h.native.process.childEpoch = hex('0');
-  assert.throws(() => h.driver.armFinalRestart(), (e) => e.code === 'SERVICE_STARTUP_TIMEOUT' && e.reason === 'startup-receipt-invalidated');
+  assert.throws(() => h.serviceController.armFinalRestart(), (e) => e.code === 'SERVICE_STARTUP_TIMEOUT' && e.reason === 'startup-receipt-invalidated');
   assert.equal(h.native.service.startType, 'demand'); assert.equal(h.native.service.failurePolicy, 'none');
-  assert.throws(() => h.driver.armFinalRestart(), (e) => e.code === 'SERVICE_PENDING' && e.reason === 'log-cursor-invalid');
+  assert.throws(() => h.serviceController.armFinalRestart(), (e) => e.code === 'SERVICE_PENDING' && e.reason === 'log-cursor-invalid');
 });
 
 test('job flag alone cannot replace native process-tree proof; force termination requires exact evidence', async () => {
-  const f = fixture(); f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }); await f.driver.startTrial({});
+  const f = fixture(); f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }); await f.serviceController.startTrial({});
   // Simulate a Shawl Job flag that failed to quiesce the native tree. The SCM
   // stop call succeeds but leaves residual evidence for explicit enumeration.
-  const expected = f.driver.probe().resourceFingerprint;
+  const expected = f.serviceController.probe().resourceFingerprint;
   f.native.retainTree = true;
   f.native.badTree = true;
-  await assert.rejects(f.driver.stopAndQuiesce({ deadlineMs: 1, expectedResourceFingerprint: expected }), (e) => e.code === 'SERVICE_TREE_SURVIVOR' || e.reason === 'tree-overflow' || e.reason === 'tree-survivor');
+  await assert.rejects(f.serviceController.stopAndQuiesce({ deadlineMs: 1, expectedResourceFingerprint: expected }), (e) => e.code === 'SERVICE_TREE_SURVIVOR' || e.reason === 'tree-overflow' || e.reason === 'tree-survivor');
 });
 
 test('stop, predecessor-safe removal, and exact closed errors preserve cumulative writes', async () => {
-  const f = fixture(); f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }); await f.driver.startTrial({});
-  const stopped = await f.driver.stopAndQuiesce({ deadlineMs: 1, expectedResourceFingerprint: f.driver.probe().resourceFingerprint }); assert.equal(stopped.quiescent, true); const fingerprint = f.driver.probe().resourceFingerprint;
-  assert.throws(() => f.driver.removeResource({ expectedResourceFingerprint: hex('0') }), (e) => e.code === 'SERVICE_MANUAL_CLEANUP' && e.reason === 'resource-drift');
-  assert.deepEqual(f.driver.removeResource({ expectedResourceFingerprint: fingerprint }), { serviceName: 'GJCRemoteBot', removed: true }); assert.equal(f.driver.probe().platformPhase, 'absent');
+  const f = fixture(); f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }); await f.serviceController.startTrial({});
+  const stopped = await f.serviceController.stopAndQuiesce({ deadlineMs: 1, expectedResourceFingerprint: f.serviceController.probe().resourceFingerprint }); assert.equal(stopped.quiescent, true); const fingerprint = f.serviceController.probe().resourceFingerprint;
+  assert.throws(() => f.serviceController.removeResource({ expectedResourceFingerprint: hex('0') }), (e) => e.code === 'SERVICE_MANUAL_CLEANUP' && e.reason === 'resource-drift');
+  assert.deepEqual(f.serviceController.removeResource({ expectedResourceFingerprint: fingerprint }), { serviceName: 'GJCRemoteBot', removed: true }); assert.equal(f.serviceController.probe().platformPhase, 'absent');
   // An absent name without a tombstone receipt is deletion-pending, not proof
   // that this transaction's resource was removed.
-  const g = fixture(); const before = g.driver.writes;
-  assert.throws(() => g.driver.removeResource({ expectedResourceFingerprint: hex('a') }), (e) => e.code === 'SERVICE_PENDING');
-  assert.equal(g.driver.writes, before);
+  const g = fixture(); const before = g.serviceController.writes;
+  assert.throws(() => g.serviceController.removeResource({ expectedResourceFingerprint: hex('a') }), (e) => e.code === 'SERVICE_PENDING');
+  assert.equal(g.serviceController.writes, before);
   assert.ok(WINDOWS_SERVICE_ERROR_CODES.includes('SERVICE_AMBIGUOUS'));
 });
 
 test('deletionPending never reports removal while SCM name remains', async () => {
-  const f = fixture(); f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }); await f.driver.startTrial({});
-  await f.driver.stopAndQuiesce({ deadlineMs: 1, expectedResourceFingerprint: f.driver.probe().resourceFingerprint });
-  const fingerprint = f.driver.probe().resourceFingerprint;
+  const f = fixture(); f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }); await f.serviceController.startTrial({});
+  await f.serviceController.stopAndQuiesce({ deadlineMs: 1, expectedResourceFingerprint: f.serviceController.probe().resourceFingerprint });
+  const fingerprint = f.serviceController.probe().resourceFingerprint;
   f.native.retainAfterDelete = true;
-  assert.throws(() => f.driver.removeResource({ expectedResourceFingerprint: fingerprint }), (e) => e.code === 'SERVICE_PENDING' && e.reason === 'deletion-pending');
-  assert.notEqual(f.driver.probe().platformPhase, 'absent');
+  assert.throws(() => f.serviceController.removeResource({ expectedResourceFingerprint: fingerprint }), (e) => e.code === 'SERVICE_PENDING' && e.reason === 'deletion-pending');
+  assert.notEqual(f.serviceController.probe().platformPhase, 'absent');
 });
 
 test('PID-zero stop refuses without a service-scoped post-stop tree receipt', async () => {
-  const f = fixture(); f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  const f = fixture(); f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
   const before = f.native.calls.length;
-  await assert.rejects(f.driver.stopAndQuiesce({ deadlineMs: 1, expectedResourceFingerprint: f.driver.probe().resourceFingerprint }), (e) => e.code === 'SERVICE_PENDING' && e.reason === 'ambiguous-process-tree');
+  await assert.rejects(f.serviceController.stopAndQuiesce({ deadlineMs: 1, expectedResourceFingerprint: f.serviceController.probe().resourceFingerprint }), (e) => e.code === 'SERVICE_PENDING' && e.reason === 'ambiguous-process-tree');
   assert.equal(f.native.calls.slice(before).some(([name]) => name === 'stop_win32_service' || name === 'terminate_win32_service_tree'), false);
 });
 
 test('detached process tree with absent SCM name never reports quiescent', async () => {
   const f = fixture();
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  await f.driver.startTrial({});
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  await f.serviceController.startTrial({});
   f.session.state.entries = [detachedUninstallTransaction(f.transaction.transition.platformResourceFingerprint)];
   // The wrapper remains alive while its SCM registration disappears. There is
   // no service-scoped receipt that could prove this detached tree stopped.
   f.native.service = null;
   await assert.rejects(
-    f.driver.stopAndQuiesce({ deadlineMs: 1 }),
+    f.serviceController.stopAndQuiesce({ deadlineMs: 1 }),
     (error) => (error.code === 'SERVICE_PENDING' || error.code === 'SERVICE_MANUAL_CLEANUP') && error.reason === 'ambiguous-process-tree',
   );
 });
@@ -927,7 +927,7 @@ test('Windows command serializer matches native quote/backslash rules', () => {
 test('password-required accounts refuse null and pass bounded non-persisted password', () => {
   assert.throws(() => fixture({ servicePasswordRequired: true }), (error) => error.code === 'SERVICE_INVALID' && error.reason === 'service-password-required');
   const f = fixture({ servicePasswordRequired: true, servicePassword: 'secret' });
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
   const create = f.native.calls.find(([name]) => name === 'create_win32_service_disabled');
   assert.equal(create[4], 'secret');
   assert.deepEqual(create[5], roles);
@@ -936,15 +936,15 @@ test('password-required accounts refuse null and pass bounded non-persisted pass
 
 test('publish CAS rejects a current-resource expectation on absent or stale transactions', () => {
   const f = fixture();
-  assert.throws(() => f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: hex('1') }), (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource');
+  assert.throws(() => f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: hex('1') }), (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource');
   const stale = fixture({ transaction: transactionFixture({ applicationManifestFingerprint: hex('e') }) });
-  assert.throws(() => stale.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (error) => error.code === 'SERVICE_STALE');
+  assert.throws(() => stale.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (error) => error.code === 'SERVICE_STALE');
 });
 
 test('pending journal is refused before any SCM mutation', () => {
   const f = fixture();
   f.session.state.pending = { phase: 'transition-marker-intent', substep: 'action' };
-  assert.throws(() => f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (error) => error.code === 'SERVICE_PENDING');
+  assert.throws(() => f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (error) => error.code === 'SERVICE_PENDING');
   assert.equal(f.native.calls.filter(([name]) => name.endsWith('_win32_service')).length, 0);
 });
 
@@ -962,7 +962,7 @@ test('store-shaped pending tail completes its exact entry before native action',
     f.session.state.entries.push(entry); head = entry;
   };
   const beforeNative = f.native.calls.length;
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
   assert.ok(f.native.calls.slice(beforeNative).some(([name]) => name === 'create_win32_service_disabled'));
   assert.equal(pendingTail, null);
 });
@@ -973,73 +973,73 @@ test('unmarked same-name create replay refuses without adoption or native mutati
   const committed = f.session.state.entries.at(-1);
   f.session.state.entries[0] = buildServiceTransaction({ ...committed, phase: 'transition-marker-intent', substep: 'action', previousJournalFingerprint: committed.transactionFingerprint });
   const before = f.native.calls.length;
-  assert.throws(() => f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'unmarked-resource' && error.writes === 0);
+  assert.throws(() => f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'unmarked-resource' && error.writes === 0);
   assert.deepEqual(f.native.calls.slice(before).filter(([name]) => name.includes('_win32_service') && !name.startsWith('open_') && !name.startsWith('query_') && !name.startsWith('close_') && !name.startsWith('plan_')), []);
 });
 
 test('trial-start action replay calls StartService when the wrapper epoch is absent', async () => {
   const f = fixture();
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
   const committed = f.session.state.entries.at(-1);
   f.session.state.entries.push(buildServiceTransaction({ ...committed, phase: 'trial-start-intent', substep: 'action', previousJournalFingerprint: committed.transactionFingerprint }));
-  await f.driver.startTrial({});
+  await f.serviceController.startTrial({});
   assert.equal(f.native.calls.filter(([name]) => name === 'start_win32_service').length, 1);
 });
 
 test('transition action replay reconciles an already-applied protected resource', () => {
   const f = fixture();
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
   const committed = f.session.state.entries.at(-1);
   f.session.state.entries.push(buildServiceTransaction({ ...committed, phase: 'transition-marker-intent', substep: 'action', previousJournalFingerprint: committed.transactionFingerprint }));
   const before = f.native.calls.length;
-  const result = f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  const result = f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
   assert.equal(result.platformPhase, 'trial');
   assert.deepEqual(f.native.calls.slice(before).filter(([name]) => ['protect_win32_service', 'configure_win32_service_launch', 'set_win32_service_marker', 'set_win32_service_start_type', 'set_win32_service_failure_actions', 'set_win32_service_failure_actions_flag'].includes(name)), []);
 });
 
 test('transition replay refuses a mutation between probe and mutate handle without setters', () => {
   const f = fixture({ mutateOnMutateOpen: true });
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
   const committed = f.session.state.entries.at(-1);
   f.session.state.entries.push(buildServiceTransaction({ ...committed, phase: 'transition-marker-intent', substep: 'observed', previousJournalFingerprint: committed.transactionFingerprint }));
   const before = f.native.calls.length;
-  assert.throws(() => f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'resource-drift');
+  assert.throws(() => f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }), (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'resource-drift');
   assert.deepEqual(f.native.calls.slice(before).filter(([name]) => ['protect_win32_service', 'configure_win32_service_launch', 'set_win32_service_marker', 'set_win32_service_start_type', 'set_win32_service_failure_actions', 'set_win32_service_failure_actions_flag'].includes(name)), []);
 });
 
 test('runtime changes do not false-drift static CAS across start and stop', async () => {
   const f = fixture();
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  const identity = f.driver.probe().resourceFingerprint;
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  const identity = f.serviceController.probe().resourceFingerprint;
   f.native.service.runtime = { ...f.native.service.runtime, state: 'stopped', processId: 0, fingerprint: hex('1'), checkpoint: 7, waitHint: 250 };
-  assert.equal(f.driver.probe().resourceFingerprint, identity);
-  const trial = await f.driver.startTrial({ expectedResourceFingerprint: identity });
+  assert.equal(f.serviceController.probe().resourceFingerprint, identity);
+  const trial = await f.serviceController.startTrial({ expectedResourceFingerprint: identity });
   f.native.service.runtime = { ...f.native.service.runtime, fingerprint: hex('2'), controlsAccepted: 1, checkpoint: 9 };
-  assert.equal(f.driver.probe().resourceFingerprint, identity);
-  const stopped = await f.driver.stopAndQuiesce({ deadlineMs: 1000, expectedResourceFingerprint: identity });
+  assert.equal(f.serviceController.probe().resourceFingerprint, identity);
+  const stopped = await f.serviceController.stopAndQuiesce({ deadlineMs: 1000, expectedResourceFingerprint: identity });
   assert.equal(stopped.quiescent, true);
-  assert.equal(f.driver.probe().resourceFingerprint, identity);
+  assert.equal(f.serviceController.probe().resourceFingerprint, identity);
   assert.equal(trial.resourceFingerprint, identity);
 });
 
 test('runtime changes do not false-drift trial action replay', async () => {
   const f = fixture();
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  const identity = f.driver.probe().resourceFingerprint;
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  const identity = f.serviceController.probe().resourceFingerprint;
   f.native.service.runtime = { ...f.native.service.runtime, fingerprint: hex('5'), checkpoint: 11 };
   const committed = f.session.state.entries.at(-1);
   f.session.state.entries.push(buildServiceTransaction({ ...committed, phase: 'trial-start-intent', substep: 'action', previousJournalFingerprint: committed.transactionFingerprint }));
-  const trial = await f.driver.startTrial({ expectedResourceFingerprint: identity });
+  const trial = await f.serviceController.startTrial({ expectedResourceFingerprint: identity });
   assert.equal(trial.resourceFingerprint, identity);
-  assert.equal(f.driver.probe().resourceFingerprint, identity);
+  assert.equal(f.serviceController.probe().resourceFingerprint, identity);
 });
 
 test('STOP_PENDING is polled before the first tree-empty receipt', async () => {
   const f = fixture({ stopPending: true, stopPendingPolls: 3 });
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  await f.driver.startTrial({});
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  await f.serviceController.startTrial({});
   const before = f.native.calls.length;
-  const result = await f.driver.stopAndQuiesce({ deadlineMs: 1000, expectedResourceFingerprint: f.driver.probe().resourceFingerprint });
+  const result = await f.serviceController.stopAndQuiesce({ deadlineMs: 1000, expectedResourceFingerprint: f.serviceController.probe().resourceFingerprint });
   assert.equal(result.quiescent, true);
   const calls = f.native.calls.slice(before).map(([name]) => name);
   const stopIndex = calls.indexOf('stop_win32_service');
@@ -1050,15 +1050,15 @@ test('STOP_PENDING is polled before the first tree-empty receipt', async () => {
 
 test('STOP_PENDING writes:0 acknowledgement and action-head replay never issue a second stop', async () => {
   const f = fixture({ stopPending: true, stopPendingPolls: 3, stopAckWrites: 0 });
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  await f.driver.startTrial({});
-  const result = await f.driver.stopAndQuiesce({ deadlineMs: 1000, expectedResourceFingerprint: f.driver.probe().resourceFingerprint });
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  await f.serviceController.startTrial({});
+  const result = await f.serviceController.stopAndQuiesce({ deadlineMs: 1000, expectedResourceFingerprint: f.serviceController.probe().resourceFingerprint });
   assert.equal(result.quiescent, true);
   assert.equal(f.native.calls.filter(([name]) => name === 'stop_win32_service').length, 1);
 
   const g = fixture({ stopPending: true, stopPendingPolls: 3 });
-  g.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  await g.driver.startTrial({});
+  g.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  await g.serviceController.startTrial({});
   const committed = g.session.state.entries.at(-1);
   g.session.state.entries.push(buildServiceTransaction({ ...committed, phase: 'stopping', substep: 'intent', previousJournalFingerprint: committed.transactionFingerprint }));
   const stoppingIntent = g.session.state.entries.at(-1);
@@ -1066,7 +1066,7 @@ test('STOP_PENDING writes:0 acknowledgement and action-head replay never issue a
   g.native.stopPendingActive = true;
   g.native.service.runtime = { ...g.native.service.runtime, state: 'stop-pending' };
   const beforeCalls = g.native.calls.filter(([name]) => name === 'stop_win32_service').length;
-  await g.driver.stopAndQuiesce({ deadlineMs: 1000, expectedResourceFingerprint: g.driver.probe().resourceFingerprint });
+  await g.serviceController.stopAndQuiesce({ deadlineMs: 1000, expectedResourceFingerprint: g.serviceController.probe().resourceFingerprint });
   assert.equal(g.native.calls.filter(([name]) => name === 'stop_win32_service').length, beforeCalls);
   assert.equal(g.session.state.entries.filter((entry) => entry.phase === 'stopping').length, 2);
 });
@@ -1074,13 +1074,13 @@ test('STOP_PENDING writes:0 acknowledgement and action-head replay never issue a
 test('fresh-controller trial recovery advertises callable continuation for action, observed, and starting heads', async () => {
   for (const head of ['action', 'observed', 'starting']) {
     const f = fixture();
-    f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-    await f.driver.startTrial({});
+    f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+    await f.serviceController.startTrial({});
     const base = f.session.state.entries.findLast((entry) => entry.phase === 'resource-published');
     const phase = head === 'action' ? 'trial-start-intent' : head === 'observed' ? 'trial-start-observed' : 'starting';
     const substep = head === 'action' ? 'action' : head === 'observed' ? 'observed' : 'intent';
     f.session.state.entries.push(buildServiceTransaction({ ...base, phase, substep, previousJournalFingerprint: base.transactionFingerprint }));
-    const fresh = freshDriver(f);
+    const fresh = freshServiceController(f);
     const recovery = fresh.recoverTrialState();
 
     assert.equal(recovery.recovery, 'resume');
@@ -1091,9 +1091,9 @@ test('fresh-controller trial recovery advertises callable continuation for actio
 
 test('recovery derives the declared marker/path pair when constructor release is undeclared', async () => {
   const f = fixture();
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  await f.driver.startTrial({});
-  const fresh = freshDriver(f, { applicationManifestFingerprint: hex('e'), entrypointPath: 'C:\\ProgramData\\GJC\\releases\\newer\\bot.js' });
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  await f.serviceController.startTrial({});
+  const fresh = freshServiceController(f, { applicationManifestFingerprint: hex('e'), entrypointPath: 'C:\\ProgramData\\GJC\\releases\\newer\\bot.js' });
   const recovery = fresh.recoverTrialState();
   assert.equal(recovery.recovery, 'resume');
   assert.equal(recovery.trial.releaseBinding.applicationManifestFingerprint, hex('d'));
@@ -1104,7 +1104,7 @@ test('recovery binds the old entrypoint when old and candidate entrypoints diffe
   const candidatePath = 'C:\\ProgramData\\GJC\\releases\\current\\bot.js';
   const oldPath = 'C:\\ProgramData\\GJC\\releases\\old\\bot.js';
   const f = fixture({ entrypointPath: candidatePath });
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(hex('d')), expectedCurrentSha256: null });
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(hex('d')), expectedCurrentSha256: null });
   const asDescriptor = (snapshot) => ({ name: snapshot.name, component: 'bot', serviceKey: 'bot', serviceRole: snapshot.serviceRole, serviceType: snapshot.serviceType, startType: snapshot.startType, errorControl: snapshot.errorControl, tagId: snapshot.tagId, binaryPath: snapshot.binaryPath, loadOrderGroup: snapshot.loadOrderGroup, dependencies: snapshot.dependencies, accountName: snapshot.accountName, displayName: snapshot.displayName, description: snapshot.description, delayedAutoStart: snapshot.delayedAutoStart, failureResetPeriod: snapshot.failureResetPeriod, failureRebootMessage: snapshot.failureRebootMessage, failureCommand: snapshot.failureCommand, failureActionsOnNonCrashFailures: snapshot.failureActionsOnNonCrashFailures, failureActions: snapshot.failureActions, failurePolicy: snapshot.failurePolicy, serviceSidType: snapshot.serviceSidType, requiredPrivileges: snapshot.requiredPrivileges, triggerCount: snapshot.triggerCount, preshutdownTimeout: snapshot.preshutdownTimeout, securitySha256: snapshot.securitySha256, aclMatches: snapshot.aclMatches, accountMatchesRole: snapshot.accountMatchesRole, configFingerprint: snapshot.configFingerprint, runtimeFingerprint: null });
   const candidateLaunch = launchFor('bot', 'bot', botConfiguration, candidatePath);
   const oldLaunch = launchFor('bot', 'bot', botConfiguration, oldPath);
@@ -1112,7 +1112,7 @@ test('recovery binds the old entrypoint when old and candidate entrypoints diffe
   const candidateResource = windowsServiceResourceFingerprint(asDescriptor(candidateSnapshot));
   const oldSnapshot = { ...candidateSnapshot, binaryPath: serializeWindowsCommandLine(buildWindowsShawlArgv({ component: 'bot', serviceKey: 'bot', launch: oldLaunch })), description: `gjc-remote:v1:${hex('a')}`, startType: 'demand', failurePolicy: 'none', failureResetPeriod: 0, failureActions: [] };
   const oldResource = windowsServiceResourceFingerprint(asDescriptor(oldSnapshot));
-  const finalResource = f.driver.planResource({ phase: 'final', applicationManifestFingerprint: hex('d') }).resourceFingerprint;
+  const finalResource = f.serviceController.planResource({ phase: 'final', applicationManifestFingerprint: hex('d') }).resourceFingerprint;
   const oldMetadata = serviceMetadataFor({ ...transactionFixture({ applicationManifestFingerprint: hex('a') }), transition: { expectedAfterResourceFingerprint: oldResource } });
   const old = buildServiceOldProof({ disposition: 'stable', manifestFingerprint: oldMetadata.manifest.manifestFingerprint, resourceProof: oldMetadata.resource.resourceProof, applicationManifestFingerprint: hex('a'), shawlManifestFingerprint: shawl.manifestFingerprint, serviceGeneration: 1, activation: 'enabled' }, 'win32');
   const candidate = buildServiceCandidateProof({ disposition: 'release', applicationManifestFingerprint: hex('d'), shawlManifestFingerprint: shawl.manifestFingerprint, releaseSequence: 2, releaseTreeFingerprint: hex('e'), compatibilityFingerprint: hex('f') }, 'win32');
@@ -1125,7 +1125,7 @@ test('recovery binds the old entrypoint when old and candidate entrypoints diffe
   f.native.service = oldSnapshot;
   f.native.process = { pid: 5001, startTime: 'start-5001', fingerprint: hash('epoch-5001'), treeFingerprint: hash('tree-5001') };
   f.native.service.runtime = { ...f.native.service.runtime, state: 'running', processId: 5001, startTime: 'start-5001', fingerprint: hash('runtime') };
-  const recovery = freshDriver(f, { applicationManifestFingerprint: hex('d'), entrypointPath: candidatePath }).recoverTrialState();
+  const recovery = freshServiceController(f, { applicationManifestFingerprint: hex('d'), entrypointPath: candidatePath }).recoverTrialState();
   assert.equal(recovery.recovery, 'resume');
   assert.equal(recovery.releaseBinding.entrypointPath, oldPath);
   assert.equal(recovery.releaseBinding.applicationManifestFingerprint, hex('a'));
@@ -1133,15 +1133,15 @@ test('recovery binds the old entrypoint when old and candidate entrypoints diffe
 
 test('deletion retry validates tombstoned action and accepts delayed absence without DeleteService replay', async () => {
   const f = fixture();
-  f.driver.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  await f.driver.startTrial({});
-  await f.driver.stopAndQuiesce({ deadlineMs: 1, expectedResourceFingerprint: f.driver.probe().resourceFingerprint });
-  const fingerprint = f.driver.probe().resourceFingerprint;
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  await f.serviceController.startTrial({});
+  await f.serviceController.stopAndQuiesce({ deadlineMs: 1, expectedResourceFingerprint: f.serviceController.probe().resourceFingerprint });
+  const fingerprint = f.serviceController.probe().resourceFingerprint;
   f.native.retainAfterDelete = true;
-  assert.throws(() => f.driver.removeResource({ expectedResourceFingerprint: fingerprint }), (e) => e.code === 'SERVICE_PENDING' && e.reason === 'deletion-pending');
+  assert.throws(() => f.serviceController.removeResource({ expectedResourceFingerprint: fingerprint }), (e) => e.code === 'SERVICE_PENDING' && e.reason === 'deletion-pending');
   const deletes = f.native.calls.filter(([name]) => name === 'delete_win32_service').length;
   f.native.service = null;
-  const fresh = freshDriver(f);
+  const fresh = freshServiceController(f);
   assert.deepEqual(fresh.removeResource({ expectedResourceFingerprint: fingerprint }), { serviceName: 'GJCRemoteBot', removed: true });
   assert.equal(f.native.calls.filter(([name]) => name === 'delete_win32_service').length, deletes);
   assert.equal(f.session.state.entries.at(-1).phase, 'tombstoned');

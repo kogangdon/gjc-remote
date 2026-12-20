@@ -92,13 +92,13 @@ function harness({ component = 'bot', env = 'DISCORD_TOKEN=secret\n', bunfig = '
   const files = { [`${configuration.workingDirectory}\\.env`]: { fileId: 'c'.repeat(32), text: env } };
   if (component === 'daemon') files[`${configuration.workingDirectory}\\runtime-config\\.bunfig.toml`] = { fileId: 'd'.repeat(32), text: bunfig, error: bunfigError };
   const fake = fakeNative(files);
-  const drivers = [];
+  const serviceControllers = [];
   const compatibility = [];
   const calls = [];
   const dependencies = {
     createNative: ({ roles: bound }) => { assert.equal(bound, request.roles); return fake.native; },
-    createDriver: (options) => {
-      drivers.push(options);
+    createServiceController: (options) => {
+      serviceControllers.push(options);
       return {
         planResource: ({ phase, applicationManifestFingerprint }) => Object.freeze({
           resourceFingerprint: hex(phase === 'trial' ? '1' : '2'),
@@ -131,7 +131,7 @@ function harness({ component = 'bot', env = 'DISCORD_TOKEN=secret\n', bunfig = '
     expected: { serviceGeneration: 0, resourceProof: null, applicationSequenceFloor: 0, shawlSequenceFloor: 0 },
   };
   const create = createWindowsHostOperationFactory(dependencies);
-  return { create, request, fake, drivers, compatibility, calls, configuration, serviceKey };
+  return { create, request, fake, serviceControllers, compatibility, calls, configuration, serviceKey };
 }
 
 function releaseFor(component) {
@@ -198,16 +198,16 @@ test('C2 host forwards separate Shawl manifest authority without changing execut
   const release = { ...releaseFor('bot'), shawlManifestFingerprint: hex('7') };
   assert.notEqual(release.shawlManifestFingerprint, release.supervisorSha256);
   options.planResource({ session: s, request: h.request, release });
-  options.createWindowsDriver({ session: s, request: h.request, release });
-  assert.equal(h.drivers.length, 1);
-  const captured = h.drivers[0];
+  options.createWindowsServiceController({ session: s, request: h.request, release });
+  assert.equal(h.serviceControllers.length, 1);
+  const captured = h.serviceControllers[0];
   assert.equal(captured.launch.supervisorSha256, release.supervisorSha256);
   assert.equal(captured.shawl.sha256, release.supervisorSha256);
   assert.equal(captured.shawl.path, release.supervisorPath);
   assert.equal(captured.shawl.manifestFingerprint, release.shawlManifestFingerprint);
 });
 
-test('bot install composes one Launch-bound driver and plans trial and final resources', async () => {
+test('bot install composes one Launch-bound service controller and plans trial and final resources', async () => {
   const h = harness();
   const operation = h.create();
   await operation.effectiveConfigPreflight(context(h));
@@ -217,10 +217,10 @@ test('bot install composes one Launch-bound driver and plans trial and final res
   const planned = options.planResource({ session: s, request: h.request, release });
   assert.equal(planned.trial.resourceFingerprint, hex('1'));
   assert.equal(planned.final.resourceDescriptor.phase, 'final');
-  const driver = options.createWindowsDriver({ session: s, request: h.request, release });
-  assert.equal(h.drivers.length, 1, 'planning and execution share one driver');
-  assert.ok(driver);
-  const { launch, shawl } = h.drivers[0];
+  const serviceController = options.createWindowsServiceController({ session: s, request: h.request, release });
+  assert.equal(h.serviceControllers.length, 1, 'planning and execution share one service controller');
+  assert.ok(serviceController);
+  const { launch, shawl } = h.serviceControllers[0];
   assert.equal(launch.bootstrapPath, `C:\\ProgramData\\GJC\\app\\releases\\r1\\${GUARD.replaceAll('/', '\\')}`);
   assert.equal(launch.effectiveConfigFingerprint, serviceEffectiveConfigFingerprint({
     component: 'bot', serviceKey: 'bot', entries: [['DISCORD_TOKEN', 'secret']],
@@ -238,7 +238,7 @@ test('bot install composes one Launch-bound driver and plans trial and final res
   assert.deepEqual(h.calls, [['install', { expectedScopeFingerprint: hex('4') }]]);
 });
 
-test('opaque handoff handles remain session-owned and are not forwarded as Windows driver authority', async () => {
+test('opaque handoff handles remain session-owned and are not forwarded as Windows service controller authority', async () => {
   const h = harness();
   const operation = h.create();
   await operation.effectiveConfigPreflight(context(h));
@@ -252,14 +252,14 @@ test('opaque handoff handles remain session-owned and are not forwarded as Windo
   assert.ok(Object.values(opaqueLocks).every((handle) => typeof handle === 'object' && Reflect.ownKeys(handle).length === 0));
   const s = session('bot');
   let handoffCalls = 0;
-  s.handoffDriverLocks = () => { handoffCalls += 1; return opaqueLocks; };
+  s.handoffServiceControllerLocks = () => { handoffCalls += 1; return opaqueLocks; };
   const planned = options.planResource({ session: s, request: h.request, release });
   assert.equal(planned.trial.resourceDescriptor.phase, 'trial');
   assert.equal(planned.final.resourceDescriptor.phase, 'final');
-  const driver = options.createWindowsDriver({ session: s, request: h.request, release, locks: opaqueLocks });
-  assert.ok(driver);
+  const serviceController = options.createWindowsServiceController({ session: s, request: h.request, release, locks: opaqueLocks });
+  assert.ok(serviceController);
   assert.equal(handoffCalls, 0, 'the Windows host never re-authenticates or manufactures session lock authority');
-  assert.equal(Object.hasOwn(h.drivers[0], 'locks'), false, 'the unused lock API is not forwarded into the driver');
+  assert.equal(Object.hasOwn(h.serviceControllers[0], 'locks'), false, 'the unused lock API is not forwarded into the service controller');
   assert.equal(h.fake.openHandles(), 0);
 });
 
@@ -272,8 +272,8 @@ test('daemon Launch binds runtime config identities, SDK profile and exact targe
     [['read', 'C:\\GJC\\daemon\\runtime-config\\.bunfig.toml', 'bytes', 1]],
   );
   const options = operation.lifecycleOptions(context(h));
-  options.createWindowsDriver({ session: session(daemonKey), request: h.request, release: releaseFor('daemon') });
-  const { launch } = h.drivers[0];
+  options.createWindowsServiceController({ session: session(daemonKey), request: h.request, release: releaseFor('daemon') });
+  const { launch } = h.serviceControllers[0];
   assert.equal(launch.runtimeConfigRoot, 'C:\\GJC\\daemon\\runtime-config');
   assert.equal(launch.runtimeConfigIdentityFingerprint, physical('d'.repeat(32)));
   assert.match(launch.runtimeConfigRootIdentityFingerprint, /^[0-9a-f]{64}$/);
@@ -292,7 +292,7 @@ test('reserved, conflicting or invalid effective config refuses write-free at pr
   ]) {
     const h = harness({ env });
     await refusal(h.create().effectiveConfigPreflight(context(h)), 'SERVICE_INVALID', reason);
-    assert.equal(h.drivers.length, 0);
+    assert.equal(h.serviceControllers.length, 0);
     assert.equal(h.fake.openHandles(), 0);
   }
   const daemon = harness({ component: 'daemon', env: 'HOST_ID=a\n' });
@@ -316,10 +316,10 @@ test('management-only Windows daemon launch requires no SDK profile', async () =
     scope: { scopeFingerprint: hex('4'), sdkProfileRoot: null } });
   const operation = h.create();
   await operation.effectiveConfigPreflight(context(h));
-  operation.lifecycleOptions(context(h)).createWindowsDriver({
+  operation.lifecycleOptions(context(h)).createWindowsServiceController({
     session: session(daemonKey), request: h.request, release: releaseFor('daemon'),
   });
-  const { launch } = h.drivers[0];
+  const { launch } = h.serviceControllers[0];
   assert.equal(launch.sdkProfilePath, null);
   assert.match(launch.runtimeConfigRootIdentityFingerprint, /^[0-9a-f]{64}$/);
 });
@@ -360,7 +360,7 @@ test('update checks the candidate against the authenticated current release and 
     'SERVICE_PENDING', 'current-release-unavailable');
   await refusal(options.compatibility({ operation: 'rollback', request: h.request, release, old: oldProof, session: s }),
     'SERVICE_INVALID', 'compatibility-operation');
-  await refusal((async () => options.createWindowsDriver({ session: session('other'), request: h.request, release }))(),
+  await refusal((async () => options.createWindowsServiceController({ session: session('other'), request: h.request, release }))(),
     'SERVICE_INVALID', 'service-key');
 });
 
@@ -371,17 +371,17 @@ test('retained operations derive configuration from the current service manifest
   const ctx = { operation: 'uninstall', request: uninstallRequest, platform: 'win32', architecture: 'x64' };
   await operation.effectiveConfigPreflight(ctx);
   const options = operation.lifecycleOptions(ctx);
-  await refusal((async () => options.createWindowsDriver({ session: session('bot'), request: uninstallRequest, release: releaseFor('bot') }))(),
+  await refusal((async () => options.createWindowsServiceController({ session: session('bot'), request: uninstallRequest, release: releaseFor('bot') }))(),
     'SERVICE_PENDING', 'configuration-unavailable');
   const s = session('bot', botConfiguration);
-  options.createWindowsDriver({ session: s, request: uninstallRequest, release: releaseFor('bot') });
-  assert.equal(h.drivers[0].configuration, botConfiguration);
+  options.createWindowsServiceController({ session: s, request: uninstallRequest, release: releaseFor('bot') });
+  assert.equal(h.serviceControllers[0].configuration, botConfiguration);
   const moved = { ...releaseFor('bot'), entrypointSha256: hex('5') };
-  await refusal((async () => options.createWindowsDriver({ session: s, request: uninstallRequest, release: moved }))(),
+  await refusal((async () => options.createWindowsServiceController({ session: s, request: uninstallRequest, release: moved }))(),
     'SERVICE_STALE', 'launch-drift');
 });
 
-test('recovery compatibility uses the configuration bound by the recovery driver', async () => {
+test('recovery compatibility uses the configuration bound by the recovery service controller', async () => {
   const h = harness();
   const operation = h.create();
   const recoverRequest = { schemaVersion: 1, target: h.request.target, roles, expected: {} };
@@ -389,7 +389,7 @@ test('recovery compatibility uses the configuration bound by the recovery driver
   const options = operation.lifecycleOptions(ctx);
   const s = session('bot');
   const release = releaseFor('bot');
-  options.createWindowsDriver({ session: s, request: { ...recoverRequest, configuration: botConfiguration }, release });
+  options.createWindowsServiceController({ session: s, request: { ...recoverRequest, configuration: botConfiguration }, release });
   await options.compatibility({ operation: 'install', request: recoverRequest, release, session: s });
   assert.equal(h.compatibility[0].workingDirectory, botConfiguration.workingDirectory);
   assert.equal(typeof options.observeApplication({}), 'function');

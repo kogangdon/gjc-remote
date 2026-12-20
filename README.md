@@ -214,7 +214,7 @@ or `recover` — and one strict UTF-8 JSON request on non-terminal stdin. There
 are no flags, URL sources, ambient role fallbacks, or portable filesystem
 fallback. `status` is read-only and reports `writes: 0`; the other operations
 are proof-bound transactions. This CLI contract is implemented, but a real
-service driver, production deployment asset, and disposable-host evidence are
+service controller, production deployment asset, and disposable-host evidence are
 not claimed by this repository.
 
 The lifecycle controller owns only service resources and protected proof
