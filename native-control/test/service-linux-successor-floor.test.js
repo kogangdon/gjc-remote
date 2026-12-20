@@ -38,7 +38,7 @@ const MANIFEST_B = sha('manifest B');
 const BINDING_A = sha('binding A');
 const BINDING_B = sha('binding B');
 function g1JournalTransactions({ transactionId = 'tx-first', transactionNonce = '1'.repeat(32),
-  releaseSequence = COMMITTED_SEQUENCE, manifestFingerprint = MANIFEST_A } = {}) {
+  releaseSequence = COMMITTED_SEQUENCE, manifestFingerprint = MANIFEST_A, extraActivation = false } = {}) {
   const old = buildServiceOldProof({ disposition: 'absent', manifestFingerprint: null, resourceProof: null,
     applicationManifestFingerprint: null, shawlManifestFingerprint: null, serviceGeneration: 0,
     activation: 'disabled-not-startable' }, 'linux');
@@ -52,12 +52,38 @@ function g1JournalTransactions({ transactionId = 'tx-first', transactionNonce = 
   const final = buildServiceFinalProof({ disposition: 'stable', manifestFingerprint: sha('G1 final manifest'),
     resourceProof: sha('G1 final resource'), applicationManifestFingerprint: manifestFingerprint,
     shawlManifestFingerprint: null, serviceGeneration: 1, activation: 'enabled' }, 'linux');
-  const prepared = buildServiceTransaction({ transactionId, transactionNonce, operation: 'install', component: 'daemon',
-    serviceKey: KEY, platform: 'linux', architecture: 'x64', serviceGeneration: 1, old, candidate, transition, final,
-    phase: 'prepared', substep: 'none', previousJournalFingerprint: null });
-  const reserved = buildServiceTransaction({ ...prepared, phase: 'sequence-reserved', substep: 'observed',
-    previousJournalFingerprint: prepared.transactionFingerprint });
-  return [prepared, reserved];
+  const identity = (profile, inode, mode, owner = 'uid:0') => ({ profile, kind: 'linux-service-object-v1',
+    device: '1', inode: String(inode), mode, owner, securitySha256: SEC });
+  const publicationEvidence = {
+    scratchIdentity: identity('service-staging-directory', 201, 0o040700),
+    sourceIdentity: identity('service-release-directory', 202, 0o40550),
+    destinationRootIdentity: identity('service-release-directory', 203, 0o40750),
+    layoutSha256: sha('G1 publication layout'), archiveSha256: sha('G1 archive'),
+    floorFingerprint: sha('G1 publication floor'), expectedAbsent: true,
+  };
+  const phases = [
+    ['prepared', 'none'], ['sequence-reserved', 'observed'], ['publication-intent', 'intent'],
+    ['publication-observed', 'observed'], ['release-published', 'observed'],
+    ...Array.from({ length: 4 }, () => [['transition-marker-intent', 'intent'],
+      ['transition-marker-intent', 'action'], ['transition-marker-intent', 'observed']]).flat(),
+    ['trial-start-intent', 'intent'], ['trial-start-intent', 'action'], ['trial-start-observed', 'observed'],
+    ['starting', 'intent'], ['startup-observed', 'observed'],
+    ...Array.from({ length: 4 }, () => [['activation-observed', 'intent'],
+      ['activation-observed', 'action'], ['activation-observed', 'observed']]).flat(),
+    ...(extraActivation ? [['activation-observed', 'intent'], ['activation-observed', 'action'],
+      ['activation-observed', 'observed']] : []),
+    ['committed', 'observed'],
+  ];
+  const transactions = [];
+  for (const [phase, substep] of phases) {
+    const previous = transactions.at(-1);
+    transactions.push(buildServiceTransaction({ schemaVersion: 3, evidenceProfile: 'linux-package-v3',
+      publicationEvidence: phase === 'publication-intent' || phase === 'publication-observed' ? publicationEvidence : null,
+      transactionId, transactionNonce, operation: 'install', component: 'daemon', serviceKey: KEY,
+      platform: 'linux', architecture: 'x64', serviceGeneration: 1, old, candidate, transition, final,
+      phase, substep, previousJournalFingerprint: previous?.transactionFingerprint ?? null }));
+  }
+  return transactions;
 }
 const [G1_PREPARED, G1_SEQUENCE_RESERVED] = g1JournalTransactions();
 const G1_RESERVE = { transactionId: G1_PREPARED.transactionId, transactionNonce: G1_PREPARED.transactionNonce,
@@ -283,12 +309,12 @@ function makeWorld() {
 }
 
 // A first install as the stock store leaves it: r0 bootstrap, r1 reserve, r2 commit.
-function installed({ sequence = 15 } = {}) {
+function installed({ sequence = 15, journal = g1JournalTransactions() } = {}) {
   const world = makeWorld();
   world.bootstrap();
   world.install('reserve', G1_RESERVE, (head) => reserveFields(head, G1_RESERVE, sequence, MANIFEST_A));
   world.install('commit', G1_COMMIT, (head) => commitFields(head, G1_COMMIT, BINDING_A));
-  world.setJournal([G1_PREPARED, G1_SEQUENCE_RESERVED]);
+  world.setJournal(journal);
   return world;
 }
 
@@ -1176,6 +1202,34 @@ test('binds the r1 reservation to both G1 prepared and sequence-reserved journal
     world.reset();
     assertNoWrites(world, () => reserveLinuxSuccessorFloor(reserveInput(world)));
   }
+});
+
+test('accepts both complete G1 journal lengths and uses their initial prepared/reserved entries', () => {
+  for (const extraActivation of [false, true]) {
+    const journal = g1JournalTransactions({ extraActivation });
+    assert.equal(journal.length, extraActivation ? 38 : 35);
+    const world = installed({ journal });
+    world.reset();
+    assert.doesNotThrow(() => reserveLinuxSuccessorFloor(reserveInput(world)));
+    assert.equal(world.mutations, 6);
+  }
+});
+
+test('rejects an abbreviated G1 journal and identity changes anywhere in its full prefix', () => {
+  const abbreviated = installed({ journal: [G1_PREPARED, G1_SEQUENCE_RESERVED] });
+  abbreviated.reset();
+  assertNoWrites(abbreviated, () => reserveLinuxSuccessorFloor(reserveInput(abbreviated)));
+
+  const changedIdentity = g1JournalTransactions();
+  changedIdentity[10] = buildServiceTransaction({ ...changedIdentity[10], transactionId: 'tx-foreign',
+    transactionNonce: '3'.repeat(32), previousJournalFingerprint: changedIdentity[9].transactionFingerprint });
+  for (let index = 11; index < changedIdentity.length; index += 1) {
+    changedIdentity[index] = buildServiceTransaction({ ...changedIdentity[index],
+      previousJournalFingerprint: changedIdentity[index - 1].transactionFingerprint });
+  }
+  const changed = installed({ journal: changedIdentity });
+  changed.reset();
+  assertNoWrites(changed, () => reserveLinuxSuccessorFloor(reserveInput(changed)));
 });
 
 test('the r3 reservation preserves the r2 G1 committed tuple', () => {

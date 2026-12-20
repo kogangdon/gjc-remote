@@ -12,6 +12,7 @@ import {
   buildServiceFloorWitness,
   buildServiceSequenceFloor,
   serviceNativeIdentityFingerprint,
+  validateLinuxPackageJournalPrefix,
   validateServiceJournalHead,
   validateServiceTransaction,
   validateServiceFloorHistoryIntent,
@@ -145,7 +146,8 @@ function readFloorBindings(run, session) {
 function readG1Journal(run, session) {
   const journal = call(run, () => session.readJournal());
   check(exactData(journal, ['head', 'entries', 'pending']) && journal.pending === null &&
-    Array.isArray(journal.entries) && !types.isProxy(journal.entries) && journal.entries.length === 2);
+    Array.isArray(journal.entries) && !types.isProxy(journal.entries) &&
+    (journal.entries.length === 35 || journal.entries.length === 38));
 
   const readRecord = (record, validator) => {
     check(exactData(record, ['bytes', 'facts']) && Buffer.isBuffer(record.bytes));
@@ -159,6 +161,14 @@ function readG1Journal(run, session) {
     check(exactData(entry, ['sequence', 'bytes', 'facts']) && entry.sequence === index + 1);
     return readRecord({ bytes: entry.bytes, facts: entry.facts }, validateServiceTransaction);
   });
+  validateLinuxPackageJournalPrefix(transactions);
+  const initial = transactions[0];
+  const identity = (transaction) => {
+    const { phase, substep, publicationEvidence, previousJournalFingerprint, transactionFingerprint, ...fields } = transaction;
+    return fields;
+  };
+  check(transactions.at(-1).phase === 'committed' && transactions.at(-1).substep === 'observed' &&
+    transactions.every((transaction) => same(identity(transaction), identity(initial))));
   const head = readRecord(journal.head, validateServiceJournalHead);
   check(head.sequence === transactions.length);
   const latest = transactions.at(-1);
@@ -370,18 +380,45 @@ function checkEntries(entries, floor, witness, bindings, journal) {
     commitIntent.intendedFloor.committedManifestFingerprint === reserveIntent.intendedFloor.highestReservedManifestFingerprint &&
     commitIntent.intendedFloor.committedTransactionId === reserved.transactionId &&
     commitIntent.intendedFloor.committedTransactionNonce === reserved.transactionNonce &&
-    commitIntent.intendedFloor.committedTransactionFingerprint === reserved.transactionFingerprint);
+    commitIntent.intendedFloor.committedTransactionFingerprint === reserved.transactionFingerprint &&
+    commitIntent.intendedFloor.activeReservation === null);
   check(floor.value.scope === SCOPE && floor.value.revision === newest.revision &&
     floor.value.historyEntryIdentityFingerprint === recorded.historyEntryIdentityFingerprint &&
-    floor.value.previousHistoryStateFingerprint === recorded.previousHistoryStateFingerprint &&
-    floor.value.highestReservedSequence === commitIntent.intendedFloor.highestReservedSequence &&
-    floor.value.highestReservedManifestFingerprint === commitIntent.intendedFloor.highestReservedManifestFingerprint &&
-    floor.value.committedSequence === commitIntent.intendedFloor.committedSequence &&
-    floor.value.committedManifestFingerprint === commitIntent.intendedFloor.committedManifestFingerprint &&
-    floor.value.committedPublicationFingerprint === commitIntent.intendedFloor.committedPublicationFingerprint &&
-    floor.value.committedTransactionId === commitIntent.intendedFloor.committedTransactionId &&
-    floor.value.committedTransactionNonce === commitIntent.intendedFloor.committedTransactionNonce &&
-    floor.value.committedTransactionFingerprint === commitIntent.intendedFloor.committedTransactionFingerprint);
+    floor.value.previousHistoryStateFingerprint === recorded.previousHistoryStateFingerprint);
+  const committedFields = ['committedSequence', 'committedManifestFingerprint', 'committedPublicationFingerprint',
+    'committedTransactionId', 'committedTransactionNonce', 'committedTransactionFingerprint'];
+  const sameCommittedTuple = (left, right) => committedFields.every((field) => left[field] === right[field]);
+  if (newest.revision === 2) {
+    check(same(floor.value, commitIntent.intendedFloor));
+  } else {
+    const reserveEntry = entries[3];
+    const successorReserve = reserveEntry.intent.value;
+    const reservedFloor = successorReserve.intendedFloor;
+    const active = reservedFloor.activeReservation;
+    check(successorReserve.action === 'reserve' && active !== null &&
+      transactionMatches(successorReserve, active) &&
+      active.sequence === reservedFloor.highestReservedSequence &&
+      active.manifestFingerprint === reservedFloor.highestReservedManifestFingerprint &&
+      sameCommittedTuple(reservedFloor, commitIntent.intendedFloor));
+    if (newest.revision === 3) {
+      check(same(floor.value, reservedFloor));
+    } else {
+      const successorCommit = entries[4].intent.value;
+      const committedFloor = successorCommit.intendedFloor;
+      check(successorCommit.action === 'commit' &&
+        successorCommit.transactionId === active.transactionId &&
+        successorCommit.transactionNonce === active.transactionNonce &&
+        successorCommit.transactionFingerprint !== active.transactionFingerprint &&
+        committedFloor.highestReservedSequence === reservedFloor.highestReservedSequence &&
+        committedFloor.highestReservedManifestFingerprint === reservedFloor.highestReservedManifestFingerprint &&
+        committedFloor.committedSequence === active.sequence &&
+        committedFloor.committedManifestFingerprint === active.manifestFingerprint &&
+        committedFloor.committedTransactionId === active.transactionId &&
+        committedFloor.committedTransactionNonce === active.transactionNonce &&
+        committedFloor.committedTransactionFingerprint === successorCommit.transactionFingerprint &&
+        committedFloor.activeReservation === null && same(floor.value, committedFloor));
+    }
+  }
   check(witness.value.rootBindingFingerprint === bindings.rootBindingFingerprint &&
     witness.value.platform === 'linux' && witness.value.architecture === 'x64' &&
     witness.value.revision === newest.revision &&
