@@ -523,6 +523,75 @@ The heartbeat (250 ms, 2 second timeout) applies for the whole run, and any
 other local process that connects once to the loopback listener ends it.
 Both fail closed. The guest must have no other local principal.
 
+### Offline sampled-evidence verification
+
+`scripts/linux-successor-evidence.mjs` exports an offline consistency verifier;
+it has no command-line interface and does not read files or contact a guest.
+An operator may load already-retained inputs and call it from Node. Keep the
+sample chain head, the journal pins, and (for a hand-over) the recovery
+delegation digest independently retained; do not derive the expected values
+from the records being checked.
+
+The API accepts the parsed chain records and their independently retained
+64-character lower-case hexadecimal head digest, the exact canonical bytes of
+the successor journal document and retained journal pins, and either `null`
+or the independently retained SHA-256 digest of the recovery delegation:
+
+```js
+import { readFile } from 'node:fs/promises';
+import { verifyLinuxSuccessorEvidence } from './scripts/linux-successor-evidence.mjs';
+
+const records = JSON.parse(await readFile('evidence/records.json', 'utf8'));
+const headSha256 = (await readFile('evidence/head.sha256', 'utf8')).trim();
+const journal = {
+  document: await readFile('evidence/successor-journal.json'),
+  retained: await readFile('evidence/successor-journal-pins.json'),
+};
+// Use null for a non-handover chain. For R1/R2 supply the digest retained
+// independently from the one-shot recovery delegation, not a digest copied
+// from the chain under review.
+const recoveryDelegationSha256 = null;
+const result = verifyLinuxSuccessorEvidence({ records, headSha256, journal, recoveryDelegationSha256 });
+console.log(JSON.stringify(result));
+```
+
+The file names above are an example offline input layout, not a repository
+CLI or an issued evidence bundle. For R1/R2, replace `null` only with the
+independently retained delegation digest. Success reports
+`scope: "offline-validation"` and `assurance: "sampled"`; it means only that
+the chain is internally consistent with the published journal, cursor ranges,
+manager projections, process samples, registry exchanges, and the profile's
+rules. Invalid or incomplete input throws the generic
+`LINUX_SUCCESSOR_EVIDENCE_INVALID` error.
+
+The verifier requires contiguous, loss-free unfiltered journal ranges and a
+sample immediately followed by each cursor read. It bounds gaps between
+ordinary samples to 10 seconds, the announced-stop-to-first-absent-sample
+interval to 35 seconds, and the post-exit quiet interval to at least 30
+seconds. From the last sample showing the process through the end of that
+quiet interval, every sample gap must be at most one second on both clocks.
+When a hand-over record is present, R1 and R2 are accepted only when the
+journal head, hand-over point, update transaction and independently supplied
+recovery-delegation digest agree. An unused digest or a hand-over without
+that digest is refused. A no-handover chain may still validate as a sampled
+prefix at R1; that consistency result is not evidence that a controller was
+authorized to resume there. An open R2 stop without a hand-over is invalid.
+The verifier does not read or authenticate the original delegation and does
+not decide whether its stop point was `none`, R1 or R2. Check that policy
+separately; a `none` delegation never authorizes resumption at either point.
+
+The `starting`, `failed` and `restart-scheduled` journal `MESSAGE_ID` values
+are systemd catalog values not measured by this qualification. Their checks
+also match the job type or message text; the IDs are not independent guest
+observations.
+
+This check cannot re-read journald, authenticate a host, independently verify
+the sampler's statements, prove process lifetime between samples, or replace
+G001 exact-stop evidence. A positive result is not a service operation,
+production qualification, guest authorization, or proof of signal handling.
+Use it only as offline consistency evidence and retain the listed
+sample-profile limitations with its result.
+
 **Historical V2 experiment only.** Do not reuse or relabel `dwait` copies,
 approvals or reports for V3. The `dwait` test uses separate **running-only and stopped-only** status
 copies, not the installer or a generic Linux status configuration.

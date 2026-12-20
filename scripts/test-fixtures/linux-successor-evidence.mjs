@@ -1,4 +1,5 @@
-import { linuxSuccessorEvidenceDigest as digest } from '../linux-successor-evidence.mjs';
+import assert from 'node:assert/strict';
+import { linuxSuccessorEvidenceDigest as digest, verifyLinuxSuccessorEvidence } from '../linux-successor-evidence.mjs';
 
 // Builders for chains of the `linux-daemon-successor-sampled-v1` profile. Pure
 // data: no guest, no systemd, no clock. The PID 1 rows are modelled on the
@@ -274,3 +275,107 @@ export function successorExtraRow(built, excerpt, extra, where = 'last') {
     __CURSOR: successorCursor(built.boot32, number), __MONOTONIC_TIMESTAMP: '1', MESSAGE: 'noise', ...extra };
 }
 export const SUCCESSOR_FIXTURE = Object.freeze({ MESSAGE_ID, SEQNUM_ID, SAMPLER, PROCESSES, ZERO, OFFSET });
+
+/** Exercise the sampled profile against published journal prefixes from the G1 fixture. */
+export function exerciseSuccessorEvidence(documents) {
+  const invalid = /LINUX_SUCCESSOR_EVIDENCE_INVALID/;
+  let accepted = 0, rejected = 0;
+  const input = (built, pair, recovery = built.recoveryDelegationSha256) => ({
+    records: built.records, headSha256: built.headSha256,
+    journal: { document: pair[0], retained: pair[1] }, recoveryDelegationSha256: recovery,
+  });
+  const verify = (pair, options = {}, recovery) => {
+    const built = buildSuccessorEvidence(pair[0], options);
+    return { built, result: verifyLinuxSuccessorEvidence(input(built, pair,
+      recovery === undefined ? built.recoveryDelegationSha256 : recovery)) };
+  };
+  const accept = (pair, options = {}) => {
+    const { result } = verify(pair, options);
+    assert.equal(result.scope, 'offline-validation');
+    assert.equal(result.consistent, true);
+    assert.equal(result.assurance, 'sampled');
+    accepted++;
+  };
+  const reject = (pair, options = {}, recovery) => {
+    const built = buildSuccessorEvidence(pair[0], options);
+    assert.throws(() => verifyLinuxSuccessorEvidence(input(built, pair,
+      recovery === undefined ? built.recoveryDelegationSha256 : recovery)), invalid);
+    rejected++;
+  };
+  const reseal = (records) => {
+    for (const record of records) {
+      if (record.kind === 'registry-stop') record.response.stopCommitment = ZERO;
+      if (record.kind === 'registry-retire') {
+        record.request.stopCommitment = ZERO;
+        record.request.evidenceSha256 = ZERO;
+        record.response.retirementCommitment = ZERO;
+      }
+    }
+    return sealSuccessorEvidence(records);
+  };
+  const rejectMutation = (pair, mutate) => {
+    const built = buildSuccessorEvidence(pair[0]);
+    mutate(built.records);
+    built.headSha256 = reseal(built.records);
+    assert.throws(() => verifyLinuxSuccessorEvidence(input(built, pair)), invalid);
+    rejected++;
+  };
+
+  accept(documents.full);
+  accept(documents.direct);
+  accept(documents.r1, { handover: 'R1' });
+  accept(documents.r2, { handover: 'R2' });
+  accept(documents.r1); // A no-handover prefix is not a recovery.
+  accept(documents.full, { spacing: 10n * S });
+  accept(documents.full, { fast: S });
+  accept(documents.full, { exitDelay: 35n * S });
+  accept(documents.full, { quiet: 30n * S });
+
+  reject(documents.r2); // `none` cannot leave an open stop at R2.
+  reject(documents.r1, { handover: 'R2' });
+  reject(documents.r2, { handover: 'R1' });
+  reject(documents.r1, { handover: 'R1' }, null);
+  reject(documents.r2, { handover: 'R2' }, null);
+  reject(documents.full, {}, digest({ label: 'unused recovery delegation' }));
+  const wrongHead = buildSuccessorEvidence(documents.full[0]);
+  wrongHead.headSha256 = digest({ label: 'wrong retained head' });
+  assert.throws(() => verifyLinuxSuccessorEvidence(input(wrongHead, documents.full)), invalid);
+  rejected++;
+  const changedJournal = buildSuccessorEvidence(documents.full[0]);
+  const changedDocument = Buffer.from(documents.full[0]);
+  changedDocument[0] = 0x20;
+  assert.throws(() => verifyLinuxSuccessorEvidence(input(changedJournal, [changedDocument, documents.full[1]])), invalid);
+  rejected++;
+  rejectMutation(documents.full, records => {
+    records.find(record => record.kind === 'sample').managerLogLevel = 'debug';
+  });
+  rejectMutation(documents.full, records => {
+    const excerpt = records.find(record => record.kind === 'excerpt' &&
+      record.records.some(row => row.MESSAGE_ID === MESSAGE_ID.stopping));
+    excerpt.records = excerpt.records.filter(row => row.MESSAGE_ID !== MESSAGE_ID.stopping);
+  });
+  rejectMutation(documents.full, records => {
+    const sample = records.findIndex((record, index) => index > 0 && record.kind === 'sample');
+    records.splice(sample, 2);
+  });
+  rejectMutation(documents.full, records => {
+    records.find(record => record.kind === 'excerpt').range.lossNotices = 1;
+  });
+  rejectMutation(documents.full, records => {
+    records.find(record => record.kind === 'excerpt').range.count++;
+  });
+  reject(documents.full, { spacing: 10n * S + 1n });
+  reject(documents.full, { fast: S + 1n });
+  reject(documents.full, { exitDelay: 35n * S + 1n });
+  rejectMutation(documents.full, records => {
+    const retirement = records.find(record => record.kind === 'registry-retire');
+    retirement.request.quietUntilNs = String(BigInt(retirement.request.quietUntilNs) - 1n);
+  });
+  const handover = buildSuccessorEvidence(documents.r1[0], { handover: 'R1' });
+  handover.records.find(record => record.kind === 'handover').delegationSha256 = digest({ label: 'other delegation' });
+  handover.headSha256 = reseal(handover.records);
+  assert.throws(() => verifyLinuxSuccessorEvidence(input(handover, documents.r1)), invalid);
+  rejected++;
+
+  return Object.freeze({ accepted, rejected });
+}

@@ -71,7 +71,9 @@ for (const createEnablementDirectory of [false, true]) {
     const commit = successorJournalFloorInput(f.documents['protected-running.json'].before, f.candidate, 'commit');
     assert.ok(Buffer.isBuffer(reserve.documentBytes) && Buffer.isBuffer(reserve.retainedBytes));
     assert.ok(Buffer.isBuffer(commit.documentBytes) && Buffer.isBuffer(commit.retainedBytes));
-    exerciseSuccessorEvidence(exerciseSuccessorJournal(f.documents['protected-running.json'].before, f.candidate));
+    assert.deepEqual(exerciseSuccessorEvidence(
+      exerciseSuccessorJournal(f.documents['protected-running.json'].before, f.candidate)),
+    { accepted: 9, rejected: 18 });
   });
 }
 
