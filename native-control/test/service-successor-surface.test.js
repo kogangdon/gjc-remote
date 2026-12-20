@@ -8,11 +8,9 @@
 //     outside the allow-lists, and of expected=null/non-null mismatches;
 //   * read, create-only publish, compare-and-set publish and exact removal of
 //     allow-listed CONTROL files, and that a rejection never freezes the process.
-// What it does NOT exercise (an unprivileged fixture cannot): staging/releases
-// roots under /opt, systemd scopes, cgroups, external roots, artifact writers,
-// seal/publish of release directories, and the real root actor. For those
-// exports only the gate/argument/name refusal paths are checked, never an
-// accepted call.
+// The private staging/releases fixture also exercises artifact writes, depth
+// limits, sealing and publication. It does not exercise real /opt roots,
+// systemd scopes, cgroups, external roots or the privileged actor.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
