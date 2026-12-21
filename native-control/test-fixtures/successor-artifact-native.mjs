@@ -5,8 +5,9 @@
 // close_service_handle). It models only what addon.cc enforces for these calls:
 // the three-lock gate, the artifact lock operand, handle parent/child counts,
 // create-new, writer size and digest checks, sealing by exact identity and
-// children first, and no-replace publication. It does not model the file
-// system, ACL application, depth bounds or any call outside the nine above.
+// children first, and no-replace publication. Writer retirement markers compare
+// each call's native-close counter delta. It does not model the file system,
+// ACL application, depth bounds or any call outside the nine above.
 // Every call lands in an ordered log; any call can be made to fail or to run a
 // hook at its n-th invocation.
 import { createHash } from 'node:crypto';
@@ -25,8 +26,12 @@ const CHUNK_MAX = 1024 * 1024;
 const SCRATCH = /^gjc-first-install-daemon-[0-9a-f]{64}-[0-9a-f]{32}-application$/;
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 
-function refusal(code, operation, writes = 0, ambiguous = false) {
-  return Object.assign(new Error(code), { code, operation, writes, ambiguous });
+function refusal(code, operation, writes = 0, ambiguous = false, writerConsumed = undefined) {
+  const error = Object.assign(new Error(code), { code, operation, writes, ambiguous });
+  if (typeof writerConsumed === 'boolean') {
+    Object.defineProperty(error, 'writerConsumed', { value: writerConsumed, configurable: true });
+  }
+  return error;
 }
 
 class Handle {
@@ -74,7 +79,7 @@ export function createSuccessorArtifactNative({ device = '64768', releasesDevice
   const lockNames = new Map([[locks.artifact, 'artifact'], [locks.sharedTemplate, 'shared-template'],
     [locks.serviceKey, 'service-key']]);
 
-  // The native layer closes a writer itself when finish returns or fails past argument checking.
+  // The effect log, not the error code, is the independent oracle for writer retirement.
   function retire(writer) {
     if (writer.closed) return;
     writer.closed = true;
@@ -250,16 +255,26 @@ export function createSuccessorArtifactNative({ device = '64768', releasesDevice
       const n = (counts.get(method) ?? 0) + 1;
       counts.set(method, n);
       const created = handles;
+      const writer = method === 'finish_service_artifact_write' && args[0] instanceof Handle
+        ? args[0] : null;
+      const nativeClosedAtEntry = writer?.nativeClosed ?? 0;
+      const writerConsumedThisCall = () => writer?.kind === 'writer' &&
+        writer.nativeClosed > nativeClosedAtEntry;
+      const settlement = method === 'finish_service_artifact_write' ? { writerConsumed: false } : null;
       const entry = { seq: log.length + 1, method, n, at: where(method, args), args: args.map(summary), result: null, error: null, writes: 0 };
       log.push(entry);
       const run = (when) => {
-        for (const hook of hooks) if (hook.method === method && hook.nth === n && hook.when === when) hook.run(entry);
+        for (const hook of hooks) if (hook.method === method && hook.nth === n && hook.when === when) hook.run(entry, args);
       };
       try {
         run('before');
         // close_service_handle is one of the three methods that need no held locks.
         if (held.size !== 3 && method !== 'close_service_handle') throw refusal('SERVICE_INVALID', method);
         let result = Reflect.apply(impl[method], undefined, [method, ...args]);
+        if (settlement) {
+          settlement.writerConsumed = writerConsumedThisCall();
+          entry.writerConsumed = settlement.writerConsumed;
+        }
         entry.result = summary(result);
         entry.writes = result?.writes ?? 0;
         totalWrites += entry.writes;
@@ -277,8 +292,13 @@ export function createSuccessorArtifactNative({ device = '64768', releasesDevice
         return tamper ? tamper.change(result) : result;
       } catch (error) {
         entry.error ??= error?.code ?? 'ERROR';
-        if (method === 'finish_service_artifact_write' && entry.result === null && error?.code !== 'SERVICE_INVALID' &&
-            args[0] instanceof Handle && args[0].kind === 'writer') retire(args[0]);
+        if (settlement) {
+          settlement.writerConsumed = writerConsumedThisCall();
+          entry.writerConsumed = settlement.writerConsumed;
+          Object.defineProperty(error, 'writerConsumed', {
+            value: settlement.writerConsumed, configurable: true,
+          });
+        }
         if (entry.result === null) {
           entry.writes = error?.writes ?? 0;
           totalWrites += entry.writes;
@@ -328,9 +348,16 @@ export function createSuccessorArtifactNative({ device = '64768', releasesDevice
       tampers.push({ method, nth, change });
     },
     // Fail the nth call of `method`: before the effect by default, after it with `after: true`.
-    fail(method, nth, { code = 'SERVICE_IO_FAILED', writes, ambiguous = false, after = false } = {}) {
+    // A finish with writerConsumed=true retires the handle independently of its error code.
+    fail(method, nth, { code = 'SERVICE_IO_FAILED', writes, ambiguous = false, after = false,
+      writerConsumed = undefined } = {}) {
       hooks.push({ method, nth, when: after ? 'after' : 'before',
-        run: (entry) => { throw refusal(code, method, writes ?? (after ? entry.writes : 0), ambiguous); } });
+        run: (entry, args) => {
+          if (method === 'finish_service_artifact_write' && writerConsumed === true && args[0] instanceof Handle) {
+            retire(args[0]);
+          }
+          throw refusal(code, method, writes ?? (after ? entry.writes : 0), ambiguous, writerConsumed);
+        } });
     },
   };
 }

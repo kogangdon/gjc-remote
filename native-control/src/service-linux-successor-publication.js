@@ -26,6 +26,14 @@ function exactData(value, keys) {
     keys.every((key) => Object.hasOwn(Object.getOwnPropertyDescriptor(value, key) ?? {}, 'value'));
 }
 
+function isAmbiguous(error) {
+  if (error === null || (typeof error !== 'object' && typeof error !== 'function')) return false;
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(error, 'ambiguous');
+    return Object.hasOwn(descriptor ?? {}, 'value') && descriptor.value === true;
+  } catch { return false; }
+}
+
 function publicationFiles(candidate, binding) {
   requireObservation(Object.isFrozen(candidate) && exactData(candidate, ['manifest', 'inspection']));
   const { manifest, inspection } = candidate;
@@ -61,7 +69,7 @@ function publicationFiles(candidate, binding) {
 
 // The compatibility readers rotate handles internally. Check every close, even
 // on cancellation, and every reopen including rotations between content batches.
-function checkedReader(native, root, directoryIdentity, check, cleanup) {
+function checkedReader(native, root, directoryIdentity, roles, check, cleanup) {
   let expectedRoot;
   function close(handle) {
     try {
@@ -75,7 +83,8 @@ function checkedReader(native, root, directoryIdentity, check, cleanup) {
   return {
     open_service_external_root(path, profile) {
       check();
-      const opened = native.open_service_external_root(path, profile);
+      requireObservation(path === root);
+      const opened = native.open_service_external_root(path, profile, roles);
       try {
         requireObservation(exactData(opened, ['handle', 'absolutePath', 'profile', 'rootIdentity', 'absence', 'writes']));
         const { handle, absolutePath, rootIdentity, absence, writes } = opened;
@@ -98,7 +107,7 @@ function checkedReader(native, root, directoryIdentity, check, cleanup) {
     close_service_handle: close,
     requireReleaseAcl(path, profile) {
       check();
-      requireObservation(native.verify_exact_service_acl(path, profile) === true);
+      requireObservation(native.verify_exact_service_acl(path, roles, profile) === true);
       check();
     },
     read_service_external_object(...args) {
@@ -151,19 +160,22 @@ export async function inspectLinuxSuccessorPublication(input) {
     check();
     // null: nothing was retained, so this call's first scan is the baseline.
     requireObservation(originalListingFingerprint === null || isHex64(originalListingFingerprint));
+    requireObservation(Object.isFrozen(roles) && exactData(roles,
+      ['management', 'bot', 'recovery', 'daemon', 'system']) &&
+      Object.values(roles).every((role) => Object.isFrozen(role) && exactData(role, ['kind', 'value'])));
     validateServiceRoles(roles, 'linux');
     const files = publicationFiles(candidate, binding);
     const profiles = new Map(files.map(entry => [entry.path,
       entry.executablePolicy === 'required' ? 'service-release-executable' : 'service-release-file']));
-    const scope = { roles: structuredClone(roles), installationRoot: `/opt/gjc-remote/releases/${binding.artifactFingerprint}` };
-    const reader = checkedReader(native, scope.installationRoot, { ...binding.directoryIdentity }, check, cleanup);
+    const scope = { roles, installationRoot: `/opt/gjc-remote/releases/${binding.artifactFingerprint}` };
+    const reader = checkedReader(native, scope.installationRoot, { ...binding.directoryIdentity }, roles, check, cleanup);
     const { tree, rootIdentity } = scan(reader, scope, originalListingFingerprint, profiles);
     const baseline = originalListingFingerprint ?? tree.listingFingerprint;
     await setImmediate();
     check();
     // Selection derives every parent and rejects aliases. bundle-files.json is
     // an ordinary non-captured file here, so its actual body is hashed too.
-    const { items, captured } = readLinuxPublicationSelection(reader, scope, files, rootIdentity);
+    const { items, captured } = readLinuxPublicationSelection(reader, scope, files, rootIdentity, true);
     requireObservation(items.size === tree.entryCount);
     for (const item of tree.items) {
       const selected = items.get(item.path);
@@ -178,9 +190,10 @@ export async function inspectLinuxSuccessorPublication(input) {
     await setImmediate();
     check();
     return Object.freeze({ listingFingerprint, rootIdentity, entryCount, baseline: originalListingFingerprint === null ? 'first-scan' : 'retained', writes: 0 });
-  } catch {
+  } catch (error) {
     throw Object.assign(new Error('SERVICE_LINUX_SUCCESSOR_PUBLICATION_REFUSED'), {
-      code: 'SERVICE_LINUX_SUCCESSOR_PUBLICATION_REFUSED', writes: 0, ambiguous: cleanup.uncertain,
+      code: 'SERVICE_LINUX_SUCCESSOR_PUBLICATION_REFUSED', writes: 0,
+      ambiguous: cleanup.uncertain || isAmbiguous(error),
     });
   }
 }

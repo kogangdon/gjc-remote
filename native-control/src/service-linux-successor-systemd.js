@@ -5,7 +5,7 @@ import {
 } from './service-linux.js';
 import { LINUX_SUCCESSOR_SERVICE_KEY, linuxSuccessorCommandArgv } from './service-linux-successor-command.js';
 
-// Private Linux x64 successor systemd driver. It reads the unit objects through
+// Private Linux x64 successor systemd service controller. It reads the unit objects through
 // the successor native surface, changes them only by one compare-and-set call
 // each, and drives the manager only through the four fixed commands. It has no
 // signal, kill, terminate, restart or retry, and no fallback when a stop is
@@ -22,7 +22,7 @@ const CGROUP_KEYS = Object.freeze(['identity', 'processes', 'treeFingerprint', '
 const RELEASE_KEYS = Object.freeze(['entrypointPath', 'applicationManifestFingerprint']);
 
 function refuse(operation, reason, writes = 0, ambiguous = false, extra = {}) {
-  throw Object.assign(new Error('Linux successor systemd driver refused'), {
+  throw Object.assign(new Error('Linux successor systemd service controller refused'), {
     name: 'ServiceLinuxSuccessorSystemdError',
     code: 'SERVICE_LINUX_SUCCESSOR_SYSTEMD_REFUSED',
     operation, reason, writes, ambiguous, ...extra,
@@ -79,7 +79,8 @@ function sessionSurface(session) {
     ? Object.getOwnPropertyDescriptor(session, 'withLease') : undefined;
   const systemdField = session !== null && typeof session === 'object' && !types.isProxy(session)
     ? Object.getOwnPropertyDescriptor(session, 'systemd') : undefined;
-  const methods = ['assertLease', 'openScope', 'readObject', 'publishObject', 'removeObject', 'readCgroup'];
+  const methods = ['assertLease', 'assertNativeGate', 'managerCommandAllowed', 'markManagerOutcomeUncertain',
+    'openScope', 'readObject', 'publishObject', 'removeObject', 'readCgroup'];
   const systemd = systemdField !== undefined && Object.hasOwn(systemdField, 'value') ? systemdField.value : null;
   if (!plain(session) || lease === undefined || !Object.hasOwn(lease, 'value') || typeof lease.value !== 'function' ||
       types.isProxy(lease.value) || !exactKeys(systemd, methods) ||
@@ -122,11 +123,11 @@ function commandResult(result, operation) {
 
 /**
  * Only the isolated-guest successor controller may call this. The session owns
- * every native handle and lock; this driver sees only its lease-bound systemd
+ * every native handle and lock; this service controller sees only its lease-bound systemd
  * surface. The returned object has no close because its scope handles are
  * released with the session's root.
  */
-export function createLinuxSuccessorDriver(options) {
+export function createLinuxSuccessorController(options) {
   const keys = ['session', 'invoke', 'configuration', 'serviceKey'];
   if (!exactKeys(options, keys)) refuse('create_linux_successor_driver', 'options');
   if (options.serviceKey !== LINUX_SUCCESSOR_SERVICE_KEY) refuse('create_linux_successor_driver', 'service-key');
@@ -193,7 +194,9 @@ export function createLinuxSuccessorDriver(options) {
     const writes = exactKeys(result, ['snapshot', 'writes']) ? writesOf(result.writes) : 0;
     if (writes < 1) refuse(operation, 'remove', 0, true);
     validateSnapshot(result.snapshot, objectKind, operation, writes);
-    if (result.snapshot.state !== 'absent' && result.snapshot.state !== 'parent-absent') {
+    if (objectKind === 'daemon-dropin-directory'
+      ? result.snapshot.state !== 'absent' || writes !== 2
+      : result.snapshot.state !== 'absent' && result.snapshot.state !== 'parent-absent') {
       refuse(operation, 'remove', writes, true);
     }
     return Object.freeze({ snapshot: result.snapshot, writes });
@@ -202,9 +205,26 @@ export function createLinuxSuccessorDriver(options) {
   async function command(argv, operation, reason) {
     let result;
     systemd.assertLease();
+    const mutating = argv !== showArgv;
+    if (mutating && !systemd.managerCommandAllowed()) refuse(operation, 'manager-uncertain', 0, true);
+    try { systemd.assertNativeGate(); }
+    catch (error) { rethrow(operation, error, 'gate'); }
     try { result = await invoke(argv); }
-    catch (error) { rethrow(operation, error, reason); }
-    return commandResult(result, operation);
+    catch (error) {
+      if (mutating && error?.ambiguous === true) systemd.markManagerOutcomeUncertain();
+      rethrow(operation, error, reason);
+    }
+    let validated;
+    try { validated = commandResult(result, operation); }
+    catch (error) {
+      if (mutating && error?.ambiguous === true) systemd.markManagerOutcomeUncertain();
+      throw error;
+    }
+    if (mutating && validated.code !== 0) {
+      systemd.markManagerOutcomeUncertain();
+      refuse(operation, 'exit', validated.writes, true);
+    }
+    return validated;
   }
 
   function descriptor(objects) {
@@ -282,7 +302,7 @@ export function createLinuxSuccessorDriver(options) {
       return withLease(() => command(argvs.start, 'start_linux_successor_unit', 'start'));
     },
 
-    // At most once per driver instance. There is no retry, signal or
+    // At most once per service controller instance. There is no retry, signal or
     // fallback; a slow or failed stop is reported as observed.
     async stop() {
       return withLease(async () => {

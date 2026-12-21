@@ -147,6 +147,9 @@ function validateOpen(input) {
     fns.set(name, fn);
   }
   if (!exactData(roles, ROLE_KEYS) || !ROLE_KEYS.every((key) => uint32(roles[key]))) refuse('roles');
+  const roleDescriptors = Object.freeze(Object.fromEntries(ROLE_KEYS.map((key) => [key, Object.freeze({
+    kind: 'uid', value: `uid:${roles[key]}`,
+  })])));
   if (!exactData(origin, ORIGIN_KEYS) || !isHex64(origin.bindingFingerprint) || !isHex64(origin.registrationSha256) ||
       !isHex64(origin.incarnationSha256)) refuse('origin');
   const originCopy = { bindingFingerprint: origin.bindingFingerprint };
@@ -169,7 +172,7 @@ function validateOpen(input) {
   return {
     native, fns,
     systemdAvailable: SYSTEMD_USED.every((name) => fns.has(name)),
-    roles: Object.freeze(Object.fromEntries(ROLE_KEYS.map((key) => [key, roles[key]]))),
+    roles: roleDescriptors,
     origin: originCopy, locks: lockCopy,
   };
 }
@@ -178,6 +181,7 @@ export function openLinuxSuccessorSession(input) {
   const { native, fns, roles, origin, locks, systemdAvailable } = validateOpen(input);
   let phase = 'open';
   let total = 0;
+  let managerOutcomeUncertain = false;
   let call = { writes: 0 };
   let activeLease;
   const leaseContext = new AsyncLocalStorage();
@@ -303,6 +307,24 @@ export function openLinuxSuccessorSession(input) {
     // Register a native handle before checking any other part of the result.
     adopt(result);
     return result;
+  }
+
+  function systemdAssertNativeGate() {
+    return op(() => {
+      const result = systemdOpenScope(null, 'read-existing');
+      check(exactData(result, ['handle', 'parentIdentity', 'writes']) && isHandle(result.handle) &&
+        plain(result.parentIdentity) && isWrites(result.writes) && result.writes === 0, 'systemd native gate result');
+    });
+  }
+
+  function systemdManagerCommandAllowed() {
+    requireLease();
+    return !managerOutcomeUncertain;
+  }
+
+  function systemdMarkManagerOutcomeUncertain() {
+    requireLease();
+    managerOutcomeUncertain = true;
   }
 
   function systemdReadObject(scope, objectKind) {
@@ -634,7 +656,8 @@ export function openLinuxSuccessorSession(input) {
       } catch (error) {
         fail('store registration', true, error);
       }
-      const rolesMatch = ROLE_KEYS.every((key) => registration.roles[key].value === `uid:${roles[key]}`);
+      const rolesMatch = ROLE_KEYS.every((key) => registration.roles[key].kind === roles[key].kind &&
+        registration.roles[key].value === roles[key].value);
       check(registration.platform === 'linux' && registration.architecture === 'x64' && rolesMatch &&
         registration.rootBinding.bindingFingerprint === rootBinding.bindingFingerprint &&
         isDeepStrictEqual(registration.rootBinding.directoryIdentities, rootBinding.directoryIdentities) &&
@@ -706,6 +729,9 @@ export function openLinuxSuccessorSession(input) {
     locks: Object.freeze({ artifact: handles.artifact, sharedTemplate: handles.sharedTemplate, serviceKey: handles.serviceKey }),
     systemd: systemdAvailable ? Object.freeze({
       assertLease: requireLease,
+      assertNativeGate: systemdAssertNativeGate,
+      managerCommandAllowed: systemdManagerCommandAllowed,
+      markManagerOutcomeUncertain: systemdMarkManagerOutcomeUncertain,
       openScope: systemdOpenScope,
       readObject: systemdReadObject,
       publishObject: systemdPublishObject,

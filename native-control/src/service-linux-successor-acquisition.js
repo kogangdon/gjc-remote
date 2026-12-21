@@ -287,9 +287,8 @@ async function streamFile(ctx, parent, entry, chunks) {
   try {
     finished = call(ctx, 'finish_service_artifact_write', writer, profile);
   } catch (error) {
-    // addon.cc FinishServiceArtifactWrite closes the writer on every failure
-    // except the argument check (SERVICE_INVALID), which leaves it open.
-    if (ownValue(error, 'code') !== 'SERVICE_INVALID') ctx.ledger.pop();
+    // Only the successor wrapper's own data marker proves this call consumed the writer.
+    if (ownValue(error, 'writerConsumed') === true) ctx.ledger.pop();
     throw error;
   }
   // A returned finish has consumed the writer natively, whatever it reported.

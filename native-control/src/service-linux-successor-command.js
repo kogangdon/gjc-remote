@@ -14,7 +14,7 @@ export const LINUX_SUCCESSOR_SERVICE_KEY =
 
 // Constants, not configuration. A reached bound fails the invocation; it is
 // never retried and never widened.
-//  outputBytes     stdout + stderr together; the same 64 KiB the stock driver
+//  outputBytes     stdout + stderr together; the same 64 KiB the stock service controller
 //                  allows for a `show` response, far above any real output.
 //  showDeadlineMs / reloadDeadlineMs  local manager reads/reloads finish in
 //                  well under a second; 5 s is the stock bound.
@@ -197,7 +197,7 @@ export function linuxSuccessorCallerAdmitted(caller) {
 export function createLinuxSuccessorInvoke(options) {
   if (arguments.length !== 1) refuse('create_linux_successor_invoke', 'binding');
   binding(options);
-  if (!linuxSuccessorCallerAdmitted({
+  if (process.platform !== 'linux' || !linuxSuccessorCallerAdmitted({
     platform: process.platform, arch: process.arch, uid: process.getuid(), euid: process.geteuid(),
     gid: process.getgid(), egid: process.getegid(),
   })) refuse('create_linux_successor_invoke', 'caller');

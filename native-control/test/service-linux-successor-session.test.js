@@ -62,12 +62,28 @@ test('locks are acquired artifact, shared-template, service-key and released in 
   assert.equal(where(fake, 'close_service_handle').length, all.length, 'a second close touches nothing');
 });
 
-test('the session passes the roles it was given and exposes them with a running write total', () => {
+test('the session converts numeric input roles to frozen UID descriptors for native calls and publication', () => {
   const fake = createSuccessorStoreNative();
   const input = fake.openInput();
-  const session = openLinuxSuccessorSession({ native: fake.native, ...input });
-  assert.deepEqual(session.roles, input.roles);
-  assert.deepEqual(fake.calls[0].args, [input.roles, input.origin]);
+  let nativeRoles;
+  const native = { ...fake.native, open_successor_control: (roles, origin) => {
+    nativeRoles = roles;
+    return fake.native.open_successor_control(roles, origin);
+  } };
+  const session = openLinuxSuccessorSession({ native, ...input });
+  const roles = Object.freeze({
+    management: Object.freeze({ kind: 'uid', value: 'uid:1000' }),
+    bot: Object.freeze({ kind: 'uid', value: 'uid:999' }),
+    recovery: Object.freeze({ kind: 'uid', value: 'uid:995' }),
+    daemon: Object.freeze({ kind: 'uid', value: 'uid:997' }),
+    system: Object.freeze({ kind: 'uid', value: 'uid:0' }),
+  });
+  assert.equal(typeof input.roles.management, 'number');
+  assert.deepEqual(session.roles, roles);
+  assert.equal(nativeRoles, session.roles);
+  assert.ok(Object.isFrozen(session.roles));
+  assert.ok(Object.values(session.roles).every((role) => Object.isFrozen(role)));
+  assert.deepEqual(fake.calls[0].args, [roles, input.origin]);
   assert.equal(session.writes, 0);
 });
 

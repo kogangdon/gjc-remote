@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 // Deterministic in-memory double of the seven successor native calls that touch
 // the unit objects, the cgroup, process facts and the boot id. It models only
-// the contract the driver relies on (addon.cc SuccessorPublishLinuxObject,
+// the contract the service controller relies on (addon.cc SuccessorPublishLinuxObject,
 // SuccessorRemoveLinuxObject and the shared functions they delegate to): a
 // mutation is one compare-and-set against the full snapshot, needs a mutate
 // scope and the held service-key lock, and a stale operand writes nothing.
@@ -18,6 +18,7 @@ export const SUCCESSOR_SYSTEMD_NATIVE_NAMES = Object.freeze([
 const PARENT = Object.freeze({
   kind: 'linux-parent-v1', device: '64768', inode: '2', mode: 0o40755, owner: 'uid:0',
 });
+const ROLE_KEYS = ['management', 'bot', 'recovery', 'daemon', 'system'];
 
 function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
@@ -27,9 +28,26 @@ function nativeError(code, operation, writes = 0, ambiguous = false) {
   return Object.assign(new Error(`${operation} failed`), { code, operation, writes, ambiguous });
 }
 
+function uidRoles(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype ||
+      Reflect.ownKeys(value).length !== ROLE_KEYS.length || !ROLE_KEYS.every((key) => Object.hasOwn(value, key))) return false;
+  return ROLE_KEYS.every((key) => {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    const role = field && Object.hasOwn(field, 'value') ? field.value : null;
+    if (role === null || typeof role !== 'object' || Array.isArray(role) || Object.getPrototypeOf(role) !== Object.prototype ||
+        Reflect.ownKeys(role).length !== 2 || !Object.hasOwn(role, 'kind') || !Object.hasOwn(role, 'value')) return false;
+    const kind = Object.getOwnPropertyDescriptor(role, 'kind');
+    const uid = Object.getOwnPropertyDescriptor(role, 'value');
+    if (!kind || !Object.hasOwn(kind, 'value') || kind.value !== 'uid' || !uid || !Object.hasOwn(uid, 'value') ||
+        typeof uid.value !== 'string' || !/^uid:(?:0|[1-9][0-9]{0,9})$/.test(uid.value)) return false;
+    return Number(uid.value.slice(4)) <= 0xffffffff;
+  });
+}
+
 export function createSuccessorSystemdNative({ serviceKey, roles, locks, cgroupPath }) {
   const calls = [];
   const scopeHandles = new Set();
+  let nativeGateLatched = false;
   let inode = 100;
   const nextIdentity = () => ({ device: '64768', inode: String(inode += 1) });
   const objects = {
@@ -78,7 +96,8 @@ export function createSuccessorSystemdNative({ serviceKey, roles, locks, cgroupP
     open_linux_service_scope(...args) {
       calls.push({ name: 'open_linux_service_scope', args });
       const [givenRoles, key, access] = args;
-      if (args.length !== 3 || !isDeepStrictEqual(givenRoles, roles) ||
+      if (nativeGateLatched) throw nativeError('SERVICE_MANUAL_CLEANUP', 'open_linux_service_scope', 0, true);
+      if (args.length !== 3 || !uidRoles(givenRoles) || !isDeepStrictEqual(givenRoles, roles) ||
           (key !== null && key !== serviceKey) || (access !== 'read-existing' && access !== 'mutate')) {
         throw nativeError('SERVICE_INVALID', 'open_linux_service_scope');
       }
@@ -141,7 +160,7 @@ export function createSuccessorSystemdNative({ serviceKey, roles, locks, cgroupP
       object.state = 'absent';
       delete object.bytes;
       delete object.target;
-      return { snapshot: snapshot(kind), writes: 1 };
+      return { snapshot: snapshot(kind), writes: kind === 'daemon-dropin-directory' ? 2 : 1 };
     },
     read_linux_service_cgroup(...args) {
       calls.push({ name: 'read_linux_service_cgroup', args });
@@ -180,6 +199,7 @@ export function createSuccessorSystemdNative({ serviceKey, roles, locks, cgroupP
     },
     set(kind, patch) { Object.assign(objects[kind], patch, { identity: nextIdentity() }); },
     setCgroup(value) { cgroup = value; },
+    latchNativeGate() { nativeGateLatched = true; },
     snapshot,
   };
 }

@@ -15,6 +15,7 @@ const CONTROL_CHILDREN = new Set(['transaction', 'manifest', 'reference', 'tombs
 const SERVICE_NAMESPACES = new Set(['transaction', 'manifest', 'tombstone', 'manual']);
 const MANIFEST_NAMES = new Set(['current.json', 'previous.json', 'current-resource.json', 'previous-resource.json', 'startup.json']);
 const LOCK_RANK = { artifact: 1, 'shared-template': 2, 'service-key': 3 };
+const ROLE_KEYS = ['management', 'bot', 'recovery', 'daemon', 'system'];
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 function nativeError(code, operation, writes = 0, ambiguous = false) {
@@ -29,6 +30,22 @@ function renderArg(value, names) {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, renderArg(item, names)]));
   }
   return value;
+}
+
+function uidRoles(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype ||
+      Reflect.ownKeys(value).length !== ROLE_KEYS.length || !ROLE_KEYS.every((key) => Object.hasOwn(value, key))) return false;
+  return ROLE_KEYS.every((key) => {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    const role = field && Object.hasOwn(field, 'value') ? field.value : null;
+    if (role === null || typeof role !== 'object' || Array.isArray(role) || Object.getPrototypeOf(role) !== Object.prototype ||
+        Reflect.ownKeys(role).length !== 2 || !Object.hasOwn(role, 'kind') || !Object.hasOwn(role, 'value')) return false;
+    const kind = Object.getOwnPropertyDescriptor(role, 'kind');
+    const uid = Object.getOwnPropertyDescriptor(role, 'value');
+    if (!kind || !Object.hasOwn(kind, 'value') || kind.value !== 'uid' || !uid || !Object.hasOwn(uid, 'value') ||
+        typeof uid.value !== 'string' || !/^uid:(?:0|[1-9][0-9]{0,9})$/.test(uid.value)) return false;
+    return Number(uid.value.slice(4)) <= 0xffffffff;
+  });
 }
 
 export function createSuccessorStoreNative({ layout = true } = {}) {
@@ -168,7 +185,7 @@ export function createSuccessorStoreNative({ layout = true } = {}) {
 
   const exports = {
     open_successor_control: wrap('open_successor_control', (roles, origin) => {
-      if (root !== null || roles === null || typeof roles !== 'object' || origin === null || typeof origin !== 'object' ||
+      if (root !== null || !uidRoles(roles) || origin === null || typeof origin !== 'object' ||
           typeof origin.bindingFingerprint !== 'string') throw nativeError('SERVICE_INVALID', 'open_successor_control');
       const handle = newHandle('root', { access: 'write', node: control });
       root = handles.get(handle);

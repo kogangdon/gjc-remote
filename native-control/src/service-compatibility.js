@@ -2269,7 +2269,8 @@ export function scanLinuxPublicationTree(native, binding, initial) {
 }
 
 /** @internal Unbranded projection of selected physical objects; never a complete tree listing. */
-export function readLinuxPublicationSelection(native, binding, entries, directoryIdentity) {
+export function readLinuxPublicationSelection(native, binding, entries, directoryIdentity, relativeParents = false) {
+  if (typeof relativeParents !== 'boolean') refuse('binding');
   const items = new Map();
   const captured = new Map();
   const physical = new Set();
@@ -2307,10 +2308,17 @@ export function readLinuxPublicationSelection(native, binding, entries, director
             continue;
           }
           chargeBudget(budget, 1, 0);
-          const directory = openRoot(native, posix.join(binding.installationRoot, parent),
-            'sdk-install', 'daemon', binding.roles, true);
-          try { remember(parent, 'directory', directory.identity, directory.identityFingerprint); }
-          finally { closeServiceHandle(native, directory.handle); }
+          if (relativeParents) {
+            const directory = externalObject(native, opened.handle, parent, 'metadata', 0);
+            if (directory.kind !== 'directory') refuse('sdk-layout-kind');
+            remember(parent, 'directory', directory.identity,
+              nativeFingerprint(directory.identity, 'service-sdk-install-directory'));
+          } else {
+            const directory = openRoot(native, posix.join(binding.installationRoot, parent),
+              'sdk-install', 'daemon', binding.roles, true);
+            try { remember(parent, 'directory', directory.identity, directory.identityFingerprint); }
+            finally { closeServiceHandle(native, directory.handle); }
+          }
         }
         chargeBudget(budget, 1, linuxCaptureLimit(relative) === null ? 0 : entry.size);
         const identity = readLinuxInstalledFile(native, opened, binding, entry, captured);

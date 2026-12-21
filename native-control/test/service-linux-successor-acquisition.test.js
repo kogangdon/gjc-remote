@@ -237,7 +237,8 @@ function assertDiscipline(fake) {
     if (entry.error === null && entry.result?.handle !== undefined &&
         ['open_successor_artifact_root', 'open_service_directory', 'begin_service_artifact_write'].includes(entry.method)) {
       stack.push(entry.result.handle);
-    } else if (entry.method === 'finish_service_artifact_write' && entry.error !== 'SERVICE_INVALID') {
+    } else if (entry.method === 'finish_service_artifact_write' &&
+        (entry.result !== null || entry.writerConsumed === true)) {
       assert.equal(stack.pop(), entry.args[0], 'finish retires the open writer, which must be the newest handle');
     } else if (entry.method === 'close_service_handle') {
       assert.ok(stack.length > 0, 'close of a handle that is not open');
@@ -750,6 +751,82 @@ test('a finish refused as SERVICE_INVALID leaves the writer open and the module 
   assert.equal(attempts(fake, writer), 1);
   assertDiscipline(fake);
   assertAllHandlesRetiredOnce(fake);
+});
+
+test('same manual-cleanup finish error retires only when its own writerConsumed data is true', async () => {
+  for (const consumed of [false, true]) {
+    const { fake, input } = setup();
+    fake.fail('finish_service_artifact_write', 2, {
+      code: 'SERVICE_MANUAL_CLEANUP', writes: 0, ambiguous: true, writerConsumed: consumed,
+    });
+    const { error } = await capture(publishLinuxSuccessorRelease(input));
+    assert.equal(error?.code, CODE);
+    assert.equal(error.writes, fake.writes());
+
+    const finish = fake.calls('finish_service_artifact_write').find((entry) => entry.error !== null);
+    assert.equal(finish.error, 'SERVICE_MANUAL_CLEANUP');
+    assert.equal(finish.writerConsumed, consumed);
+    const writerId = Number(finish.args[0].slice(1));
+    const writer = fake.handles().find((handle) => handle.id === writerId);
+    assert.ok(writer);
+    assert.equal(writer.nativeClosed, consumed ? 1 : 0);
+    assert.equal(fake.closeCount(writer), 1);
+    const writerClose = fake.log.findIndex((entry) => entry.method === 'close_service_handle' && entry.args[0] === finish.args[0]);
+    const parentClose = fake.log.findIndex((entry) => entry.method === 'close_service_handle' &&
+      entry.args[0] === `h${writer.parent.id}`);
+    if (consumed) {
+      assert.equal(writerClose, -1, 'a natively consumed writer is not closed again in JavaScript');
+      assert.ok(parentClose > fake.log.indexOf(finish), 'the parent closes after the native finish');
+    } else {
+      assert.ok(writerClose > fake.log.indexOf(finish), 'the live writer closes in the ledger cleanup');
+      assert.ok(parentClose > writerClose, 'the writer closes before its parent');
+    }
+    assert.equal(fake.calls('seal_service_directory').length, 0);
+    assert.equal(fake.calls('publish_service_directory_no_replace').length, 0);
+    assertDiscipline(fake);
+    assertAllHandlesRetiredOnce(fake);
+  }
+});
+
+test('missing, inherited, accessor and truthy non-boolean writerConsumed markers keep the writer in the ledger', async () => {
+  const shapes = ['missing', 'inherited', 'accessor', 'truthy non-boolean'];
+  let getterCalls = 0;
+  for (const shape of shapes) {
+    const { fake, input } = setup();
+    fake.fail('finish_service_artifact_write', 2, {
+      code: 'SERVICE_MANUAL_CLEANUP', writes: 0, ambiguous: true, writerConsumed: false,
+    });
+    const finish = fake.native.finish_service_artifact_write;
+    fake.native.finish_service_artifact_write = function (...args) {
+      try {
+        return Reflect.apply(finish, this, args);
+      } catch (error) {
+        const replacement = Object.assign(new Error(error.message), {
+          code: error.code, operation: error.operation, writes: error.writes, ambiguous: error.ambiguous,
+        });
+        if (shape === 'inherited') {
+          const prototype = Object.create(Object.getPrototypeOf(replacement));
+          Object.defineProperty(prototype, 'writerConsumed', { value: true });
+          Object.setPrototypeOf(replacement, prototype);
+        } else if (shape === 'accessor') {
+          Object.defineProperty(replacement, 'writerConsumed', { get() { getterCalls += 1; return true; } });
+        } else if (shape === 'truthy non-boolean') {
+          Object.defineProperty(replacement, 'writerConsumed', { value: 1 });
+        }
+        throw replacement;
+      }
+    };
+    const { error } = await capture(publishLinuxSuccessorRelease(input));
+    assert.equal(error?.code, CODE, shape);
+    const failure = fake.calls('finish_service_artifact_write').find((entry) => entry.error !== null);
+    const writer = fake.handles().find((handle) => `h${handle.id}` === failure.args[0]);
+    assert.ok(writer, shape);
+    assert.equal(writer.nativeClosed, 0, shape);
+    assert.equal(fake.closeCount(writer), 1, shape);
+    assertDiscipline(fake);
+    assertAllHandlesRetiredOnce(fake);
+  }
+  assert.equal(getterCalls, 0, 'the acquisition never invokes a writerConsumed accessor');
 });
 
 test('a failing close is reported, every other handle still gets its one close, and success is not returned', async () => {

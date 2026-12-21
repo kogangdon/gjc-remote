@@ -10,14 +10,25 @@ import {
   buildServiceFloorHistoryIntent,
   buildServiceFloorHistoryState,
   buildServiceFloorWitness,
+  buildServiceFinalProof,
+  buildServiceManifest,
+  buildServiceOldProof,
+  buildServiceResourceProof,
   buildServiceSequenceFloor,
   serviceNativeIdentityFingerprint,
   validateLinuxPackageJournalPrefix,
+  validateServiceArtifactBinding,
+  validateServiceManifest,
+  validateServiceReferenceRecord,
+  validateServiceResourceProof,
   validateServiceJournalHead,
   validateServiceTransaction,
   validateServiceFloorHistoryIntent,
   validateServiceFloorHistoryState,
   validateServiceFloorWitness,
+  validateServiceCandidateProof,
+  validateServiceFinalProof,
+  validateServiceOldProof,
   validateServiceKey,
   validateServiceNativeFileFacts,
   validateServiceNativeIdentity,
@@ -143,11 +154,10 @@ function readFloorBindings(run, session) {
   return bindings;
 }
 
-function readG1Journal(run, session) {
+function readJournal(run, session, stage, transaction) {
   const journal = call(run, () => session.readJournal());
   check(exactData(journal, ['head', 'entries', 'pending']) && journal.pending === null &&
-    Array.isArray(journal.entries) && !types.isProxy(journal.entries) &&
-    (journal.entries.length === 35 || journal.entries.length === 38));
+    Array.isArray(journal.entries) && !types.isProxy(journal.entries));
 
   const readRecord = (record, validator) => {
     check(exactData(record, ['bytes', 'facts']) && Buffer.isBuffer(record.bytes));
@@ -159,25 +169,109 @@ function readG1Journal(run, session) {
   };
   const transactions = journal.entries.map((entry, index) => {
     check(exactData(entry, ['sequence', 'bytes', 'facts']) && entry.sequence === index + 1);
-    return readRecord({ bytes: entry.bytes, facts: entry.facts }, validateServiceTransaction);
+    return readRecord({ bytes: entry.bytes, facts: entry.facts }, (value) => value);
   });
-  validateLinuxPackageJournalPrefix(transactions);
-  const initial = transactions[0];
-  const identity = (transaction) => {
-    const { phase, substep, publicationEvidence, previousJournalFingerprint, transactionFingerprint, ...fields } = transaction;
+  const successorStart = transactions.findIndex((entry) => entry.schemaVersion !== 3);
+  const g1Length = successorStart < 0 ? transactions.length : successorStart;
+  check(g1Length === 35 || g1Length === 38);
+  const g1 = transactions.slice(0, g1Length);
+  for (const entry of g1) validateServiceTransaction(entry);
+  validateLinuxPackageJournalPrefix(g1);
+  const initial = g1[0];
+  const identity = (entry) => {
+    const { phase, substep, publicationEvidence, previousJournalFingerprint, transactionFingerprint, ...fields } = entry;
     return fields;
   };
-  check(transactions.at(-1).phase === 'committed' && transactions.at(-1).substep === 'observed' &&
-    transactions.every((transaction) => same(identity(transaction), identity(initial))));
+  check(g1.at(-1).phase === 'committed' && g1.at(-1).substep === 'observed' &&
+    g1.every((entry) => same(identity(entry), identity(initial))));
+  const successor = checkSuccessorJournalSuffix(transactions.slice(g1Length), g1, stage, transaction);
   const head = readRecord(journal.head, validateServiceJournalHead);
   check(head.sequence === transactions.length);
   const latest = transactions.at(-1);
-  check(head.serviceKey === latest.serviceKey && head.component === latest.component &&
-    head.platform === latest.platform && head.architecture === latest.architecture &&
+  check(head.serviceKey === latest.serviceKey && head.component === 'daemon' &&
+    head.platform === 'linux' && head.architecture === 'x64' &&
     head.serviceGeneration === latest.serviceGeneration && head.transactionId === latest.transactionId &&
     head.transactionNonce === latest.transactionNonce && head.transactionFingerprint === latest.transactionFingerprint &&
     head.previousJournalFingerprint === latest.previousJournalFingerprint);
-  return transactions;
+  return { g1, successor };
+}
+
+function checkSuccessorJournalSuffix(entries, g1, stage, transaction) {
+  check(stage === 'reserve' || stage === 'commit');
+  // Effects run after their action entry and before the observed entry. Reserve
+  // is bound to prepared; floor commit is bound to commit-floor intent.
+  const steps = [
+    ['prepared', 'none'], ['reserve', 'intent'], ['reserve', 'action'], ['reserve', 'observed'],
+    ['publish-release', 'intent'], ['publish-release', 'action'], ['publish-release', 'observed'],
+    ['commit-floor', 'intent'], ['commit-floor', 'action'], ['commit-floor', 'observed'],
+  ];
+  const length = stage === 'reserve' ? 3 : 9;
+  check(entries.length === length);
+  const [prepared, ...suffix] = entries;
+  const entryKeys = ['schemaVersion', 'kind', 'profile', 'serviceKey', 'serviceGeneration', 'operation',
+    'transactionId', 'transactionNonce', 'anchorFingerprint', 'plan', 'ordinal', 'action', 'substep',
+    'evidence', 'floor', 'references', 'tombstoneFingerprint', 'previousJournalFingerprint', 'transactionFingerprint'];
+  check(exactData(prepared, entryKeys) && prepared.schemaVersion === 4 &&
+    prepared.kind === 'service-lifecycle-transaction' && prepared.profile === 'linux-daemon-successor-v1' &&
+    prepared.serviceKey === g1[0].serviceKey && prepared.serviceGeneration === 2 && prepared.operation === 'update' &&
+    prepared.transactionId !== g1[0].transactionId && prepared.transactionNonce !== g1[0].transactionNonce &&
+    isHex64(prepared.anchorFingerprint) && prepared.action === 'prepared' && prepared.substep === 'none' &&
+    prepared.ordinal === 0 && prepared.evidence === null && prepared.floor === COMMITTED_SEQUENCE &&
+    prepared.tombstoneFingerprint === null &&
+    prepared.previousJournalFingerprint === g1.at(-1).transactionFingerprint);
+  check(exactData(prepared.plan, ['old', 'candidate', 'final', 'beforeResource', 'suppressedOld',
+    'suppressedCandidate', 'afterResource', 'authorityFingerprint']));
+  const g1Final = { ...g1.at(-1).final };
+  delete g1Final.finalFingerprint;
+  const old = buildServiceOldProof(g1Final, 'linux');
+  const plan = prepared.plan;
+  validateServiceOldProof(plan.old, 'linux');
+  validateServiceCandidateProof(plan.candidate, 'linux');
+  validateServiceFinalProof(plan.final, 'linux');
+  check(same(plan.old, old) && plan.beforeResource === g1.at(-1).transition.expectedAfterResourceFingerprint &&
+    plan.suppressedOld === g1.at(-1).transition.platformResourceFingerprint &&
+    plan.candidate.releaseSequence === TARGET_SEQUENCE &&
+    plan.candidate.applicationManifestFingerprint !== g1[0].candidate.applicationManifestFingerprint &&
+    plan.candidate.releaseTreeFingerprint !== g1[0].candidate.releaseTreeFingerprint &&
+    plan.candidate.compatibilityFingerprint === g1[0].candidate.compatibilityFingerprint &&
+    plan.final.serviceGeneration === 2 &&
+    plan.final.applicationManifestFingerprint === plan.candidate.applicationManifestFingerprint &&
+    plan.final.shawlManifestFingerprint === null && isHex64(plan.authorityFingerprint) &&
+    new Set([plan.beforeResource, plan.suppressedOld, plan.suppressedCandidate, plan.afterResource]).size === 4);
+  check(exactData(prepared.references, ['current', 'previous', 'provisional']) &&
+    exactData(prepared.references.current, ['generation', 'transactionId', 'transactionNonce', 'bindingFingerprint']) &&
+    prepared.references.current.generation === 1 &&
+    prepared.references.current.transactionId === g1[0].transactionId &&
+    prepared.references.current.transactionNonce === g1[0].transactionNonce &&
+    isHex64(prepared.references.current.bindingFingerprint) &&
+    prepared.references.previous === null && prepared.references.provisional === null);
+
+  let previousFingerprint = g1.at(-1).transactionFingerprint;
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
+    const [action, substep] = steps[index];
+    check(exactData(entry, entryKeys) && entry.schemaVersion === 4 &&
+      entry.kind === 'service-lifecycle-transaction' && entry.profile === 'linux-daemon-successor-v1' &&
+      entry.serviceKey === prepared.serviceKey && entry.serviceGeneration === prepared.serviceGeneration &&
+      entry.operation === prepared.operation && entry.transactionId === prepared.transactionId &&
+      entry.transactionNonce === prepared.transactionNonce && entry.anchorFingerprint === prepared.anchorFingerprint &&
+      same(entry.plan, prepared.plan) && entry.ordinal === index && entry.action === action && entry.substep === substep &&
+      entry.floor === COMMITTED_SEQUENCE && same(entry.references, prepared.references) &&
+      entry.tombstoneFingerprint === null && entry.previousJournalFingerprint === previousFingerprint);
+    const { transactionFingerprint, ...body } = entry;
+    check(isHex64(transactionFingerprint) && canonicalJsonHash(body, LIMITS) === transactionFingerprint &&
+      (substep === 'observed' ? entry.evidence !== null : entry.evidence === null));
+    previousFingerprint = transactionFingerprint;
+  }
+  const commitFloorIntent = stage === 'commit' ? suffix[6] : null;
+  const expectedTransaction = stage === 'reserve' ? prepared : commitFloorIntent;
+  check(transaction.transactionId === expectedTransaction.transactionId &&
+    transaction.transactionNonce === expectedTransaction.transactionNonce &&
+    transaction.transactionFingerprint === expectedTransaction.transactionFingerprint);
+  return { prepared,
+    reserveObserved: stage === 'commit' ? suffix[2] : null,
+    publicationObserved: stage === 'commit' ? suffix[5] : null,
+    commitFloorIntent };
 }
 
 function readRecord(run, session, name, validator) {
@@ -227,7 +321,131 @@ function checkRecordFacts(facts, value) {
   check(facts.size === bytes.length && facts.sha256 === sha256(bytes));
 }
 
-function checkEntries(entries, floor, witness, bindings, journal) {
+function readCurrentRecords(run, session) {
+  // Derive the G1 baseline from locked CONTROL records, never from the proposed successor plan.
+  const manifest = readRecord(run, session, 'manifest:current', validateServiceManifest);
+  const resource = readRecord(run, session, 'resource:current', validateServiceResourceProof);
+  const references = readRecord(run, session, 'references', validateServiceReferenceRecord);
+  check(manifest !== null && resource !== null && references !== null);
+  return { manifest, resource, references };
+}
+
+function checkCurrentRecords(current, entries, journal) {
+  const { manifest: { value: manifest }, resource: { value: resource }, references: { value: references } } = current;
+  const g1 = journal.g1;
+  const prepared = g1[0];
+  const reserved = g1[1];
+  const committed = g1.at(-1);
+  const committedFloor = entries[2].intent.value.intendedFloor;
+  check(manifest.serviceKey === committed.serviceKey && manifest.component === 'daemon' &&
+    manifest.platform === 'linux' && manifest.architecture === 'x64' && manifest.serviceGeneration === 1 &&
+    manifest.manifestFingerprint === committed.final.manifestFingerprint &&
+    manifest.resourceProof === committed.final.resourceProof &&
+    manifest.applicationManifestFingerprint === committed.candidate.applicationManifestFingerprint &&
+    resource.serviceKey === committed.serviceKey && resource.component === 'daemon' &&
+    resource.platform === 'linux' && resource.architecture === 'x64' && resource.serviceGeneration === 1 &&
+    resource.operation === 'install' && resource.resourceProof === committed.final.resourceProof &&
+    resource.applicationManifestFingerprint === manifest.applicationManifestFingerprint &&
+    resource.configurationFingerprint === manifest.configurationFingerprint &&
+    resource.rolesFingerprint === manifest.rolesFingerprint &&
+    resource.platformResourceFingerprint === committed.transition.expectedAfterResourceFingerprint &&
+    references.serviceKey === committed.serviceKey && references.component === 'daemon' &&
+    references.platform === 'linux' && references.architecture === 'x64' && references.serviceGeneration === 1 &&
+    references.current !== null && references.previous === null && references.provisional === null &&
+    references.current.serviceGeneration === 1 && references.current.transactionId === committed.transactionId &&
+    references.current.transactionNonce === committed.transactionNonce &&
+    references.current.artifacts[0].manifestFingerprint === manifest.applicationManifestFingerprint &&
+    references.current.artifacts[0].bindingFingerprint === committedFloor.committedPublicationFingerprint &&
+    committedFloor.committedSequence === prepared.candidate.releaseSequence &&
+    committedFloor.committedManifestFingerprint === prepared.candidate.applicationManifestFingerprint &&
+    committedFloor.committedTransactionId === reserved.transactionId &&
+    committedFloor.committedTransactionNonce === reserved.transactionNonce &&
+    committedFloor.committedTransactionFingerprint === reserved.transactionFingerprint &&
+    prepared.serviceKey === committed.serviceKey);
+}
+
+function checkSuccessorProof(entries, journal, current) {
+  const { prepared, reserveObserved, publicationObserved } = journal.successor;
+  const g1 = journal.g1;
+  const original = current.references.value.current.artifacts[0];
+  const publicationEntry = g1.find((entry) => entry.phase === 'publication-observed');
+  check(publicationEntry !== undefined && publicationEntry.publicationEvidence !== null);
+  const destination = publicationEntry.publicationEvidence.destinationRootIdentity;
+  validateServiceNativeIdentity(destination, 'linux', 'service-release-directory');
+
+  const previousFinal = { ...g1.at(-1).final };
+  delete previousFinal.finalFingerprint;
+  const plan = prepared.plan;
+  const expectedOld = buildServiceOldProof(previousFinal, 'linux');
+  const preparedCurrent = prepared.references.current;
+  check(same(plan.old, expectedOld) && plan.beforeResource === current.resource.value.platformResourceFingerprint &&
+    plan.beforeResource === g1.at(-1).transition.expectedAfterResourceFingerprint &&
+    plan.suppressedOld === g1.at(-1).transition.platformResourceFingerprint &&
+    plan.candidate.disposition === 'release' && plan.final.disposition === 'stable' &&
+    plan.candidate.releaseSequence === TARGET_SEQUENCE &&
+    plan.candidate.applicationManifestFingerprint !== current.manifest.value.applicationManifestFingerprint &&
+    plan.candidate.shawlManifestFingerprint === null &&
+    plan.candidate.releaseTreeFingerprint !== g1[0].candidate.releaseTreeFingerprint &&
+    plan.candidate.compatibilityFingerprint === g1[0].candidate.compatibilityFingerprint &&
+    plan.final.serviceGeneration === 2 &&
+    plan.final.applicationManifestFingerprint === plan.candidate.applicationManifestFingerprint &&
+    plan.final.shawlManifestFingerprint === null &&
+    preparedCurrent.generation === current.references.value.current.serviceGeneration &&
+    preparedCurrent.transactionId === current.references.value.current.transactionId &&
+    preparedCurrent.transactionNonce === current.references.value.current.transactionNonce &&
+    preparedCurrent.bindingFingerprint === original.bindingFingerprint &&
+    prepared.references.previous === null && prepared.references.provisional === null &&
+    isHex64(plan.suppressedCandidate) && isHex64(plan.afterResource) && isHex64(plan.authorityFingerprint) &&
+    new Set([plan.beforeResource, plan.suppressedOld, plan.suppressedCandidate, plan.afterResource]).size === 4);
+
+  const expectedResource = buildServiceResourceProof({
+    component: 'daemon', serviceKey: prepared.serviceKey, platform: 'linux', architecture: 'x64',
+    serviceGeneration: prepared.serviceGeneration, operation: prepared.operation,
+    applicationManifestFingerprint: plan.candidate.applicationManifestFingerprint, shawlManifestFingerprint: null,
+    configurationFingerprint: current.manifest.value.configurationFingerprint,
+    rolesFingerprint: current.manifest.value.rolesFingerprint,
+    platformState: current.manifest.value.platformState,
+    transactionId: prepared.transactionId, transactionNonce: prepared.transactionNonce,
+    predecessorResourceProof: plan.old.resourceProof, platformResourceFingerprint: plan.afterResource,
+  });
+  const expectedManifest = buildServiceManifest({
+    component: 'daemon', serviceKey: prepared.serviceKey, platform: 'linux', architecture: 'x64',
+    serviceGeneration: prepared.serviceGeneration,
+    applicationManifestFingerprint: plan.candidate.applicationManifestFingerprint, shawlManifestFingerprint: null,
+    predecessorManifestFingerprint: plan.old.manifestFingerprint,
+    configuration: current.manifest.value.configuration,
+    configurationFingerprint: current.manifest.value.configurationFingerprint,
+    roles: current.manifest.value.roles, rolesFingerprint: current.manifest.value.rolesFingerprint,
+    resourceProof: expectedResource.resourceProof, platformState: current.manifest.value.platformState,
+  });
+  const expectedFinal = buildServiceFinalProof({ disposition: 'stable',
+    manifestFingerprint: expectedManifest.manifestFingerprint, resourceProof: expectedResource.resourceProof,
+    applicationManifestFingerprint: plan.candidate.applicationManifestFingerprint, shawlManifestFingerprint: null,
+    serviceGeneration: prepared.serviceGeneration, activation: 'enabled' }, 'linux');
+  check(same(plan.final, expectedFinal));
+
+  const committedFloor = entries[2].intent.value.intendedFloor;
+  if (reserveObserved !== null) {
+    const expectedReservation = canonicalJsonHash({ previousFloor: committedFloor.floorFingerprint,
+      transaction: prepared.transactionFingerprint, candidate: plan.candidate.candidateFingerprint,
+      sequence: TARGET_SEQUENCE }, LIMITS);
+    check(reserveObserved.evidence === expectedReservation);
+  }
+  if (publicationObserved !== null) {
+    const evidence = publicationObserved.evidence;
+    validateServiceArtifactBinding(evidence, 'linux');
+    check(evidence.schemaVersion === 1 && evidence.artifactKind === 'application' && evidence.rootKind === 'releases' &&
+      evidence.manifestFingerprint === plan.candidate.applicationManifestFingerprint &&
+      evidence.treeFingerprint === plan.candidate.releaseTreeFingerprint &&
+      evidence.artifactFingerprint !== original.artifactFingerprint && evidence.directoryIdentity.owner === 'uid:0' &&
+      evidence.bindingFingerprint !== original.bindingFingerprint &&
+      evidence.directoryIdentity.device === original.directoryIdentity.device &&
+      evidence.directoryIdentity.inode !== original.directoryIdentity.inode &&
+      evidence.directoryIdentity.device === destination.device && evidence.directoryIdentity.inode !== destination.inode);
+  }
+}
+
+function checkEntries(entries, floor, witness, bindings, journal, current) {
   check(entries.length > 0);
   const first = entries[0].state.value;
   check(first.rootBindingFingerprint === bindings.rootBindingFingerprint &&
@@ -342,7 +560,7 @@ function checkEntries(entries, floor, witness, bindings, journal) {
   const newest = entries.at(-1);
   const recorded = newest.state.value;
   const intended = newest.intent.value;
-  const [prepared, reserved] = journal;
+  const [prepared, reserved] = journal.g1;
   const reserveIntent = entries[1].intent.value;
   const commitIntent = entries[2].intent.value;
   const transactionMatches = (record, transaction) => record.component === transaction.component &&
@@ -396,6 +614,9 @@ function checkEntries(entries, floor, witness, bindings, journal) {
     const reservedFloor = successorReserve.intendedFloor;
     const active = reservedFloor.activeReservation;
     check(successorReserve.action === 'reserve' && active !== null &&
+      successorReserve.transactionId === journal.successor.prepared.transactionId &&
+      successorReserve.transactionNonce === journal.successor.prepared.transactionNonce &&
+      successorReserve.transactionFingerprint === journal.successor.prepared.transactionFingerprint &&
       transactionMatches(successorReserve, active) &&
       active.sequence === reservedFloor.highestReservedSequence &&
       active.manifestFingerprint === reservedFloor.highestReservedManifestFingerprint &&
@@ -406,6 +627,9 @@ function checkEntries(entries, floor, witness, bindings, journal) {
       const successorCommit = entries[4].intent.value;
       const committedFloor = successorCommit.intendedFloor;
       check(successorCommit.action === 'commit' &&
+        successorCommit.transactionId === journal.successor.commitFloorIntent.transactionId &&
+        successorCommit.transactionNonce === journal.successor.commitFloorIntent.transactionNonce &&
+        successorCommit.transactionFingerprint === journal.successor.commitFloorIntent.transactionFingerprint &&
         successorCommit.transactionId === active.transactionId &&
         successorCommit.transactionNonce === active.transactionNonce &&
         successorCommit.transactionFingerprint !== active.transactionFingerprint &&
@@ -432,9 +656,11 @@ function checkEntries(entries, floor, witness, bindings, journal) {
     recorded.witnessFingerprint === witness.value.witnessFingerprint &&
     recorded.floorRecordSha256 === canonicalJsonHash(floor.value, LIMITS) &&
     recorded.witnessRecordSha256 === canonicalJsonHash(witness.value, LIMITS));
+  checkCurrentRecords(current, entries, journal);
+  checkSuccessorProof(entries, journal, current);
 }
 
-function load(run, session, actions) {
+function load(run, session, actions, stage, transaction) {
   const bindings = readFloorBindings(run, session);
   const floor = readRecord(run, session, 'floor', validateServiceSequenceFloor);
   const witness = readRecord(run, session, 'floor-witness', validateServiceFloorWitness);
@@ -446,9 +672,10 @@ function load(run, session, actions) {
     entry.intent = readHistoryFile(run, session, entry.name, 'intent.json', validateServiceFloorHistoryIntent);
     entry.state = readHistoryFile(run, session, entry.name, 'state.json', validateServiceFloorHistoryState);
   }
-  const journal = readG1Journal(run, session);
-  checkEntries(entries, floor, witness, bindings, journal);
-  return { floor, witness, entries };
+  const current = readCurrentRecords(run, session);
+  const journal = readJournal(run, session, stage, transaction);
+  checkEntries(entries, floor, witness, bindings, journal, current);
+  return { floor, witness, entries, journal, current };
 }
 
 function checkPublished(run, result, bytes, owner) {
@@ -543,7 +770,7 @@ function transition(run, session, current, action, transaction, fields) {
 
   // Everything below reads the physical state back; nothing is taken from memory.
   const actions = [...entries.map((entry) => entry.action), action];
-  const after = load(run, session, actions);
+  const after = load(run, session, actions, action === 'reserve' ? 'reserve' : 'commit', transaction);
   // The facts pin the bytes (sha256 and size are verified on every read). The new state's
   // bytes carry the floor and witness facts written above, and load() ties them to the live
   // files, so only the two history files need their own comparison.
@@ -573,7 +800,10 @@ export function reserveLinuxSuccessorFloor(input) {
     check(exactData(candidate, ['applicationManifestFingerprint', 'releaseSequence']) &&
       isHex64(candidate.applicationManifestFingerprint) && candidate.releaseSequence === TARGET_SEQUENCE);
 
-    const current = load(state, session, RESERVE_ACTIONS);
+    const current = load(state, session, RESERVE_ACTIONS, 'reserve', transaction);
+    const journalCandidate = current.journal.successor.prepared.plan.candidate;
+    check(candidate.releaseSequence === journalCandidate.releaseSequence &&
+      candidate.applicationManifestFingerprint === journalCandidate.applicationManifestFingerprint);
     const floor = current.floor.value;
     check(floor.committedSequence === COMMITTED_SEQUENCE && floor.highestReservedSequence === COMMITTED_SEQUENCE &&
       floor.committedManifestFingerprint !== candidate.applicationManifestFingerprint);
@@ -611,12 +841,16 @@ export function commitLinuxSuccessorFloor(input) {
     check(exactData(publication, ['bindingFingerprint', 'manifestFingerprint']) &&
       isHex64(publication.bindingFingerprint) && isHex64(publication.manifestFingerprint));
 
-    const current = load(state, session, COMMIT_ACTIONS);
+    const current = load(state, session, COMMIT_ACTIONS, 'commit', transaction);
+    const journalPublication = current.journal.successor.publicationObserved.evidence;
+    check(publication.bindingFingerprint === journalPublication.bindingFingerprint &&
+      publication.manifestFingerprint === journalPublication.manifestFingerprint);
     const floor = current.floor.value;
     const active = floor.activeReservation;
     const reserved = current.entries.at(-1).state.value;
     check(floor.committedSequence === COMMITTED_SEQUENCE && active?.sequence === TARGET_SEQUENCE && active.manifestFingerprint === publication.manifestFingerprint &&
       active.transactionId === transaction.transactionId && active.transactionNonce === transaction.transactionNonce &&
+      active.transactionFingerprint === current.entries[3].intent.value.transactionFingerprint &&
       transaction.transactionFingerprint !== reserved.transactionFingerprint);
     const after = transition(state, session, current, 'commit', transaction, {
       highestReservedSequence: floor.highestReservedSequence,

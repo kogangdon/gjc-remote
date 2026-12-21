@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createLinuxSuccessorDriver } from '../src/service-linux-successor-systemd.js';
+import { createLinuxSuccessorController } from '../src/service-linux-successor-systemd.js';
 import { openLinuxSuccessorSession } from '../src/service-linux-successor-session.js';
 import { LINUX_SUCCESSOR_SERVICE_KEY, createLinuxSuccessorInvokeForTest } from '../src/service-linux-successor-command.js';
 import {
@@ -78,8 +78,8 @@ function configuredRig({ show = LOADED, exits = {}, native = {}, invoke: invokeO
   };
   const session = openLinuxSuccessorSession({ native: combinedNative, ...input });
   fake.setContext({ roles: session.roles, locks: session.locks });
-  const driver = createLinuxSuccessorDriver({ session, invoke, configuration: CONFIGURATION, serviceKey: KEY });
-  return { driver, fake, store, session, spawned, locks: session.locks, state, invoke };
+  const serviceController = createLinuxSuccessorController({ session, invoke, configuration: CONFIGURATION, serviceKey: KEY });
+  return { serviceController, fake, store, session, spawned, locks: session.locks, state, invoke };
 }
 
 function names(fake) {
@@ -104,10 +104,10 @@ function sync(fn, fields = {}) {
   });
 }
 
-test('the driver is frozen and exposes exactly the nine operations, none of them a signal or retry', async () => {
-  const { driver } = rig();
-  assert.ok(Object.isFrozen(driver));
-  assert.deepEqual(Object.keys(driver).sort(), [
+test('the serviceController is frozen and exposes exactly the nine operations, none of them a signal or retry', async () => {
+  const { serviceController } = rig();
+  assert.ok(Object.isFrozen(serviceController));
+  assert.deepEqual(Object.keys(serviceController).sort(), [
     'enable', 'observe', 'publishDropin', 'reload', 'removeDropin', 'removeDropinDirectory', 'start', 'stop', 'unlinkEnablement',
   ]);
 });
@@ -119,23 +119,24 @@ test('construction requires a session and refuses duplicate raw authority inputs
   };
   const good = base();
   const withOverride = (patch) => ({ ...good, ...patch });
-  sync(() => createLinuxSuccessorDriver(withOverride({ serviceKey: 'b'.repeat(64) })));
-  sync(() => createLinuxSuccessorDriver(withOverride({ serviceKey: null })));
-  sync(() => createLinuxSuccessorDriver(withOverride({ invoke: null })));
-  sync(() => createLinuxSuccessorDriver(withOverride({ session: null })), { reason: 'session' });
-  sync(() => createLinuxSuccessorDriver({ ...good, native: {} }));
-  sync(() => createLinuxSuccessorDriver({ ...good, roles: ROLES }));
-  sync(() => createLinuxSuccessorDriver({ ...good, locks: {} }));
-  sync(() => createLinuxSuccessorDriver({ ...good, extra: 1 }));
-  sync(() => createLinuxSuccessorDriver(null));
+  sync(() => createLinuxSuccessorController(withOverride({ serviceKey: 'b'.repeat(64) })));
+  sync(() => createLinuxSuccessorController(withOverride({ serviceKey: null })));
+  sync(() => createLinuxSuccessorController(withOverride({ invoke: null })));
+  sync(() => createLinuxSuccessorController(withOverride({ session: null })), { reason: 'session' });
+  sync(() => createLinuxSuccessorController({ ...good, native: {} }));
+  sync(() => createLinuxSuccessorController({ ...good, roles: ROLES }));
+  sync(() => createLinuxSuccessorController({ ...good, locks: {} }));
+  sync(() => createLinuxSuccessorController({ ...good, extra: 1 }));
+  sync(() => createLinuxSuccessorController(null));
 });
 
 test('observe reads the five objects through the read scopes, one show, the cgroup of this unit only, and writes nothing', async () => {
-  const { driver, fake, spawned } = rig();
-  const view = await driver.observe();
+  const { serviceController, fake, spawned, session } = rig();
+  const view = await serviceController.observe();
   assert.deepEqual(fake.calls.filter((call) => call.name === 'open_linux_service_scope').map((call) => [call.args[1], call.args[2]]), [
-    [null, 'read-existing'], [KEY, 'read-existing'],
+    [null, 'read-existing'], [KEY, 'read-existing'], [null, 'read-existing'],
   ]);
+  assert.ok(fake.calls.filter((call) => call.name === 'open_linux_service_scope').every((call) => call.args[0] === session.roles));
   const reads = fake.calls.filter((call) => call.name === 'read_linux_service_object').map((call) => call.args[1]);
   assert.deepEqual(reads.sort(), ['daemon-dropin', 'daemon-dropin-directory', 'daemon-template', 'enablement-directory', 'enablement-link']);
   assert.deepEqual(fake.calls.filter((call) => call.name === 'read_linux_service_cgroup').map((call) => call.args), [[CGROUP]]);
@@ -149,29 +150,29 @@ test('observe reads the five objects through the read scopes, one show, the cgro
 });
 
 test('observe fingerprint equals linuxServiceResourceFingerprint over the stock descriptor, for each object state', async () => {
-  const { driver, fake } = rig();
+  const { serviceController, fake } = rig();
   const sha = (bytes) => fake.snapshot('daemon-template').facts.sha256 && bytes;
   const templateSha = fake.snapshot('daemon-template').facts.sha256;
   const expected = (dropinSha256, enablementLink) => linuxServiceResourceFingerprint({
     kind: 'linux-service-resource/v1', component: 'daemon', serviceKey: KEY, botUnitSha256: null,
     templateSha256: templateSha, dropinSha256, enablementLink,
   });
-  assert.equal((await driver.observe()).resourceFingerprint, expected(null, 'absent'));
+  assert.equal((await serviceController.observe()).resourceFingerprint, expected(null, 'absent'));
   const bytes = Buffer.from('# dropin\n');
   fake.set('daemon-dropin', { state: 'file', bytes });
   const { createHash } = await import('node:crypto');
   const dropinSha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal((await driver.observe()).resourceFingerprint, expected(dropinSha, 'absent'));
+  assert.equal((await serviceController.observe()).resourceFingerprint, expected(dropinSha, 'absent'));
   fake.set('enablement-link', { state: 'symlink', target: '/etc/systemd/system/gjc-remote-daemon@.service' });
-  assert.equal((await driver.observe()).resourceFingerprint, expected(dropinSha, 'owned'));
+  assert.equal((await serviceController.observe()).resourceFingerprint, expected(dropinSha, 'owned'));
   assert.notEqual(expected(dropinSha, 'owned'), expected(dropinSha, 'absent'));
   void sha;
 });
 
 test('observe returns the unloaded-unit projection unchanged and does not treat it as an error', async () => {
-  const { driver, state } = rig();
+  const { serviceController, state } = rig();
   state.show = UNLOADED;
-  const view = await driver.observe();
+  const view = await serviceController.observe();
   assert.equal(view.manager.InvocationID, '');
   assert.equal(view.manager.MainPID, '0');
   assert.equal(view.manager.ExecMainStartTimestamp, '');
@@ -181,21 +182,21 @@ test('observe returns the unloaded-unit projection unchanged and does not treat 
   assert.equal(view.manager.UnitFileState, 'disabled');
   assert.equal(view.manager.LoadState, 'loaded');
   assert.deepEqual({ ...view.manager }, Object.fromEntries(PROPERTIES.map((name) => [name, UNLOADED[name] ?? ''])));
-  // The driver adds no verdict: nothing in the view says the stop was clean.
+  // The serviceController adds no verdict: nothing in the view says the stop was clean.
   assert.deepEqual(Object.keys(view).sort(), ['cgroup', 'manager', 'objects', 'resourceFingerprint']);
 });
 
 test('observe reports a live cgroup as read and refuses a malformed one', async () => {
-  const { driver, fake } = rig();
+  const { serviceController, fake } = rig();
   const group = {
     identity: { device: '1', inode: '2' }, processes: [{ pid: 4321 }], treeFingerprint: 'e'.repeat(64), processCount: 1,
   };
   fake.setCgroup(group);
-  assert.deepEqual((await driver.observe()).cgroup, group);
+  assert.deepEqual((await serviceController.observe()).cgroup, group);
   fake.setCgroup({ ...group, processCount: 2 });
-  await refused(driver.observe(), { reason: 'cgroup' });
+  await refused(serviceController.observe(), { reason: 'cgroup' });
   fake.setCgroup({ ...group, extra: 1 });
-  await refused(driver.observe(), { reason: 'cgroup' });
+  await refused(serviceController.observe(), { reason: 'cgroup' });
 });
 
 test('observe refuses a partial, duplicated or unknown show property and a failed show', async () => {
@@ -209,28 +210,28 @@ test('observe refuses a partial, duplicated or unknown show property and a faile
   ]) {
     const bad = configuredRig({
       invoke: async () => ({ code: 0, stdout: text, stderr: '', writes: 0 }),
-    }).driver;
+    }).serviceController;
     await refused(bad.observe(), { reason: 'show' });
   }
   const failing = configuredRig({
     invoke: async () => ({ code: 1, stdout: '', stderr: 'x', writes: 0 }),
-  }).driver;
+  }).serviceController;
   await refused(failing.observe(), { reason: 'show' });
 });
 
 test('observe refuses a foreign enablement target and leaves nothing written', async () => {
-  const { driver, fake } = rig();
+  const { serviceController, fake } = rig();
   fake.set('enablement-link', { state: 'symlink', target: '/etc/systemd/system/other.service' });
-  await refused(driver.observe(), { reason: 'activation-drift', ambiguous: true });
+  await refused(serviceController.observe(), { reason: 'activation-drift', ambiguous: true });
   assert.ok(!names(fake).includes('publish_linux_service_object') && !names(fake).includes('remove_linux_service_object'));
 });
 
 for (const restart of ['no', 'on-failure']) {
   test(`publishDropin (${restart}): one publish call, exact operand, service-key lock, bytes equal the stock render`, async () => {
-    const { driver, fake, locks } = rig();
-    const before = (await driver.observe()).objects.dropin;
+    const { serviceController, fake, locks } = rig();
+    const before = (await serviceController.observe()).objects.dropin;
     fake.calls.length = 0;
-    const result = await driver.publishDropin({ restart, release: RELEASE, expected: null });
+    const result = await serviceController.publishDropin({ restart, release: RELEASE, expected: null });
     const bytes = renderLinuxDaemonDropin({
       configuration: CONFIGURATION, entrypointPath: RELEASE.entrypointPath, restart,
       releaseFingerprint: RELEASE.applicationManifestFingerprint,
@@ -254,11 +255,11 @@ for (const restart of ['no', 'on-failure']) {
 }
 
 test('publishDropin replaces a present drop-in with the caller exact snapshot as the operand', async () => {
-  const { driver, fake } = rig();
-  await driver.publishDropin({ restart: 'no', release: RELEASE, expected: null });
-  const current = (await driver.observe()).objects.dropin;
+  const { serviceController, fake } = rig();
+  await serviceController.publishDropin({ restart: 'no', release: RELEASE, expected: null });
+  const current = (await serviceController.observe()).objects.dropin;
   fake.calls.length = 0;
-  await driver.publishDropin({ restart: 'on-failure', release: RELEASE, expected: current });
+  await serviceController.publishDropin({ restart: 'on-failure', release: RELEASE, expected: current });
   const [publish] = fake.calls.filter((call) => call.name === 'publish_linux_service_object');
   assert.equal(publish.args[3], current);
   assert.equal(fake.calls.filter((call) => call.name === 'publish_linux_service_object').length, 1);
@@ -266,25 +267,25 @@ test('publishDropin replaces a present drop-in with the caller exact snapshot as
 });
 
 test('publishDropin with a stale operand surfaces the native refusal and writes nothing else', async () => {
-  const { driver, fake } = rig();
-  await driver.publishDropin({ restart: 'no', release: RELEASE, expected: null });
-  const stale = (await driver.observe()).objects.dropin;
+  const { serviceController, fake } = rig();
+  await serviceController.publishDropin({ restart: 'no', release: RELEASE, expected: null });
+  const stale = (await serviceController.observe()).objects.dropin;
   fake.set('daemon-dropin', { bytes: Buffer.from('# changed by another process\n') });
   const bytesBefore = Buffer.from(fake.snapshot('daemon-dropin').bytes);
   fake.calls.length = 0;
-  await refused(driver.publishDropin({ restart: 'on-failure', release: RELEASE, expected: stale }), {
+  await refused(serviceController.publishDropin({ restart: 'on-failure', release: RELEASE, expected: stale }), {
     nativeCode: 'SERVICE_STALE', writes: 0,
   });
   assert.deepEqual(names(fake), ['publish_linux_service_object']);
   assert.ok(fake.snapshot('daemon-dropin').bytes.equals(bytesBefore));
   // create-only against an existing file is also surfaced, not retried.
   fake.calls.length = 0;
-  await refused(driver.publishDropin({ restart: 'no', release: RELEASE, expected: null }), { nativeCode: 'SERVICE_ALREADY_EXISTS' });
+  await refused(serviceController.publishDropin({ restart: 'no', release: RELEASE, expected: null }), { nativeCode: 'SERVICE_ALREADY_EXISTS' });
   assert.equal(fake.calls.filter((call) => call.name === 'publish_linux_service_object').length, 1);
 });
 
 test('publishDropin refuses a bad input or an operand of another object before any native call', async () => {
-  const { driver, fake } = rig();
+  const { serviceController, fake } = rig();
   const dropin = fake.snapshot('daemon-dropin');
   const link = { ...fake.snapshot('enablement-link') };
   for (const input of [
@@ -298,25 +299,25 @@ test('publishDropin refuses a bad input or an operand of another object before a
     { restart: 'no', release: RELEASE, expected: link },
     null,
   ]) {
-    await rejectsPublish(driver, input);
+    await rejectsPublish(serviceController, input);
   }
   assert.equal(fake.calls.length, 0);
 });
 
-async function rejectsPublish(driver, input) {
+async function rejectsPublish(serviceController, input) {
   let threw = null;
   let outcome;
-  try { outcome = await driver.publishDropin(input); } catch (error) { threw = error; }
+  try { outcome = await serviceController.publishDropin(input); } catch (error) { threw = error; }
   assert.ok(threw !== null && outcome === undefined, 'must reject');
   assert.equal(threw?.code, CODE);
 }
 
 test('unlinkEnablement: one remove call, enablement-link kind, exact operand, service-key lock', async () => {
-  const { driver, fake, locks } = rig();
+  const { serviceController, fake, locks } = rig();
   fake.set('enablement-link', { state: 'symlink', target: '/etc/systemd/system/gjc-remote-daemon@.service' });
-  const link = (await driver.observe()).objects.enablementLink;
+  const link = (await serviceController.observe()).objects.enablementLink;
   fake.calls.length = 0;
-  const result = await driver.unlinkEnablement(link);
+  const result = await serviceController.unlinkEnablement(link);
   assert.deepEqual(names(fake), ['open_linux_service_scope', 'remove_linux_service_object']);
   const [scope, kind, expected, lock] = fake.calls[1].args;
   assert.equal(scope.access, 'mutate');
@@ -329,44 +330,44 @@ test('unlinkEnablement: one remove call, enablement-link kind, exact operand, se
 });
 
 test('unlinkEnablement with a stale operand surfaces it, writes nothing and leaves the link', async () => {
-  const { driver, fake } = rig();
+  const { serviceController, fake } = rig();
   fake.set('enablement-link', { state: 'symlink', target: '/etc/systemd/system/gjc-remote-daemon@.service' });
-  const stale = (await driver.observe()).objects.enablementLink;
+  const stale = (await serviceController.observe()).objects.enablementLink;
   fake.set('enablement-link', {});
   fake.calls.length = 0;
-  await refused(driver.unlinkEnablement(stale), { nativeCode: 'SERVICE_STALE', writes: 0 });
+  await refused(serviceController.unlinkEnablement(stale), { nativeCode: 'SERVICE_STALE', writes: 0 });
   assert.deepEqual(names(fake), ['open_linux_service_scope', 'remove_linux_service_object']);
   assert.equal(fake.snapshot('enablement-link').state, 'symlink');
 });
 
 test('removals refuse a missing operand or one of another object before any native call', async () => {
-  const { driver, fake } = rig();
+  const { serviceController, fake } = rig();
   fake.set('daemon-dropin', { state: 'file', bytes: Buffer.from('x\n') });
   const dropin = fake.snapshot('daemon-dropin');
   const directory = fake.snapshot('daemon-dropin-directory');
   const link = fake.snapshot('enablement-link');
-  await refused(driver.unlinkEnablement(null));
-  await refused(driver.unlinkEnablement(dropin));
-  await refused(driver.removeDropin(null));
-  await refused(driver.removeDropin(directory));
-  await refused(driver.removeDropinDirectory(null));
-  await refused(driver.removeDropinDirectory(dropin));
-  await refused(driver.removeDropin(link));
+  await refused(serviceController.unlinkEnablement(null));
+  await refused(serviceController.unlinkEnablement(dropin));
+  await refused(serviceController.removeDropin(null));
+  await refused(serviceController.removeDropin(directory));
+  await refused(serviceController.removeDropinDirectory(null));
+  await refused(serviceController.removeDropinDirectory(dropin));
+  await refused(serviceController.removeDropin(link));
   assert.equal(fake.calls.length, 0);
 });
 
 test('removeDropin and removeDropinDirectory: one call each, right kind, exact operand, service-key lock', async () => {
-  const { driver, fake, locks } = rig();
-  await driver.publishDropin({ restart: 'no', release: RELEASE, expected: null });
-  const view = await driver.observe();
+  const { serviceController, fake, locks } = rig();
+  await serviceController.publishDropin({ restart: 'no', release: RELEASE, expected: null });
+  const view = await serviceController.observe();
   fake.calls.length = 0;
-  await driver.removeDropin(view.objects.dropin);
+  await serviceController.removeDropin(view.objects.dropin);
   assert.deepEqual(names(fake), ['remove_linux_service_object']);
   assert.equal(fake.calls[0].args[1], 'daemon-dropin');
   assert.equal(fake.calls[0].args[2], view.objects.dropin);
   assert.equal(fake.calls[0].args[3], locks.serviceKey);
   fake.calls.length = 0;
-  await driver.removeDropinDirectory(view.objects.dropinDirectory);
+  await serviceController.removeDropinDirectory(view.objects.dropinDirectory);
   // the mutate scope opened by the earlier publish is reused
   assert.deepEqual(names(fake), ['remove_linux_service_object']);
   assert.equal(fake.calls[0].args[1], 'daemon-dropin-directory');
@@ -376,18 +377,18 @@ test('removeDropin and removeDropinDirectory: one call each, right kind, exact o
 });
 
 test('removeDropinDirectory with the drop-in still present is refused natively with nothing removed', async () => {
-  const { driver, fake } = rig();
-  await driver.publishDropin({ restart: 'no', release: RELEASE, expected: null });
-  const view = await driver.observe();
+  const { serviceController, fake } = rig();
+  await serviceController.publishDropin({ restart: 'no', release: RELEASE, expected: null });
+  const view = await serviceController.observe();
   fake.calls.length = 0;
-  await refused(driver.removeDropinDirectory(view.objects.dropinDirectory), { nativeCode: 'SERVICE_STALE', writes: 0 });
+  await refused(serviceController.removeDropinDirectory(view.objects.dropinDirectory), { nativeCode: 'SERVICE_STALE', writes: 0 });
   assert.equal(fake.snapshot('daemon-dropin-directory').state, 'directory');
   assert.equal(fake.snapshot('daemon-dropin').state, 'file');
 });
 
 test('enable: one create-only publish of enablement-link with null bytes and null operand, service-key lock', async () => {
-  const { driver, fake, locks } = rig();
-  const result = await driver.enable();
+  const { serviceController, fake, locks } = rig();
+  const result = await serviceController.enable();
   assert.deepEqual(names(fake), ['open_linux_service_scope', 'publish_linux_service_object']);
   const [scope, kind, bytes, expected, lock] = fake.calls[1].args;
   assert.equal(scope.access, 'mutate');
@@ -398,7 +399,7 @@ test('enable: one create-only publish of enablement-link with null bytes and nul
   assert.equal(result.snapshot.state, 'symlink');
   assert.equal(result.snapshot.target, '/etc/systemd/system/gjc-remote-daemon@.service');
   fake.calls.length = 0;
-  await refused(driver.enable(), { nativeCode: 'SERVICE_ALREADY_EXISTS' });
+  await refused(serviceController.enable(), { nativeCode: 'SERVICE_ALREADY_EXISTS' });
   assert.deepEqual(names(fake), ['publish_linux_service_object']);
 });
 
@@ -410,7 +411,7 @@ test('a native failure surfaces as the module error with the native code and no 
       },
     },
   });
-  try { await failing.driver.enable(); assert.fail("must throw"); } catch (error) {
+  try { await failing.serviceController.enable(); assert.fail("must throw"); } catch (error) {
     assert.equal(error.code, CODE);
     assert.equal(error.nativeCode, 'SERVICE_IO_FAILED');
     assert.equal(error.writes, 1);
@@ -420,88 +421,164 @@ test('a native failure surfaces as the module error with the native code and no 
 });
 
 test('reload and start each spawn exactly their one command', async () => {
-  const { driver, spawned } = rig();
-  assert.equal((await driver.reload()).writes, 1);
-  assert.equal((await driver.start()).writes, 1);
+  const { serviceController, fake, spawned } = rig();
+  assert.equal((await serviceController.reload()).writes, 1);
+  assert.equal((await serviceController.start()).writes, 1);
   assert.deepEqual(spawned.map((call) => [call.program, ...call.argv]), [
     [SYSTEMCTL, 'daemon-reload'], [SYSTEMCTL, 'start', UNIT],
   ]);
+  assert.deepEqual(names(fake), [
+    'open_linux_service_scope', 'close_service_handle', 'open_linux_service_scope', 'close_service_handle',
+  ]);
+});
+
+test('the native gate scope is retired immediately before each manager invocation', async () => {
+  let fake;
+  const callsAtInvoke = [];
+  const { serviceController, fake: capturedFake } = configuredRig({ invoke: async () => {
+    callsAtInvoke.push(names(fake));
+    return { code: 0, stdout: '', stderr: '', writes: 1 };
+  } });
+  fake = capturedFake;
+  await serviceController.reload();
+  await serviceController.start();
+  assert.deepEqual(callsAtInvoke, [
+    ['open_linux_service_scope', 'close_service_handle'],
+    ['open_linux_service_scope', 'close_service_handle', 'open_linux_service_scope', 'close_service_handle'],
+  ]);
+});
+
+test('every manager command checks the native gate immediately before spawn and a latched gate blocks spawn', async () => {
+  for (const method of ['reload', 'start', 'stop']) {
+    const { serviceController, fake, spawned } = rig();
+    fake.latchNativeGate();
+    await refused(serviceController[method](), {
+      nativeCode: 'SERVICE_MANUAL_CLEANUP', reason: 'gate', writes: 0, ambiguous: true,
+    });
+    assert.deepEqual(names(fake), ['open_linux_service_scope']);
+    assert.equal(spawned.length, 0);
+  }
+});
+
+test('an uncertain manager result is terminal for later mutation commands in the same session', async () => {
+  let invocations = 0;
+  const { serviceController, fake, session, invoke } = configuredRig({ invoke: async () => {
+    invocations += 1;
+    throw Object.assign(new Error('uncertain'), {
+      code: 'SERVICE_LINUX_SUCCESSOR_COMMAND_REFUSED', reason: 'deadline', writes: 1, ambiguous: true,
+    });
+  } });
+  await refused(serviceController.reload(), { nativeCode: 'SERVICE_LINUX_SUCCESSOR_COMMAND_REFUSED', reason: 'deadline', writes: 1, ambiguous: true });
+  const secondController = createLinuxSuccessorController({ session, invoke, configuration: CONFIGURATION, serviceKey: KEY });
+  await refused(secondController.start(), { reason: 'manager-uncertain', writes: 0, ambiguous: true });
+  assert.equal(invocations, 1);
+  assert.deepEqual(names(fake), ['open_linux_service_scope', 'close_service_handle']);
+});
+
+test('a returned nonzero mutation status also latches later manager mutations', async () => {
+  let invocations = 0;
+  const { serviceController, fake, session, invoke } = configuredRig({ invoke: async () => {
+    invocations += 1;
+    return { code: 1, stdout: '', stderr: 'failed', writes: 1 };
+  } });
+  await refused(serviceController.reload(), { reason: 'exit', writes: 1, ambiguous: true });
+  const secondController = createLinuxSuccessorController({ session, invoke, configuration: CONFIGURATION, serviceKey: KEY });
+  await refused(secondController.start(), { reason: 'manager-uncertain', writes: 0, ambiguous: true });
+  assert.equal(invocations, 1);
+  assert.deepEqual(names(fake), ['open_linux_service_scope', 'close_service_handle']);
 });
 
 test('stop spawns once; a second stop spawns nothing and refuses', async () => {
-  const { driver, spawned } = rig();
-  const result = await driver.stop();
+  const { serviceController, spawned } = rig();
+  const result = await serviceController.stop();
   assert.equal(result.writes, 1);
   assert.deepEqual(spawned.map((call) => [call.program, ...call.argv]), [[SYSTEMCTL, 'stop', UNIT]]);
-  await refused(driver.stop(), { reason: 'stop-repeated' });
-  await refused(driver.stop(), { reason: 'stop-repeated' });
+  await refused(serviceController.stop(), { reason: 'stop-repeated' });
+  await refused(serviceController.stop(), { reason: 'stop-repeated' });
   assert.equal(spawned.length, 1);
 });
 
 test('a failed or slow stop is reported, never retried, and a second stop still spawns nothing', async () => {
   for (const exits of [{ stop: 1 }]) {
-    const { driver, spawned } = rig({ exits });
-    await refused(driver.stop(), { writes: 1, ambiguous: true, reason: 'exit' });
+    const { serviceController, spawned } = rig({ exits });
+    await refused(serviceController.stop(), { writes: 1, ambiguous: true, reason: 'exit' });
     assert.equal(spawned.length, 1);
-    await refused(driver.stop(), { reason: 'stop-repeated' });
+    await refused(serviceController.stop(), { reason: 'stop-repeated' });
     assert.equal(spawned.length, 1);
   }
   const timedOut = configuredRig({
     invoke: async () => { throw Object.assign(new Error('deadline'), { code: 'SERVICE_LINUX_SUCCESSOR_COMMAND_REFUSED', reason: 'deadline', writes: 1, ambiguous: true }); },
-  }).driver;
+  }).serviceController;
   await refused(timedOut.stop(), { reason: 'deadline', writes: 1, ambiguous: true });
   await refused(timedOut.stop(), { reason: 'stop-repeated' });
 });
 
-test('stop is per driver instance: a second driver may stop once', async () => {
+test('stop is per serviceController instance: a second serviceController may stop once', async () => {
   const a = rig();
   const b = rig();
-  await a.driver.stop();
-  await b.driver.stop();
+  await a.serviceController.stop();
+  await b.serviceController.stop();
   assert.equal(a.spawned.length, 1);
   assert.equal(b.spawned.length, 1);
 });
 
 test('a full successor sequence uses only the seven native names and the four verbs', async () => {
-  const { driver, fake, spawned } = rig();
+  const { serviceController, fake, spawned } = rig();
   fake.set('enablement-link', { state: 'symlink', target: '/etc/systemd/system/gjc-remote-daemon@.service' });
-  let view = await driver.observe();
-  await driver.unlinkEnablement(view.objects.enablementLink);
-  await driver.reload();
-  await driver.stop();
-  view = await driver.observe();
-  await driver.publishDropin({ restart: 'no', release: RELEASE, expected: view.objects.dropin.state === 'file' ? view.objects.dropin : null });
-  await driver.reload();
-  await driver.start();
-  await driver.enable();
-  view = await driver.observe();
-  await driver.removeDropin(view.objects.dropin);
-  await driver.removeDropinDirectory((await driver.observe()).objects.dropinDirectory);
+  let view = await serviceController.observe();
+  await serviceController.unlinkEnablement(view.objects.enablementLink);
+  await serviceController.reload();
+  await serviceController.stop();
+  view = await serviceController.observe();
+  await serviceController.publishDropin({ restart: 'no', release: RELEASE, expected: view.objects.dropin.state === 'file' ? view.objects.dropin : null });
+  await serviceController.reload();
+  await serviceController.start();
+  await serviceController.enable();
+  view = await serviceController.observe();
+  await serviceController.removeDropin(view.objects.dropin);
+  await serviceController.removeDropinDirectory((await serviceController.observe()).objects.dropinDirectory);
   assert.ok(fake.calls.length > 0);
-  assert.ok(fake.calls.every((call) => !call.outside && SUCCESSOR_SYSTEMD_NATIVE_NAMES.includes(call.name)));
+  assert.ok(fake.calls.every((call) => !call.outside));
+  assert.equal(names(fake).filter(name => name === 'close_service_handle').length, spawned.length);
   const verbs = new Set(spawned.map((call) => call.argv[0]));
   assert.deepEqual([...verbs].sort(), ['daemon-reload', 'show', 'start', 'stop']);
   assert.equal(spawned.filter((call) => call.argv[0] === 'stop').length, 1);
-  for (const name of ['terminate_linux_service_cgroup', 'enumerate_process_tree', 'close_service_handle']) {
+  assert.ok(fake.calls.every((call) => call.name === 'close_service_handle' || SUCCESSOR_SYSTEMD_NATIVE_NAMES.includes(call.name)));
+  for (const name of ['terminate_linux_service_cgroup', 'enumerate_process_tree']) {
     assert.ok(!names(fake).includes(name));
   }
 });
 
-// A driver whose native layer or invoke misbehaves in one chosen way.
+// A service controller whose native layer or invoke misbehaves in one chosen way.
 function odd({ native = {}, invoke } = {}) {
   return configuredRig({ native, invoke });
 }
 
 const okShow = async () => ({ code: 0, stdout: showText(LOADED), stderr: '', writes: 0 });
 
+test('drop-in directory teardown requires two writes and absence, preserving ambiguous failures', async () => {
+  const directory = (await rig().serviceController.observe()).objects.dropinDirectory;
+  for (const [state, writes] of [['parent-absent', 2], ['absent', 1], ['absent', 3]]) {
+    const snapshot = { ...directory, state, facts: null };
+    const { serviceController } = odd({ native: { remove_linux_service_object: () => ({ snapshot, writes }) } });
+    await refused(serviceController.removeDropinDirectory(directory), { reason: 'remove', writes, ambiguous: true });
+  }
+  for (const writes of [0, 1, 2]) {
+    const { serviceController } = odd({ native: { remove_linux_service_object() {
+      throw Object.assign(new Error(), { code: 'SERVICE_MANUAL_CLEANUP', writes, ambiguous: true });
+    } } });
+    await refused(serviceController.removeDropinDirectory(directory), { nativeCode: 'SERVICE_MANUAL_CLEANUP', writes, ambiguous: true });
+  }
+});
+
 test('construction accepts only the lease-bound session surface and type-checks the invoke and configuration', () => {
   const r = rig();
   const base = { session: r.session, invoke: r.invoke, configuration: CONFIGURATION, serviceKey: KEY };
-  assert.ok(createLinuxSuccessorDriver(base));
-  sync(() => createLinuxSuccessorDriver({ ...base, invoke: {} }), { reason: 'invoke' });
-  sync(() => createLinuxSuccessorDriver({ ...base, invoke: new Proxy(r.invoke, {}) }), { reason: 'invoke' });
-  sync(() => createLinuxSuccessorDriver({ ...base, configuration: null }), { reason: 'options' });
-  sync(() => createLinuxSuccessorDriver({ ...base, session: { ...r.session, systemd: null } }), { reason: 'session' });
+  assert.ok(createLinuxSuccessorController(base));
+  sync(() => createLinuxSuccessorController({ ...base, invoke: {} }), { reason: 'invoke' });
+  sync(() => createLinuxSuccessorController({ ...base, invoke: new Proxy(r.invoke, {}) }), { reason: 'invoke' });
+  sync(() => createLinuxSuccessorController({ ...base, configuration: null }), { reason: 'options' });
+  sync(() => createLinuxSuccessorController({ ...base, session: { ...r.session, systemd: null } }), { reason: 'session' });
 });
 
 test('observe refuses a malformed scope result or object read, whatever the shape error', async () => {
@@ -511,14 +588,14 @@ test('observe refuses a malformed scope result or object read, whatever the shap
     { handle: null, parentIdentity: {}, writes: 0 }, { handle: 'h', parentIdentity: {}, writes: 0 },
     { handle, parentIdentity: {}, writes: 1 }, { handle, writes: 0 }, { handle, parentIdentity: {}, writes: 0, extra: 1 },
   ]) {
-    const { driver } = odd({ native: { open_linux_service_scope: () => result } });
-    await refused(driver.observe(), { reason: 'scope' });
+    const { serviceController } = odd({ native: { open_linux_service_scope: () => result } });
+    await refused(serviceController.observe(), { reason: 'scope' });
   }
   void scopeOk;
   for (const wrap of [(v) => ({ ...v, writes: 1 }), (v) => ({ ...v, extra: 1 }), (v) => ({ snapshot: v.snapshot })]) {
     const r = rig();
-    const { driver } = odd({ native: { read_linux_service_object: (...a) => wrap(r.fake.native.read_linux_service_object(...a)) } });
-    await refused(driver.observe(), { reason: 'read' });
+    const { serviceController } = odd({ native: { read_linux_service_object: (...a) => wrap(r.fake.native.read_linux_service_object(...a)) } });
+    await refused(serviceController.observe(), { reason: 'read' });
   }
 });
 
@@ -536,11 +613,11 @@ test('observe refuses every malformed object snapshot', async () => {
   };
   for (const [name, mutate] of Object.entries(bad)) {
     const r = rig();
-    const { driver } = odd({ native: { read_linux_service_object: (scope, kind) => {
+    const { serviceController } = odd({ native: { read_linux_service_object: (scope, kind) => {
       const result = r.fake.native.read_linux_service_object(scope, kind);
       return kind === 'daemon-template' ? { snapshot: mutate(result.snapshot), writes: 0 } : result;
     } } });
-    await refused(driver.observe(), { reason: 'snapshot' });
+    await refused(serviceController.observe(), { reason: 'snapshot' });
     void name;
   }
 });
@@ -554,20 +631,20 @@ test('observe refuses a show with an oversize body, a key-less line, a failed ex
     { code: 1, stdout: showText(LOADED), stderr: '', writes: 0 },
     { code: 0, stdout: showText(LOADED), stderr: '', writes: 1 },
   ]) {
-    const { driver } = odd({ invoke: async () => result });
-    await refused(driver.observe(), { reason: 'show' });
+    const { serviceController } = odd({ invoke: async () => result });
+    await refused(serviceController.observe(), { reason: 'show' });
   }
-  const { driver } = odd({ invoke: okShow });
-  assert.equal((await driver.observe()).manager.LoadState, 'loaded');
+  const { serviceController } = odd({ invoke: okShow });
+  assert.equal((await serviceController.observe()).manager.LoadState, 'loaded');
 });
 
 test('observe refuses an unknown object state even when bytes and target are consistent with it', async () => {
   const r = rig();
-  const { driver } = odd({ native: { read_linux_service_object: (scope, kind) => {
+  const { serviceController } = odd({ native: { read_linux_service_object: (scope, kind) => {
     const result = r.fake.native.read_linux_service_object(scope, kind);
     return kind === 'daemon-dropin' ? { snapshot: { ...result.snapshot, state: 'weird' }, writes: 0 } : result;
   } } });
-  await refused(driver.observe(), { reason: 'snapshot' });
+  await refused(serviceController.observe(), { reason: 'snapshot' });
 });
 
 test('observe refuses a malformed cgroup read', async () => {
@@ -575,11 +652,11 @@ test('observe refuses a malformed cgroup read', async () => {
   for (const patch of [
     { processes: 'a' , processCount: 1 }, { identity: null }, { identity: 'x' }, { treeFingerprint: 5 }, { processCount: 1.5 },
   ]) {
-    const { driver } = odd({ native: { read_linux_service_cgroup: () => ({ ...group, ...patch }) } });
-    await refused(driver.observe(), { reason: 'cgroup' });
+    const { serviceController } = odd({ native: { read_linux_service_cgroup: () => ({ ...group, ...patch }) } });
+    await refused(serviceController.observe(), { reason: 'cgroup' });
   }
-  const { driver } = odd({ native: { read_linux_service_cgroup: () => group } });
-  assert.deepEqual((await driver.observe()).cgroup, group);
+  const { serviceController } = odd({ native: { read_linux_service_cgroup: () => group } });
+  assert.deepEqual((await serviceController.observe()).cgroup, group);
 });
 
 test('a malformed invoke result is refused as ambiguous with zero writes', async () => {
@@ -589,8 +666,8 @@ test('a malformed invoke result is refused as ambiguous with zero writes', async
     { code: 0, stdout: '', stderr: null, writes: 1 }, { code: 0, stdout: '', stderr: '', writes: -1 },
     { code: 0, stdout: '', stderr: '', writes: 1.5 }, { code: 0.5, stdout: '', stderr: '', writes: 1 },
   ]) {
-    const { driver } = odd({ invoke: async () => result });
-    await refused(driver.reload(), { reason: 'result', writes: 0, ambiguous: true });
+    const { serviceController } = odd({ invoke: async () => result });
+    await refused(serviceController.reload(), { reason: 'result', writes: 0, ambiguous: true });
   }
 });
 
@@ -607,8 +684,8 @@ test('a malformed publish or remove result is refused as ambiguous and a write c
     [{ snapshot: symlink({ objectKind: 'daemon-dropin' }), writes: 2 }, { reason: 'snapshot', writes: 2, ambiguous: true }],
     [{ snapshot: symlink({ state: 'absent', target: null }), writes: 2 }, { reason: 'publish', writes: 2, ambiguous: true }],
   ]) {
-    const { driver } = odd({ native: { publish_linux_service_object: () => result } });
-    await refused(driver.enable(), fields);
+    const { serviceController } = odd({ native: { publish_linux_service_object: () => result } });
+    await refused(serviceController.enable(), fields);
   }
   const present = symlink();
   const absent = (state) => ({ ...present, state, target: null });
@@ -619,18 +696,18 @@ test('a malformed publish or remove result is refused as ambiguous and a write c
     [{ snapshot: present, writes: 1 }, { reason: 'remove', writes: 1, ambiguous: true }],
     [{ snapshot: absent('directory'), writes: 1 }, { reason: 'remove', writes: 1, ambiguous: true }],
   ]) {
-    const { driver } = odd({ native: { remove_linux_service_object: () => result } });
-    await refused(driver.unlinkEnablement(present), fields);
+    const { serviceController } = odd({ native: { remove_linux_service_object: () => result } });
+    await refused(serviceController.unlinkEnablement(present), fields);
   }
-  const { driver } = odd({ native: { remove_linux_service_object: () => ({ snapshot: absent('parent-absent'), writes: 1 }) } });
-  assert.equal((await driver.unlinkEnablement(present)).snapshot.state, 'parent-absent');
+  const { serviceController } = odd({ native: { remove_linux_service_object: () => ({ snapshot: absent('parent-absent'), writes: 1 }) } });
+  assert.equal((await serviceController.unlinkEnablement(present)).snapshot.state, 'parent-absent');
 });
 
 test('a drop-in publish whose result bytes differ from the rendered bytes is refused as ambiguous', async () => {
-  const { driver } = odd({ native: { publish_linux_service_object: (scope, kind, bytes) => ({
+  const { serviceController } = odd({ native: { publish_linux_service_object: (scope, kind, bytes) => ({
     snapshot: { ...rig().fake.snapshot('daemon-dropin'), state: 'file', bytes: Buffer.from(`${bytes}x`) }, writes: 2,
   }) } });
-  await refused(driver.publishDropin({ restart: 'no', release: RELEASE, expected: null }), { reason: 'publish', writes: 2, ambiguous: true });
+  await refused(serviceController.publishDropin({ restart: 'no', release: RELEASE, expected: null }), { reason: 'publish', writes: 2, ambiguous: true });
 });
 
 test('a failed native call keeps its write count and ambiguity, and an unknown field is not copied', async () => {
@@ -641,32 +718,32 @@ test('a failed native call keeps its write count and ambiguity, and an unknown f
     [{ writes: -4 }, { writes: 0, ambiguous: false }],
     [{ writes: 1, reason: 'native-reason' }, { writes: 1, reason: 'native-reason' }],
   ]) {
-    const { driver } = odd({ native: { publish_linux_service_object: () => {
+    const { serviceController } = odd({ native: { publish_linux_service_object: () => {
       throw Object.assign(new Error('x'), { code: 'SERVICE_IO_FAILED', ...fields });
     } } });
-    await refused(driver.enable(), { nativeCode: 'SERVICE_IO_FAILED', ...expected });
+    await refused(serviceController.enable(), { nativeCode: 'SERVICE_IO_FAILED', ...expected });
   }
-  const { driver } = odd({ native: { publish_linux_service_object: () => { throw new Error('plain'); } } });
-  await refused(driver.enable(), { nativeCode: null, writes: 0, ambiguous: false, reason: 'publish' });
+  const { serviceController } = odd({ native: { publish_linux_service_object: () => { throw new Error('plain'); } } });
+  await refused(serviceController.enable(), { nativeCode: null, writes: 0, ambiguous: false, reason: 'publish' });
 });
 
 test('a failed invoke keeps its write count and ambiguity', async () => {
-  const { driver } = odd({ invoke: async () => { throw Object.assign(new Error('x'), { code: 'SERVICE_LINUX_SUCCESSOR_COMMAND_REFUSED', writes: 1, ambiguous: false, reason: 'exit' }); } });
-  await refused(driver.start(), { writes: 1, ambiguous: false, reason: 'exit', nativeCode: 'SERVICE_LINUX_SUCCESSOR_COMMAND_REFUSED' });
-  const { driver: other } = odd({ invoke: async () => { throw new Error('plain'); } });
+  const { serviceController } = odd({ invoke: async () => { throw Object.assign(new Error('x'), { code: 'SERVICE_LINUX_SUCCESSOR_COMMAND_REFUSED', writes: 1, ambiguous: false, reason: 'exit' }); } });
+  await refused(serviceController.start(), { writes: 1, ambiguous: false, reason: 'exit', nativeCode: 'SERVICE_LINUX_SUCCESSOR_COMMAND_REFUSED' });
+  const { serviceController: other } = odd({ invoke: async () => { throw new Error('plain'); } });
   await refused(other.start(), { writes: 0, ambiguous: false, reason: 'start' });
 });
 
-test('the driver reaches only its five native calls even when the others exist', async () => {
-  const { driver, fake } = rig();
-  await driver.observe();
+test('the serviceController reaches only its five native calls even when the others exist', async () => {
+  const { serviceController, fake } = rig();
+  await serviceController.observe();
   assert.ok(!names(fake).includes('read_process_facts') && !names(fake).includes('read_boot_id'));
   // Reading any other native name on the fake is logged and throws.
   assert.throws(() => fake.native.terminate_linux_service_cgroup, /outside the seven/);
   assert.equal(fake.calls.at(-1).outside, true);
 });
 
-test('driver leases span async commands and stale session systemd methods refuse before native invocation', async () => {
+test('serviceController leases span async commands and stale session systemd methods refuse before native invocation', async () => {
   let enter;
   let release;
   const entered = new Promise((resolve) => { enter = resolve; });
@@ -676,7 +753,7 @@ test('driver leases span async commands and stale session systemd methods refuse
     await wait;
     return { code: 0, stdout: '', stderr: '', writes: 1 };
   } });
-  const pending = r.driver.reload();
+  const pending = r.serviceController.reload();
   await entered;
   const beforeHandles = r.store.openHandles();
   const beforeCloseCalls = r.store.calls.filter((call) => call.method === 'close_service_handle').length;
@@ -692,16 +769,17 @@ test('driver leases span async commands and stale session systemd methods refuse
 
   const beforeNative = r.fake.calls.length;
   assert.throws(() => r.session.systemd.readCgroup(CGROUP), (error) => error.code === 'SERVICE_LINUX_SUCCESSOR_SESSION_REFUSED');
+  assert.throws(() => r.session.systemd.assertNativeGate(), (error) => error.code === 'SERVICE_LINUX_SUCCESSOR_SESSION_REFUSED');
   assert.equal(r.fake.calls.length, beforeNative, 'a method captured from the session cannot outlive its lease');
   assert.deepEqual(r.session.close(), { released: true });
   assert.equal(r.store.openHandles(), 0);
 });
 
 test('systemd scopes are registered by the session and released in reverse order at session close', async () => {
-  const { driver, fake, session, store } = rig();
-  await driver.observe();
+  const { serviceController, fake, session, store } = rig();
+  await serviceController.observe();
   const opened = fake.calls.filter((call) => call.name === 'open_linux_service_scope').map((call) => call.opened);
-  assert.equal(opened.length, 2);
+  assert.equal(opened.length, 3);
   assert.deepEqual(session.close(), { released: true });
   const closed = fake.calls.filter((call) => call.name === 'close_service_handle').map((call) => call.args[0]);
   assert.deepEqual(closed, [...opened].reverse());
@@ -723,7 +801,7 @@ test('a delayed observe show excludes start, stop and direct session operations 
     }
     return { code: 0, stdout: '', stderr: '', writes: 1 };
   } });
-  const observing = r.driver.observe();
+  const observing = r.serviceController.observe();
   await entered;
   const nativeCalls = r.fake.calls.length;
   const storeCalls = r.store.calls.length;
@@ -733,8 +811,8 @@ test('a delayed observe show excludes start, stop and direct session operations 
     assert.equal(error.ambiguous, false);
     return true;
   };
-  await assert.rejects(r.driver.start(), rejectedByActiveLease);
-  await assert.rejects(r.driver.stop(), rejectedByActiveLease);
+  await assert.rejects(r.serviceController.start(), rejectedByActiveLease);
+  await assert.rejects(r.serviceController.stop(), rejectedByActiveLease);
   assert.throws(() => r.session.readRecord('startup'), rejectedByActiveLease);
   assert.equal(r.fake.calls.length, nativeCalls, 'direct session calls cannot race systemd observation');
   assert.equal(r.store.calls.length, storeCalls, 'direct session calls cannot reach store native exports');

@@ -31,8 +31,8 @@ const fixtureInspector = runInThisContext(`({ performance, setImmediate, APPLICA
   return inspectLinuxSuccessorPublication;
 }`);
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
-const roles = Object.fromEntries(['management', 'bot', 'recovery', 'daemon', 'system'].map((name, index) =>
-  [name, { kind: 'uid', value: `uid:${name === 'system' ? 0 : 1001 + index}` }]));
+const roles = Object.freeze(Object.fromEntries(['management', 'bot', 'recovery', 'daemon', 'system'].map((name, index) =>
+  [name, Object.freeze({ kind: 'uid', value: `uid:${name === 'system' ? 0 : 1001 + index}` })])));
 const inventory = APPLICATION_BUNDLE_INVENTORY_PATH;
 const root = `/opt/gjc-remote/releases/${hash('archive')}`;
 const refusal = 'SERVICE_LINUX_SUCCESSOR_PUBLICATION_REFUSED';
@@ -42,7 +42,7 @@ function fixture({ version = 1, fault, count = 2 } = {}) {
   const handles = new Set();
   const batches = new Map();
   const hashed = [];
-  const state = { scans: 0, opens: 0, inspections: 0, now: 0, acls: [] };
+  const state = { scans: 0, opens: 0, inspections: 0, now: 0, acls: [], externalRoots: [], parentReads: [] };
   const paths = [inventory, 'package.json', 'daemon/index.js', 'daemon/addon.node',
     ...Array.from({ length: count }, (_, index) => `daemon/body-${index}`)];
   const files = Object.freeze(paths.map((path) => Object.freeze({ path, size: path.length, sha256: hash(path),
@@ -86,7 +86,10 @@ function fixture({ version = 1, fault, count = 2 } = {}) {
   const originalListingFingerprint = canonicalJsonHash(listing.map(([path, { kind, identity }]) =>
     ({ path, kind, identityFingerprint: serviceNativeIdentityFingerprint(identity, 'linux') })));
   const native = {
-    verify_exact_service_acl(path, profile) {
+    verify_exact_service_acl(...args) {
+      assert.equal(args.length, 3);
+      const [path, observedRoles, profile] = args;
+      assert.equal(observedRoles, roles);
       const relative = path === root ? '' : path.slice(root.length + 1);
       assert.ok(objects.has(relative));
       assert.equal(profile, objects.get(relative).kind === 'directory' ? 'service-release-directory' :
@@ -96,19 +99,30 @@ function fixture({ version = 1, fault, count = 2 } = {}) {
       if (fault === 'second-acl' && state.scans === 2 && relative === inventory) return false;
       if (fault === 'file-acl' && relative === 'daemon/body-1') return 1;
       if (fault === 'directory-acl' && relative === 'daemon') throw new Error('private ACL error');
+      if (fault === 'ambiguous-acl') throw Object.assign(new Error('private ACL error'), { ambiguous: true });
       return true;
     },
-    open_service_external_root(absolutePath, profile) {
-      assert.ok(absolutePath === root || absolutePath === `${root}/daemon`);
+    open_service_external_root(...args) {
+      assert.equal(args.length, 3);
+      const [absolutePath, profile, observedRoles] = args;
+      assert.equal(observedRoles, roles);
+      assert.equal(absolutePath, root);
       assert.equal(profile, 'sdk-install');
+      if (fault === 'ambiguous-open') throw Object.assign(new Error('private open error'), { ambiguous: true });
       const handle = { id: ++state.opens };
       handles.add(handle);
+      state.externalRoots.push(absolutePath);
       const identity = objects.get(absolutePath.slice(root.length + 1)).identity;
       if (fault === 'root-security' && handle.id === 2) identity.securitySha256 = hash('changed');
       return { handle, profile, absolutePath, rootIdentity: { ...identity }, absence: null, writes: fault === 'writes' ? 1 : 0 };
     },
-    read_service_external_object(handle, path, mode) {
+    read_service_external_object(...args) {
+      assert.equal(args.length, 4);
+      const [handle, path, mode, maximum] = args;
       assert.ok(handles.has(handle));
+      assert.ok(Number.isSafeInteger(maximum) && maximum >= 0);
+      if (fault === 'ambiguous-read') throw Object.assign(new Error('private read error'), { ambiguous: true });
+      if (mode === 'metadata') state.parentReads.push(path);
       if (path === '') {
         state.scans++;
         if (fault === 'timeout') state.now += 300_000;
@@ -131,6 +145,7 @@ function fixture({ version = 1, fault, count = 2 } = {}) {
       const [handle] = handles;
       batches.set(handle, (batches.get(handle) ?? 0) + 1);
       hashed.push(path);
+      if (fault === 'ambiguous-facts') throw Object.assign(new Error('private facts error'), { ambiguous: true });
       const { device, inode, mode, owner } = objects.get(path).identity;
       return { kind: 'linux-file-v1', device, inode: fault === 'raw-identity' ? '777' : inode, mode, owner,
         securitySha256: hash('raw'), size: path.length, sha256: hash(fault === path ? path.toUpperCase() : path) };
@@ -164,7 +179,8 @@ async function refuses(model, inspect = model.inspect) {
     assert.equal(error.code, refusal);
     assert.equal(error.message, refusal);
     assert.equal(error.writes, 0);
-    assert.equal(error.ambiguous, ['close', 'ambiguous'].includes(model.fault));
+    assert.equal(error.ambiguous, ['close', 'ambiguous', 'ambiguous-open', 'ambiguous-read', 'ambiguous-facts',
+      'ambiguous-acl'].includes(model.fault));
     assert.equal(error.cause, undefined);
     return true;
   });
@@ -191,12 +207,16 @@ for (const version of [1, 3]) {
     assert.deepEqual(model.state.acls.sort(), [...paths, ...paths].sort());
     assert.equal(model.state.inspections, 1);
     assert.equal(model.handles.size, 0);
+    assert.ok(model.state.externalRoots.every((path) => path === root));
+    assert.deepEqual(model.state.parentReads, ['daemon']);
   });
 }
 
 for (const fault of ['empty', 'extra', 'missing', 'alias', 'executable', 'owner', 'writable', 'root', 'root-security',
   'metadata', 'selection-security', 'recreated', 'raw-identity', 'daemon/body-1', inventory, 'sdk', 'close',
-  'ambiguous', 'abort', 'timeout', 'writes', 'root-acl', 'second-acl', 'file-acl', 'directory-acl']) {
+  'ambiguous', 'ambiguous-open', 'ambiguous-read', 'ambiguous-facts', 'ambiguous-acl', 'abort', 'timeout',
+  'writes', 'root-acl',
+  'second-acl', 'file-acl', 'directory-acl']) {
   test(`publication refuses ${fault} without leaking handles or diagnostics`, async () => {
     const model = fixture({ fault });
     await refuses(model);
@@ -210,6 +230,7 @@ test('invalid target, roles, deadline controls, inspection or original digest ca
     (input) => { input.candidate.manifest.target.architecture = 'arm64'; },
     (input) => { input.candidate.manifest.target.platform = 'win32'; },
     (input) => { input.roles = { ...roles, daemon: roles.bot }; },
+    (input) => { input.roles = Object.fromEntries(Object.entries(roles)); },
     (input) => { input.binding.bindingFingerprint = hash('other'); },
     (input) => { input.signal = { aborted: false }; },
     (input) => { input.signal = AbortSignal.abort(); },
