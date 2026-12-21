@@ -19,7 +19,7 @@ function record(value, keys) {
 
 /**
  * Absence-only manager authority. It needs no store, locks, configuration or
- * mutation driver. H separately pins this exact show projection to the unit
+ * mutation service controller. H separately pins this exact show projection to the unit
  * derived from the validated request; neither exit status nor stderr is ever
  * translated into missing service evidence.
  */

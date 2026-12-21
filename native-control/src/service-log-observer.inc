@@ -8,7 +8,7 @@
 // proves byte continuity by file identity plus a SHA-256 of every observed
 // prefix.
 //
-// The driver passes `--log-rotate bytes=1048576`: flexi_logger rotates only
+// The service controller passes `--log-rotate bytes=1048576`: flexi_logger rotates only
 // after a write crosses the limit, so the half-size rotation leaves headroom
 // under the 2 MiB per-file cursor bound for the record that crosses it.
 //

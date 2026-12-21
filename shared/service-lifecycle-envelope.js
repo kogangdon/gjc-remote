@@ -543,7 +543,7 @@ const packageInstallSteps = [
   ["publication-observed", "observed"],
   ["release-published", "observed"],
   // Fresh daemon: template, drop-in directory, drop-in, daemon-reload.
-  // The lifecycle's transition intent starts the driver's first action.
+  // The lifecycle's transition intent starts the service controller's first action.
   ...packageAction("transition-marker-intent"),
   ...packageAction("transition-marker-intent"),
   ...packageAction("transition-marker-intent"),

@@ -189,7 +189,7 @@ const receiptBindings = new WeakMap();
 const publicationBindings = new WeakMap();
 const locationIntentBindings = new WeakMap();
 const publishedLocationBindings = new WeakMap();
-const driverLockBindings = new WeakMap();
+const serviceControllerLockBindings = new WeakMap();
 const linuxControlRootReaders = new WeakMap();
 const LOCATION_INTENT_KEYS = Object.freeze([
   'schemaVersion',
@@ -642,16 +642,16 @@ export function runWithServiceStatusCheckpointsInternal(checkpoint, operation) {
   return statusCheckpoints.run({ checkpoint, stopped: false, primary: undefined }, operation);
 }
 
-export function recordServiceCleanupOutcomeInternal(subject, hasPrimary, primary, cleanupFailures = [], session = null, writes = null, driver = null) {
+export function recordServiceCleanupOutcomeInternal(subject, hasPrimary, primary, cleanupFailures = [], session = null, writes = null, serviceController = null) {
   const sessionOutcome = objectKey(session) ? cleanupOutcomes.get(session) : null;
-  const driverOutcome = objectKey(driver) ? cleanupOutcomes.get(driver) : null;
+  const serviceControllerOutcome = objectKey(serviceController) ? cleanupOutcomes.get(serviceController) : null;
   const sources = new Set();
   const include = (outcome) => {
     if (!outcome) return;
     for (const source of outcome.sources ?? [outcome]) sources.add(source);
   };
   include(sessionOutcome);
-  include(driverOutcome);
+  include(serviceControllerOutcome);
   for (const error of cleanupFailures) {
     const outcome = objectKey(error) ? cleanupOutcomes.get(error) : null;
     if (outcome?.report) include(outcome);
@@ -680,9 +680,9 @@ export function recordServiceCleanupOutcomeInternal(subject, hasPrimary, primary
   return evidence;
 }
 
-// Private JS driver seam. It shares Calls' acquisition/dependency ledger and
+// Private JS service controller seam. It shares Calls' acquisition/dependency ledger and
 // synchronous CHECK boundary; borrowed store locks never enter this owner.
-export function createServiceDriverCallsInternal(native, subject, writeReceipts = []) {
+export function createServiceControllerCallsInternal(native, subject, writeReceipts = []) {
   const calls = new Calls(native, subject);
   calls.writeReceipts = new Set(writeReceipts);
   return Object.freeze({
@@ -1575,7 +1575,7 @@ export function takeLinuxInstallClaimInternal(token, candidate) {
   return claim;
 }
 
-// The genuine session and candidate are both required. Nothing on the driver's
+// The genuine session and candidate are both required. Nothing on the service controller's
 // lock handoff, or on a copied session, can recover this single-use operation.
 export function bindLinuxPackageAcquisitionInternal(session, candidate, source, createdAt) {
   const bind = packageAcquisitions.get(session);
@@ -1827,7 +1827,7 @@ class Session {
   #plannedArtifactLocations = new Map();
   #reusedApplicationPublications = new Map();
   #observedSharedTemplateBindings = new Set();
-  #driverLockHandoff;
+  #serviceControllerLockHandoff;
   #provisionalMetadata = null;
   #metadataPairMutation = false;
   #registrationSnapshot;
@@ -1855,14 +1855,14 @@ class Session {
     this.#history = history;
     this.#registrationSnapshot = registrationSnapshot;
     // The handles are never exposed through a general store API.  This
-    // capability is handed only to a driver created for this session and is
+    // capability is handed only to a service controller created for this session and is
     // branded so a caller cannot manufacture an equivalent authority object.
-    this.#driverLockHandoff = Object.freeze({
+    this.#serviceControllerLockHandoff = Object.freeze({
       artifact: this.#artifact.handle,
       sharedTemplate: this.#shared.handle,
       serviceKey: this.#service.handle,
     });
-    driverLockBindings.set(this.#driverLockHandoff, { token: this.#token });
+    serviceControllerLockBindings.set(this.#serviceControllerLockHandoff, { token: this.#token });
   }
 
   publicApi() {
@@ -1874,7 +1874,7 @@ class Session {
       architecture: this.#config.architecture,
       get writes() { return self.#calls.writes; },
       getVerifiedLinuxControlRootBinding: (...args) => self.getVerifiedLinuxControlRootBinding(args),
-      handoffDriverLocks: () => self.handoffDriverLocks(),
+      handoffServiceControllerLocks: () => self.handoffServiceControllerLocks(),
       close: () => self.close(),
       readManifest: (slot) => self.readManifest(slot),
       publishManifest: (slot, value, expected) => self.publishManifest(slot, value, expected),
@@ -7437,13 +7437,13 @@ class Session {
     }));
   }
 
-  handoffDriverLocks() {
+  handoffServiceControllerLocks() {
     this.#ensureOpen('handoff_driver_locks');
-    const binding = driverLockBindings.get(this.#driverLockHandoff);
+    const binding = serviceControllerLockBindings.get(this.#serviceControllerLockHandoff);
     if (!binding || binding.token !== this.#token) {
       throwStore('SERVICE_STALE', 'handoff_driver_locks', this.#calls.writes);
     }
-    return this.#driverLockHandoff;
+    return this.#serviceControllerLockHandoff;
   }
 
   readSiblingReferences() {
@@ -7469,7 +7469,7 @@ class Session {
       // and deliberately empty reference records are not live siblings and
       // must never be forwarded as native service identities.
       if (receipt.value.component !== 'daemon' || receipt.value.current === null) continue;
-      // Linux drivers need only the service identity.  The identity list is
+      // Linux service controllers need only the service identity.  The identity list is
       // derived under the artifact lock and is immutable for this session;
       // callers cannot supply a sibling list of their own.
       siblings.push(Object.freeze({ serviceKey }));

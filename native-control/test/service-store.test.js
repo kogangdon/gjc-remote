@@ -55,7 +55,7 @@ const pinnedInstallation = await createPinnedDeploymentInstallation({
 });
 after(() => pinnedInstallation.dispose());
 const { SERVICE_STORE_LAYOUT, createServiceStore, getServiceCleanupEvidenceInternal, projectServiceCleanupInternal, runWithServiceStatusCheckpointsInternal } = pinnedInstallation.store;
-const { createServiceDriverCallsInternal, observeServiceCleanupOutcomeInternal, recordServiceCleanupOutcomeInternal } = pinnedInstallation.store;
+const { createServiceControllerCallsInternal, observeServiceCleanupOutcomeInternal, recordServiceCleanupOutcomeInternal } = pinnedInstallation.store;
 
 // This suite is an in-memory metadata model. It is explicitly not filesystem,
 // lock-kernel, ACL, durability, systemd, SCM, Shawl, or disposable-host evidence.
@@ -2484,12 +2484,12 @@ async function daemonFirstInstallReferenceModel(failure = null) {
       };
     },
     compatibility: () => { assert.equal(session.readJournal().entries.length, 0); },
-    observeApplication: () => assert.fail('the modeled driver does not execute an application'),
+    observeApplication: () => assert.fail('the modeled service controller does not execute an application'),
     planResource: ({ release }) => {
       assert.equal(release.entrypointPath, `/opt/gjc-remote/releases/${manifest.archive.sha256}/${manifest.entrypoints.daemon}`);
       return { trial, final };
     },
-    driver: {
+    serviceController: {
       writes: 0,
       probeInitialInstall: () => ({ platformPhase: 'absent' }),
       probe: () => ({ platformPhase: 'final', resourceFingerprint: final.resourceFingerprint }),
@@ -8061,7 +8061,7 @@ function windowsStartupStoreModel({ operation = null, prepareOnly = false, curre
     }
   }
   // Actual Store with fake native records: distinct trial OS, final OS, and
-  // final service-proof domains, not an integrated Windows driver/SCM run.
+  // final service-proof domains, not an integrated Windows service controller/SCM run.
   const published = nextJournal(operation === null ? installed.committed : installed.transaction, 'resource-published', 'observed');
   session.appendJournal(published);
   const captured = trialBoundaryFor(published, installed.resource);
@@ -8520,7 +8520,7 @@ test('model: session cleanup follows actual reverse acquisition and caches confi
   const start = fake.ownedHandles.length;
   const session = store.openReadOnly();
   const owned = fake.ownedHandles.slice(start).filter((handle) => !handle.closed);
-  const locks = session.handoffDriverLocks();
+  const locks = session.handoffServiceControllerLocks();
   const attempts = fake.closeAttempts.length;
   const report = session.close();
   assert.deepEqual(fake.closeAttempts.slice(attempts), owned.slice().reverse());
@@ -8570,14 +8570,14 @@ for (const closesBeforeThrow of [false, true]) {
     expectCode(() => session.close(), 'SERVICE_IO_FAILED');
     assert.equal(fake.closeAttempts.length, count);
     assert.deepEqual(getServiceCleanupEvidenceInternal(session).cleanup, report);
-    expectCode(() => session.handoffDriverLocks(), 'SERVICE_PENDING');
+    expectCode(() => session.handoffServiceControllerLocks(), 'SERVICE_PENDING');
     assert.equal(session.writes, 0);
   });
 }
 
 test('model: partial close advances only unattempted resources after an outstanding borrow releases', () => {
   const model = committedScratchResidue();
-  const locks = model.session.handoffDriverLocks();
+  const locks = model.session.handoffServiceControllerLocks();
   const access = model.session.openArtifactAccess({
     purpose: 'application', manifest: model.deployment.manifest, transaction: model.reserved,
   });
@@ -8585,7 +8585,7 @@ test('model: partial close advances only unattempted resources after an outstand
   expectCode(() => model.session.close(), 'SERVICE_PENDING');
   assert.equal(model.fake.closeAttempts.length, attempts);
   assert.equal(getServiceCleanupEvidenceInternal(model.session).cleanup.attemptedUnconfirmed, 0);
-  assert.equal(model.session.handoffDriverLocks(), locks, 'a refused close has not begun session settlement');
+  assert.equal(model.session.handoffServiceControllerLocks(), locks, 'a refused close has not begun session settlement');
   access.close();
   const released = model.fake.closeAttempts.slice(attempts);
   assert.ok(released.length > 0);
@@ -9198,10 +9198,10 @@ test('model: concurrent actual Calls observers retain distinct final cleanup sna
   assert.equal(first.evidence().cleanup.attemptedUnconfirmed, 1, 'later store/error aliases must not replace the first dispatch snapshot');
 });
 
-test('model: driver Calls publishes post-construction writes and final uncertain cleanup into a fresh observer', () => {
+test('model: service controller Calls publishes post-construction writes and final uncertain cleanup into a fresh observer', () => {
   const subject = {};
-  const primary = Object.freeze(new Error('private driver primary'));
-  const calls = createServiceDriverCallsInternal({
+  const primary = Object.freeze(new Error('private service controller primary'));
+  const calls = createServiceControllerCallsInternal({
     open_linux_service_scope() { return { handle: {}, writes: 2 }; },
     close_service_handle() { throw nativeError('SERVICE_IO_FAILED', 'close_service_handle', 3, true); },
   }, subject);
@@ -9309,11 +9309,11 @@ for (const accessorBacked of [false, true]) {
   }
 }
 
-test('model: nested driver spans reuse dependency edges and leave successful outer work admitted', () => {
+test('model: nested service controller spans reuse dependency edges and leave successful outer work admitted', () => {
   const subject = {};
   const closed = [];
   const borrowed = {};
-  const calls = createServiceDriverCallsInternal({
+  const calls = createServiceControllerCallsInternal({
     open_linux_service_scope(parent) { return { handle: { parent }, writes: 0 }; },
     close_service_handle(handle) { closed.push(handle); },
   }, subject);
@@ -9335,7 +9335,7 @@ test('model: nested uncertainty blocks its parent, closes independent scopes and
   const subject = {};
   const attempted = [];
   let child;
-  const calls = createServiceDriverCallsInternal({
+  const calls = createServiceControllerCallsInternal({
     open_linux_service_scope(parent) { return { handle: { parent }, writes: 0 }; },
     close_service_handle(handle) {
       attempted.push(handle);
@@ -9363,7 +9363,7 @@ test('model: nested uncertainty blocks its parent, closes independent scopes and
 test('model: combined cleanup projection deduplicates constituent reports and retains bounded failures', () => {
   const makeOwner = (count) => {
     const subject = {};
-    const calls = createServiceDriverCallsInternal({
+    const calls = createServiceControllerCallsInternal({
       open_linux_service_scope() { return { handle: {}, writes: 0 }; },
       close_service_handle() { throw Object.assign(new Error('private close'), { code: 'SERVICE_IO_FAILED', writes: 1 }); },
     }, subject);
@@ -9373,18 +9373,18 @@ test('model: combined cleanup projection deduplicates constituent reports and re
     return subject;
   };
   const session = makeOwner(5);
-  const driver = makeOwner(6);
+  const serviceController = makeOwner(6);
   const previousOperation = {};
-  recordServiceCleanupOutcomeInternal(previousOperation, false, undefined, [], session, 11, driver);
+  recordServiceCleanupOutcomeInternal(previousOperation, false, undefined, [], session, 11, serviceController);
   const subject = {};
-  const evidence = recordServiceCleanupOutcomeInternal(subject, false, undefined, [previousOperation, session, driver], session, 11, driver);
+  const evidence = recordServiceCleanupOutcomeInternal(subject, false, undefined, [previousOperation, session, serviceController], session, 11, serviceController);
   assert.equal(evidence.writes, 11);
   assert.equal(evidence.cleanup.total, 11);
   assert.equal(evidence.cleanup.attemptedUnconfirmed, 11);
   assert.equal(evidence.cleanup.failures.length, 8);
   assert.equal(evidence.cleanup.omittedFailures, 3);
   assert.equal(JSON.stringify(evidence).includes('private'), false);
-  const sameOwner = recordServiceCleanupOutcomeInternal({}, false, undefined, [driver], driver, 6, driver);
+  const sameOwner = recordServiceCleanupOutcomeInternal({}, false, undefined, [serviceController], serviceController, 6, serviceController);
   assert.equal(sameOwner.cleanup.total, 6);
   assert.equal(sameOwner.writes, 6);
 });

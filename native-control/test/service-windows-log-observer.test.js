@@ -11,7 +11,7 @@ import {
   validateServiceCursorSet,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { capabilities, capabilitySignatures } from '../src/capabilities.js';
-import { WINDOWS_DRIVER_LIMITS } from '../src/service-windows.js';
+import { WINDOWS_SERVICE_CONTROLLER_LIMITS } from '../src/service-windows.js';
 
 const require = createRequire(import.meta.url);
 const read = (relative) => readFileSync(fileURLToPath(new URL(relative, import.meta.url)), 'utf8');
@@ -131,14 +131,14 @@ test('native log observer bounds match the shared cursor contract and Shawl rota
   assert.equal(constant('kLogObserverCursorBytes'), SERVICE_LIFECYCLE_LIMITS.startupCursorBytes);
   assert.equal(constant('kLogObserverPartialLineBytes'), SERVICE_LIFECYCLE_LIMITS.startupPartialLineBytes);
   assert.equal(constant('kLogObserverFilesPerFamily'), SERVICE_LIFECYCLE_LIMITS.startupCursorFilesPerFamily);
-  assert.ok(WINDOWS_DRIVER_LIMITS.logReadBytes <= constant('kLogObserverPageBytes'));
+  assert.ok(WINDOWS_SERVICE_CONTROLLER_LIMITS.logReadBytes <= constant('kLogObserverPageBytes'));
   // flexi_logger rotates only after a write crosses the size criterion, so a
   // full-cap rotation would publish rotated files the cursor cannot represent.
-  assert.ok(WINDOWS_DRIVER_LIMITS.logRotateBytes * 2 <= SERVICE_LIFECYCLE_LIMITS.startupCursorFileBytes);
-  assert.ok(addon.includes(`"--log-rotate", "bytes=${WINDOWS_DRIVER_LIMITS.logRotateBytes}", "--log-retain",`));
-  assert.ok(addon.includes(`"--log-retain",\n    "${WINDOWS_DRIVER_LIMITS.logRetain}", "--"`));
+  assert.ok(WINDOWS_SERVICE_CONTROLLER_LIMITS.logRotateBytes * 2 <= SERVICE_LIFECYCLE_LIMITS.startupCursorFileBytes);
+  assert.ok(addon.includes(`"--log-rotate", "bytes=${WINDOWS_SERVICE_CONTROLLER_LIMITS.logRotateBytes}", "--log-retain",`));
+  assert.ok(addon.includes(`"--log-retain",\n    "${WINDOWS_SERVICE_CONTROLLER_LIMITS.logRetain}", "--"`));
   // Retained rotated files plus the live file fit the per-family cursor.
-  assert.ok(WINDOWS_DRIVER_LIMITS.logRetain + 1 <= SERVICE_LIFECYCLE_LIMITS.startupCursorFilesPerFamily);
+  assert.ok(WINDOWS_SERVICE_CONTROLLER_LIMITS.logRetain + 1 <= SERVICE_LIFECYCLE_LIMITS.startupCursorFilesPerFamily);
 });
 
 test('Shawl 1.9.0 family names classify exactly and rotated names sort chronologically', () => {

@@ -123,7 +123,7 @@ test("package transactions require exact V3 scope and publication phase evidence
   }
 });
 
-test("fresh V3 journal admits every durable prefix and only complete driver actions before commit", () => {
+test("fresh V3 journal admits every durable prefix and only complete service controller actions before commit", () => {
   const fields = packageTransactionFields();
   function journal(transitionCount, activationCount) {
     const entries = [];

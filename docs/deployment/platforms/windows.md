@@ -247,7 +247,7 @@ full SHA-256 of exact UTF-8 bytes.
 The selected primary supervisor is Shawl v1.9.0. Its tested distributed binary is unsigned, so it is **not** production provenance evidence. Before use, the release owner must record the source release, exact executable SHA-256, signature/provenance status, and protected staging path; the known hash alone is not provenance. No Shawl installer or service-registration script is checked in.
 
 The repository contains the source-level lifecycle CLI, orchestration,
-protected store, Linux/Windows driver contracts, and fake-native transaction
+protected store, Linux/Windows service controller contracts, and fake-native transaction
 tests. These artifacts establish the source contract only; signed deployment
 assets, production signing/trust, real systemd or SCM mutation, and
 disposable-host evidence remain unclaimed.
@@ -326,10 +326,10 @@ remains immutable and continues using ProgramData for inventory/native-reader
 state. rc.9 was deployed; its CLI and SDK archive contents matched the signed
 release, application signatures were verified, and protected ACLs were
 verified. The canonical Windows SCM install was refused before journal
-creation with `SERVICE_INVALID` and zero writes because the JS driver rejected
+creation with `SERVICE_INVALID` and zero writes because the JS service controller rejected
 valid opaque native lock handles. No SCM mutation occurred, and no service was
 installed or qualified. Published rc.10 removes the
-unnecessary JS driver lock-handle input and shape check;
+unnecessary JS service controller lock-handle input and shape check;
 authority validation and lock lifetime remain at the existing native/session
 boundary. It also projects the already-exported `read_win32_boot_clock`
 capability through the `serviceNative` role facade without adding a native ABI
@@ -487,7 +487,7 @@ PID/start-time and post-boundary evidence, not service state alone. See the
 [ADR 0001](../../adr/0001-process-supervision.md), and
 [native-control prerequisites](../../../README.md#local-quick-start).
 
-G003 fake-native driver tests and modeled Windows checks establish contract
+G003 fake-native service controller tests and modeled Windows checks establish contract
 behavior only. They do not prove signed Shawl bytes, production deployment
 keys, SCM mutation, ACL/account behavior, current-run relay, or disposable
 Windows-host evidence. Those human/platform gates remain mandatory before

@@ -178,7 +178,7 @@ manager and process epochs independently. Only qualified V3 read-only status
 can project matching committed ownership; reject mixed or pending evidence
 without writes. Stock status, cleanup and V1 consumers cannot adopt this proof.
 
-Only the private first-install driver interprets systemd 255's unevaluated
+Only the private first-install service controller interprets systemd 255's unevaluated
 state. The exact newly published sentinel or disabled, `Restart=no` trial
 must have no prior start or restart, no live process, and empty typed
 condition and assertion arrays. Two matching manager reads bracket the
@@ -427,7 +427,7 @@ authorization, and cannot activate a writer or advance a service journal.
 
 This ADR approves the contract. The repository now contains source-level
 lifecycle CLI/entrypoint, orchestration, protected-store, acquisition, and
-Linux/Windows fake-driver implementations with contract tests. Those artifacts
+Linux/Windows fake service controller implementations with contract tests. Those artifacts
 are not production evidence: signed deployment assets, a production trust
 root, real systemd/SCM mutation, and disposable-host deployment evidence
 remain unclaimed and require their respective gates.
@@ -589,7 +589,7 @@ described above does not apply to that profile.
 
 Permission denial and the local returned-result checks (shape, classifier
 names, original phase, not-in-trial, or missing transaction) report actual
-cumulative session plus distinct-driver writes,
+cumulative session plus distinct service controller writes,
 including admitted classifier reconciliation. Unsupported/pending results
 remain refused; genuinely write-free earlier stale checks remain zero.
 Existing continuation-authority helper failures and general thrown-classifier
@@ -888,7 +888,7 @@ only its exact byte-equivalent replay may advance the head. After that replay,
 a correctly predecessor-linked later phase with the same complete logical
 identity may advance; recovery does not freeze the transaction at the first
 phase fingerprint. This metadata rule does not certify
-that an OS action occurred: later platform drivers must supply and validate
+that an OS action occurred: later platform service controllers must supply and validate
 their concrete observations before appending the corresponding record.
 
 Application and Shawl floors are independent. Each stores highest reserved
@@ -961,7 +961,7 @@ recovery writes. A manual-cleanup record is absorbing until recovery compares
 its journal-bound complete O-proof fingerprint, the complete supplied O proof,
 and the exact file CAS. The store never adopts a mismatch. Validating that
 canonical proof does not observe or certify SCM/systemd/process state; the
-later platform driver remains responsible for producing the concrete physical
+later platform service controller remains responsible for producing the concrete physical
 observation before it calls the store.
 
 Recovery record authorization distinguishes record provenance from active
@@ -1140,7 +1140,7 @@ command, query, credential, environment, prompt, or log content.
 ## Evidence and remaining gates
 
 The shared schemas, private protected-store implementation, lifecycle
-CLI/entrypoint, acquisition/orchestration, Linux/Windows drivers, fake-native
+CLI/entrypoint, acquisition/orchestration, Linux/Windows service controllers, fake-native
 model tests, and this ADR are contract source, not platform evidence.
 Production support remains blocked until the source implementation is paired
 with the following independently reviewed deployment and evidence gates:
@@ -1153,7 +1153,7 @@ with the following independently reviewed deployment and evidence gates:
    garbage collection integrated with the retained-envelope store and sequence
    floors;
 4. native revision-4 primitives and least-privilege service facade;
-5. production-authorized systemd and SCM/Shawl driver deployments implementing
+5. production-authorized systemd and SCM/Shawl service controller deployments implementing
    every intent/action/observed boundary;
 6. source-level lifecycle orchestration, CLI, recovery fault injection, and
    no-mutation status tests paired with production qualification; and
