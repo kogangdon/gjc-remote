@@ -37,13 +37,18 @@ const inventory = APPLICATION_BUNDLE_INVENTORY_PATH;
 const root = `/opt/gjc-remote/releases/${hash('archive')}`;
 const refusal = 'SERVICE_LINUX_SUCCESSOR_PUBLICATION_REFUSED';
 
-function fixture({ version = 1, fault, count = 2 } = {}) {
+function fixture({ version = 1, fault, count = 2, nested = false, deepCount = 0 } = {}) {
   const controller = new AbortController();
   const handles = new Set();
   const batches = new Map();
   const hashed = [];
-  const state = { scans: 0, opens: 0, inspections: 0, now: 0, acls: [], externalRoots: [], parentReads: [] };
+  const state = { scans: 0, opens: 0, inspections: 0, now: 0, acls: [], externalRoots: [], parentReads: [], externalModes: [] };
+  const deepSegments = deepCount === 0 ? [] : Array.from({ length: 16 }, (_, index) =>
+    `segment-${String(index).padStart(2, '0')}${'x'.repeat(230)}`);
+  const deepDirectory = ['daemon', ...deepSegments].join('/');
   const paths = [inventory, 'package.json', 'daemon/index.js', 'daemon/addon.node',
+    ...(nested ? ['daemon/nested/index.js'] : []),
+    ...Array.from({ length: deepCount }, (_, index) => `${deepDirectory}/deep-body-${index}`),
     ...Array.from({ length: count }, (_, index) => `daemon/body-${index}`)];
   const files = Object.freeze(paths.map((path) => Object.freeze({ path, size: path.length, sha256: hash(path),
     executablePolicy: path.endsWith('.node') ? 'required' : 'forbidden' })));
@@ -64,6 +69,12 @@ function fixture({ version = 1, fault, count = 2 } = {}) {
   }
   add('', true);
   add('daemon', true);
+  if (nested) add('daemon/nested', true);
+  let directory = 'daemon';
+  for (const segment of deepSegments) {
+    directory = `${directory}/${segment}`;
+    add(directory, true);
+  }
   for (const path of paths) add(path, false);
   const rootIdentity = objects.get('').identity;
   const directoryIdentity = { ...rootIdentity, profile: 'service-release-directory', securitySha256: hash('release') };
@@ -84,7 +95,8 @@ function fixture({ version = 1, fault, count = 2 } = {}) {
   if (fault === 'root') rootIdentity.inode = '12345';
   const listing = [...objects].filter(([path]) => path !== '').sort(([a], [b]) => utf8Compare(a, b));
   const originalListingFingerprint = canonicalJsonHash(listing.map(([path, { kind, identity }]) =>
-    ({ path, kind, identityFingerprint: serviceNativeIdentityFingerprint(identity, 'linux') })));
+    ({ path, kind, identityFingerprint: serviceNativeIdentityFingerprint(identity, 'linux') })),
+  { maxNodes: 4 * listing.length + 1, maxBytes: 16 * 1024 * 1024 });
   const native = {
     verify_exact_service_acl(...args) {
       assert.equal(args.length, 3);
@@ -121,8 +133,10 @@ function fixture({ version = 1, fault, count = 2 } = {}) {
       const [handle, path, mode, maximum] = args;
       assert.ok(handles.has(handle));
       assert.ok(Number.isSafeInteger(maximum) && maximum >= 0);
+      assert.ok(['facts', 'directory', 'bytes', 'first-line'].includes(mode), `unsupported Linux external mode: ${mode}`);
+      state.externalModes.push({ handle: handle.id, mode, path });
       if (fault === 'ambiguous-read') throw Object.assign(new Error('private read error'), { ambiguous: true });
-      if (mode === 'metadata') state.parentReads.push(path);
+      if (mode === 'directory' && path !== '') state.parentReads.push({ handle: handle.id, path });
       if (path === '') {
         state.scans++;
         if (fault === 'timeout') state.now += 300_000;
@@ -130,8 +144,10 @@ function fixture({ version = 1, fault, count = 2 } = {}) {
         if (fault === 'abort') controller.abort(new Error('private'));
       }
       const { kind, identity } = objects.get(path);
-      const entries = kind === 'directory' ? listing.filter(([name]) =>
-        (name.includes('/') ? 'daemon' : '') === path).map(([name, row]) =>
+      const entries = kind === 'directory' ? listing.filter(([name]) => {
+        const separator = name.lastIndexOf('/');
+        return (separator < 0 ? '' : name.slice(0, separator)) === path;
+      }).map(([name, row]) =>
         ({ name: name.split('/').at(-1), kind: row.kind, identity: { ...row.identity } })) : null;
       const bytes = mode === 'bytes' ? Buffer.from(fault === 'metadata' ? path.toUpperCase() : path) : null;
       if (mode === 'bytes' && fault === 'selection-security') identity.securitySha256 = hash('new');
@@ -171,7 +187,24 @@ function fixture({ version = 1, fault, count = 2 } = {}) {
     },
   });
   const input = { native, roles, candidate, binding, originalListingFingerprint, signal: controller.signal };
-  return { inspect, input, state, handles, rootIdentity, hashed, paths, batches, fault };
+  return { inspect, input, state, handles, rootIdentity, hashed, paths, batches, fault, native, binding, deepDirectory };
+}
+
+function selectionParentReads(model) {
+  const selectedHandles = new Set([...model.batches.keys()].map((handle) => handle.id));
+  return model.state.parentReads.filter(({ handle }) => selectedHandles.has(handle)).map(({ path }) => path);
+}
+
+function scanFixtureTree(model) {
+  const opened = model.native.open_service_external_root(root, 'sdk-install', roles);
+  const initial = { handle: opened.handle, identity: opened.rootIdentity,
+    identityFingerprint: serviceNativeIdentityFingerprint(opened.rootIdentity, 'linux', 'service-sdk-install-directory') };
+  try {
+    const reader = { ...model.native, open_service_external_root(path, profile) {
+      return model.native.open_service_external_root(path, profile, roles);
+    } };
+    return scanLinuxPublicationTree(reader, { installationRoot: root, roles }, initial);
+  } finally { model.native.close_service_handle(opened.handle); }
 }
 
 async function refuses(model, inspect = model.inspect) {
@@ -208,9 +241,37 @@ for (const version of [1, 3]) {
     assert.equal(model.state.inspections, 1);
     assert.equal(model.handles.size, 0);
     assert.ok(model.state.externalRoots.every((path) => path === root));
-    assert.deepEqual(model.state.parentReads, ['daemon']);
+    assert.deepEqual(selectionParentReads(model), ['daemon']);
+    assert.ok(model.state.externalModes.every(({ mode }) => ['facts', 'directory', 'bytes', 'first-line'].includes(mode)));
   });
 }
+
+test('nested publication paths use supported relative directory reads across selection rotation', async () => {
+  const model = fixture({ nested: true, count: 80 });
+  const result = await model.inspect(model.input);
+  assert.equal(result.entryCount, model.paths.length + 2);
+  assert.equal(result.writes, 0);
+  assert.deepEqual(selectionParentReads(model), ['daemon', 'daemon/nested']);
+  assert.deepEqual([...model.batches.values()], [79, 5]);
+  assert.equal(model.handles.size, 0);
+});
+
+test('publication tree rotates after prefix and listed-child charges exhaust native entry history', () => {
+  const model = fixture({ count: 25_000 });
+  const tree = scanFixtureTree(model);
+  assert.equal(tree.entryCount, model.paths.length + 1);
+  assert.ok(model.state.opens > 1);
+  assert.equal(model.handles.size, 0);
+});
+
+test('publication tree rotates by cumulative relative prefix name bytes', () => {
+  const model = fixture({ deepCount: 1_900 });
+  assert.ok(Buffer.byteLength(model.deepDirectory, 'utf8') < 4_096);
+  const tree = scanFixtureTree(model);
+  assert.equal(tree.entryCount, model.paths.length + 17);
+  assert.ok(model.state.opens > 1);
+  assert.equal(model.handles.size, 0);
+});
 
 for (const fault of ['empty', 'extra', 'missing', 'alias', 'executable', 'owner', 'writable', 'root', 'root-security',
   'metadata', 'selection-security', 'recreated', 'raw-identity', 'daemon/body-1', inventory, 'sdk', 'close',

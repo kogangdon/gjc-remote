@@ -6,6 +6,7 @@ import {
   isHex64,
   parseCanonicalJsonBytes,
 } from '@gjc-remote/shared/strict-json';
+import { inspectLinuxSuccessorJournal } from '../../scripts/linux-successor-journal.mjs';
 import {
   buildServiceFloorHistoryIntent,
   buildServiceFloorHistoryState,
@@ -47,6 +48,7 @@ const PREFIX = 'application-linux-x64';
 const COMMITTED_SEQUENCE = 15;
 const TARGET_SEQUENCE = 16;
 const LIMITS = Object.freeze({ maxBytes: 1024 * 1024, maxDepth: 64, maxNodes: 10000 });
+const ANCHOR_LIMITS = Object.freeze({ maxBytes: 16 << 20, maxDepth: 48, maxNodes: 500000 });
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const NONCE = /^[0-9a-f]{32}$/;
 const HISTORY_NAME = /^application-linux-x64-r(?:(0{16})-bootstrap|((?!0{16})[0-9]{16})-(reserve|commit|abandon)-([0-9a-f]{64})-(.+))$/;
@@ -100,6 +102,32 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const same = (left, right) => canonicalJsonHash(left, LIMITS) === canonicalJsonHash(right, LIMITS);
 const clone = (value) => parseCanonicalJsonBytes(canonicalJsonBytes(value, LIMITS), LIMITS);
 const encode = (value) => canonicalJsonBytes(value, LIMITS);
+const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
+const bufferOf = Object.getOwnPropertyDescriptor(typedArray, 'buffer').get;
+const byteLengthOf = Object.getOwnPropertyDescriptor(typedArray, 'byteLength').get;
+
+function ownedBytes(value) {
+  check(Buffer.isBuffer(value) && !types.isProxy(value) && !types.isSharedArrayBuffer(bufferOf.call(value)));
+  const length = byteLengthOf.call(value);
+  check(length > 0 && length <= ANCHOR_LIMITS.maxBytes);
+  const bytes = Buffer.alloc(length);
+  bytes.set(value);
+  return bytes;
+}
+
+function inspectAnchor(documentBytes, retainedBytes) {
+  const documentCopy = ownedBytes(documentBytes);
+  const retainedCopy = ownedBytes(retainedBytes);
+  const document = parseCanonicalJsonBytes(documentCopy, ANCHOR_LIMITS);
+  const retained = parseCanonicalJsonBytes(retainedCopy, ANCHOR_LIMITS);
+  check(exactData(document, ['anchor', 'head', 'entries']) &&
+    exactData(retained, ['anchorFingerprint', 'headFingerprint', 'pendingFingerprint']));
+  const result = inspectLinuxSuccessorJournal(documentCopy, retainedCopy);
+  check(exactData(result, ['scope', 'generation', 'floor', 'removed', 'pending', 'committed']) &&
+    result.scope === 'offline-consistency' && result.generation === 2 && result.floor === COMMITTED_SEQUENCE &&
+    result.removed === false && result.pending === false && result.committed === false);
+  return { document };
+}
 
 function checkTransaction(value) {
   check(exactData(value, ['transactionId', 'transactionNonce', 'transactionFingerprint']) &&
@@ -167,9 +195,12 @@ function readJournal(run, session, stage, transaction) {
     validator(value);
     return value;
   };
+  const entryRecords = [];
   const transactions = journal.entries.map((entry, index) => {
     check(exactData(entry, ['sequence', 'bytes', 'facts']) && entry.sequence === index + 1);
-    return readRecord({ bytes: entry.bytes, facts: entry.facts }, (value) => value);
+    const value = readRecord({ bytes: entry.bytes, facts: entry.facts }, (item) => item);
+    entryRecords.push({ bytes: entry.bytes, facts: entry.facts, value });
+    return value;
   });
   const successorStart = transactions.findIndex((entry) => entry.schemaVersion !== 3);
   const g1Length = successorStart < 0 ? transactions.length : successorStart;
@@ -193,7 +224,7 @@ function readJournal(run, session, stage, transaction) {
     head.serviceGeneration === latest.serviceGeneration && head.transactionId === latest.transactionId &&
     head.transactionNonce === latest.transactionNonce && head.transactionFingerprint === latest.transactionFingerprint &&
     head.previousJournalFingerprint === latest.previousJournalFingerprint);
-  return { g1, successor };
+  return { g1, successor, transactions, entryRecords, head };
 }
 
 function checkSuccessorJournalSuffix(entries, g1, stage, transaction) {
@@ -362,6 +393,24 @@ function checkCurrentRecords(current, entries, journal) {
     committedFloor.committedTransactionNonce === reserved.transactionNonce &&
     committedFloor.committedTransactionFingerprint === reserved.transactionFingerprint &&
     prepared.serviceKey === committed.serviceKey);
+}
+
+function checkIndependentAnchor(anchor, journal, current, entries) {
+  const snapshot = anchor.document.anchor.snapshot;
+  const g1 = snapshot.journalEntries;
+  check(Array.isArray(g1) && (g1.length === 35 || g1.length === 38) &&
+    g1.every((entry, index) => exactData(entry, ['path', 'value', 'facts']) && entry.value.schemaVersion === 3 &&
+      same(entry.value, journal.g1[index]) && same(entry.facts, journal.entryRecords[index].facts)));
+  const expectedTransactions = [...g1.map((entry) => entry.value), ...anchor.document.entries];
+  check(journal.transactions.length === expectedTransactions.length &&
+    journal.transactions.every((transaction, index) => same(transaction, expectedTransactions[index])) &&
+    same(journal.head, anchor.document.head));
+
+  const references = snapshot.records.references.value;
+  check(references.current.artifacts[0].schemaVersion === 3 && same(current.references.value, references) &&
+    same(current.references.facts, snapshot.records.references.facts));
+  check(entries[2]?.revision === 2 && entries[2].action === 'commit' && entries[2].intent !== null &&
+    same(entries[2].intent.value.intendedFloor, snapshot.records.applicationFloor.value));
 }
 
 function checkSuccessorProof(entries, journal, current) {
@@ -660,7 +709,7 @@ function checkEntries(entries, floor, witness, bindings, journal, current) {
   checkSuccessorProof(entries, journal, current);
 }
 
-function load(run, session, actions, stage, transaction) {
+function load(run, session, actions, stage, transaction, anchor) {
   const bindings = readFloorBindings(run, session);
   const floor = readRecord(run, session, 'floor', validateServiceSequenceFloor);
   const witness = readRecord(run, session, 'floor-witness', validateServiceFloorWitness);
@@ -674,8 +723,9 @@ function load(run, session, actions, stage, transaction) {
   }
   const current = readCurrentRecords(run, session);
   const journal = readJournal(run, session, stage, transaction);
+  checkIndependentAnchor(anchor, journal, current, entries);
   checkEntries(entries, floor, witness, bindings, journal, current);
-  return { floor, witness, entries, journal, current };
+  return { floor, witness, entries, journal, current, anchor };
 }
 
 function checkPublished(run, result, bytes, owner) {
@@ -770,7 +820,7 @@ function transition(run, session, current, action, transaction, fields) {
 
   // Everything below reads the physical state back; nothing is taken from memory.
   const actions = [...entries.map((entry) => entry.action), action];
-  const after = load(run, session, actions, action === 'reserve' ? 'reserve' : 'commit', transaction);
+  const after = load(run, session, actions, action, transaction, current.anchor);
   // The facts pin the bytes (sha256 and size are verified on every read). The new state's
   // bytes carry the floor and witness facts written above, and load() ties them to the live
   // files, so only the two history files need their own comparison.
@@ -793,14 +843,15 @@ const COMMIT_ACTIONS = Object.freeze([null, 'reserve', 'commit', 'reserve']);
 
 export function reserveLinuxSuccessorFloor(input) {
   return guarded((state) => {
-    check(exactData(input, ['session', 'transaction', 'candidate']));
+    check(exactData(input, ['session', 'transaction', 'candidate', 'documentBytes', 'retainedBytes']));
     const session = checkSession(input.session);
     const transaction = checkTransaction(input.transaction);
     const { candidate } = input;
     check(exactData(candidate, ['applicationManifestFingerprint', 'releaseSequence']) &&
       isHex64(candidate.applicationManifestFingerprint) && candidate.releaseSequence === TARGET_SEQUENCE);
 
-    const current = load(state, session, RESERVE_ACTIONS, 'reserve', transaction);
+    const current = load(state, session, RESERVE_ACTIONS, 'reserve', transaction,
+      inspectAnchor(input.documentBytes, input.retainedBytes));
     const journalCandidate = current.journal.successor.prepared.plan.candidate;
     check(candidate.releaseSequence === journalCandidate.releaseSequence &&
       candidate.applicationManifestFingerprint === journalCandidate.applicationManifestFingerprint);
@@ -834,14 +885,15 @@ export function reserveLinuxSuccessorFloor(input) {
 
 export function commitLinuxSuccessorFloor(input) {
   return guarded((state) => {
-    check(exactData(input, ['session', 'transaction', 'publication']));
+    check(exactData(input, ['session', 'transaction', 'publication', 'documentBytes', 'retainedBytes']));
     const session = checkSession(input.session);
     const transaction = checkTransaction(input.transaction);
     const { publication } = input;
     check(exactData(publication, ['bindingFingerprint', 'manifestFingerprint']) &&
       isHex64(publication.bindingFingerprint) && isHex64(publication.manifestFingerprint));
 
-    const current = load(state, session, COMMIT_ACTIONS, 'commit', transaction);
+    const current = load(state, session, COMMIT_ACTIONS, 'commit', transaction,
+      inspectAnchor(input.documentBytes, input.retainedBytes));
     const journalPublication = current.journal.successor.publicationObserved.evidence;
     check(publication.bindingFingerprint === journalPublication.bindingFingerprint &&
       publication.manifestFingerprint === journalPublication.manifestFingerprint);

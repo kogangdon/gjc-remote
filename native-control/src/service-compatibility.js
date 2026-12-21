@@ -348,9 +348,10 @@ function parseJson(bytes, maximum, reason) {
   }
 }
 
-function readFile(native, handle, relative, maximum, component, profile, roles, mode = 'bytes') {
+function readFile(native, handle, relative, maximum, component, profile, roles, mode = 'bytes',
+  observe = externalObject) {
   relativePath(relative, 'relative-path', false, rolePlatform(roles));
-  const observation = externalObject(native, handle, relative, mode, maximum);
+  const observation = observe(native, handle, relative, mode, maximum);
   if (observation.kind === 'absent') return observation;
   if (observation.kind !== 'file') refuse('expected-file');
   identityFingerprint(observation.identity, component, profile, false, roles);
@@ -1758,12 +1759,90 @@ const LINUX_PATH_ENV_KEYS = new Set([
   'HOME', 'GJC_CONFIG_DIR', 'PI_CONFIG_DIR', 'GJC_CODING_AGENT_DIR', 'PI_CODING_AGENT_DIR',
   'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
 ]);
-// Native history charges up to 65 prefixes/request and 4096 bytes/prefix.
-// 80 requests plus a final 10,000-child listing fit 64 MiB and 100k charges.
-// File content batches need at most two requests/file and no listing.
+// Selection is capped at 80 signed file entries per open; each handle also
+// tracks the native prefix, child-count, and name-byte history independently.
 const LINUX_PUBLICATION_BATCH_FILES = 80;
+const LINUX_EXTERNAL_HISTORY_LIMITS = Object.freeze({
+  entries: 100_000,
+  nameBytes: 64 * 1024 * 1024,
+});
 const LINUX_BOUND_INSTALL_KEYS = Object.freeze(['generation', 'roles', 'managementGid', 'peerUid', 'peerUrl',
   'scopeFingerprint', 'environmentSha256', 'runtimeSha256', 'target', 'serviceKey', 'source', 'configuration']);
+
+// Mirror PrepareLinuxExternalHistory: request plus opened prefixes, then all
+// listed children; bytes count the relative request and full relative paths.
+function linuxExternalHistoryBase(relative) {
+  const segments = relative === '' ? [] : relative.split('/');
+  let prefix = '';
+  let nameBytes = Buffer.byteLength(relative, 'utf8');
+  for (const segment of segments) {
+    prefix = prefix === '' ? segment : `${prefix}/${segment}`;
+    nameBytes += Buffer.byteLength(prefix, 'utf8');
+  }
+  return { entries: segments.length + 1, nameBytes };
+}
+
+function linuxExternalHistoryCharge(relative, observation) {
+  const charge = linuxExternalHistoryBase(relative);
+  const children = observation.entries;
+  if (children === null) return charge;
+  if (!Array.isArray(children)) refuse('native-directory');
+  for (const value of children) {
+    const entry = exactData(value, DIRECTORY_ENTRY_KEYS);
+    if (!entry || typeof entry.name !== 'string' || !['file', 'directory'].includes(entry.kind)) {
+      refuse('native-directory');
+    }
+    const child = relative === '' ? entry.name : `${relative}/${entry.name}`;
+    charge.nameBytes += Buffer.byteLength(child, 'utf8');
+  }
+  charge.entries += children.length;
+  if (!Number.isSafeInteger(charge.entries) || !Number.isSafeInteger(charge.nameBytes)) refuse('inventory-limit');
+  return charge;
+}
+
+function linuxExternalHistoryExceeded(used, charge) {
+  return charge.entries > LINUX_EXTERNAL_HISTORY_LIMITS.entries ||
+    charge.nameBytes > LINUX_EXTERNAL_HISTORY_LIMITS.nameBytes ||
+    used.entries > LINUX_EXTERNAL_HISTORY_LIMITS.entries - charge.entries ||
+    used.nameBytes > LINUX_EXTERNAL_HISTORY_LIMITS.nameBytes - charge.nameBytes;
+}
+
+function createLinuxPublicationReader(native, binding, initial) {
+  let opened = initial;
+  let used = { entries: 0, nameBytes: 0 };
+  const rotate = () => {
+    const previous = opened;
+    opened = null;
+    if (previous !== initial) closeServiceHandle(native, previous.handle);
+    const next = openRoot(native, binding.installationRoot, 'sdk-install', 'daemon', binding.roles, true);
+    if (next.identityFingerprint !== initial.identityFingerprint) {
+      closeServiceHandle(native, next.handle);
+      refuse('sdk-publication-identity');
+    }
+    opened = next;
+    used = { entries: 0, nameBytes: 0 };
+  };
+  const read = (relative, mode, maximum = 0) => {
+    relativePath(relative, 'relative-path', true, 'linux');
+    const base = linuxExternalHistoryBase(relative);
+    if (linuxExternalHistoryExceeded(used, base)) rotate();
+    if (linuxExternalHistoryExceeded({ entries: 0, nameBytes: 0 }, base)) refuse('inventory-limit');
+    const observation = externalObject(native, opened.handle, relative, mode, maximum);
+    const charge = linuxExternalHistoryCharge(relative, observation);
+    if (linuxExternalHistoryExceeded(used, charge)) refuse('inventory-limit');
+    used.entries += charge.entries;
+    used.nameBytes += charge.nameBytes;
+    return observation;
+  };
+  const close = () => {
+    if (opened && opened !== initial) {
+      const previous = opened;
+      opened = null;
+      closeServiceHandle(native, previous.handle);
+    }
+  };
+  return { read, close };
+}
 
 function linuxPending(reason) {
   throw Object.assign(new Error(`Linux compatibility evidence unavailable: ${reason}`), {
@@ -2164,10 +2243,10 @@ function linuxSourceSubject(subject, manifest, pathSource) {
     sdkExternalStateContractFingerprint: subject.sdkContract.sdkExternalStateContractFingerprint, pathSource });
 }
 
-function readLinuxInstalledFile(native, opened, binding, entry, captured) {
+function readLinuxInstalledFile(native, opened, binding, entry, captured, observe = externalObject) {
   const limit = linuxCaptureLimit(entry.path);
   const observed = readFile(native, opened.handle, entry.path, limit ?? 0,
-    'daemon', 'sdk-install', binding.roles, limit === null ? 'facts' : 'bytes');
+    'daemon', 'sdk-install', binding.roles, limit === null ? 'facts' : 'bytes', observe);
   if (observed.kind !== 'file') refuse('sdk-file-not-in-installation');
   if (((observed.identity.mode & 0o111) !== 0) !== (entry.executablePolicy === 'required')) {
     refuse('sdk-file-profile-drift');
@@ -2245,27 +2324,11 @@ export function assertLinuxPublicationLocations(publication, binding, manifest, 
 // inventory budget, physical alias map or expected directory identities.
 /** @internal Read-only tree projection; does not establish publication. */
 export function scanLinuxPublicationTree(native, binding, initial) {
-  let opened = initial;
-  let remaining = LINUX_PUBLICATION_BATCH_FILES;
-  const read = (relative, mode) => {
-    if (remaining <= 0) {
-      const previous = opened;
-      opened = null;
-      if (previous !== initial) closeServiceHandle(native, previous.handle);
-      opened = openRoot(native, binding.installationRoot, 'sdk-install', 'daemon', binding.roles, true);
-      if (opened.identityFingerprint !== initial.identityFingerprint) refuse('sdk-publication-identity');
-      remaining = LINUX_PUBLICATION_BATCH_FILES;
-    }
-    const result = externalObject(native, opened.handle, relative, mode, 0);
-    remaining -= 1 + (result.entries?.length ?? 0);
-    return result;
-  };
+  const reader = createLinuxPublicationReader(native, binding, initial);
   try {
-    return scanObservedTree(read, initial.identity, 'daemon', 'sdk-install', binding.roles,
+    return scanObservedTree(reader.read, initial.identity, 'daemon', 'sdk-install', binding.roles,
       { entries: 0, markerBytes: 0 }, '');
-  } finally {
-    if (opened && opened !== initial) closeServiceHandle(native, opened.handle);
-  }
+  } finally { reader.close(); }
 }
 
 /** @internal Unbranded projection of selected physical objects; never a complete tree listing. */
@@ -2284,19 +2347,21 @@ export function readLinuxPublicationSelection(native, binding, entries, director
   let expectedRoot = null;
   let rootIdentity = null;
   const withRoot = (inspect) => {
-    const opened = openRoot(native, binding.installationRoot, 'sdk-install', 'daemon', binding.roles, true);
+    const initial = openRoot(native, binding.installationRoot, 'sdk-install', 'daemon', binding.roles, true);
     try {
-      if (!sameLinuxObject(opened.identity, directoryIdentity) ||
-          (expectedRoot !== null && opened.identityFingerprint !== expectedRoot)) refuse('sdk-publication-identity');
-      expectedRoot ??= opened.identityFingerprint;
-      rootIdentity ??= opened.identity;
-      physical.add(physicalObjectKey(opened.identity));
-      return inspect(opened);
-    } finally { closeServiceHandle(native, opened.handle); }
+      if (!sameLinuxObject(initial.identity, directoryIdentity) ||
+          (expectedRoot !== null && initial.identityFingerprint !== expectedRoot)) refuse('sdk-publication-identity');
+      expectedRoot ??= initial.identityFingerprint;
+      rootIdentity ??= initial.identity;
+      physical.add(physicalObjectKey(initial.identity));
+      const reader = createLinuxPublicationReader(native, binding, initial);
+      try { return inspect(initial, reader.read); }
+      finally { reader.close(); }
+    } finally { closeServiceHandle(native, initial.handle); }
   };
   if (!entries.length || entries.length > SERVICE_COMPATIBILITY_LIMITS.inventoryEntries) refuse('inventory-limit');
   for (let index = 0; index < entries.length; index += LINUX_PUBLICATION_BATCH_FILES) {
-    withRoot((opened) => {
+    withRoot((opened, read) => {
       for (const entry of entries.slice(index, index + LINUX_PUBLICATION_BATCH_FILES)) {
         const relative = relativePath(entry.path, 'relative-path', false, 'linux');
         const segments = relative.split('/');
@@ -2309,7 +2374,7 @@ export function readLinuxPublicationSelection(native, binding, entries, director
           }
           chargeBudget(budget, 1, 0);
           if (relativeParents) {
-            const directory = externalObject(native, opened.handle, parent, 'metadata', 0);
+            const directory = read(parent, 'directory');
             if (directory.kind !== 'directory') refuse('sdk-layout-kind');
             remember(parent, 'directory', directory.identity,
               nativeFingerprint(directory.identity, 'service-sdk-install-directory'));
@@ -2321,7 +2386,8 @@ export function readLinuxPublicationSelection(native, binding, entries, director
           }
         }
         chargeBudget(budget, 1, linuxCaptureLimit(relative) === null ? 0 : entry.size);
-        const identity = readLinuxInstalledFile(native, opened, binding, entry, captured);
+        const observe = (_native, _handle, path, mode, maximum) => read(path, mode, maximum);
+        const identity = readLinuxInstalledFile(native, opened, binding, entry, captured, observe);
         remember(relative, 'file', identity, nativeFingerprint(identity, 'service-sdk-install-file'), entry.sha256);
       }
     });

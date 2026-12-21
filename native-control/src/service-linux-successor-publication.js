@@ -173,8 +173,9 @@ export async function inspectLinuxSuccessorPublication(input) {
     const baseline = originalListingFingerprint ?? tree.listingFingerprint;
     await setImmediate();
     check();
-    // Selection derives every parent and rejects aliases. bundle-files.json is
-    // an ordinary non-captured file here, so its actual body is hashed too.
+    // Parent identities use Linux-supported directory observations relative to
+    // the checked release-root handle. Selection also rejects aliases, and
+    // bundle-files.json is hashed as an ordinary non-captured file.
     const { items, captured } = readLinuxPublicationSelection(reader, scope, files, rootIdentity, true);
     requireObservation(items.size === tree.entryCount);
     for (const item of tree.items) {
