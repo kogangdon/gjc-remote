@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { canonicalJsonBytes, canonicalJsonHash } from '../../shared/strict-json.js';
 import { buildServiceTombstone, serviceJournalHeadFingerprint } from '../../shared/service-lifecycle-envelope.js';
 import { linuxSuccessorEvidenceDigest as digest, verifyLinuxSuccessorEvidence } from '../linux-successor-evidence.mjs';
+import { inspectLinuxSuccessorJournal } from '../linux-successor-journal.mjs';
 
 // Builders for chains of the `linux-daemon-successor-sampled-v1` profile. Pure
 // data: no guest, no systemd, no clock. The PID 1 rows are modelled on the
@@ -132,6 +133,54 @@ export function buildSuccessorEvidence(document, options = {}) {
   let processedEntries = 0, previousRecordFingerprint = ZERO, stopCommitment = null,
     checkpointFenceHeadSha256 = null, checkpointRecords = null, checkpointJournalPair = null;
   const invocation = successorInvocation;
+  const physical = { dropin: structuredClone(OBJECTS.dropin), enablementLink: structuredClone(OBJECTS.enablementLink),
+    unitFileState: 'enabled', restart: 'on-failure', needDaemonReload: 'no', dropinVersion: 0 };
+  function changeDropin(label) {
+    physical.dropinVersion++;
+    physical.dropin = { ...OBJECTS.dropin, ino: String(2000 + physical.dropinVersion), sha256: sha(`drop-in ${label}`) };
+  }
+  function applyPhysicalAction(entry) {
+    if (entry.substep !== 'observed') return;
+    switch (entry.action) {
+      case 'unlink-enable':
+        physical.enablementLink = null;
+        physical.unitFileState = 'disabled';
+        break;
+      case 'suppress-old':
+        changeDropin('suppress-old');
+        physical.needDaemonReload = 'yes';
+        break;
+      case 'reload-old':
+      case 'reload-trial':
+      case 'reload-removed':
+        physical.needDaemonReload = 'no';
+        physical.restart = 'no';
+        break;
+      case 'publish-trial':
+        changeDropin('publish-trial');
+        physical.needDaemonReload = 'yes';
+        physical.restart = 'no';
+        break;
+      case 'arm-restart':
+        changeDropin('arm-restart');
+        physical.needDaemonReload = 'yes';
+        break;
+      case 'reload-restart':
+        physical.needDaemonReload = 'no';
+        physical.restart = 'on-failure';
+        break;
+      case 'enable':
+        physical.enablementLink = { ...OBJECTS.enablementLink, ino: '3001', sha256: sha('enablement link enabled') };
+        physical.unitFileState = 'enabled';
+        break;
+      case 'remove-dropin':
+        physical.dropin = null;
+        physical.needDaemonReload = 'yes';
+        break;
+      default:
+        break;
+    }
+  }
   const cursor = value => `s=${SEQNUM_ID};i=${value.toString(16)};b=${boot32};m=${hex(value)};t=${hex(value)};x=${hex(value)}`;
   let lastCursor = cursor(seq);
   function sealIncrementalRecord(record) {
@@ -172,7 +221,8 @@ export function buildSuccessorEvidence(document, options = {}) {
       stopping: { MESSAGE_ID: MESSAGE_ID.stopping, JOB_TYPE: 'stop', MESSAGE: `Stopping ${rowUnit} - gjc daemon...` },
       deactivated: { MESSAGE_ID: MESSAGE_ID.success, MESSAGE: `${rowUnit}: Deactivated successfully.` },
       stopped: { MESSAGE_ID: MESSAGE_ID.stopped, JOB_TYPE: 'stop', JOB_RESULT: 'done', MESSAGE: `Stopped ${rowUnit} - gjc daemon.` },
-      controllerExited: { MESSAGE_ID: MESSAGE_ID.processExit, MESSAGE: 'Main process exited, code=exited, status=1/FAILURE' },
+      controllerExited: { MESSAGE_ID: MESSAGE_ID.processExit,
+        MESSAGE: `${rowUnit}: Main process exited, code=exited, status=1/FAILURE` },
     };
     return { at, row: { PRIORITY: '6', UNIT: rowUnit, _BOOT_ID: boot32, _PID: '1', __SEQNUM_ID: SEQNUM_ID,
       __MONOTONIC_TIMESTAMP: String(at / 1000n), INVOCATION_ID: inv, ...shapes[kind], ...extra } };
@@ -186,17 +236,19 @@ export function buildSuccessorEvidence(document, options = {}) {
     const manager = keep
       ? { ActiveState: 'inactive', ControlGroup: '', ExecMainCode: '1', ExecMainPID: String(keep.pid),
         ExecMainStartTimestampMonotonic: String(20_000_000n + BigInt(epoch) * 1_000_000_000n), ExecMainStatus: '0', InvocationID: inv,
-        LoadState: 'loaded', MainPID: '0', NRestarts: '0', NeedDaemonReload: 'no', Restart: 'no', Result: 'success',
-        SubState: 'dead', UnitFileState: 'disabled' }
+        LoadState: 'loaded', MainPID: '0', NRestarts: '0', NeedDaemonReload: physical.needDaemonReload, Restart: physical.restart, Result: 'success',
+        SubState: 'dead', UnitFileState: physical.unitFileState }
       : alive
       ? { ActiveState: 'active', ControlGroup: `/system.slice/${unit}`, ExecMainCode: '0', ExecMainPID: String(alive.pid),
         ExecMainStartTimestampMonotonic: String(20_000_000n + BigInt(epoch) * 1_000_000_000n), ExecMainStatus: '0', InvocationID: inv, LoadState: 'loaded',
-        MainPID: String(alive.pid), NRestarts: '0', NeedDaemonReload: 'no', Restart: 'no', Result: 'success',
-        SubState: 'running', UnitFileState: 'disabled' }
+        MainPID: String(alive.pid), NRestarts: '0', NeedDaemonReload: physical.needDaemonReload, Restart: physical.restart, Result: 'success',
+        SubState: 'running', UnitFileState: physical.unitFileState }
       : { ActiveState: 'inactive', ControlGroup: '', ExecMainCode: '0', ExecMainPID: '0', ExecMainStartTimestampMonotonic: '0',
         ExecMainStatus: '0', InvocationID: '', LoadState: o.unloaded ? 'not-found' : 'loaded', MainPID: '0', NRestarts: '0',
-        NeedDaemonReload: 'no', Restart: 'no', Result: 'success', SubState: 'dead', UnitFileState: o.unloaded ? '' : 'disabled' };
-    const objects = structuredClone(OBJECTS);
+        NeedDaemonReload: physical.needDaemonReload, Restart: physical.restart, Result: 'success', SubState: 'dead',
+        UnitFileState: o.unloaded ? '' : physical.unitFileState };
+    const objects = { dropin: physical.dropin === null ? null : { ...physical.dropin },
+      enablementLink: physical.enablementLink === null ? null : { ...physical.enablementLink }, template: structuredClone(OBJECTS.template) };
     objects.template.sha256 = journal.templateSha256;
     push('sample', at, { manager, managerLogLevel: 'info', unitLogLevelMax: '-1', process: alive ? { ...alive } : null,
       cgroupExists: alive !== null, objects });
@@ -224,9 +276,11 @@ export function buildSuccessorEvidence(document, options = {}) {
     if (o.checkpoint === null || o.checkpoint.point !== point || checkpointRecord !== null) return;
     const stopCommitment = stop === null ? null : digest({ scope: stop.request.scope, trial: stop.request.trial,
       transaction: stop.request.transaction, socket: stop.request.socket, ordinal: stop.request.ordinal, challenge: stop.request.challenge });
+    if (typeof checkpointHead.fenceHeadSha256 !== 'string') throw new Error('fixture: checkpoint observed fence is missing');
+    sample(lastAt + ms(3), running ? alive() : gone());
     push('checkpoint', lastAt + ms(1), { point, anchorFingerprint: checkpointRetained.anchorFingerprint,
       headFingerprint: checkpointRetained.headFingerprint, pendingFingerprint: checkpointRetained.pendingFingerprint,
-      fenceHeadSha256: ZERO, transaction: { serviceGeneration: checkpointHead.serviceGeneration, operation: checkpointHead.operation,
+      fenceHeadSha256: checkpointHead.fenceHeadSha256, transaction: { serviceGeneration: checkpointHead.serviceGeneration, operation: checkpointHead.operation,
         transactionId: checkpointHead.transactionId, transactionNonce: checkpointHead.transactionNonce },
       stopCommitment, stopExpectedAtNs: stop === null ? null : String(stop.response.stopExpectedAtNs), predecessor: { ...predecessor } });
     checkpointRecord = records.at(-1);
@@ -242,6 +296,7 @@ export function buildSuccessorEvidence(document, options = {}) {
     push('controller-retirement', lastAt + ms(1), { point, predecessor: { ...predecessor },
       loadState: unitState, activeState: unitState === 'not-found' ? 'inactive' : 'failed', mainPid: '0', process: null,
       cgroupExists: false, eventSeqnum: retiredRow.__SEQNUM });
+    sample(lastAt + ms(3), running ? alive() : gone());
     push('handover', lastAt + ms(2), { point, transaction: { serviceGeneration: checkpointHead.serviceGeneration,
       operation: checkpointHead.operation, transactionId: checkpointHead.transactionId, transactionNonce: checkpointHead.transactionNonce },
     delegationSha256: sha('recovery delegation'), checkpointHeadFingerprint: checkpointRetained.headFingerprint,
@@ -354,6 +409,7 @@ export function buildSuccessorEvidence(document, options = {}) {
 
   function emitPublicationRevalidation() {
     sample(lastAt + ms(3), running ? alive() : gone());
+    sample(lastAt + ms(3), running ? alive() : gone());
     push('publication-revalidation', lastAt + ms(1), { ...publicationRevalidation(), fenceHeadSha256: ZERO });
   }
 
@@ -368,6 +424,7 @@ export function buildSuccessorEvidence(document, options = {}) {
       startTicks: o.processes[0].startTicks, cgroup: `/system.slice/${unit}` } });
   function processEntry(entry, index) {
     let at = lastAt + o.spacing;
+    applyPhysicalAction(entry);
     if (entry.action === 'stop-old' && entry.substep === 'observed') {
       if (!running || o.skipStop) throw new Error('fixture: stop needs a running epoch');
       announceStop(entry);
@@ -720,6 +777,21 @@ export function exerciseSuccessorEvidence({ documents, fenceRecordsByScenario })
     assert.throws(() => verifyLinuxSuccessorEvidence(input(built, pair, checkpoint)), invalid);
     rejected++;
   };
+  const rejectLinkedMutation = (pair, mutate, options = {}) => {
+    const built = buildSuccessorEvidence(pair[0], options);
+    mutate(built.records);
+    for (const record of built.records) {
+      if (['g1', 'checkpoint', 'step-fence', 'publication-revalidation'].includes(record.kind)) {
+        record.fenceHeadSha256 = ZERO;
+      }
+    }
+    built.journalPair = bindJournalFences(pair[0], built.records, options);
+    built.headSha256 = sealSuccessorEvidence(built.records);
+    assert.notDeepEqual(built.journalPair, pair);
+    assert.equal(inspectLinuxSuccessorJournal(...built.journalPair).scope, 'offline-consistency');
+    assert.throws(() => verifyLinuxSuccessorEvidence(input(built, pair)), invalid);
+    rejected++;
+  };
   const rejectMutations = (pair, mutations, options = {}, checkpoint = null) => {
     for (const mutate of mutations) {
       const built = buildSuccessorEvidence(pair[0], options);
@@ -767,6 +839,22 @@ export function exerciseSuccessorEvidence({ documents, fenceRecordsByScenario })
     assert.equal(result.assurance, 'sampled');
     assert.equal(result.handover, point);
     assert.equal(result.checkpoint.resumed, true);
+    const stepFences = built.records.filter(record => record.kind === 'step-fence');
+    const boundary = stepFences[JSON.parse(prefix[0]).entries.length - 1];
+    const markerIndex = built.records.findIndex(record => record.kind === 'checkpoint');
+    const retirementIndex = built.records.findIndex(record => record.kind === 'controller-retirement');
+    const handoverIndex = built.records.findIndex(record => record.kind === 'handover');
+    assert.ok(markerIndex > built.records.indexOf(boundary) + 1);
+    assert.equal(built.records[markerIndex - 1].kind, 'excerpt');
+    assert.ok(handoverIndex > retirementIndex + 1);
+    assert.equal(built.records[retirementIndex + 1].kind, 'sample');
+    assert.equal(built.records[retirementIndex + 2].kind, 'excerpt');
+    if (point === 'R1') {
+      const revalidationIndex = built.records.findIndex(record => record.kind === 'publication-revalidation');
+      assert.ok(revalidationIndex > handoverIndex + 3);
+      assert.equal(built.records[revalidationIndex - 2].kind, 'sample');
+      assert.equal(built.records[revalidationIndex - 1].kind, 'excerpt');
+    }
     accepted++;
     return { built, checkpoint };
   };
@@ -785,6 +873,7 @@ export function exerciseSuccessorEvidence({ documents, fenceRecordsByScenario })
 
   reject(documents.r1); // A bare historical prefix is not a pinned checkpoint.
   reject(documents.r2); // `none` cannot leave an open stop at R2.
+  reject(documents.full, { rowEnd: 5n * S }); // stop records delayed beyond the observed excerpt are not complete evidence.
   reject(documents.full, {}, digest({ label: 'unused recovery delegation' }));
   const wrongHead = buildSuccessorEvidence(documents.full[0]);
   wrongHead.headSha256 = digest({ label: 'wrong retained head' });
@@ -799,6 +888,10 @@ export function exerciseSuccessorEvidence({ documents, fenceRecordsByScenario })
   const r1Options = { spacing: 7n * S, checkpoint: { point: 'R1', journal: { document: documents.r1[0], retained: documents.r1[1] },
     continued: true, predecessor: r1.built.predecessor } };
   rejectMutations(documents.r1Full, [
+    records => {
+      const marker = records.find(record => record.kind === 'checkpoint');
+      marker.fenceHeadSha256 = marker.previous;
+    },
     records => { records.find(record => record.kind === 'sample').managerLogLevel = 'debug'; },
     records => {
       const marker = records.findIndex(record => record.kind === 'publication-revalidation');
@@ -832,6 +925,19 @@ export function exerciseSuccessorEvidence({ documents, fenceRecordsByScenario })
       marker.candidate.bindingFingerprint = digest({ label: 'substituted publication binding' });
     },
   ], r1Options, r1.checkpoint);
+  rejectMutation(documents.r1Full, records => {
+    const excerpt = records.find(record => record.kind === 'excerpt' &&
+      record.records.some(row => row.MESSAGE_ID === MESSAGE_ID.processExit));
+    const row = excerpt.records.find(item => item.MESSAGE_ID === MESSAGE_ID.processExit);
+    row.MESSAGE = 'Main process exited, code=exited, status=1/FAILURE';
+  }, r1Options, r1.checkpoint);
+  rejectLinkedMutation(documents.full, records => {
+    for (const position of ['action', 'observed']) {
+      const fence = records.find(record => record.kind === 'step-fence' &&
+        record.nextEntryPosition.action === 'arm-restart' && record.nextEntryPosition.substep === position);
+      records[records.indexOf(fence) - 2].manager.NeedDaemonReload = 'no';
+    }
+  });
   rejectMutation(documents.full, records => {
     const excerpt = records.find(record => record.kind === 'excerpt' &&
       record.records.some(row => row.MESSAGE_ID === MESSAGE_ID.stopping));

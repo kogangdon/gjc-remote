@@ -25,11 +25,14 @@ import {
   buildServiceTransitionProof,
   serviceNativeIdentityFingerprint,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
-import { commitLinuxSuccessorFloor, reserveLinuxSuccessorFloor } from '../src/service-linux-successor-floor.js';
 import { after } from 'node:test';
 import { firstInstallReportFixture } from '../test-fixtures/successor-floor.mjs';
 import { createSuccessorFloorSession } from '../test-fixtures/successor-floor-session.mjs';
+import { createSuccessorFloorUnitSeam, createSuccessorLeaseProof } from '../test-fixtures/successor-lease-proof.mjs';
 import { successorJournalFloorInput } from '../../scripts/test-fixtures/linux-successor-journal.mjs';
+
+const floorUnit = createSuccessorFloorUnitSeam();
+const { commitLinuxSuccessorFloor, reserveLinuxSuccessorFloor } = floorUnit;
 
 const reportFixture35 = await firstInstallReportFixture({ after });
 const reportFixture38 = await firstInstallReportFixture({ after }, { createEnablementDirectory: true });
@@ -560,8 +563,33 @@ function reservedForSuffix(journal, suffix) {
 
 const reserveInput = (world, extra = {}) => ({ session: world.session, transaction: UPDATE_RESERVE, candidate: CANDIDATE,
   documentBytes: world.documentBytes, retainedBytes: world.retainedBytes, ...extra });
-const commitInput = (world, extra = {}) => ({ session: world.session, transaction: UPDATE_COMMIT, publication: PUBLICATION,
-  documentBytes: world.documentBytes, retainedBytes: world.retainedBytes, ...extra });
+const commitInput = (world, extra = {}) => {
+  const entries = parseCanonicalJsonBytes(world.documentBytes).entries;
+  const prepared = entries.find((entry) => entry.action === 'prepared') ?? entries[0];
+  const reserveObserved = entries.find((entry) => entry.action === 'reserve' && entry.substep === 'observed');
+  const publicationObserved = entries.find((entry) => entry.action === 'publish-release' && entry.substep === 'observed');
+  const evidence = publicationObserved?.evidence ?? SUCCESSOR_PUBLICATION;
+  const receipt = floorUnit.issueReceipt(world.session, {
+    transactionId: prepared?.transactionId ?? UPDATE_COMMIT.transactionId,
+    transactionNonce: prepared?.transactionNonce ?? UPDATE_COMMIT.transactionNonce,
+    originalBindingFingerprint: prepared?.references?.current?.bindingFingerprint ?? BINDING_A,
+    preparedFingerprint: prepared?.transactionFingerprint ?? UPDATE_COMMIT.transactionFingerprint,
+    reserveObservedFingerprint: reserveObserved?.transactionFingerprint ?? sha('missing reserve observation'),
+    publicationObservedFingerprint: publicationObserved?.transactionFingerprint ?? sha('missing publication observation'),
+    artifactFingerprint: evidence.artifactFingerprint,
+    bindingFingerprint: evidence.bindingFingerprint,
+    manifestFingerprint: evidence.manifestFingerprint,
+    treeFingerprint: evidence.treeFingerprint,
+  });
+  return { session: world.session, transaction: UPDATE_COMMIT, publication: PUBLICATION, receipt,
+    documentBytes: world.documentBytes, retainedBytes: world.retainedBytes, ...extra };
+};
+const floorRefusedWithoutWrites = (error) => {
+  assert.equal(error.code, 'SERVICE_LINUX_SUCCESSOR_FLOOR_REFUSED');
+  assert.equal(error.writes, 0);
+  assert.equal(error.ambiguous, false);
+  return true;
+};
 
 // --- offline relations of scripts/linux-first-install-snapshot.mjs checkHistory (lines 88-190) -----------------
 // Mirrored by hand because checkHistory is not exported: control file facts (owner, mode, size, digest),
@@ -791,15 +819,22 @@ test('native CONTROL sessions consume generated plan/append/head bytes for 35/38
   ]) {
     await t.test(label, async () => {
       const snapshot = fixture.documents['protected-running.json'].before;
-      const { nativeStore, session, seedJournal } = createSuccessorFloorSession(snapshot);
       const reserveSuffix = parseCanonicalJsonBytes(reserveDocument.documentBytes).entries;
       const reserveEntry = reserveSuffix[0];
       const reserveTransaction = transactionOf(reserveEntry);
       const candidate = { applicationManifestFingerprint: reserveEntry.plan.candidate.applicationManifestFingerprint,
         releaseSequence: reserveEntry.plan.candidate.releaseSequence };
+      const commitSuffix = parseCanonicalJsonBytes(commitDocument.documentBytes).entries;
+      const originalBinding = snapshot.records.references.value.current.artifacts[0];
+      const prepared = commitSuffix.find((entry) => entry.action === 'prepared');
+      assert.equal(originalBinding.schemaVersion, 3, 'A uses the complete package-install binding');
+      assert.equal(originalBinding.bindingFingerprint, prepared.references.current.bindingFingerprint);
+      const leaseProof = createSuccessorLeaseProof({ publication: commitSuffix[6].evidence, originalBinding });
+      const { nativeStore, session, seedJournal } = createSuccessorFloorSession(snapshot,
+        { openSession: leaseProof.openLinuxSuccessorSession });
       try {
         seedJournal(reserveDocument.documentBytes);
-        const reservedResult = await session.withLease(() => reserveLinuxSuccessorFloor({ session,
+        const reservedResult = await session.withLease(() => leaseProof.reserveLinuxSuccessorFloor({ session,
           transaction: reserveTransaction, candidate, documentBytes: reserveDocument.documentBytes,
           retainedBytes: reserveDocument.retainedBytes }));
         assert.equal(reservedResult.revision, 3);
@@ -808,14 +843,76 @@ test('native CONTROL sessions consume generated plan/append/head bytes for 35/38
         assert.equal(parseCanonicalJsonBytes(nativeStore.bytesAt(['floor', 'application-linux-x64.json'])).revision, 3);
         assert.equal(nativeStore.namesAt(['floor', 'history']).length, 4);
 
-        const commitSuffix = parseCanonicalJsonBytes(commitDocument.documentBytes).entries;
         const commitTransaction = transactionOf(commitSuffix[7]);
         const publication = { bindingFingerprint: commitSuffix[6].evidence.bindingFingerprint,
           manifestFingerprint: commitSuffix[6].evidence.manifestFingerprint };
         seedJournal(commitDocument.documentBytes);
-        const committedResult = await session.withLease(() => commitLinuxSuccessorFloor({ session,
+        const missingReceiptBefore = nativeStore.calls.length;
+        await assert.rejects(session.withLease(() => leaseProof.commitLinuxSuccessorFloor({ session,
           transaction: commitTransaction, publication, documentBytes: commitDocument.documentBytes,
-          retainedBytes: commitDocument.retainedBytes }));
+          retainedBytes: commitDocument.retainedBytes })), floorRefusedWithoutWrites);
+        assert.equal(nativeStore.calls.length, missingReceiptBefore, 'a missing receipt reaches no native call');
+
+        const receiptInput = leaseProof.receiptInputForJournal(commitSuffix);
+        const writesBeforeWrongLease = session.writes;
+        const inspectionsBefore = leaseProof.externalRootInspections().length;
+        const staleLeaseReceipt = await session.withLease(() =>
+          leaseProof.inspectLinuxSuccessorPublicationForSession(session, receiptInput));
+        const inspectedRoots = leaseProof.externalRootInspections().slice(inspectionsBefore);
+        const originalRoot = `/opt/gjc-remote/releases/${leaseProof.originalBinding.artifactFingerprint}`;
+        const successorRoot = `/opt/gjc-remote/releases/${leaseProof.binding.artifactFingerprint}`;
+        assert.notEqual(originalRoot, successorRoot, 'A and B are distinct physical publication roots');
+        assert.deepEqual([...new Set(inspectedRoots)].sort(), [originalRoot, successorRoot].sort());
+        assert.equal(inspectedRoots.filter((path) => path === originalRoot).length, 2, 'A is scanned before and after');
+        assert.equal(inspectedRoots.filter((path) => path === successorRoot).length, 2, 'B is scanned before and after');
+        await assert.rejects(session.withLease(() => leaseProof.commitLinuxSuccessorFloor({ session,
+          transaction: commitTransaction, publication, receipt: staleLeaseReceipt,
+          documentBytes: commitDocument.documentBytes, retainedBytes: commitDocument.retainedBytes })), floorRefusedWithoutWrites);
+        assert.equal(session.writes, writesBeforeWrongLease, 'a receipt from an expired lease authorizes no write');
+
+        assert.notEqual(leaseProof.originalBinding.bindingFingerprint, leaseProof.binding.bindingFingerprint,
+          'the receipt binds the original protected A binding separately from published B');
+        const wrongTransactionInput = leaseProof.receiptInputForJournal(commitSuffix, { transactionId: 'tx-other' });
+        const writesBeforeWrongTransaction = session.writes;
+        await session.withLease(async () => {
+          const wrongTransactionReceipt = await leaseProof.inspectLinuxSuccessorPublicationForSession(session,
+            wrongTransactionInput);
+          // The mismatch consumes this receipt before the correctly bound retry.
+          assert.throws(() => leaseProof.commitLinuxSuccessorFloor({ session, transaction: commitTransaction,
+            publication, receipt: wrongTransactionReceipt, documentBytes: commitDocument.documentBytes,
+            retainedBytes: commitDocument.retainedBytes }), floorRefusedWithoutWrites);
+          assert.throws(() => leaseProof.commitLinuxSuccessorFloor({ session, transaction: commitTransaction,
+            publication, receipt: wrongTransactionReceipt, documentBytes: commitDocument.documentBytes,
+            retainedBytes: commitDocument.retainedBytes }), floorRefusedWithoutWrites);
+        });
+        assert.equal(session.writes, writesBeforeWrongTransaction,
+          'a receipt consumed by the wrong transaction cannot be reused with the correct transaction');
+
+        const digestOnlyInput = { ...receiptInput, originalBindingFingerprint: sha('caller-only original A digest') };
+        delete digestOnlyInput.originalCandidate;
+        delete digestOnlyInput.originalBinding;
+        const inspectionsBeforeDigestOnly = leaseProof.externalRootInspections().length;
+        await assert.rejects(session.withLease(() =>
+          leaseProof.inspectLinuxSuccessorPublicationForSession(session, digestOnlyInput)),
+        { code: 'SERVICE_LINUX_SUCCESSOR_SESSION_REFUSED', writes: 0, ambiguous: false });
+        assert.equal(leaseProof.externalRootInspections().length, inspectionsBeforeDigestOnly,
+          'a caller digest without an actual A binding and candidate starts no inspection');
+
+        const writesBeforeWrongPublication = session.writes;
+        await session.withLease(async () => {
+          const publicationReceipt = await leaseProof.inspectLinuxSuccessorPublicationForSession(session, receiptInput);
+          const wrongPublication = { ...publication, bindingFingerprint: sha('another publication binding') };
+          assert.throws(() => leaseProof.commitLinuxSuccessorFloor({ session, transaction: commitTransaction,
+            publication: wrongPublication, receipt: publicationReceipt, documentBytes: commitDocument.documentBytes,
+            retainedBytes: commitDocument.retainedBytes }), floorRefusedWithoutWrites);
+        });
+        assert.equal(session.writes, writesBeforeWrongPublication, 'wrong publication is refused before any floor write');
+
+        const committedResult = await session.withLease(async () => {
+          const receipt = await leaseProof.inspectLinuxSuccessorPublicationForSession(session, receiptInput);
+          return leaseProof.commitLinuxSuccessorFloor({ session, transaction: commitTransaction, publication, receipt,
+            documentBytes: commitDocument.documentBytes, retainedBytes: commitDocument.retainedBytes });
+        });
         assert.equal(committedResult.revision, 4);
         assert.equal(committedResult.writes, 3 + 3 * 2);
         const floor = parseCanonicalJsonBytes(nativeStore.bytesAt(['floor', 'application-linux-x64.json']));
@@ -828,6 +925,7 @@ test('native CONTROL sessions consume generated plan/append/head bytes for 35/38
         session.close();
       }
       assert.equal(nativeStore.openHandles(), 0);
+      assert.equal(leaseProof.openExternalHandles(), 0);
     });
   }
 });
@@ -1024,6 +1122,23 @@ test('reserve refuses malformed inputs without touching the session', async (t) 
 });
 
 // --- commit refusals: zero writes ----------------------------------------------------------------
+
+test('commit requires a one-shot receipt and spends it before any floor write', () => {
+  const missingWorld = reserved();
+  missingWorld.reset();
+  const missingReceipt = commitInput(missingWorld);
+  delete missingReceipt.receipt;
+  assertNoWrites(missingWorld, () => commitLinuxSuccessorFloor(missingReceipt));
+
+  const reuseWorld = reserved();
+  reuseWorld.reset();
+  const input = commitInput(reuseWorld);
+  const wrongPublication = { ...PUBLICATION, bindingFingerprint: sha('mismatching publication') };
+  refused(() => commitLinuxSuccessorFloor({ ...input, publication: wrongPublication }), { writes: 0, ambiguous: false });
+  assert.equal(reuseWorld.mutations, 0);
+  refused(() => commitLinuxSuccessorFloor(input), { writes: 0, ambiguous: false });
+  assert.equal(reuseWorld.mutations, 0, 'the spent receipt cannot authorize a later write');
+});
 
 test('commit refuses a missing, foreign or mismatching reservation without a single write', async (t) => {
   const foreign = { transactionId: 'tx-other', transactionNonce: '3'.repeat(32), transactionFingerprint: sha('other prepared') };

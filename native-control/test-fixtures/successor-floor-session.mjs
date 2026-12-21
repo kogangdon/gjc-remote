@@ -5,7 +5,7 @@ import { createSuccessorStoreNative, SUCCESSOR_FAKE_KEY } from './successor-stor
 const bytesOf = (value) => canonicalJsonBytes(value, { maxDepth: 64, maxNodes: 2_000_000 });
 const entryName = (sequence) => `entry-${String(sequence).padStart(16, '0')}.json`;
 
-export function createSuccessorFloorSession(snapshot) {
+export function createSuccessorFloorSession(snapshot, { openSession = openLinuxSuccessorSession } = {}) {
   const registration = snapshot.records.registration.value;
   const nativeStore = createSuccessorStoreNative({ registration, registrationFacts: snapshot.records.registration.facts });
   const openInput = nativeStore.openInput();
@@ -32,7 +32,7 @@ export function createSuccessorFloorSession(snapshot) {
   }
   nativeStore.seedFile(['transaction', serviceKey, 'head.json'], bytesOf(snapshot.records.journalHead.value), snapshot.records.journalHead.facts);
 
-  const session = openLinuxSuccessorSession({ native: nativeStore.native, ...openInput });
+  const session = openSession({ native: nativeStore.native, ...openInput });
   function seedJournal(documentBytes) {
     const document = parseCanonicalJsonBytes(documentBytes, { maxDepth: 64, maxNodes: 2_000_000 });
     for (const [index, entry] of document.entries.entries()) {

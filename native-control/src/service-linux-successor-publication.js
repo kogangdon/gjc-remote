@@ -1,5 +1,6 @@
 import { performance } from 'node:perf_hooks';
 import { setImmediate } from 'node:timers/promises';
+import { types } from 'node:util';
 import { APPLICATION_BUNDLE_INVENTORY_PATH, DEPLOYMENT_ENVELOPE_LIMITS } from '@gjc-remote/shared/deployment-envelope';
 import { isHex64 } from '@gjc-remote/shared/strict-json';
 import {
@@ -16,14 +17,36 @@ import {
 } from './service-compatibility.js';
 
 const aborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get;
+const BINDING_KEYS = Object.freeze(['schemaVersion', 'kind', 'artifactKind', 'rootKind', 'artifactFingerprint',
+  'manifestFingerprint', 'treeFingerprint', 'directoryIdentity', 'directoryIdentityFingerprint', 'bindingFingerprint']);
+const PACKAGE_BINDING_KEYS = Object.freeze([...BINDING_KEYS, 'evidenceProfile', 'layoutSha256', 'settlementFingerprint']);
+const IDENTITY_KEYS = Object.freeze(['profile', 'kind', 'device', 'inode', 'mode', 'owner', 'securitySha256']);
 
 function requireObservation(condition) {
   if (!condition) throw new Error('publication observation');
 }
 
 function exactData(value, keys) {
-  return Object.getPrototypeOf(value) === Object.prototype && Reflect.ownKeys(value).length === keys.length &&
-    keys.every((key) => Object.hasOwn(Object.getOwnPropertyDescriptor(value, key) ?? {}, 'value'));
+  return value !== null && typeof value === 'object' && !types.isProxy(value) &&
+    Object.getPrototypeOf(value) === Object.prototype && Reflect.ownKeys(value).length === keys.length &&
+    keys.every((key) => {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      return descriptor !== undefined && descriptor.enumerable && Object.hasOwn(descriptor, 'value');
+    });
+}
+
+function snapshotBinding(value) {
+  requireObservation(value !== null && typeof value === 'object' && !types.isProxy(value));
+  const version = Object.getOwnPropertyDescriptor(value, 'schemaVersion');
+  const keys = version?.value === 1 ? BINDING_KEYS : version?.value === 3 ? PACKAGE_BINDING_KEYS : null;
+  requireObservation(keys !== null && exactData(value, keys));
+  const copy = {};
+  for (const key of keys) copy[key] = Object.getOwnPropertyDescriptor(value, key).value;
+  requireObservation(exactData(copy.directoryIdentity, IDENTITY_KEYS));
+  const directoryIdentity = {};
+  for (const key of IDENTITY_KEYS) directoryIdentity[key] = Object.getOwnPropertyDescriptor(copy.directoryIdentity, key).value;
+  copy.directoryIdentity = Object.freeze(directoryIdentity);
+  return Object.freeze(copy);
 }
 
 function isAmbiguous(error) {
@@ -155,7 +178,8 @@ export async function inspectLinuxSuccessorPublication(input) {
     const keys = ['native', 'roles', 'candidate', 'binding', 'originalListingFingerprint'];
     if (Object.hasOwn(input, 'signal')) keys.push('signal');
     requireObservation(exactData(input, keys));
-    const { native, roles, candidate, binding, originalListingFingerprint, signal } = input;
+    const { native, roles, candidate, originalListingFingerprint, signal } = input;
+    const binding = snapshotBinding(input.binding);
     const check = () => requireObservation((signal === undefined || !aborted.call(signal)) && performance.now() < deadline);
     check();
     // null: nothing was retained, so this call's first scan is the baseline.
@@ -190,7 +214,19 @@ export async function inspectLinuxSuccessorPublication(input) {
     const { listingFingerprint, entryCount } = scan(reader, scope, baseline, profiles).tree;
     await setImmediate();
     check();
-    return Object.freeze({ listingFingerprint, rootIdentity, entryCount, baseline: originalListingFingerprint === null ? 'first-scan' : 'retained', writes: 0 });
+    return Object.freeze({
+      artifactFingerprint: binding.artifactFingerprint,
+      bindingFingerprint: binding.bindingFingerprint,
+      manifestFingerprint: candidate.manifest.manifestFingerprint,
+      treeFingerprint: binding.treeFingerprint,
+      originalListingFingerprint,
+      baselineListingFingerprint: baseline,
+      listingFingerprint,
+      rootIdentity,
+      entryCount,
+      baseline: originalListingFingerprint === null ? 'first-scan' : 'retained',
+      writes: 0,
+    });
   } catch (error) {
     throw Object.assign(new Error('SERVICE_LINUX_SUCCESSOR_PUBLICATION_REFUSED'), {
       code: 'SERVICE_LINUX_SUCCESSOR_PUBLICATION_REFUSED', writes: 0,

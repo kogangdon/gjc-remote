@@ -354,7 +354,7 @@ const startLike = row => row.JOB_TYPE === 'start' || row.MESSAGE_ID === ID.start
 const failedLike = row => row.MESSAGE_ID === ID.failed || /entered failed state|Failed to start/.test(row.MESSAGE);
 const restartLike = row => row.MESSAGE_ID === ID.restartScheduled || /Scheduled restart job/.test(row.MESSAGE);
 const abnormalControllerExit = row => row.MESSAGE_ID === ID.processExit &&
-  /^Main process exited, code=exited, status=[1-9][0-9]*(?:\/[A-Z0-9_-]+)?$/.test(row.MESSAGE);
+  row.MESSAGE === `${row.UNIT}: Main process exited, code=exited, status=1/FAILURE`;
 
 // A record of a stopped invocation (or of none) that shows a forced, late or
 // unclean stop. The manager's own LogLevel must be info (checked per sample):
@@ -518,12 +518,125 @@ function checkStepFences(chain, ctx) {
   return stepFences;
 }
 
+function checkPhysicalEffects(chain, ctx, stepFences) {
+  const g1 = chain[0].r;
+  check(g1.manager.Restart === 'on-failure' && g1.manager.NeedDaemonReload === 'no' &&
+    g1.objects.dropin !== null && g1.objects.enablementLink !== null); // rule:g1-systemd-baseline
+  for (const entry of chain) {
+    if (entry.kind === 'sample') {
+      check(same(entry.r.objects.template, g1.objects.template)); // rule:template-stable
+    }
+  }
+  const sampleFor = entry => {
+    const fence = stepFences[ctx.entries.indexOf(entry)];
+    check(fence !== undefined);
+    return chain[fence.i - 2].r;
+  };
+  const physicalActions = new Set(['unlink-enable', 'suppress-old', 'reload-old', 'publish-trial', 'reload-trial',
+    'arm-restart', 'reload-restart', 'enable', 'remove-dropin', 'reload-removed']);
+  const physicalView = sample => ({ objects: sample.objects,
+    manager: { Restart: sample.manager.Restart, NeedDaemonReload: sample.manager.NeedDaemonReload } });
+  const changes = new Set();
+  for (const [i, entry] of ctx.entries.entries()) {
+    if (entry.substep !== 'action' || !physicalActions.has(entry.action)) continue;
+    const before = physicalView(sampleFor(entry));
+    const after = physicalView(sampleFor(ctx.entries[i + 1]));
+    let changed = false;
+    for (let j = stepFences[i].i + 1; j < stepFences[i + 1].i; j++) {
+      if (chain[j].kind !== 'sample') continue;
+      const view = physicalView(chain[j].r);
+      if (!changed && same(view, before)) continue;
+      check(same(view, after));
+      if (!changed) changes.add(j);
+      changed = true;
+    }
+  }
+  let previousSample = null;
+  for (const [index, entry] of chain.entries()) {
+    if (entry.kind !== 'sample') continue;
+    if (previousSample !== null && !changes.has(index)) {
+      check(same(physicalView(previousSample.r), physicalView(entry.r))); // rule:physical-state-only-changes-at-action
+    }
+    previousSample = entry;
+  }
+  const physicalEqualExcept = (left, right, changedObjects = [], changedManager = []) =>
+    OBJECTS.filter(key => !changedObjects.includes(key)).every(key => same(left.objects[key], right.objects[key])) &&
+    ['Restart', 'NeedDaemonReload'].filter(key => !changedManager.includes(key))
+      .every(key => left.manager[key] === right.manager[key]);
+  for (const [i, entry] of ctx.entries.entries()) {
+    if (entry.substep !== 'action' || !physicalActions.has(entry.action)) continue;
+    const intent = sampleFor(ctx.entries[i - 1]), observed = sampleFor(ctx.entries[i + 1]);
+    check(same(physicalView(intent), physicalView(sampleFor(entry))));
+    switch (entry.action) {
+      case 'unlink-enable':
+        check(intent.objects.enablementLink !== null && observed.objects.enablementLink === null &&
+          physicalEqualExcept(intent, observed, ['enablementLink'])); // rule:unlink-enable-observed
+        break;
+      case 'suppress-old':
+        check(intent.manager.Restart === 'on-failure' && intent.manager.NeedDaemonReload === 'no' &&
+          intent.objects.dropin !== null && !same(intent.objects.dropin, observed.objects.dropin) &&
+          observed.objects.dropin !== null &&
+          observed.manager.Restart === 'on-failure' && observed.manager.NeedDaemonReload === 'yes' &&
+          physicalEqualExcept(intent, observed, ['dropin'], ['NeedDaemonReload'])); // rule:suppress-old-observed
+        break;
+      case 'publish-trial':
+      case 'arm-restart':
+        check(intent.manager.Restart === 'no' && intent.manager.NeedDaemonReload === 'no' &&
+          intent.objects.dropin !== null && !same(intent.objects.dropin, observed.objects.dropin) &&
+          observed.objects.dropin !== null &&
+          observed.manager.Restart === 'no' && observed.manager.NeedDaemonReload === 'yes' &&
+          physicalEqualExcept(intent, observed, ['dropin'], ['NeedDaemonReload'])); // rule:restart-dropin-action-observed
+        break;
+      case 'reload-old':
+        check(intent.manager.Restart === 'on-failure' && intent.manager.NeedDaemonReload === 'yes' &&
+          observed.manager.Restart === 'no' && observed.manager.NeedDaemonReload === 'no' &&
+          physicalEqualExcept(intent, observed, [], ['Restart', 'NeedDaemonReload'])); // rule:reload-old-observed
+        break;
+      case 'reload-trial':
+        check(intent.manager.Restart === 'no' && intent.manager.NeedDaemonReload === 'yes' &&
+          observed.manager.Restart === 'no' && observed.manager.NeedDaemonReload === 'no' &&
+          physicalEqualExcept(intent, observed, [], ['NeedDaemonReload'])); // rule:reload-trial-observed
+        break;
+      case 'reload-restart':
+        check(intent.manager.Restart === 'no' && intent.manager.NeedDaemonReload === 'yes' &&
+          observed.manager.Restart === 'on-failure' && observed.manager.NeedDaemonReload === 'no' &&
+          physicalEqualExcept(intent, observed, [], ['Restart', 'NeedDaemonReload'])); // rule:reload-restart-observed
+        break;
+      case 'enable':
+        check(intent.objects.enablementLink === null && observed.objects.enablementLink !== null &&
+          physicalEqualExcept(intent, observed, ['enablementLink'])); // rule:enable-observed
+        break;
+      case 'remove-dropin':
+        check(intent.objects.dropin !== null && observed.objects.dropin === null &&
+          observed.manager.Restart === intent.manager.Restart && observed.manager.NeedDaemonReload === 'yes' &&
+          physicalEqualExcept(intent, observed, ['dropin'], ['NeedDaemonReload'])); // rule:remove-dropin-observed
+        break;
+      case 'reload-removed':
+        check(intent.manager.Restart === 'no' && intent.manager.NeedDaemonReload === 'yes' &&
+          observed.manager.Restart === 'no' && observed.manager.NeedDaemonReload === 'no' &&
+          physicalEqualExcept(intent, observed, [], ['NeedDaemonReload'])); // rule:reload-removed-observed
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+function ordinaryFencesBetween(chain, from, to) {
+  for (let index = from + 1; index < to; index++) {
+    if (chain[index].kind !== 'sample' || index + 1 >= to || chain[index + 1].kind !== 'excerpt') return false;
+    index++;
+  }
+  return true;
+}
+
 function checkCheckpointBinding(chain, fences, ctx, checkpoint, recovery) {
   const markers = chain.filter(entry => entry.kind === 'checkpoint');
   const handovers = chain.filter(entry => entry.kind === 'handover');
   const retirements = chain.filter(entry => entry.kind === 'controller-retirement');
   const publicationRevalidations = chain.filter(entry => entry.kind === 'publication-revalidation');
   const stepFences = checkStepFences(chain, ctx);
+  checkPhysicalEffects(chain, ctx, stepFences);
   if (checkpoint === null) {
     check(markers.length === 0 && handovers.length === 0 && retirements.length === 0 &&
       publicationRevalidations.length === 0 && recovery === null);
@@ -535,10 +648,11 @@ function checkCheckpointBinding(chain, fences, ctx, checkpoint, recovery) {
   const marker = markers[0], external = checkpoint;
   const boundaryIndex = external.entries.length - 1;
   const boundaryFence = stepFences[boundaryIndex];
-  check(boundaryFence !== undefined && marker.i === boundaryFence.i + 1 && marker.r.previous === hash(boundaryFence.r));
+  check(boundaryFence !== undefined && external.fenceHeadSha256 === hash(boundaryFence.r) &&
+    marker.i > boundaryFence.i && ordinaryFencesBetween(chain, boundaryFence.i, marker.i));
   check(marker.r.point === external.point && marker.r.anchorFingerprint === external.anchorFingerprint &&
     marker.r.headFingerprint === external.headFingerprint && marker.r.pendingFingerprint === null &&
-    marker.r.fenceHeadSha256 === marker.r.previous && marker.r.fenceHeadSha256 === external.fenceHeadSha256 &&
+    marker.r.fenceHeadSha256 === external.fenceHeadSha256 &&
     same(marker.r.transaction, external.transaction) && same(marker.r.predecessor, external.predecessor)); // rule:checkpoint-fence
   const r2Stop = marker.r.point === 'R2';
   if (r2Stop) {
@@ -562,7 +676,8 @@ function checkCheckpointBinding(chain, fences, ctx, checkpoint, recovery) {
   const handoverPredecessor = checkPredecessor(handover.r.predecessor);
   const retirement = retirements[0];
   check(retirement.i > marker.i && retirement.i >= 2 && chain[retirement.i - 1].kind === 'excerpt' &&
-    chain[retirement.i - 2].kind === 'sample' && handover.i === retirement.i + 1); // rule:controller-retired-before-handover
+    chain[retirement.i - 2].kind === 'sample' && ordinaryFencesBetween(chain, marker.i, retirement.i) &&
+    handover.i > retirement.i && ordinaryFencesBetween(chain, retirement.i, handover.i)); // rule:controller-retired-before-handover
   const expectedRetirement = checkPredecessor(retirement.r.predecessor);
   check(same(expectedRetirement, handoverPredecessor) && retirement.r.point === external.point &&
     ((retirement.r.loadState === 'loaded' && retirement.r.activeState === 'failed') ||
@@ -577,10 +692,11 @@ function checkCheckpointBinding(chain, fences, ctx, checkpoint, recovery) {
     const reserve = external.entries.find(entry => entry.action === 'reserve' && entry.substep === 'observed');
     const publication = external.entries.find(entry => entry.action === 'publish-release' && entry.substep === 'observed');
     const revalidation = publicationRevalidations[0];
-    // Handover -> sample -> cursor excerpt -> revalidation; commit-floor intent
-    // then gets its own later sample/cursor/step-fence sequence.
+    // Ordinary sample/excerpt fences may intervene before the separate R1
+    // readback; commit-floor intent then gets its own later step fence.
     check(reserve !== undefined && publication !== undefined && publicationRevalidations.length === 1 &&
-      revalidation.i === handover.i + 3 && chain[revalidation.i - 2].kind === 'sample' &&
+      revalidation.i > handover.i && ordinaryFencesBetween(chain, handover.i, revalidation.i) &&
+      chain[revalidation.i - 2].kind === 'sample' &&
       chain[revalidation.i - 1].kind === 'excerpt' && revalidation.r.fenceHeadSha256 === revalidation.r.previous &&
       revalidation.i < continuationFences[0].i &&
       expectedContinuation[0].operation === 'update' && expectedContinuation[0].action === 'commit-floor' &&
@@ -734,8 +850,9 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
     const action = stepFences[ctx.entries.indexOf(observed) - 1];
     check(observed !== undefined && fence !== undefined && action !== undefined &&
       action.i < entry.i && action.mono <= at && entry.i < fence.i &&
+      [cur.stopping, cur.deactivated, cur.stopped].every(item => item !== null && item.pos > entry.i && item.pos <= fence.i - 1) &&
       chain[fence.i - 2].r.process === null && chain[fence.i - 2].r.manager.MainPID === '0' &&
-      chain[fence.i - 2].r.cgroupExists === false); // rule:stop-effect-before-observed-entry
+      chain[fence.i - 2].r.cgroupExists === false); // rule:stop-rows-before-observed-entry
     stops.push(cur.stop);
   }
 

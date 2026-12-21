@@ -35,6 +35,7 @@ import {
   validateServiceNativeIdentity,
   validateServiceSequenceFloor,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
+import { consumeLinuxSuccessorPublicationReceipt } from './service-linux-successor-session.js';
 
 // Split floor transition of the private Linux successor: revision r3 reserves
 // sequence 16, revision r4 commits it. Each revision is the stock store's
@@ -886,15 +887,29 @@ export function reserveLinuxSuccessorFloor(input) {
 
 export function commitLinuxSuccessorFloor(input) {
   return guarded((state) => {
-    check(exactData(input, ['session', 'transaction', 'publication', 'documentBytes', 'retainedBytes']));
+    check(exactData(input, ['session', 'transaction', 'publication', 'receipt', 'documentBytes', 'retainedBytes']));
     const session = checkSession(input.session);
     const transaction = checkTransaction(input.transaction);
-    const { publication } = input;
+    const { publication, receipt } = input;
     check(exactData(publication, ['bindingFingerprint', 'manifestFingerprint']) &&
       isHex64(publication.bindingFingerprint) && isHex64(publication.manifestFingerprint));
 
     const current = load(state, session, COMMIT_ACTIONS, 'commit', transaction,
       inspectAnchor(input.documentBytes, input.retainedBytes));
+    const { prepared, reserveObserved, publicationObserved } = current.journal.successor;
+    const evidence = publicationObserved.evidence;
+    call(state, () => consumeLinuxSuccessorPublicationReceipt(session, receipt, {
+      transactionId: prepared.transactionId,
+      transactionNonce: prepared.transactionNonce,
+      originalBindingFingerprint: prepared.references.current.bindingFingerprint,
+      preparedFingerprint: prepared.transactionFingerprint,
+      reserveObservedFingerprint: reserveObserved.transactionFingerprint,
+      publicationObservedFingerprint: publicationObserved.transactionFingerprint,
+      artifactFingerprint: evidence.artifactFingerprint,
+      bindingFingerprint: evidence.bindingFingerprint,
+      manifestFingerprint: evidence.manifestFingerprint,
+      treeFingerprint: evidence.treeFingerprint,
+    }));
     const journalPublication = current.journal.successor.publicationObserved.evidence;
     check(publication.bindingFingerprint === journalPublication.bindingFingerprint &&
       publication.manifestFingerprint === journalPublication.manifestFingerprint);

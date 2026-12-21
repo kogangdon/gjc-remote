@@ -9,6 +9,7 @@ import { parseCanonicalJsonBytes } from '@gjc-remote/shared/strict-json';
 import { successorNativeContract } from '../src/service-successor-native-provenance.js';
 import { LINUX_SUCCESSOR_SESSION_REFUSED, openLinuxSuccessorSession } from '../src/service-linux-successor-session.js';
 import { SUCCESSOR_FAKE_KEY as KEY, createSuccessorStoreNative } from '../test-fixtures/successor-store-native.mjs';
+import { createSuccessorLeaseProof } from '../test-fixtures/successor-lease-proof.mjs';
 
 const TX = ['transaction', KEY];
 const MANIFEST = ['manifest', KEY];
@@ -114,6 +115,93 @@ test('withLease keeps locks alive until async work settles and close rejection l
   assert.deepEqual(await work, { present: false });
   assert.deepEqual(session.readRecord('startup'), { present: false }, 'the rejected close did not close the session');
   assert.deepEqual(session.close(), { released: true });
+});
+
+test('publication receipt is opaque, lease- and transaction-bound, and cannot be reused', async () => {
+  const proof = createSuccessorLeaseProof();
+  const fake = createSuccessorStoreNative();
+  const session = proof.openLinuxSuccessorSession({ native: fake.native, ...fake.openInput() });
+  const input = proof.receiptInput({ transactionId: 'tx-receipt', transactionNonce: '1'.repeat(32),
+    preparedFingerprint: '3'.repeat(64),
+    reserveObservedFingerprint: '4'.repeat(64), publicationObservedFingerprint: '5'.repeat(64) });
+  const expected = proof.receiptBindings(input);
+  assert.equal(input.originalBinding.schemaVersion, 3, 'A is represented by its complete schema-three binding');
+  assert.equal(expected.originalBindingFingerprint, input.originalBinding.bindingFingerprint);
+  let receipt;
+  try {
+    const beforeUnleasedInspection = fake.calls.length;
+    await assert.rejects(proof.inspectLinuxSuccessorPublicationForSession(session, input),
+      refused({ writes: 0, ambiguous: false }));
+    assert.equal(fake.calls.length, beforeUnleasedInspection, 'inspection without a lease reaches no native method');
+
+    const digestOnlyInput = { ...input, originalBindingFingerprint: 'f'.repeat(64) };
+    delete digestOnlyInput.originalCandidate;
+    delete digestOnlyInput.originalBinding;
+    const rootsBeforeDigestOnly = proof.externalRootInspections().length;
+    await assert.rejects(session.withLease(() => proof.inspectLinuxSuccessorPublicationForSession(session, digestOnlyInput)),
+      refused({ writes: 0, ambiguous: false }));
+    assert.equal(proof.externalRootInspections().length, rootsBeforeDigestOnly,
+      'a caller digest cannot issue a receipt or trigger a publication inspection');
+
+    const rootsBeforeReceipt = proof.externalRootInspections().length;
+    receipt = await session.withLease(() => proof.inspectLinuxSuccessorPublicationForSession(session, input));
+    const inspectedRoots = proof.externalRootInspections().slice(rootsBeforeReceipt);
+    const originalRoot = `/opt/gjc-remote/releases/${proof.originalBinding.artifactFingerprint}`;
+    const successorRoot = `/opt/gjc-remote/releases/${proof.binding.artifactFingerprint}`;
+    assert.notEqual(originalRoot, successorRoot);
+    assert.deepEqual([...new Set(inspectedRoots)].sort(), [originalRoot, successorRoot].sort());
+    assert.equal(inspectedRoots.filter((path) => path === originalRoot).length, 2);
+    assert.equal(inspectedRoots.filter((path) => path === successorRoot).length, 2);
+    assert.equal(Object.getPrototypeOf(receipt), null);
+    assert.deepEqual(Reflect.ownKeys(receipt), []);
+    assert.equal(Object.isFrozen(receipt), true);
+    assert.equal(session.writes, 0);
+
+    await assert.rejects(session.withLease(() => proof.consumeLinuxSuccessorPublicationReceipt(session, receipt, expected)),
+      refused({ writes: 0, ambiguous: false }));
+
+    const transactionBoundInput = proof.receiptInput({ ...input, transactionId: 'tx-second' });
+    await session.withLease(async () => {
+      const transactionReceipt = await proof.inspectLinuxSuccessorPublicationForSession(session, transactionBoundInput);
+      const copiedReceipt = structuredClone(transactionReceipt);
+      assert.throws(() => proof.consumeLinuxSuccessorPublicationReceipt(session, copiedReceipt,
+        proof.receiptBindings(transactionBoundInput)), refused({ writes: 0, ambiguous: false }));
+      assert.throws(() => proof.consumeLinuxSuccessorPublicationReceipt(session, transactionReceipt,
+        { ...proof.receiptBindings(transactionBoundInput), transactionId: 'tx-other' }),
+      refused({ writes: 0, ambiguous: false }));
+      assert.throws(() => proof.consumeLinuxSuccessorPublicationReceipt(session, transactionReceipt,
+        proof.receiptBindings(transactionBoundInput)), refused({ writes: 0, ambiguous: false }));
+    });
+    assert.equal(session.writes, 0);
+    assert.equal(proof.openExternalHandles(), 0);
+  } finally {
+    session.close();
+  }
+  assert.equal(fake.openHandles(), 0);
+});
+
+test('a receipt issued by another session cannot authorize this session', async () => {
+  const proof = createSuccessorLeaseProof();
+  const firstFake = createSuccessorStoreNative();
+  const secondFake = createSuccessorStoreNative();
+  const first = proof.openLinuxSuccessorSession({ native: firstFake.native, ...firstFake.openInput() });
+  const second = proof.openLinuxSuccessorSession({ native: secondFake.native, ...secondFake.openInput() });
+  const input = proof.receiptInput({ transactionId: 'tx-cross-session', transactionNonce: '6'.repeat(32),
+    preparedFingerprint: '8'.repeat(64),
+    reserveObservedFingerprint: '9'.repeat(64), publicationObservedFingerprint: 'a'.repeat(64) });
+  try {
+    const receipt = await first.withLease(() => proof.inspectLinuxSuccessorPublicationForSession(first, input));
+    await assert.rejects(second.withLease(() => proof.consumeLinuxSuccessorPublicationReceipt(second, receipt,
+      proof.receiptBindings(input))), refused({ writes: 0, ambiguous: false }));
+    assert.equal(first.writes, 0);
+    assert.equal(second.writes, 0);
+    assert.equal(proof.openExternalHandles(), 0);
+  } finally {
+    first.close();
+    second.close();
+  }
+  assert.equal(firstFake.openHandles(), 0);
+  assert.equal(secondFake.openHandles(), 0);
 });
 
 test('async descendants cannot reuse an expired lease between or during later leases', async () => {

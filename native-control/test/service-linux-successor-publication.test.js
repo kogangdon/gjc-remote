@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+import { types } from 'node:util';
 import { runInThisContext } from 'node:vm';
 import { APPLICATION_BUNDLE_INVENTORY_PATH, DEPLOYMENT_ENVELOPE_LIMITS } from '@gjc-remote/shared/deployment-envelope';
 import { canonicalJsonHash, isHex64, utf8Compare } from '@gjc-remote/shared/strict-json';
@@ -23,7 +24,7 @@ import { inspectLinuxSuccessorPublication } from '../src/service-linux-successor
 // No signing keys or product bypass. Only the fixture copy substitutes the
 // pinned manifest and SDK graph, keeping both real physical readers intact.
 const source = readFileSync(new URL('../src/service-linux-successor-publication.js', import.meta.url), 'utf8');
-const fixtureInspector = runInThisContext(`({ performance, setImmediate, APPLICATION_BUNDLE_INVENTORY_PATH,
+const fixtureInspector = runInThisContext(`({ performance, setImmediate, types, APPLICATION_BUNDLE_INVENTORY_PATH,
   DEPLOYMENT_ENVELOPE_LIMITS, isHex64, serviceNativeIdentityFingerprint, validateServiceArtifactBinding,
   validateServiceRoles, assertPinnedDeploymentManifest, inspectLinuxCandidate, readLinuxPublicationSelection,
   scanLinuxPublicationTree, SERVICE_COMPATIBILITY_LIMITS }) => {
@@ -210,7 +211,7 @@ function fixture({ version = 1, fault, count = 2, nested = false, deepCount = 0 
       if (fault === 'ambiguous' && handle.id === 3) return false;
     },
   };
-  const inspect = fixtureInspector({ performance: { now: () => state.now }, setImmediate, APPLICATION_BUNDLE_INVENTORY_PATH,
+  const inspect = fixtureInspector({ performance: { now: () => state.now }, setImmediate, types, APPLICATION_BUNDLE_INVENTORY_PATH,
     DEPLOYMENT_ENVELOPE_LIMITS, isHex64, serviceNativeIdentityFingerprint, validateServiceArtifactBinding,
     validateServiceRoles, readLinuxPublicationSelection, scanLinuxPublicationTree, SERVICE_COMPATIBILITY_LIMITS,
     assertPinnedDeploymentManifest(value, purpose) {
@@ -263,11 +264,18 @@ test('production verifier rejects an unpinned fixture before observing anything'
   assert.equal(model.state.opens, 0);
 });
 
+function observationFields({ binding, originalListingFingerprint }, baselineListingFingerprint) {
+  const { artifactFingerprint, bindingFingerprint, manifestFingerprint, treeFingerprint } = binding;
+  return { artifactFingerprint, bindingFingerprint, manifestFingerprint, treeFingerprint,
+    originalListingFingerprint, baselineListingFingerprint };
+}
+
 for (const version of [1, 3]) {
   test(`v${version} observes all bodies in batches of 80 between independent listings, with no authority`, async () => {
     const model = fixture({ version, count: 80 });
     const result = await model.inspect(model.input);
-    assert.deepEqual(result, { listingFingerprint: model.input.originalListingFingerprint,
+    assert.deepEqual(result, { ...observationFields(model.input, model.input.originalListingFingerprint),
+      listingFingerprint: model.input.originalListingFingerprint,
       rootIdentity: model.rootIdentity, entryCount: model.paths.length + 1, baseline: 'retained', writes: 0 });
     assert.ok(Object.isFrozen(result) && Object.isFrozen(result.rootIdentity));
     assert.deepEqual(model.hashed, model.paths.filter((path) => path !== 'package.json'));
@@ -392,7 +400,7 @@ test('null takes this call\'s first scan as the baseline and reports first-scan'
   const listingFingerprint = model.input.originalListingFingerprint;
   model.input.originalListingFingerprint = null;
   const result = await model.inspect(model.input);
-  assert.deepEqual(result, { listingFingerprint, rootIdentity: model.rootIdentity,
+  assert.deepEqual(result, { ...observationFields(model.input, listingFingerprint), listingFingerprint, rootIdentity: model.rootIdentity,
     entryCount: model.paths.length + 1, baseline: 'first-scan', writes: 0 });
   assert.ok(Object.isFrozen(result));
   assert.equal(model.state.scans, 2);
