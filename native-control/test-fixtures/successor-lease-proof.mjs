@@ -330,6 +330,7 @@ function externalNative(publications, roles) {
 }
 
 function assembleSuccessorLeaseProof({
+  journalInspector = inspectLinuxSuccessorJournal,
   binding,
   originalBinding,
   candidate,
@@ -346,7 +347,8 @@ function assembleSuccessorLeaseProof({
     throw new TypeError('successor fixture requires verified candidates and publication inspection');
   }
   const session = compileSession(inspectLinuxSuccessorPublication);
-  const floor = compileFloor(floorDependencies(session.consumeLinuxSuccessorPublicationReceipt));
+  const floor = compileFloor({ ...floorDependencies(session.consumeLinuxSuccessorPublicationReceipt),
+    inspectLinuxSuccessorJournal: journalInspector });
   const models = [];
   function openSession(input) {
     const model = externalNative([

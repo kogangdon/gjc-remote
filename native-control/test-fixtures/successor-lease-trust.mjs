@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Header } from 'tar';
+import { registerHooks } from 'node:module';
+import { FIRST_INSTALL_FIXED } from '../../scripts/linux-first-install-snapshot.mjs';
 import { gzipSync } from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { posix, win32 } from 'node:path';
@@ -349,7 +351,7 @@ async function buildSyntheticLinuxSdkRelease(installation, candidateInspector, v
     signingKeyId: 'successor-lease-test-key',
     releaseId: `v${releaseVersion}`,
     releaseVersion,
-    releaseSequence: variant === 'original' ? 16 : variant === 'successor' ? 17 : 18,
+    releaseSequence: variant === 'original' ? 15 : variant === 'successor' ? 16 : 17,
     source: { repository: deploymentEnvelope.APPLICATION_DEPLOYMENT_REPOSITORY,
       tag: `v${releaseVersion}`, commit: 'a'.repeat(40), tree: 'b'.repeat(40), bunLockSha256: hash(bunLockBytes) },
     target: { platform: 'linux', architecture: 'x64' },
@@ -427,8 +429,8 @@ export async function createSuccessorLeaseTrustFixture() {
       corruptNativeSignature: true,
     });
     const inspectLinuxSuccessorPublication = compileLinuxSuccessorPublication(installation, candidateInspector);
-    const createProof = (release = successor) => createSuccessorLeaseProofFromCandidates({
-      originalBinding: original.binding,
+    const createProof = (release = successor, originalBinding = original.binding, journalInspector) => createSuccessorLeaseProofFromCandidates({
+      originalBinding, journalInspector,
       binding: release.binding,
       originalCandidate: original.candidate,
       candidate: release.candidate,
@@ -448,5 +450,40 @@ export async function createSuccessorLeaseTrustFixture() {
   } catch (error) {
     dispose();
     throw error;
+  }
+}
+
+// Only the two public G1 pins differ in this isolated test module graph.
+// The production snapshot, journal, and floor validation code stays intact.
+export async function pinnedFloorModules(original) {
+  const suffix = `?testRelease=${original.binding.manifestFingerprint}`;
+  const snapshot = new URL('../../scripts/linux-first-install-snapshot.mjs', import.meta.url).href;
+  const journal = new URL('../../scripts/linux-successor-journal.mjs', import.meta.url).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL?.endsWith(suffix)) {
+        if (specifier.endsWith('/linux-first-install-stage.mjs') || specifier.endsWith('/linux-first-install-snapshot.mjs')) {
+          return { url: snapshot + suffix, shortCircuit: true };
+        }
+        if (specifier.endsWith('/linux-successor-journal.mjs')) return { url: journal + suffix, shortCircuit: true };
+      }
+      return next(specifier, context);
+    },
+    load(url, context, next) {
+      const loaded = next(url, context);
+      if (url !== snapshot + suffix) return loaded;
+      const source = loaded.source.toString()
+        .replace(FIRST_INSTALL_FIXED.applicationFingerprint, original.binding.manifestFingerprint)
+        .replace(FIRST_INSTALL_FIXED.archiveSha256, original.binding.artifactFingerprint);
+      return { ...loaded, source };
+    },
+  });
+  try {
+    const report = await import(`./successor-floor.mjs${suffix}`);
+    const generator = await import(`../../scripts/test-fixtures/linux-successor-journal.mjs${suffix}`);
+    const inspector = await import(journal + suffix);
+    return { report, generator, inspector };
+  } finally {
+    hooks.deregister();
   }
 }

@@ -95,7 +95,7 @@ export function floorHistory(roles, base = 700) {
 }
 
 export async function firstInstallReportFixture(t, { networkProfile = 'systemd-private', daemonPid = 42001, mutatePeer, mutateStartup,
-  legacyJournal = false, legacyApplication = false, intentOverrides, applicationOverrides, spliceHistory = false,
+  legacyJournal = false, legacyApplication = false, intentOverrides, applicationOverrides, spliceHistory = false, pinnedRelease,
   reserveTransaction = 0, commitTransaction = 1, illegalPhase, createEnablementDirectory = false } = {}) {
   const privateNetwork = networkProfile === 'systemd-private';
   const root = await realpath(await mkdtemp(join(tmpdir(), 'gjc-first-install-reports-'))); await chmod(root, 0o700);
@@ -117,7 +117,7 @@ export async function firstInstallReportFixture(t, { networkProfile = 'systemd-p
     loadSpecificationSha256: 'e'.repeat(64), subjects: { hostId: target.hostId, target, serviceKey, roles, managementGid: 1000, peerUid: 1004,
       node: `${G}/controller/runtime/bin/node`, configuration, environmentPath: `/etc/gjc-remote/daemon-${serviceKey}.env`, networkProfile },
     release: { applicationFingerprint: FIRST_INSTALL_FIXED.applicationFingerprint, archiveSha256: FIRST_INSTALL_FIXED.archiveSha256,
-      treeFingerprint: releaseInventory.treeFingerprint, bundledNativeManifest: 'f'.repeat(64) },
+      treeFingerprint: pinnedRelease?.treeFingerprint ?? releaseInventory.treeFingerprint, bundledNativeManifest: 'f'.repeat(64) },
     template: { networkProfile, staged: { byteLength: 100, sha256: hash(`template ${networkProfile}`) } },
     closure: { independentFirstExecAuthority: false,
       osTrust: { profile: 'linux-x64-administered-os-v1', referenceSha256: hash('staged reference'), liveSystemVerified: false },
@@ -159,10 +159,11 @@ export async function firstInstallReportFixture(t, { networkProfile = 'systemd-p
     platformResourceFingerprint: resourceFingerprint('absent', 'b'.repeat(64)), platformState: buildServicePlatformState('linux', 'trial') }, 'linux');
   const final = buildServiceFinalProof({ disposition: 'stable', manifestFingerprint: manifest.manifestFingerprint, resourceProof: resource.resourceProof,
     applicationManifestFingerprint: FIRST_INSTALL_FIXED.applicationFingerprint, shawlManifestFingerprint: null, serviceGeneration: 1, activation: 'enabled' }, 'linux');
-  const releaseIdentity = { ...identity(400, 'service-release-directory', 'uid:0'), mode: 0o40550 };
+  const releaseIdentity = pinnedRelease?.directoryIdentity ?? { ...identity(400, 'service-release-directory', 'uid:0'), mode: 0o40550 };
   const publication = {
-    scratchIdentity: { ...identity(401, 'service-staging-directory', 'uid:0'), mode: 0o40700 },
-    sourceIdentity: releaseIdentity, destinationRootIdentity: { ...identity(402, 'service-release-directory', 'uid:0'), mode: 0o40750 },
+    scratchIdentity: { ...identity(401, 'service-staging-directory', 'uid:0'), device: releaseIdentity.device, mode: 0o40700 },
+    sourceIdentity: releaseIdentity, destinationRootIdentity: { ...identity(402, 'service-release-directory', 'uid:0'),
+      device: releaseIdentity.device, mode: 0o40750 },
     layoutSha256: hash('physical layout'), archiveSha256: FIRST_INSTALL_FIXED.archiveSha256,
     floorFingerprint: null, expectedAbsent: true,
   };

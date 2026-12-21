@@ -23,13 +23,13 @@ const activate = ['retain-old-resource', 'retain-old-manifest', 'publish-current
 const remove = ['publish-tombstone', 'remove-dropin', 'remove-directory', 'reload-removed', 'verify-instance-absent', 'remove-startup'];
 const retire = ['remove-current-manifest', 'remove-current-resource', 'release-references'];
 
-function history(anchor, direct, fenceHeadSha256, scenario = direct ? 'direct' : 'full', limit = Infinity) {
+function history(anchor, direct, fenceHeadSha256, scenario = direct ? 'direct' : 'full', limit = Infinity, successor) {
   const { records, journalEntries } = anchor.snapshot;
   const first = journalEntries.at(-1).value;
   const scope = { serviceKey: first.serviceKey, component: 'daemon', platform: 'linux', architecture: 'x64' };
   const original = records.references.value.current.artifacts[0];
   const directoryIdentity = { ...original.directoryIdentity, inode: '904' };
-  const next = buildServiceArtifactBinding({ artifactKind: 'application', rootKind: 'releases',
+  const next = successor ?? buildServiceArtifactBinding({ artifactKind: 'application', rootKind: 'releases',
     artifactFingerprint: hash('archive B'), manifestFingerprint: hash('manifest B'), treeFingerprint: hash('tree B'),
     directoryIdentity, directoryIdentityFingerprint: hash(directoryIdentity) }, 'linux');
   const slot = (tx, binding) => ({ generation: tx.serviceGeneration, transactionId: tx.transactionId,
@@ -253,11 +253,11 @@ function generateJournalInput(anchor, origin, expectedEntries) {
   return { documentBytes, retainedBytes };
 }
 
-export function successorJournalFloorInput(snapshot, candidate, stage) {
+export function successorJournalFloorInput(snapshot, candidate, stage, successor) {
   assert.ok(stage === 'reserve' || stage === 'commit');
   const anchor = externalAnchor(snapshot, candidate);
   const entries = history(anchor, false, createSuccessorEvidenceFenceProvider().fenceHeadSha256,
-    'full', stage === 'reserve' ? 3 : 9);
+    'full', stage === 'reserve' ? 3 : 9, successor);
   return generateJournalInput(anchor, snapshot.records.journalHead.value, entries);
 }
 

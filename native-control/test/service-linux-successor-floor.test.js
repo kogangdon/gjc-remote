@@ -931,6 +931,52 @@ test('native CONTROL sessions consume generated plan/append/head bytes for 35/38
   }
 });
 
+test('matching pinned synthetic-SDK publications commit r4 through the protected 35/38 session', async t => {
+  const { pinnedFloorModules } = await import('../test-fixtures/successor-lease-trust.mjs');
+  const trust = await createSuccessorLeaseTrustFixture();
+  t.after(() => trust.dispose());
+  const { report, generator, inspector } = await pinnedFloorModules(trust.original);
+  for (const createEnablementDirectory of [false, true]) {
+    const fixture = await report.firstInstallReportFixture(t, { createEnablementDirectory, pinnedRelease: trust.original.binding });
+    const snapshot = fixture.documents['protected-running.json'].before;
+    assert.equal(snapshot.journalEntries.length, createEnablementDirectory ? 38 : 35);
+    const original = snapshot.records.references.value.current.artifacts[0];
+    const proof = trust.createProof(trust.successor, original, inspector.inspectLinuxSuccessorJournal);
+    const { nativeStore, session, seedJournal } = createSuccessorFloorSession(snapshot, {
+      openSession: proof.openLinuxSuccessorSession,
+    });
+    try {
+      const generate = stage => generator.successorJournalFloorInput(snapshot, fixture.candidate, stage, trust.successor.binding);
+      const reserve = generate('reserve');
+      const prepared = parseCanonicalJsonBytes(reserve.documentBytes).entries[0];
+      seedJournal(reserve.documentBytes);
+      const r3 = await session.withLease(() => proof.reserveLinuxSuccessorFloor({ session, ...reserve,
+        transaction: transactionOf(prepared), candidate: {
+          applicationManifestFingerprint: trust.successor.binding.manifestFingerprint, releaseSequence: 16,
+        } }));
+      assert.equal(r3.revision, 3);
+      const commit = generate('commit');
+      const { entries } = parseCanonicalJsonBytes(commit.documentBytes);
+      seedJournal(commit.documentBytes);
+      const r4 = await session.withLease(async () => {
+        const receipt = await proof.inspectLinuxSuccessorPublicationForSession(session, proof.receiptInputForJournal(entries));
+        const { manifestFingerprint, bindingFingerprint } = trust.successor.binding;
+        return proof.commitLinuxSuccessorFloor({ session, ...commit, receipt, transaction: transactionOf(entries[7]),
+          publication: { manifestFingerprint, bindingFingerprint } });
+      });
+      assert.equal(r4.revision, 4);
+      const live = parseCanonicalJsonBytes(nativeStore.bytesAt(['floor', 'application-linux-x64.json']));
+      assert.equal(live.committedSequence, 16);
+      assert.equal(live.committedPublicationFingerprint, trust.successor.binding.bindingFingerprint);
+      assert.equal(live.activeReservation, null);
+    } finally {
+      session.close();
+    }
+    assert.equal(nativeStore.openHandles(), 0);
+    assert.equal(proof.openExternalHandles(), 0);
+  }
+});
+
 test('a real pinned synthetic-SDK receipt cannot authorize a different floor journal', async (t) => {
   const trust = await createSuccessorLeaseTrustFixture();
   t.after(() => trust.dispose());
