@@ -9,19 +9,20 @@
 //   * read, create-only publish, compare-and-set publish and exact removal of
 //     allow-listed CONTROL files, and that a rejection never freezes the process.
 // The private staging/releases fixture also exercises artifact writes, depth
-// limits, sealing and publication. It does not exercise real /opt roots,
-// systemd scopes, cgroups, external roots or the privileged actor.
+// limits, sealing and publication. Systemd scope and cgroup tests use a private
+// temporary root and a UID-1000 actor seam; they never contact host services.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, existsSync, fstatSync, mkdtempSync, openSync, readFileSync, readdirSync,
-  rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync,
+  readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
-import test from 'node:test';
+import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { assertSuccessorNativeExports, successorNativeContract } from '../src/service-successor-native-provenance.js';
+import { createSuccessorArtifactNative } from '../test-fixtures/successor-artifact-native.mjs';
 
 const require = createRequire(import.meta.url);
 const linux = process.platform === 'linux' && process.arch === 'x64';
@@ -39,7 +40,8 @@ function replace(source, from, to) {
   return source.replace(from, to);
 }
 
-function build(t, { artifacts = false, latchAfterOpen = false, latchAfterPublish = false, loseOnAbsence = false, loseOnChunk = false } = {}) {
+function build(t, { artifacts = false, systemd = false, latchAfterOpen = false, latchAfterPublish = false,
+  latchAfterFinish = false, loseOnAbsence = false, loseOnChunk = false } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'gjc-surface-probe-'));
   const fd = openSync(cwd, constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_RDONLY);
   t.after(() => { closeSync(fd); rmSync(cwd, { recursive: true, force: true }); });
@@ -48,12 +50,84 @@ function build(t, { artifacts = false, latchAfterOpen = false, latchAfterPublish
   const src = fileURLToPath(new URL('../src/', import.meta.url));
   const fixtures = fileURLToPath(new URL('../test-fixtures/', import.meta.url));
   let addon = readFileSync(join(src, 'addon.cc'), 'utf8').replaceAll('\r\n', '\n');
+  let systemdDirectory = null;
+  let cgroupRoot = null;
+  if (systemd) {
+    // Compile the real systemd code against a private tree. Only its absolute
+    // roots, root-only actor/ownership assumptions, and fault injection seams
+    // are replaced in this temporary fixture source.
+    const systemdBase = join(cwd, 'systemd-root');
+    systemdDirectory = join(systemdBase, 'etc', 'systemd', 'system');
+    cgroupRoot = join(cwd, 'cgroup', 'system.slice');
+    mkdirSync(systemdDirectory, { recursive: true, mode: 0o755 });
+    for (const directory of [systemdBase, join(systemdBase, 'etc'), join(systemdBase, 'etc', 'systemd'), systemdDirectory]) {
+      chmodSync(directory, 0o755);
+    }
+    const privateSystemdPath = systemdDirectory.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+    const privateCgroupPath = cgroupRoot.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+    assert.ok(addon.includes('/etc/systemd/system'));
+    addon = addon.replaceAll('/etc/systemd/system', privateSystemdPath);
+    assert.ok(addon.includes('/sys/fs/cgroup/system.slice'));
+    addon = addon.replaceAll('/sys/fs/cgroup/system.slice', privateCgroupPath);
+    const policyPath = join(cwd, 'service-linux-systemd-policy.inc');
+    let policy = readFileSync(join(src, 'service-linux-systemd-policy.inc'), 'utf8');
+    const openRoot = 'open("/",\n      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)';
+    assert.equal(policy.split(openRoot).length - 1, 2);
+    policy = policy.replaceAll(openRoot,
+      `open(${JSON.stringify(systemdBase)},\n      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)`);
+    policy = replace(policy, 'return metadata.st_uid == 0 && metadata.st_gid == 0 &&',
+      'return metadata.st_uid == getuid() && metadata.st_gid == getgid() &&');
+    policy = replace(policy, 'return getuid() == 0 && geteuid() == 0;',
+      'return getuid() == 1000 && geteuid() == 1000;');
+    policy = replace(policy, 'fchown(object, 0, 0)', 'fchown(object, getuid(), getgid())');
+    assert.equal(policy.split('"/etc/systemd/system"').length - 1, 2);
+    policy = policy.replaceAll('"/etc/systemd/system"', JSON.stringify(systemdDirectory));
+    writeFileSync(policyPath, policy);
+    const systemdInclude = '#include "service-linux-systemd-policy.inc"';
+    addon = replace(addon, systemdInclude, `
+static std::string fixtureSystemdFailure;
+static bool fixtureSystemdAclTampered = false;
+bool FixtureSystemdFail(const char* site) {
+  if (fixtureSystemdFailure != site) return false;
+  fixtureSystemdFailure.clear();
+  errno = EIO;
+  return true;
+}
+bool FixtureSystemdTamperAcl(int parent, const std::string& name) {
+  if (fixtureSystemdFailure != "moved-acl") return true;
+  fixtureSystemdFailure.clear();
+  int object = openat(parent, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (object < 0) return false;
+  acl_t access = acl_from_text("u::rwx,u:123456:rwx,g::r-x,m::r-x,o::r-x");
+  fixtureSystemdAclTampered = access && acl_set_fd(object, access) == 0;
+  if (access) acl_free(access);
+  const bool closed = close(object) == 0;
+  return fixtureSystemdAclTampered && closed;
+}
+${systemdInclude}`);
+    // closedir is performed before simulating its error so the test never leaks
+    // the scan descriptor while still exercising the retirement-uncertain path.
+    addon = replace(addon, 'const bool closed = closedir(stream) == 0;',
+      'const bool closed = closedir(stream) == 0 && !FixtureSystemdFail("closedir");');
+    addon = replace(addon, 'RenameAt2(parent, spec.leaf_name,\n                    quarantine, 1) == 0',
+      '!FixtureSystemdFail("rename") && RenameAt2(parent, spec.leaf_name,\n                    quarantine, 1) == 0');
+    addon = replace(addon, 'unlinkat(parent, quarantine.c_str(),\n                     AT_REMOVEDIR) == 0',
+      '!FixtureSystemdFail("rmdir") && unlinkat(parent, quarantine.c_str(),\n                     AT_REMOVEDIR) == 0');
+    addon = replace(addon,
+      'RevalidateLinuxSystemdNamedDescriptor(\n                parent, quarantine, moved.value, moved_identity,\n                &final_moved_identity) &&',
+      'FixtureSystemdTamperAcl(parent, quarantine) &&\n            RevalidateLinuxSystemdNamedDescriptor(\n                parent, quarantine, moved.value, moved_identity,\n                &final_moved_identity) &&');
+    addon = replace(addon, 'removed = fsync(parent) == 0;',
+      'removed = !FixtureSystemdFail("fsync") && fsync(parent) == 0;');
+  }
   if (latchAfterOpen) addon = replace(addon,
     'ServiceSetUint32(env, result, "writes", writes);\n#ifdef GJC_INSTALL_SESSION_V3\n  step.complete = true;\n#endif\n  return result;\n}\n\nstruct ServiceStoreFileFacts',
     'ServiceSetUint32(env, result, "writes", writes);\n#ifdef GJC_INSTALL_SESSION_V3\n  step.complete = true;\n#endif\n  successor_retirement_uncertain = true;\n  return result;\n}\n\nstruct ServiceStoreFileFacts');
   if (latchAfterPublish) addon = replace(addon,
     'ServiceSetUint32(env, result, "writes", writes);\n  return result;\n}\n\nbool CaptureAllowedServiceDirectoryIdentity',
     'ServiceSetUint32(env, result, "writes", writes);\n  successor_retirement_uncertain = true;\n  return result;\n}\n\nbool CaptureAllowedServiceDirectoryIdentity');
+  if (latchAfterFinish) addon = replace(addon,
+    '#ifdef GJC_SUCCESSOR_LOCKS\n  return SuccessorFinishResultValue(env, facts, writes);\n#else',
+    '#ifdef GJC_SUCCESSOR_LOCKS\n  successor_retirement_uncertain = true;\n  return SuccessorFinishResultValue(env, facts, writes);\n#else');
   addon = replace(addon, '#include "service-successor-locks-linux.inc"', `
 constexpr int fixtureFd = ${fd};
 constexpr auto fixtureDevice = ${st.dev}ULL, fixtureInode = ${st.ino}ULL;
@@ -64,11 +138,32 @@ bool FixturePrivateRoot();
     'bool SuccessorActor(const InventoryRoles& roles) {',
     'bool SuccessorActor(const InventoryRoles& roles) { return FixturePrivateRoot() && !successor_retirement_uncertain;'));
   addon = replace(addon, 'if (!CheckSuccessorOrigin(root)) return false;', 'return CheckSuccessorOrigin(root);');
+  const fixtureInclude = '#include "successor-lock-fixture.inc"\n';
+  const systemdFailureMethod = systemd ? `napi_value FixtureSystemdFailureAt(napi_env env, napi_callback_info info) {
+  napi_value args[1], result;
+  std::string site;
+  if (!InventoryArgs(env, info, 1, args) || !InventoryString(env, args[0], &site)) {
+    ServiceError(env, "SERVICE_INVALID", "fixture_systemd_failure_at");
+    return nullptr;
+  }
+  fixtureSystemdFailure = site;
+  napi_get_undefined(env, &result);
+  return result;
+}
+` : '';
+  const systemdAclTamperedMethod = systemd ? `napi_value FixtureSystemdAclTampered(napi_env env, napi_callback_info) {
+  napi_value result;
+  napi_get_boolean(env, fixtureSystemdAclTampered, &result);
+  return result;
+}
+` : '';
   addon = replace(addon, 'napi_value NativeControlContract(napi_env env, napi_callback_info) {',
-    '#include "successor-lock-fixture.inc"\nnapi_value NativeControlContract(napi_env env, napi_callback_info) {');
+    fixtureInclude + systemdFailureMethod + systemdAclTamperedMethod + 'napi_value NativeControlContract(napi_env env, napi_callback_info) {');
+  const fixtureHookNames = ['artifacts', 'seed', 'lose', 'deepRelease', 'closeNegative', 'openLocks', 'reenter',
+    'clearWeakDuringNextCall', 'lockCount', 'clearLockWeak',
+    ...(systemd ? ['systemdFailureAt', 'systemdAclTampered'] : [])];
   addon = replace(addon, '"open_successor_control", nullptr, SuccessorOpenControl,',
-    ['artifacts', 'seed', 'lose', 'deepRelease', 'closeNegative', 'openLocks', 'reenter',
-      'clearWeakDuringNextCall', 'lockCount', 'clearLockWeak'].map(name => '"' + name + '", nullptr, Fixture' + name[0].toUpperCase() + name.slice(1) + ', nullptr, nullptr, nullptr, napi_default, nullptr},\n    {').join('') +
+    fixtureHookNames.map(name => '"' + name + '", nullptr, Fixture' + name[0].toUpperCase() + name.slice(1) + ', nullptr, nullptr, nullptr, napi_default, nullptr},\n    {').join('') +
     '"drop", nullptr, FixtureDropFlock, nullptr, nullptr, nullptr, napi_default, nullptr},\n    {"fixture", nullptr, FixtureControl,');
   // Lost acknowledgement of a close after release, as in service-successor-locks.test.js.
   addon = replace(addon, 'const int result = ::close(fd);',
@@ -111,7 +206,7 @@ bool FixturePrivateRoot();
     assert.equal(result.writes, 0);
     return result.handle;
   };
-  return { cwd, origin, addon: addonUnderTest, acquire };
+  return { cwd, origin, addon: addonUnderTest, acquire, systemdDirectory, cgroupRoot };
 }
 
 const bytesOf = (text) => Buffer.from(text);
@@ -335,6 +430,51 @@ function putFile(env, parent, name, text, profile = 'service-release-file') {
   env.addon.write_service_artifact_chunk(begun.handle, 0, data);
   return env.addon.finish_service_artifact_write(begun.handle, profile);
 }
+
+function assertWriterConsumed(error, expected) {
+  const descriptor = Object.getOwnPropertyDescriptor(error, 'writerConsumed');
+  assert.ok(descriptor, 'writerConsumed is an own property');
+  assert.equal(Object.hasOwn(descriptor, 'value'), true, 'writerConsumed is a data property');
+  assert.equal(typeof descriptor.value, 'boolean');
+  assert.equal(descriptor.value, expected);
+  assert.equal(descriptor.get, undefined);
+  assert.equal(descriptor.set, undefined);
+}
+
+function closeLatched(env, handles) {
+  for (const handle of handles) {
+    assert.throws(() => env.addon.close_service_handle(handle), error => error.code === 'SERVICE_MANUAL_CLEANUP');
+  }
+}
+
+const descriptorCount = () => readdirSync('/proc/self/fd').length;
+
+test('the artifact double reports writer consumption only for the current finish call', () => {
+  const fixture = createSuccessorArtifactNative();
+  const { native, control, locks } = fixture;
+  const staging = native.open_successor_artifact_root(control, 'staging');
+  const scratchName = `gjc-first-install-daemon-${'a'.repeat(64)}-${'b'.repeat(32)}-application`;
+  const scratch = native.open_service_directory(
+    staging.handle, scratchName, 'create-new', null, locks.artifact);
+  const empty = Buffer.alloc(0);
+  const writer = native.begin_service_artifact_write(
+    scratch.handle, 'empty', 0, createHash('sha256').update(empty).digest('hex'), locks.artifact);
+
+  const finished = native.finish_service_artifact_write(writer.handle, 'service-release-file');
+  assert.equal(finished.facts.size, 0);
+  assert.equal(fixture.calls('finish_service_artifact_write')[0].writerConsumed, true);
+  assert.equal(Object.hasOwn(finished, 'writerConsumed'), false);
+  assert.throws(() => native.finish_service_artifact_write(writer.handle, 'service-release-file'), error => {
+    assert.equal(error.code, 'SERVICE_INVALID');
+    assertWriterConsumed(error, false);
+    return true;
+  });
+  assert.equal(fixture.calls('finish_service_artifact_write')[1].writerConsumed, false);
+  assert.equal(fixture.closeCount(writer.handle), 1, 'the rejected second finish does not consume it again');
+
+  native.close_service_handle(scratch.handle);
+  native.close_service_handle(staging.handle);
+});
 
 const deepNames = ['node_modules', '@gajae-code', 'coding-agent', 'dist', 'types', 'defaults', 'gjc', 'extensions',
   'grok-cli-vendor', 'src', 'models'];
@@ -601,6 +741,170 @@ test('a lost close during writer revalidation stops before the next chunk', { sk
   assert.equal(readFileSync(join(env.cwd, 'optbase/.staging', scratchOf(env), 'file')).length, 0);
 });
 
+test('finish refusals carry own false, successful finish and other errors keep their existing surface', { skip }, (t) => {
+  const env = artifactEnv(t);
+  const scratch = env.mkdir(env.staging, scratchOf(env));
+  const empty = Buffer.alloc(0);
+  const writer = env.addon.begin_service_artifact_write(scratch.handle, 'empty', 0,
+    createHash('sha256').update(empty).digest('hex'), env.held[0]);
+  const data = bytesOf('x');
+  const next = env.addon.begin_service_artifact_write(scratch.handle, 'other', data.length,
+    createHash('sha256').update(data).digest('hex'), env.held[0]);
+  assert.throws(() => env.addon.write_service_artifact_chunk(next.handle, 1, data), error => {
+    assert.equal(error.code, 'SERVICE_STALE');
+    assert.equal(Object.hasOwn(error, 'writerConsumed'), false);
+    return true;
+  });
+  env.addon.write_service_artifact_chunk(next.handle, 0, data);
+  const propertyNames = ['facts', 'writes', 'kind'];
+  const previousProperties = new Map(propertyNames.map(name =>
+    [name, Object.getOwnPropertyDescriptor(Object.prototype, name)]));
+  let propertySetterCalls = 0;
+  let nextFinished;
+  try {
+    for (const name of propertyNames) {
+      Object.defineProperty(Object.prototype, name, {
+        configurable: true,
+        set() { propertySetterCalls += 1; throw new Error('unexpected inherited setter'); },
+      });
+    }
+    nextFinished = env.addon.finish_service_artifact_write(next.handle, 'service-release-file');
+  } finally {
+    for (const [name, descriptor] of previousProperties) {
+      if (descriptor) Object.defineProperty(Object.prototype, name, descriptor);
+      else delete Object.prototype[name];
+    }
+  }
+  assert.equal(propertySetterCalls, 0, 'success and facts use own data properties');
+  assert.equal(nextFinished.facts.size, 1);
+  assert.equal(Object.hasOwn(nextFinished, 'writerConsumed'), false);
+  assert.throws(() => env.addon.finish_service_artifact_write(next.handle, 'service-release-file'), error => {
+    assert.equal(error.code, 'SERVICE_INVALID');
+    assertWriterConsumed(error, false);
+    return true;
+  });
+
+  env.addon.close_service_handle(env.held[2]);
+  env.held = env.held.slice(0, 2);
+  const previous = Object.getOwnPropertyDescriptor(Error.prototype, 'writerConsumed');
+  let setterCalls = 0;
+  Object.defineProperty(Error.prototype, 'writerConsumed', {
+    configurable: true,
+    get() { return undefined; },
+    set() { setterCalls += 1; },
+  });
+  try {
+    assert.throws(() => env.addon.finish_service_artifact_write(writer.handle, 'service-release-file'), error => {
+      assert.equal(error.code, 'SERVICE_INVALID');
+      assertWriterConsumed(error, false);
+      return true;
+    });
+  } finally {
+    if (previous) Object.defineProperty(Error.prototype, 'writerConsumed', previous);
+    else delete Error.prototype.writerConsumed;
+  }
+  assert.equal(setterCalls, 0, 'the native marker definition bypasses an inherited setter');
+  env.addon.close_service_handle(writer.handle);
+  env.addon.close_service_handle(scratch.handle);
+  env.addon.close_service_handle(env.staging);
+  env.addon.close_service_handle(env.releases);
+  release(env, env.held);
+  assert.equal(env.addon.lockCount(), 0);
+});
+
+test('a lost close during finish initial revalidation reports writerConsumed false and drains the live writer', { skip }, (t) => {
+  const env = artifactEnv(t, { loseOnChunk: true });
+  const baseline = descriptorCount();
+  const scratch = env.mkdir(env.staging, scratchOf(env));
+  const empty = Buffer.alloc(0);
+  const writer = env.addon.begin_service_artifact_write(scratch.handle, 'empty', 0,
+    createHash('sha256').update(empty).digest('hex'), env.held[0]);
+  const beforeFinish = descriptorCount();
+  assert.throws(() => env.addon.finish_service_artifact_write(writer.handle, 'service-release-file'), error => {
+    assert.equal(error.code, 'SERVICE_MANUAL_CLEANUP');
+    assert.equal(error.ambiguous, true);
+    assertWriterConsumed(error, false);
+    return true;
+  });
+  assert.equal(descriptorCount(), beforeFinish, 'the temporary revalidation descriptor was retired');
+  closeLatched(env, [writer.handle, scratch.handle]);
+  assert.equal(descriptorCount(), baseline, 'writer and parent descriptors were drained');
+  closeLatched(env, [env.staging, env.releases, ...[...env.held].reverse()]);
+  assert.equal(env.addon.lockCount(), 0);
+});
+
+test('finish failures after initial revalidation report writerConsumed true', { skip }, (t) => {
+  const env = artifactEnv(t);
+  const baseline = descriptorCount();
+  const scratch = env.mkdir(env.staging, scratchOf(env));
+  const data = bytesOf('x');
+  const writer = env.addon.begin_service_artifact_write(scratch.handle, 'short', 1,
+    createHash('sha256').update(data).digest('hex'), env.held[0]);
+  assert.throws(() => env.addon.finish_service_artifact_write(writer.handle, 'service-release-file'), error => {
+    assert.equal(error.code, 'SERVICE_STALE');
+    assertWriterConsumed(error, true);
+    return true;
+  });
+  env.addon.close_service_handle(scratch.handle);
+  assert.equal(descriptorCount(), baseline, 'the native writer and its parent were both retired');
+  env.addon.close_service_handle(env.staging);
+  env.addon.close_service_handle(env.releases);
+  release(env, env.held);
+  assert.equal(env.addon.lockCount(), 0);
+
+  const lost = artifactEnv(t);
+  const lostBaseline = descriptorCount();
+  const lostScratch = lost.mkdir(lost.staging, scratchOf(lost));
+  const empty = Buffer.alloc(0);
+  const lostWriter = lost.addon.begin_service_artifact_write(lostScratch.handle, 'empty', 0,
+    createHash('sha256').update(empty).digest('hex'), lost.held[0]);
+  lost.addon.lose(lostWriter.handle);
+  assert.throws(() => lost.addon.finish_service_artifact_write(lostWriter.handle, 'service-release-file'), error => {
+    assert.equal(error.code, 'SERVICE_MANUAL_CLEANUP');
+    assert.equal(error.ambiguous, true);
+    assertWriterConsumed(error, true);
+    return true;
+  });
+  closeLatched(lost, [lostScratch.handle]);
+  assert.equal(descriptorCount(), lostBaseline, 'the close acknowledgement was lost after the writer fd closed');
+  closeLatched(lost, [lost.staging, lost.releases, ...[...lost.held].reverse()]);
+  assert.equal(lost.addon.lockCount(), 0);
+});
+
+test('Complete replacement after a successful finish preserves the consumed marker and drains locks', { skip }, (t) => {
+  const normal = artifactEnv(t);
+  const normalScratch = normal.mkdir(normal.staging, scratchOf(normal));
+  const normalEmpty = Buffer.alloc(0);
+  const normalWriter = normal.addon.begin_service_artifact_write(normalScratch.handle, 'empty', 0,
+    createHash('sha256').update(normalEmpty).digest('hex'), normal.held[0]);
+  const expectedWrites = normal.addon.finish_service_artifact_write(normalWriter.handle, 'service-release-file').writes;
+  normal.addon.close_service_handle(normalScratch.handle);
+  normal.addon.close_service_handle(normal.staging);
+  normal.addon.close_service_handle(normal.releases);
+  release(normal, normal.held);
+  assert.equal(normal.addon.lockCount(), 0);
+
+  const env = artifactEnv(t, { latchAfterFinish: true });
+  const baseline = descriptorCount();
+  const scratch = env.mkdir(env.staging, scratchOf(env));
+  const empty = Buffer.alloc(0);
+  const writer = env.addon.begin_service_artifact_write(scratch.handle, 'empty', 0,
+    createHash('sha256').update(empty).digest('hex'), env.held[0]);
+  assert.throws(() => env.addon.finish_service_artifact_write(writer.handle, 'service-release-file'), error => {
+    assert.equal(error.code, 'SERVICE_MANUAL_CLEANUP');
+    assert.equal(error.ambiguous, true);
+    assert.equal(Object.hasOwn(error, 'writes'), true);
+    assert.equal(Number.isSafeInteger(error.writes), true);
+    assert.equal(error.writes, expectedWrites, 'Complete replacement preserves the shared finish write count');
+    assertWriterConsumed(error, true);
+    return true;
+  });
+  closeLatched(env, [scratch.handle]);
+  assert.equal(descriptorCount(), baseline, 'writer and parent descriptors were retired before the result was replaced');
+  closeLatched(env, [env.staging, env.releases, ...[...env.held].reverse()]);
+  assert.equal(env.addon.lockCount(), 0);
+});
+
 test('a lost close during absent-file revalidation refuses before creating a temporary file', { skip }, (t) => {
   const env = build(t, { loseOnAbsence: true });
   const held = hold(env);
@@ -677,7 +981,7 @@ test('staging scratch names, read-only releases, finish profiles, seal and publi
 });
 
 test('the successor key, other roles and the release path rules refuse well-formed operands; the neighbouring calls are accepted', { skip }, (t) => {
-  const env = build(t);
+  const env = build(t, { systemd: true });
   const { addon, origin } = env;
   const held = hold(env);
   const fp = 'a'.repeat(64);
@@ -688,15 +992,30 @@ test('the successor key, other roles and the release path rules refuse well-form
   assert.throws(() => addon.open_linux_service_scope(roles, otherKey, 'read-existing'), invalid);
   assert.throws(() => addon.open_linux_service_scope(roleSet({ bot: uid(997), daemon: uid(999) }), origin.key, 'read-existing'), invalid);
   const scope = addon.open_linux_service_scope(roles, origin.key, 'read-existing').handle;
-  assert.equal(addon.read_linux_service_object(scope, 'daemon-dropin').snapshot.objectKind, 'daemon-dropin');
-  assert.throws(() => addon.read_linux_service_object(scope, 'daemon-dropin-directory'), invalid);
+  const checkRead = (handle, kind) => {
+    const result = addon.read_linux_service_object(handle, kind);
+    assert.equal(result.snapshot.objectKind, kind);
+    assert.equal(result.writes, 0);
+    return result.snapshot;
+  };
+  checkRead(scope, 'daemon-dropin');
+  checkRead(scope, 'enablement-link');
+  const directory = checkRead(scope, 'daemon-dropin-directory');
+  for (const lock of held) {
+    assert.throws(() => addon.remove_linux_service_object(scope, 'daemon-dropin-directory', directory, lock), invalid);
+  }
+  assert.throws(() => addon.publish_linux_service_object(scope, 'daemon-dropin-directory', bytesOf('x'), null, held[2]), invalid);
+  assert.throws(() => addon.read_linux_service_object(scope, 'daemon-template'), invalid);
   assert.throws(() => addon.remove_linux_service_object(scope, 'daemon-dropin-directory', {}, held[2]), invalid);
   assert.throws(() => addon.read_linux_service_cgroup(`/sys/fs/cgroup/system.slice/gjc-remote-daemon@${otherKey}.service`), invalid);
-  assert.equal(addon.read_linux_service_cgroup(`/sys/fs/cgroup/system.slice/gjc-remote-daemon@${origin.key}.service`), null);
+  assert.equal(addon.read_linux_service_cgroup(`${env.cgroupRoot}/gjc-remote-daemon@${origin.key}.service`), null);
   addon.close_service_handle(scope);
   const sharedScope = addon.open_linux_service_scope(roles, null, 'read-existing').handle;
+  assert.throws(() => addon.read_linux_service_object(sharedScope, 'daemon-dropin-directory'), invalid);
   for (const kind of ['daemon-template', 'enablement-directory']) {
-    assert.throws(() => addon.read_linux_service_object(sharedScope, kind), invalid, kind);
+    const snapshot = checkRead(sharedScope, kind);
+    assert.throws(() => addon.remove_linux_service_object(sharedScope, kind, snapshot, held[2]), invalid);
+    assert.throws(() => addon.publish_linux_service_object(sharedScope, kind, bytesOf('x'), null, held[2]), invalid);
   }
   addon.close_service_handle(sharedScope);
   // External roots and absolute paths. /opt/gjc-remote/releases does not exist in the guest, so
@@ -721,4 +1040,104 @@ test('the successor key, other roles and the release path rules refuse well-form
   assert.throws(() => addon.verify_exact_service_acl(`${root}/x`, roles, 'service-control-file'), invalid);
   assert.throws(() => addon.verify_exact_service_acl(`${root}/x`, roleSet({ bot: uid(997), daemon: uid(999) }), 'service-release-file'), invalid);
   release(env, held);
+});
+
+test('the UID-1000 compiled systemd fixture removes only an exact empty drop-in directory and preserves failure boundaries', { skip }, (t) => {
+  const env = build(t, { systemd: true });
+  const { addon, origin, systemdDirectory } = env;
+  const held = hold(env);
+  let scope = null;
+  const dropin = join(systemdDirectory, `gjc-remote-daemon@${origin.key}.service.d`);
+  const createDropin = () => {
+    mkdirSync(dropin, { mode: 0o755 });
+    chmodSync(dropin, 0o755);
+  };
+  const observeDropin = () => addon.read_linux_service_object(scope, 'daemon-dropin-directory').snapshot;
+  const removeDropin = (expected, lock = held[2]) =>
+    addon.remove_linux_service_object(scope, 'daemon-dropin-directory', expected, lock);
+  let retirementLatched = false;
+  let handlesClosed = false;
+  try {
+    scope = addon.open_linux_service_scope(roleSet(), origin.key, 'mutate').handle;
+    createDropin();
+    let expected = observeDropin();
+    assert.equal(expected.state, 'directory');
+    assert.throws(() => removeDropin({ ...expected, state: 'absent' }), { code: 'SERVICE_STALE', writes: 0 });
+
+    for (const lock of held.slice(0, 2)) {
+      assert.throws(() => removeDropin(expected, lock), invalid);
+    }
+    assert.equal(existsSync(dropin), true, 'the wrong lock cannot move the directory');
+
+    const child = join(dropin, 'unexpected.conf');
+    writeFileSync(child, '[Service]\n', { mode: 0o644 });
+    assert.throws(() => removeDropin(observeDropin()), { code: 'SERVICE_STALE', writes: 0 });
+    assert.equal(readFileSync(child, 'utf8'), '[Service]\n');
+    rmSync(child);
+
+    addon.systemdFailureAt('rename');
+    assert.throws(() => removeDropin(observeDropin()), { code: 'SERVICE_STALE', writes: 0 });
+    assert.equal(existsSync(dropin), true, 'a failed no-replace rename leaves the original name intact');
+
+    addon.systemdFailureAt('moved-acl');
+    assert.throws(() => removeDropin(observeDropin()), {
+      code: 'SERVICE_MANUAL_CLEANUP', writes: 1, ambiguous: true,
+    });
+    assert.equal(addon.systemdAclTampered(), true, 'the quarantine ACL was changed after isolation');
+    assert.equal(existsSync(dropin), false, 'failed post-isolation identity verification does not restore the name');
+    const aclQuarantines = readdirSync(systemdDirectory).filter(name => name.startsWith('.gjc-service-linux-rmdir-'));
+    assert.equal(aclQuarantines.length, 1, 'ACL revalidation failure leaves one quarantine for manual cleanup');
+    rmSync(join(systemdDirectory, aclQuarantines[0]), { recursive: true, force: true });
+
+    createDropin();
+    addon.systemdFailureAt('rmdir');
+    assert.throws(() => removeDropin(observeDropin()), {
+      code: 'SERVICE_MANUAL_CLEANUP', writes: 1, ambiguous: true,
+    });
+    assert.equal(existsSync(dropin), false, 'the original name is absent after quarantine');
+    const quarantines = readdirSync(systemdDirectory).filter(name => name.startsWith('.gjc-service-linux-rmdir-'));
+    assert.equal(quarantines.length, 1, 'a failed rmdir leaves exactly the quarantined directory');
+    rmSync(join(systemdDirectory, quarantines[0]), { recursive: true, force: true });
+
+    createDropin();
+    addon.systemdFailureAt('fsync');
+    assert.throws(() => removeDropin(observeDropin()), {
+      code: 'SERVICE_MANUAL_CLEANUP', writes: 2, ambiguous: true,
+    });
+    assert.equal(existsSync(dropin), false, 'fsync failure does not restore or retry a removed directory');
+    assert.deepEqual(readdirSync(systemdDirectory), [], 'a failed parent fsync leaves no quarantine');
+
+    createDropin();
+    const removed = removeDropin(observeDropin());
+    assert.equal(removed.writes, 2);
+    assert.equal(removed.snapshot.state, 'absent');
+    assert.equal(existsSync(dropin), false);
+    assert.deepEqual(readdirSync(systemdDirectory), []);
+
+    createDropin();
+    expected = observeDropin();
+    addon.systemdFailureAt('closedir');
+    let scanCloseError;
+    assert.throws(() => removeDropin(expected), error => {
+      scanCloseError = error;
+      return true;
+    });
+    retirementLatched = scanCloseError.code === 'SERVICE_MANUAL_CLEANUP' && scanCloseError.ambiguous === true;
+    assert.equal(scanCloseError.code, 'SERVICE_MANUAL_CLEANUP');
+    assert.equal(scanCloseError.writes, 0);
+    assert.equal(scanCloseError.ambiguous, true);
+    assert.equal(existsSync(dropin), true, 'a scan-close failure is before rename and writes nothing');
+    assert.throws(() => observeDropin(), { code: 'SERVICE_MANUAL_CLEANUP', writes: 0, ambiguous: true });
+    closeLatched(env, [scope, ...[...held].reverse()]);
+    handlesClosed = true;
+    assert.equal(addon.lockCount(), 0);
+  } finally {
+    if (!handlesClosed) {
+      if (retirementLatched) closeLatched(env, [...(scope ? [scope] : []), ...[...held].reverse()]);
+      else {
+        if (scope) addon.close_service_handle(scope);
+        release(env, held);
+      }
+    }
+  }
 });

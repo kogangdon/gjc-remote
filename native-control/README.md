@@ -345,15 +345,31 @@ roots read-only, and this transaction's `<key>-<nonce>-application`
 staging scratch, whose directories may nest to the scratch, `candidate` and 64 release-tree levels (`kSuccessorPlaceDepth`, tied to the sealed-closure depth limit). Create-only and compare-and-set operands must match the
 file kind, a directory cannot be removed, and a release is published only
 by a no-replace rename into a 64-hex name. Systemd reads, publishes and
-removals accept only the `daemon-dropin` and `enablement-link` kinds for that
-exact service key; they exclude the shared daemon template, global enablement
-directory and daemon-drop-in directory. A cgroup read is limited to that key's
+removals accept `daemon-dropin` and `enablement-link` for that exact key.
+Only null-key `read-existing` scopes can read `daemon-template` and
+`enablement-directory`; neither can be changed. The key's
+`daemon-dropin-directory` may be read, never created, and removed only
+at teardown with a matching snapshot, mutate scope and current rank-3
+service-key lock. Writers must cooperate on the same locks. Removal checks
+emptiness and identity before and after no-replace isolation. Success requires
+parent fsync and observed absence. Uncertain close retires the controller even
+at zero writes; failures after isolation (one write) or removal (two writes)
+require manual cleanup without retry or restoration. A cgroup read is limited to that key's
 unit. There is no create, repair, terminate, install,
 path-based write, artifact reader or process-tree API. The separate Ed25519
 integrity verifier requires independent source-tree, policy and
 signing-key pins. This is still an inert foundation: a verifier result or
 the presence of these methods is not authority to load the image or change
 a service.
+
+For `finish_service_artifact_write`, only an error carries an own boolean data
+property `writerConsumed`, settled for that call alone. `true` means the native
+writer wrapper was retired during that invocation; it does not claim that every
+underlying OS close was confirmed. A `false` result means the caller must drain
+the still-owned writer inside the operation lease. Do not close it again when
+the property is `true`, even when the finish error reports uncertain OS cleanup.
+Successful finish values and every non-finish response keep their existing
+shape.
 
 The isolated administrator must retain the original CONTROL binding,
 root witness, history directory, registration and incarnation identities

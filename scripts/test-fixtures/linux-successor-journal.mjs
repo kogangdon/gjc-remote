@@ -145,25 +145,77 @@ function history(anchor, direct) {
   return entries;
 }
 
-export function exerciseSuccessorJournal(snapshot, candidate) {
-  const anchor = { machine: 'b'.repeat(32), boot: snapshot.bootId, collector: snapshot.actor.codeSha256,
+function externalAnchor(snapshot, candidate) {
+  return { machine: 'b'.repeat(32), boot: snapshot.bootId, collector: snapshot.actor.codeSha256,
     physicalFingerprint: hash('G1 external observations'), snapshot,
     installation: { serviceKey: candidate.subjects.serviceKey, roles: candidate.subjects.roles,
       configuration: candidate.subjects.configuration, treeFingerprint: candidate.release.treeFingerprint,
       templateSha256: candidate.template.staged.sha256 } };
+}
+
+function journalInput(anchor, origin, entries, pending = 0, changes = {}, originData = anchor) {
+  const anchorFingerprint = fingerprint(anchor);
+  const count = entries.length - pending;
+  const tail = entries[count - 1];
+  const head = tail ? { ...origin, serviceGeneration: tail.serviceGeneration,
+    transactionId: tail.transactionId, transactionNonce: tail.transactionNonce, sequence: origin.sequence + count,
+    transactionFingerprint: tail.transactionFingerprint, previousJournalFingerprint: tail.previousJournalFingerprint } : origin;
+  if (tail) head.headFingerprint = serviceJournalHeadFingerprint(head);
+  const pins = { anchorFingerprint, headFingerprint: head.headFingerprint,
+    pendingFingerprint: pending ? entries.at(-1).transactionFingerprint : null, ...changes };
+  return [encode({ anchor: originData, entries, head }), encode(pins)];
+}
+
+function generateJournalInput(anchor, origin, expectedEntries) {
+  let [documentBytes, retainedBytes] = journalInput(anchor, origin, []);
+  for (const expected of expectedEntries) {
+    if (expected.ordinal === 0) {
+      const release = expected.operation === 'update';
+      documentBytes = planLinuxSuccessorTransaction(documentBytes, retainedBytes, {
+        operation: expected.operation,
+        transactionId: expected.transactionId,
+        transactionNonce: expected.transactionNonce,
+        authorityFingerprint: expected.plan.authorityFingerprint,
+        candidate: release ? {
+          applicationManifestFingerprint: expected.plan.candidate.applicationManifestFingerprint,
+          releaseTreeFingerprint: expected.plan.candidate.releaseTreeFingerprint,
+          compatibilityFingerprint: expected.plan.candidate.compatibilityFingerprint,
+        } : null,
+        suppressedCandidate: release ? expected.plan.suppressedCandidate : null,
+        afterResource: release ? expected.plan.afterResource : null,
+      });
+    } else {
+      const observed = expected.substep === 'observed' && expected.action !== 'committed';
+      documentBytes = appendLinuxSuccessorEntry(documentBytes, retainedBytes,
+        observed ? { evidence: expected.evidence } : {});
+    }
+
+    const pendingDocument = JSON.parse(documentBytes);
+    const pendingEntry = pendingDocument.entries.at(-1);
+    assert.deepEqual(pendingEntry, expected);
+    const pendingRetained = encode({ ...JSON.parse(retainedBytes), pendingFingerprint: pendingEntry.transactionFingerprint });
+    const headBytes = headLinuxSuccessorEntry(documentBytes, pendingRetained);
+    const head = JSON.parse(headBytes);
+    documentBytes = encode({ anchor: pendingDocument.anchor, entries: pendingDocument.entries, head });
+    retainedBytes = encode({ ...JSON.parse(retainedBytes), headFingerprint: head.headFingerprint, pendingFingerprint: null });
+    inspectLinuxSuccessorJournal(documentBytes, retainedBytes);
+  }
+  return { documentBytes, retainedBytes };
+}
+
+export function successorJournalFloorInput(snapshot, candidate, stage) {
+  assert.ok(stage === 'reserve' || stage === 'commit');
+  const anchor = externalAnchor(snapshot, candidate);
+  const entries = history(anchor, false).slice(0, stage === 'reserve' ? 3 : 9);
+  return generateJournalInput(anchor, snapshot.records.journalHead.value, entries);
+}
+
+export function exerciseSuccessorJournal(snapshot, candidate) {
+  const anchor = externalAnchor(snapshot, candidate);
   const anchorFingerprint = fingerprint(anchor);
   const origin = snapshot.records.journalHead.value;
-  function input(entries, pending = 0, changes = {}, originData = anchor) {
-    const count = entries.length - pending;
-    const tail = entries[count - 1];
-    const head = tail ? { ...origin, serviceGeneration: tail.serviceGeneration,
-      transactionId: tail.transactionId, transactionNonce: tail.transactionNonce, sequence: origin.sequence + count,
-      transactionFingerprint: tail.transactionFingerprint, previousJournalFingerprint: tail.previousJournalFingerprint } : origin;
-    if (tail) head.headFingerprint = serviceJournalHeadFingerprint(head);
-    const pins = { anchorFingerprint, headFingerprint: head.headFingerprint,
-      pendingFingerprint: pending ? entries.at(-1).transactionFingerprint : null, ...changes };
-    return [encode({ anchor: originData, entries, head }), encode(pins)];
-  }
+  const input = (entries, pending = 0, changes = {}, originData = anchor) =>
+    journalInput(anchor, origin, entries, pending, changes, originData);
   const inspect = (...args) => inspectLinuxSuccessorJournal(...input(...args));
   const exercised = new Set();
   for (const direct of [false, true]) {
