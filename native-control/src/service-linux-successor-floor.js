@@ -35,6 +35,7 @@ import {
   validateServiceNativeIdentity,
   validateServiceSequenceFloor,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
+import { consumeLinuxSuccessorPublicationReceipt } from './service-linux-successor-session.js';
 
 // Split floor transition of the private Linux successor: revision r3 reserves
 // sequence 16, revision r4 commits it. Each revision is the stock store's
@@ -241,7 +242,7 @@ function checkSuccessorJournalSuffix(entries, g1, stage, transaction) {
   const [prepared, ...suffix] = entries;
   const entryKeys = ['schemaVersion', 'kind', 'profile', 'serviceKey', 'serviceGeneration', 'operation',
     'transactionId', 'transactionNonce', 'anchorFingerprint', 'plan', 'ordinal', 'action', 'substep',
-    'evidence', 'floor', 'references', 'tombstoneFingerprint', 'previousJournalFingerprint', 'transactionFingerprint'];
+    'evidence', 'fenceHeadSha256', 'floor', 'references', 'tombstoneFingerprint', 'previousJournalFingerprint', 'transactionFingerprint'];
   check(exactData(prepared, entryKeys) && prepared.schemaVersion === 4 &&
     prepared.kind === 'service-lifecycle-transaction' && prepared.profile === 'linux-daemon-successor-v1' &&
     prepared.serviceKey === g1[0].serviceKey && prepared.serviceGeneration === 2 && prepared.operation === 'update' &&
@@ -282,6 +283,7 @@ function checkSuccessorJournalSuffix(entries, g1, stage, transaction) {
     const entry = entries[index];
     const [action, substep] = steps[index];
     check(exactData(entry, entryKeys) && entry.schemaVersion === 4 &&
+      isHex64(entry.fenceHeadSha256) &&
       entry.kind === 'service-lifecycle-transaction' && entry.profile === 'linux-daemon-successor-v1' &&
       entry.serviceKey === prepared.serviceKey && entry.serviceGeneration === prepared.serviceGeneration &&
       entry.operation === prepared.operation && entry.transactionId === prepared.transactionId &&
@@ -885,15 +887,29 @@ export function reserveLinuxSuccessorFloor(input) {
 
 export function commitLinuxSuccessorFloor(input) {
   return guarded((state) => {
-    check(exactData(input, ['session', 'transaction', 'publication', 'documentBytes', 'retainedBytes']));
+    check(exactData(input, ['session', 'transaction', 'publication', 'receipt', 'documentBytes', 'retainedBytes']));
     const session = checkSession(input.session);
     const transaction = checkTransaction(input.transaction);
-    const { publication } = input;
+    const { publication, receipt } = input;
     check(exactData(publication, ['bindingFingerprint', 'manifestFingerprint']) &&
       isHex64(publication.bindingFingerprint) && isHex64(publication.manifestFingerprint));
 
     const current = load(state, session, COMMIT_ACTIONS, 'commit', transaction,
       inspectAnchor(input.documentBytes, input.retainedBytes));
+    const { prepared, reserveObserved, publicationObserved } = current.journal.successor;
+    const evidence = publicationObserved.evidence;
+    call(state, () => consumeLinuxSuccessorPublicationReceipt(session, receipt, {
+      transactionId: prepared.transactionId,
+      transactionNonce: prepared.transactionNonce,
+      originalBindingFingerprint: prepared.references.current.bindingFingerprint,
+      preparedFingerprint: prepared.transactionFingerprint,
+      reserveObservedFingerprint: reserveObserved.transactionFingerprint,
+      publicationObservedFingerprint: publicationObserved.transactionFingerprint,
+      artifactFingerprint: evidence.artifactFingerprint,
+      bindingFingerprint: evidence.bindingFingerprint,
+      manifestFingerprint: evidence.manifestFingerprint,
+      treeFingerprint: evidence.treeFingerprint,
+    }));
     const journalPublication = current.journal.successor.publicationObserved.evidence;
     check(publication.bindingFingerprint === journalPublication.bindingFingerprint &&
       publication.manifestFingerprint === journalPublication.manifestFingerprint);

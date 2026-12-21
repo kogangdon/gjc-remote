@@ -523,6 +523,128 @@ The heartbeat (250 ms, 2 second timeout) applies for the whole run, and any
 other local process that connects once to the loopback listener ends it.
 Both fail closed. The guest must have no other local principal.
 
+### Offline sampled-evidence verification
+
+`scripts/linux-successor-evidence.mjs` exports an offline consistency verifier;
+it has no command-line interface and does not read files or contact a guest.
+An operator may load already-retained inputs and call it from Node. Keep the
+sample chain head, the journal pins, and (for a hand-over) the recovery
+delegation digest independently retained; do not derive the expected values
+from the records being checked.
+
+The API accepts the parsed chain records and their independently retained
+64-character lower-case hexadecimal head digest, the exact canonical bytes of
+the successor journal document and retained journal pins, and either `null`
+or the independently retained SHA-256 digest of the recovery delegation:
+
+```js
+import { readFile } from 'node:fs/promises';
+import { verifyLinuxSuccessorEvidence } from './scripts/linux-successor-evidence.mjs';
+
+const records = JSON.parse(await readFile('evidence/records.json', 'utf8'));
+const headSha256 = (await readFile('evidence/head.sha256', 'utf8')).trim();
+const journal = {
+  document: await readFile('evidence/successor-journal.json'),
+  retained: await readFile('evidence/successor-journal-pins.json'),
+};
+// null for an ordinary full run. For R1/R2 this must be a separately retained
+// canonical prefix and its retained pin file, not a prefix reconstructed from
+// the final journal or a head copied from the evidence chain.
+const checkpoint = null;
+// Independently retained from the one-shot recovery delegation, not copied
+// from the chain under review. Use null when there is no hand-over.
+const recoveryDelegationSha256 = null;
+const result = verifyLinuxSuccessorEvidence({ records, headSha256, journal, checkpoint, recoveryDelegationSha256 });
+console.log(JSON.stringify(result));
+```
+
+The file names above are an example offline input layout, not a repository
+CLI or an issued evidence bundle. A checkpoint input contains its point, the
+independently retained prefix document and pins, the fence head recorded at
+that boundary, and the exact predecessor identity (unit, invocation ID, PID,
+start ticks and cgroup). The checkpoint and predecessor must be plain objects
+with own data properties; accessors and proxies are rejected rather than
+executed. The verifier replays that prefix, matches its canonical entries to
+the same prefix of the final journal, and checks the pinned anchor, head and
+null pending fingerprint. If the chain ends at that prefix without a
+verified continuation, the result is `assurance: "checkpoint-only"`; prefix
+agreement is not hand-over validation and does not authorize a controller to
+resume. A resumed result is `assurance: "sampled"` only after a matching
+handover, the predecessor's PID 1 stop record and observed PID/start-time and
+cgroup absence, and a fence mapped in order to every journal entry after the
+checkpoint. Invalid or incomplete input throws the generic
+`LINUX_SUCCESSOR_EVIDENCE_INVALID` error.
+
+G1 is bound to a canonical physical digest over the validated G1 snapshot and
+the first sampler, daemon process/invocation, and unit-object facts. A G1
+record immediately follows the first sample/cursor fence and commits that
+fence head, so matching labels alone cannot substitute another physical
+sample chain. Every private schema 4 journal entry, including `prepared`, each
+intent/action/observed entry, and `committed`, carries its own
+`fenceHeadSha256` in the body covered by its transaction fingerprint. Its
+matching `step-fence` follows a sample and its immediately following cursor
+excerpt, names the exact next entry position and previous journal fingerprint,
+and commits the excerpt hash. A post-run attachment or reordered fence cannot
+validate the entry.
+
+R1 must pin `publish-release/observed` with its active floor reservation.
+After the predecessor controller is observed absent and the handover is
+recorded, the resumed chain must contain a separate read-only
+`publication-revalidation` record immediately after its own sample/cursor
+excerpt and before the first resumed `commit-floor/intent`. That record binds
+the exact transaction and reservation plus the current and candidate artifact
+readbacks, and its `fenceHeadSha256` commits the preceding excerpt.
+`commit-floor/intent` then gets its own later sample/cursor and entry fence.
+The journal continuation still follows its existing order and must include a
+complete `verify-publications/observed` before provisional
+protection. R2 must pin `stop-old/observed` and preserve the registry stop
+commitment and announcement tick; its continuation starts at
+`prove-quiescence` and includes the complete quiescence observation. Neither
+prefix can be reconstructed from the final head and then presented as an
+independent checkpoint.
+
+The verifier requires contiguous, loss-free unfiltered journal ranges and a
+sample immediately followed by each cursor read. It bounds gaps between
+ordinary samples to 10 seconds, the announced-stop-to-first-absent-sample
+interval to 35 seconds, and the post-exit quiet interval to at least 30
+seconds. From the last sample showing the process through the end of that
+quiet interval, every sample gap must be at most one second on both clocks.
+When a hand-over record is present, its separately supplied recovery
+delegation digest, point, transaction and independent checkpoint must agree.
+The predecessor is identified by its exact unit, invocation, PID/start time
+and cgroup. Retirement also requires the matching same-boot, same-unit,
+same-invocation PID 1 nonzero main-process exit record and observed
+PID/start-time and cgroup absence. A `failed` or collected `not-found` state
+alone is insufficient: main PID zero, process absence and cgroup absence are
+all required in the same sampler chain. `Started` event timestamps, not the
+later excerpt-collection position, must follow retirement. An absent daemon
+process is rejected when the same sample says the unit is active, has a main
+PID, or still has its cgroup. The registry stop request retains the complete
+captured socket value: local/remote address and port, inode, and sorted
+nonempty descriptor list. All six fields are checked and committed together;
+the verifier does not re-read the socket. Missing physical attribution or
+invalid socket fields are refused. An unused delegation digest or a hand-over
+without that digest is refused.
+
+The verifier does not read or authenticate either the original or recovery
+delegation and does not decide whether the original stop point was `none`, R1
+or R2. Check that policy separately; a `none` delegation never authorizes
+resumption at either point. It also cannot establish that a host acquired new
+exclusive locks, consumed a delegation, ran the next step, or authorized a
+writer. Those host-side checks remain separate.
+
+The `starting`, `failed` and `restart-scheduled` journal `MESSAGE_ID` values
+are systemd catalog values not measured by this qualification. Their checks
+also match the job type or message text; the IDs are not independent guest
+observations.
+
+This check cannot re-read journald, authenticate a host, independently verify
+the sampler's statements, prove process lifetime between samples, or replace
+G001 exact-stop evidence. A positive result is not a service operation,
+production qualification, guest authorization, or proof of signal handling.
+Use it only as offline consistency evidence and retain the listed
+sample-profile limitations with its result.
+
 **Historical V2 experiment only.** Do not reuse or relabel `dwait` copies,
 approvals or reports for V3. The `dwait` test uses separate **running-only and stopped-only** status
 copies, not the installer or a generic Linux status configuration.

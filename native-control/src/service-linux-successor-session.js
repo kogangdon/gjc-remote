@@ -10,6 +10,7 @@ import { isDeepStrictEqual, types } from 'node:util';
 import { isHex64, parseCanonicalJsonBytes, parseStrictJsonBytes } from '@gjc-remote/shared/strict-json';
 import { validateServiceStoreRegistration } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { successorNativeContract } from './service-successor-native-provenance.js';
+import { inspectLinuxSuccessorPublication } from './service-linux-successor-publication.js';
 
 export const LINUX_SUCCESSOR_SESSION_REFUSED = 'SERVICE_LINUX_SUCCESSOR_SESSION_REFUSED';
 
@@ -26,14 +27,27 @@ const ROLE_KEYS = ['management', 'bot', 'recovery', 'daemon', 'system'];
 const ORIGIN_KEYS = ['bindingFingerprint', 'rootWitness', 'history', 'registration', 'registrationSha256', 'incarnation', 'incarnationSha256'];
 const IDENTITY_KEYS = ['profile', 'kind', 'device', 'inode', 'mode', 'owner', 'securitySha256'];
 const FACT_KEYS = ['kind', 'device', 'inode', 'size', 'sha256', 'mode', 'owner', 'securitySha256'];
+const PUBLICATION_USED = Object.freeze(['open_service_external_root', 'read_service_external_object',
+  'read_file_facts_no_follow', 'verify_exact_service_acl']);
 const LOCK_ORDER = Object.freeze([['artifact', null, 'artifact'], ['shared-template', null, 'sharedTemplate'], ['service-key', KEY, 'serviceKey']]);
 const NATIVE_USED = Object.freeze(['open_successor_control', 'acquire_successor_lock', 'close_service_handle',
   'open_service_directory', 'read_service_file', 'list_service_directory', 'publish_service_file_atomic',
   'remove_service_object_exact']);
 const SYSTEMD_USED = Object.freeze(['open_linux_service_scope', 'read_linux_service_object', 'publish_linux_service_object',
   'remove_linux_service_object', 'read_linux_service_cgroup']);
+const RECEIPT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const RECEIPT_NONCE = /^[0-9a-f]{32}$/;
+const PUBLICATION_BINDING_KEYS = Object.freeze(['schemaVersion', 'kind', 'artifactKind', 'rootKind', 'artifactFingerprint',
+  'manifestFingerprint', 'treeFingerprint', 'directoryIdentity', 'directoryIdentityFingerprint', 'bindingFingerprint']);
+const PACKAGE_PUBLICATION_BINDING_KEYS = Object.freeze([...PUBLICATION_BINDING_KEYS,
+  'evidenceProfile', 'layoutSha256', 'settlementFingerprint']);
+const sessionStates = new WeakMap();
+const publicationReceipts = new WeakMap();
 if (!NATIVE_USED.every((name) => successorNativeContract.capabilities.includes(name))) {
   throw new Error('successor session uses an export outside the native contract');
+}
+if (!PUBLICATION_USED.every((name) => successorNativeContract.capabilities.includes(name))) {
+  throw new Error('successor publication inspection uses an export outside the native contract');
 }
 if (!SYSTEMD_USED.every((name) => successorNativeContract.capabilities.includes(name))) {
   throw new Error('successor session uses an export outside the native contract');
@@ -105,6 +119,31 @@ function identity(value) {
   return Object.freeze(Object.fromEntries(IDENTITY_KEYS.map((key) => [key, value[key]])));
 }
 
+function publicationBinding(value, requirePackage = false) {
+  if (!plain(value)) return null;
+  const schemaVersion = own(value, 'schemaVersion');
+  const keys = schemaVersion === 3 ? PACKAGE_PUBLICATION_BINDING_KEYS
+    : schemaVersion === 1 && !requirePackage ? PUBLICATION_BINDING_KEYS : null;
+  if (keys === null || !exactData(value, keys)) return null;
+  const copy = Object.fromEntries(keys.map((key) => [key, own(value, key)]));
+  copy.directoryIdentity = identity(copy.directoryIdentity);
+  if (copy.directoryIdentity === null || !isHex64(copy.artifactFingerprint) || !isHex64(copy.manifestFingerprint) ||
+      !isHex64(copy.treeFingerprint) || !isHex64(copy.directoryIdentityFingerprint) || !isHex64(copy.bindingFingerprint) ||
+      (schemaVersion === 3 && (!isHex64(copy.layoutSha256) || !isHex64(copy.settlementFingerprint)))) return null;
+  return Object.freeze(copy);
+}
+
+function frozenTree(value, seen = new WeakSet(), root = true) {
+  if (value === null || typeof value !== 'object') return !root;
+  if (types.isProxy(value) || !Object.isFrozen(value)) return false;
+  if (seen.has(value)) return true;
+  seen.add(value);
+  return Reflect.ownKeys(value).every((key) => {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    return field !== undefined && Object.hasOwn(field, 'value') && frozenTree(field.value, seen, false);
+  });
+}
+
 function fileFacts(value) {
   if (!exactData(value, FACT_KEYS) || value.kind !== 'linux-file-v1' || !decimal(value.device) || !decimal(value.inode) ||
       !Number.isSafeInteger(value.size) || value.size < 0 || value.size > RECORD_BYTES || !isHex64(value.sha256) ||
@@ -146,6 +185,15 @@ function validateOpen(input) {
     if (typeof fn !== 'function' || types.isProxy(fn)) refuse(`native ${name}`);
     fns.set(name, fn);
   }
+  const publicationNames = PUBLICATION_USED.filter((name) => Object.hasOwn(native, name));
+  if (publicationNames.length !== 0 && publicationNames.length !== PUBLICATION_USED.length) {
+    refuse('partial publication native surface');
+  }
+  for (const name of publicationNames) {
+    const fn = native[name];
+    if (typeof fn !== 'function' || types.isProxy(fn)) refuse(`native ${name}`);
+    fns.set(name, fn);
+  }
   if (!exactData(roles, ROLE_KEYS) || !ROLE_KEYS.every((key) => uint32(roles[key]))) refuse('roles');
   const roleDescriptors = Object.freeze(Object.fromEntries(ROLE_KEYS.map((key) => [key, Object.freeze({
     kind: 'uid', value: `uid:${roles[key]}`,
@@ -172,13 +220,22 @@ function validateOpen(input) {
   return {
     native, fns,
     systemdAvailable: SYSTEMD_USED.every((name) => fns.has(name)),
+    publicationAvailable: publicationNames.length === PUBLICATION_USED.length,
     roles: roleDescriptors,
     origin: originCopy, locks: lockCopy,
   };
 }
 
 export function openLinuxSuccessorSession(input) {
-  const { native, fns, roles, origin, locks, systemdAvailable } = validateOpen(input);
+  const { native, fns, roles, origin, locks, systemdAvailable, publicationAvailable } = validateOpen(input);
+  const publicationNative = publicationAvailable ? Object.freeze({
+    close_service_handle: (...args) => Reflect.apply(fns.get('close_service_handle'), native, args),
+    open_service_external_root: (...args) => Reflect.apply(fns.get('open_service_external_root'), native, args),
+    read_service_external_object: (...args) => Reflect.apply(fns.get('read_service_external_object'), native, args),
+    read_file_facts_no_follow: (...args) => Reflect.apply(fns.get('read_file_facts_no_follow'), native, args),
+    verify_exact_service_acl: (...args) => Reflect.apply(fns.get('verify_exact_service_acl'), native, args),
+  }) : null;
+  const receiptOwner = Object.freeze({});
   let phase = 'open';
   let total = 0;
   let managerOutcomeUncertain = false;
@@ -273,6 +330,102 @@ export function openLinuxSuccessorSession(input) {
     if (!activeLease || leaseContext.getStore() !== activeLease) {
       throw refusal('session operation requires the active lease', 0, false);
     }
+  }
+
+  async function inspectPublication(input) {
+    requireLease();
+    if (publicationNative === null) throw refusal('publication native surface is unavailable', 0, false);
+    const keys = ['originalCandidate', 'originalBinding', 'candidate', 'binding', 'originalListingFingerprint', 'transactionId', 'transactionNonce',
+      'preparedFingerprint', 'reserveObservedFingerprint', 'publicationObservedFingerprint'];
+    if (input !== null && typeof input === 'object' && !types.isProxy(input) && Object.hasOwn(input, 'signal')) keys.push('signal');
+    if (!exactData(input, keys)) throw refusal('publication receipt input', 0, false);
+    const {
+      originalCandidate, originalBinding: originalBindingInput, candidate: publishedCandidate, binding: publishedBindingInput,
+      originalListingFingerprint, transactionId, transactionNonce,
+      preparedFingerprint, reserveObservedFingerprint, publicationObservedFingerprint, signal,
+    } = input;
+    const originalBinding = publicationBinding(originalBindingInput, true);
+    const binding = publicationBinding(publishedBindingInput);
+    if (typeof transactionId !== 'string' || !RECEIPT_ID.test(transactionId) ||
+        typeof transactionNonce !== 'string' || !RECEIPT_NONCE.test(transactionNonce) ||
+        !isHex64(preparedFingerprint) || !isHex64(reserveObservedFingerprint) ||
+        !isHex64(publicationObservedFingerprint) ||
+        (originalListingFingerprint !== null && !isHex64(originalListingFingerprint)) ||
+        originalBinding === null || binding === null || !frozenTree(originalCandidate) || !frozenTree(publishedCandidate)) {
+      throw refusal('publication receipt binding', 0, false);
+    }
+    const lease = activeLease;
+    const originalResult = await inspectLinuxSuccessorPublication({
+      native: publicationNative, roles, candidate: originalCandidate, binding: originalBinding, originalListingFingerprint,
+      ...(signal === undefined ? {} : { signal }),
+    });
+    requireLease();
+    const observedKeys = ['artifactFingerprint', 'bindingFingerprint', 'manifestFingerprint',
+      'treeFingerprint', 'originalListingFingerprint', 'baselineListingFingerprint', 'listingFingerprint',
+      'rootIdentity', 'entryCount', 'baseline', 'writes'];
+    const validObservation = (result, expectedBinding, expectedListingFingerprint) => exactData(result, observedKeys) &&
+      result.writes === 0 && result.originalListingFingerprint === expectedListingFingerprint &&
+      result.baselineListingFingerprint === result.listingFingerprint &&
+      (expectedListingFingerprint === null || result.baselineListingFingerprint === expectedListingFingerprint) &&
+      result.artifactFingerprint === expectedBinding.artifactFingerprint &&
+      result.bindingFingerprint === expectedBinding.bindingFingerprint &&
+      result.manifestFingerprint === expectedBinding.manifestFingerprint && result.treeFingerprint === expectedBinding.treeFingerprint &&
+      isHex64(result.baselineListingFingerprint) && isHex64(result.listingFingerprint) &&
+      Number.isSafeInteger(result.entryCount) && result.entryCount >= 1 &&
+      (result.baseline === 'first-scan' || result.baseline === 'retained');
+    if (activeLease !== lease || !validObservation(originalResult, originalBinding, originalListingFingerprint)) {
+      throw refusal('publication receipt observation', 0, false);
+    }
+    const result = await inspectLinuxSuccessorPublication({
+      native: publicationNative, roles, candidate: publishedCandidate, binding, originalListingFingerprint: null,
+      ...(signal === undefined ? {} : { signal }),
+    });
+    requireLease();
+    if (activeLease !== lease || !validObservation(result, binding, null)) {
+      throw refusal('publication receipt observation', 0, false);
+    }
+    const receipt = Object.freeze(Object.create(null));
+    publicationReceipts.set(receipt, {
+      owner: receiptOwner,
+      lease,
+      consumed: false,
+      fields: Object.freeze({
+        transactionId,
+        transactionNonce,
+        originalArtifactFingerprint: originalResult.artifactFingerprint,
+        originalBindingFingerprint: originalResult.bindingFingerprint,
+        originalManifestFingerprint: originalResult.manifestFingerprint,
+        originalTreeFingerprint: originalResult.treeFingerprint,
+        preparedFingerprint,
+        reserveObservedFingerprint,
+        publicationObservedFingerprint,
+        artifactFingerprint: result.artifactFingerprint,
+        bindingFingerprint: result.bindingFingerprint,
+        manifestFingerprint: result.manifestFingerprint,
+        treeFingerprint: result.treeFingerprint,
+        originalListingFingerprint: originalResult.originalListingFingerprint,
+        originalBaselineListingFingerprint: originalResult.baselineListingFingerprint,
+        originalListingFingerprintAfter: originalResult.listingFingerprint,
+        baselineListingFingerprint: result.baselineListingFingerprint,
+        listingFingerprint: result.listingFingerprint,
+      }),
+    });
+    return receipt;
+  }
+
+  function consumePublicationReceipt(receipt, expected) {
+    requireLease();
+    const record = publicationReceipts.get(receipt);
+    if (record === undefined || record.owner !== receiptOwner || record.lease !== activeLease || record.consumed) {
+      throw refusal('publication receipt is absent, spent, or belongs to another lease', 0, false);
+    }
+    record.consumed = true;
+    const keys = ['transactionId', 'transactionNonce', 'originalBindingFingerprint', 'preparedFingerprint', 'reserveObservedFingerprint',
+      'publicationObservedFingerprint', 'artifactFingerprint', 'bindingFingerprint', 'manifestFingerprint', 'treeFingerprint'];
+    if (!exactData(expected, keys) || !keys.every((key) => expected[key] === record.fields[key])) {
+      throw refusal('publication receipt binding mismatch', 0, false);
+    }
+    return true;
   }
 
   function leasedInvoke(name, ...args) {
@@ -723,7 +876,7 @@ export function openLinuxSuccessorSession(input) {
     return Object.freeze({ released: true });
   }
 
-  return Object.freeze({
+  const session = Object.freeze({
     control,
     roles,
     locks: Object.freeze({ artifact: handles.artifact, sharedTemplate: handles.sharedTemplate, serviceKey: handles.serviceKey }),
@@ -743,4 +896,18 @@ export function openLinuxSuccessorSession(input) {
     listFloorHistory, readFloorBindings, listFloorHistoryFiles,
     createFloorHistory, readFloorHistory, publishFloorHistory, withLease, close,
   });
+  sessionStates.set(session, Object.freeze({ inspectPublication, consumePublicationReceipt }));
+  return session;
+}
+
+export function inspectLinuxSuccessorPublicationForSession(session, input) {
+  const state = sessionStates.get(session);
+  if (state === undefined) throw refusal('publication inspection requires a live successor session', 0, false);
+  return state.inspectPublication(input);
+}
+
+export function consumeLinuxSuccessorPublicationReceipt(session, receipt, expected) {
+  const state = sessionStates.get(session);
+  if (state === undefined) throw refusal('publication receipt requires a live successor session', 0, false);
+  return state.consumePublicationReceipt(receipt, expected);
 }

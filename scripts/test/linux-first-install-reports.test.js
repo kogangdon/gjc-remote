@@ -15,6 +15,7 @@ import { FIRST_INSTALL_FIXED } from '../linux-first-install-stage.mjs';
 import { statusPins } from '../prepare-linux-v3-status.mjs';
 import { exerciseSuccessorJournal, successorJournalFloorInput } from '../test-fixtures/linux-successor-journal.mjs';
 import { firstInstallReportFixture, floorHistory } from '../../native-control/test-fixtures/successor-floor.mjs';
+import { createSuccessorEvidenceFenceProvider, exerciseSuccessorEvidence } from '../test-fixtures/linux-successor-evidence.mjs';
 
 // Controlled OFFLINE JOIN tests. Only candidate inspection is a data-only double;
 // real public/shared/exact-stop validators and bounded filesystem reads execute.
@@ -64,15 +65,78 @@ async function fixture(t, options = {}) {
 }
 
 for (const createEnablementDirectory of [false, true]) {
-  test(`successor journal requires a complete ${createEnablementDirectory ? 38 : 35}-entry installation`, async t => {
+  test(`successor sampled evidence requires a complete ${createEnablementDirectory ? 38 : 35}-entry installation and socket binding`, async t => {
     const f = await fixture(t, { createEnablementDirectory });
     const reserve = successorJournalFloorInput(f.documents['protected-running.json'].before, f.candidate, 'reserve');
     const commit = successorJournalFloorInput(f.documents['protected-running.json'].before, f.candidate, 'commit');
     assert.ok(Buffer.isBuffer(reserve.documentBytes) && Buffer.isBuffer(reserve.retainedBytes));
     assert.ok(Buffer.isBuffer(commit.documentBytes) && Buffer.isBuffer(commit.retainedBytes));
-    exerciseSuccessorJournal(f.documents['protected-running.json'].before, f.candidate);
+    const fenceProvider = createSuccessorEvidenceFenceProvider();
+    const journal = exerciseSuccessorJournal(f.documents['protected-running.json'].before, f.candidate,
+      { fenceHeadSha256: fenceProvider.fenceHeadSha256 });
+    const evidence = fenceProvider.finish(journal);
+    assert.deepEqual(exerciseSuccessorEvidence(evidence), { accepted: 12, rejected: 34 });
+    const stepSample = (records, action, substep) => {
+      const fence = records.find(record => record.kind === 'step-fence' &&
+        record.nextEntryPosition.action === action && record.nextEntryPosition.substep === substep);
+      assert.ok(fence);
+      return records[records.indexOf(fence) - 2];
+    };
+    const full = evidence.fenceRecordsByScenario.full.records;
+    const oldLink = stepSample(full, 'unlink-enable', 'intent');
+    const unlinked = stepSample(full, 'unlink-enable', 'action');
+    const unlinkedObserved = stepSample(full, 'unlink-enable', 'observed');
+    assert.ok(oldLink.objects.enablementLink);
+    assert.deepEqual(unlinked.objects.enablementLink, oldLink.objects.enablementLink);
+    assert.equal(unlinkedObserved.objects.enablementLink, null);
+    const restartIntent = stepSample(full, 'arm-restart', 'intent');
+    const restartAction = stepSample(full, 'arm-restart', 'action');
+    const restartObserved = stepSample(full, 'arm-restart', 'observed');
+    assert.deepEqual(restartIntent.objects.dropin, restartAction.objects.dropin);
+    assert.notDeepEqual(restartAction.objects.dropin, restartObserved.objects.dropin);
+    assert.equal(restartAction.manager.Restart, 'no');
+    assert.equal(restartAction.manager.NeedDaemonReload, 'no');
+    assert.equal(restartObserved.manager.NeedDaemonReload, 'yes');
+    const reloadIntent = stepSample(full, 'reload-restart', 'intent');
+    const reloaded = stepSample(full, 'reload-restart', 'action');
+    const reloadedObserved = stepSample(full, 'reload-restart', 'observed');
+    assert.equal(reloadIntent.manager.Restart, 'no');
+    assert.equal(reloadIntent.manager.NeedDaemonReload, 'yes');
+    assert.equal(reloaded.manager.Restart, 'no');
+    assert.equal(reloaded.manager.NeedDaemonReload, 'yes');
+    assert.equal(reloadedObserved.manager.Restart, 'on-failure');
+    assert.equal(reloadedObserved.manager.NeedDaemonReload, 'no');
+    const enableIntent = stepSample(full, 'enable', 'intent');
+    const enabled = stepSample(full, 'enable', 'action');
+    const enabledObserved = stepSample(full, 'enable', 'observed');
+    assert.equal(enableIntent.objects.enablementLink, null);
+    assert.equal(enabled.objects.enablementLink, null);
+    assert.ok(enabledObserved.objects.enablementLink);
+    const direct = evidence.fenceRecordsByScenario.direct.records;
+    const beforeRemoval = stepSample(direct, 'remove-dropin', 'intent');
+    const removed = stepSample(direct, 'remove-dropin', 'action');
+    const removedObserved = stepSample(direct, 'remove-dropin', 'observed');
+    assert.ok(beforeRemoval.objects.dropin);
+    assert.deepEqual(removed.objects.dropin, beforeRemoval.objects.dropin);
+    assert.equal(removedObserved.objects.dropin, null);
+    assert.equal(removed.manager.NeedDaemonReload, 'no');
+    assert.equal(removedObserved.manager.NeedDaemonReload, 'yes');
   });
 }
+
+test('schema 4 successor entries bind unique physical fence heads without changing G1', async t => {
+  const f = await fixture(t);
+  const fenceProvider = createSuccessorEvidenceFenceProvider();
+  const documents = exerciseSuccessorJournal(f.documents['protected-running.json'].before, f.candidate,
+    { fenceHeadSha256: fenceProvider.fenceHeadSha256 });
+  const { anchor, entries } = JSON.parse(documents.full[0]);
+  assert.deepEqual(anchor.snapshot, f.documents['protected-running.json'].before);
+  assert.ok(entries.length > 0);
+  assert.ok(entries.every(entry => /^[0-9a-f]{64}$/.test(entry.fenceHeadSha256)));
+  assert.equal(new Set(entries.map(entry => entry.fenceHeadSha256)).size, entries.length);
+  assert.equal(entries[0].action, 'prepared');
+  assert.equal(entries.at(-1).action, 'committed');
+});
 
 test('V3 status binds the final journal head and two distinct manager projections', async t => {
   const { candidate, journal } = await fixture(t);
