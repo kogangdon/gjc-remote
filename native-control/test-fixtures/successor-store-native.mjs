@@ -48,7 +48,8 @@ function uidRoles(value) {
   });
 }
 
-export function createSuccessorStoreNative({ layout = true } = {}) {
+export function createSuccessorStoreNative({ layout = true, registration: suppliedRegistration = null,
+  registrationFacts: suppliedRegistrationFacts = null } = {}) {
   let counter = 0;
   const next = () => String(++counter);
   const calls = [];
@@ -62,14 +63,17 @@ export function createSuccessorStoreNative({ layout = true } = {}) {
   let root = null;
   const locks = [];
 
-  const dirNode = () => ({ kind: 'dir', inode: next(), children: new Map() });
-  const fileNode = (bytes) => ({ kind: 'file', inode: next(), bytes: Buffer.from(bytes) });
-  const dirIdentity = (node) => ({ profile: 'service-control-directory', kind: 'linux-service-object-v1', device: '64768',
+  const dirNode = () => ({ kind: 'dir', inode: next(), identityOverride: null, children: new Map() });
+  const fileNode = (bytes, facts = null) => ({ kind: 'file', inode: next(), bytes: Buffer.from(bytes), factsOverride: facts });
+  const dirIdentity = (node) => node.identityOverride ?? ({ profile: 'service-control-directory', kind: 'linux-service-object-v1', device: '64768',
     inode: node.inode, mode: 16832, owner: 'uid:1000', securitySha256: sha(`d${node.inode}`) });
-  const fileIdentity = (node) => ({ profile: 'service-control-file', kind: 'linux-service-object-v1', device: '64768',
-    inode: node.inode, mode: 33152, owner: 'uid:1000', securitySha256: sha(`f${node.inode}`) });
-  const factsOf = (node) => ({ kind: 'linux-file-v1', device: '64768', inode: node.inode, size: node.bytes.length,
+  const factsOf = (node) => node.factsOverride ?? ({ kind: 'linux-file-v1', device: '64768', inode: node.inode, size: node.bytes.length,
     sha256: sha(node.bytes), mode: 33152, owner: 'uid:1000', securitySha256: sha(`f${node.inode}`) });
+  const fileIdentity = (node) => {
+    const facts = factsOf(node);
+    return { profile: 'service-control-file', kind: 'linux-service-object-v1', device: facts.device,
+      inode: facts.inode, mode: facts.mode, owner: facts.owner, securitySha256: facts.securitySha256 };
+  };
   const identityOf = (node) => (node.kind === 'dir' ? dirIdentity(node) : fileIdentity(node));
   const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
@@ -93,6 +97,14 @@ export function createSuccessorStoreNative({ layout = true } = {}) {
   if (layout) {
     for (const path of [['transaction', SUCCESSOR_FAKE_KEY], ['manifest', SUCCESSOR_FAKE_KEY], ['reference'], ['tombstone'],
       ['floor', 'history'], ['manual'], ['locks']]) ensure(path);
+    if (suppliedRegistration !== null) {
+      for (const [name, identity] of Object.entries(suppliedRegistration.rootBinding.directoryIdentities)) {
+        const directory = control.children.get(name);
+        if (directory?.kind === 'dir') directory.identityOverride = structuredClone(identity);
+      }
+      const history = control.children.get('floor').children.get('history');
+      history.identityOverride = structuredClone(suppliedRegistration.historyRootIdentity);
+    }
   }
 
   function newHandle(kind, fields) {
@@ -329,8 +341,8 @@ export function createSuccessorStoreNative({ layout = true } = {}) {
     },
     // Make the n-th close_service_handle call (1-based, over the whole run) close and then throw SERVICE_MANUAL_CLEANUP.
     failClose(nth) { closeFaults.add(nth); },
-    seedFile(path, bytes) {
-      ensure(path.slice(0, -1)).children.set(path.at(-1), fileNode(bytes));
+    seedFile(path, bytes, facts = null) {
+      ensure(path.slice(0, -1)).children.set(path.at(-1), fileNode(bytes, facts === null ? null : structuredClone(facts)));
     },
     // Replace a file behind the session's back (new inode, as a real external rewrite would produce).
     tamper(path, bytes) {
@@ -344,7 +356,10 @@ export function createSuccessorStoreNative({ layout = true } = {}) {
       const found = node(path);
       return found?.kind === 'dir' ? [...found.children.keys()].sort() : null;
     },
-    makeDirectory(path) { ensure(path); },
+    makeDirectory(path, identity = null) {
+      const directory = ensure(path);
+      if (identity !== null) directory.identityOverride = structuredClone(identity);
+    },
     removePath(path) { node(path.slice(0, -1))?.children.delete(path.at(-1)); },
     // Identities and origin accepted by the fake's open/acquire calls.
     openInput() {
@@ -352,8 +367,10 @@ export function createSuccessorStoreNative({ layout = true } = {}) {
         inode: `9${tag}`, mode: 33152, owner: 'uid:1000', securitySha256: sha(`o${tag}`) });
       const pair = (tag) => ({ lock: id(`1${tag}`), witness: id(`2${tag}`) });
       if (savedOpenInput !== undefined) return structuredClone(savedOpenInput);
-      const roles = { management: 1000, bot: 999, recovery: 995, daemon: 997, system: 0 };
-      const bindingFingerprint = sha('binding');
+      const defaultRoles = { management: 1000, bot: 999, recovery: 995, daemon: 997, system: 0 };
+      const roles = suppliedRegistration === null ? defaultRoles : Object.fromEntries(Object.entries(suppliedRegistration.roles)
+        .map(([name, role]) => [name, Number(role.value.slice(4))]));
+      let bindingFingerprint = suppliedRegistration?.rootBinding.bindingFingerprint ?? sha('binding');
       let registrationIdentity = id('3');
       let registrationSha256 = sha('registration');
       let historyIdentity = id('2', 'service-control-directory');
@@ -361,31 +378,32 @@ export function createSuccessorStoreNative({ layout = true } = {}) {
         const directoryIdentities = Object.fromEntries(['transaction', 'manifest', 'reference', 'tombstone', 'floor', 'manual', 'locks']
           .map((name) => [name, dirIdentity(control.children.get(name))]));
         const history = dirIdentity(control.children.get('floor').children.get('history'));
-        const serviceRoles = {
-          management: { kind: 'uid', value: 'uid:1000' }, bot: { kind: 'uid', value: 'uid:999' },
-          recovery: { kind: 'uid', value: 'uid:995' }, daemon: { kind: 'uid', value: 'uid:997' },
-          system: { kind: 'uid', value: 'uid:0' },
-        };
-        const rootBinding = {
-          schemaVersion: 1, rootKind: 'control', rootPath: '/var/lib/gjc-remote/control', rootNonce: 'a'.repeat(32),
-          rolesFingerprint: serviceRolesFingerprint(serviceRoles, 'linux'), identity: dirIdentity(control),
-          directoryIdentities, bindingFingerprint,
-        };
-        const registration = buildServiceStoreRegistration({
-          platform: 'linux', architecture: 'x64', roles: serviceRoles,
-          serviceRolesFingerprint: serviceRolesFingerprint(serviceRoles, 'linux'), rootBinding,
-          historyRootIdentity: history,
-          historyRootIdentityFingerprint: serviceNativeIdentityFingerprint(history, 'linux', 'service-control-directory'),
-        });
+        const serviceRoles = suppliedRegistration?.roles ?? Object.fromEntries(Object.entries(roles)
+          .map(([name, uid]) => [name, { kind: 'uid', value: `uid:${uid}` }]));
+        let registration = suppliedRegistration;
+        if (registration === null) {
+          const rootBinding = {
+            schemaVersion: 1, rootKind: 'control', rootPath: '/var/lib/gjc-remote/control', rootNonce: 'a'.repeat(32),
+            rolesFingerprint: serviceRolesFingerprint(serviceRoles, 'linux'), identity: dirIdentity(control),
+            directoryIdentities, bindingFingerprint,
+          };
+          registration = buildServiceStoreRegistration({
+            platform: 'linux', architecture: 'x64', roles: serviceRoles,
+            serviceRolesFingerprint: serviceRolesFingerprint(serviceRoles, 'linux'), rootBinding,
+            historyRootIdentity: history,
+            historyRootIdentityFingerprint: serviceNativeIdentityFingerprint(history, 'linux', 'service-control-directory'),
+          });
+        }
+        bindingFingerprint = registration.rootBinding.bindingFingerprint;
         const bytes = canonicalJsonBytes(registration);
-        const file = fileNode(bytes);
+        const file = fileNode(bytes, suppliedRegistrationFacts);
         control.children.get('floor').children.set('store-registration.json', file);
         registrationIdentity = fileIdentity(file);
         registrationSha256 = sha(bytes);
-        historyIdentity = history;
+        historyIdentity = registration.historyRootIdentity;
       }
       savedOpenInput = {
-        roles: { management: 1000, bot: 999, recovery: 995, daemon: 997, system: 0 },
+        roles,
         origin: {
           bindingFingerprint, rootWitness: id('1'), history: historyIdentity,
           registration: registrationIdentity, registrationSha256, incarnation: id('4'), incarnationSha256: sha('incarnation'),

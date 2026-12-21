@@ -1,9 +1,7 @@
-// Guest-runnable: the floor module only talks to a session object, so every test
-// here drives it against an in-memory fake of the CONTROL session members it
-// calls (readFloorBindings, readRecord, listFloorHistory, listFloorHistoryFiles,
-// readFloorHistory, createFloorHistory, publishRecord, publishFloorHistory). Nothing here needs root, systemd,
-// /opt/gjc-remote or /var/lib/gjc-remote, and the native lock controller itself
-// is not exercised: that is the session's job and is not verified by this file.
+// Guest-runnable without root or systemd. The focused state-transition tests use
+// an in-memory session fake; the 35/38 integration cases use the real Linux
+// successor session over the fake native boundary and the production journal
+// generators. Nothing here touches /opt/gjc-remote or /var/lib/gjc-remote.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
@@ -30,6 +28,7 @@ import {
 import { commitLinuxSuccessorFloor, reserveLinuxSuccessorFloor } from '../src/service-linux-successor-floor.js';
 import { after } from 'node:test';
 import { firstInstallReportFixture } from '../test-fixtures/successor-floor.mjs';
+import { createSuccessorFloorSession } from '../test-fixtures/successor-floor-session.mjs';
 import { successorJournalFloorInput } from '../../scripts/test-fixtures/linux-successor-journal.mjs';
 
 const reportFixture35 = await firstInstallReportFixture({ after });
@@ -783,6 +782,87 @@ test('35-entry and 38-entry reports anchors authorize only their matching floor 
   const publication = { bindingFingerprint: reportCommitSuffix38[6].evidence.bindingFingerprint,
     manifestFingerprint: reportCommitSuffix38[6].evidence.manifestFingerprint };
   assert.equal(commitLinuxSuccessorFloor(commitInput(world, { transaction: commitTransaction, publication })).revision, 4);
+});
+
+test('native CONTROL sessions consume generated plan/append/head bytes for 35/38-entry r3 and r4', async (t) => {
+  for (const [label, fixture, reserveDocument, commitDocument] of [
+    ['35-entry', reportFixture35, reportReserveInput35, reportCommitInput35],
+    ['38-entry', reportFixture38, reportReserveInput38, reportCommitInput38],
+  ]) {
+    await t.test(label, async () => {
+      const snapshot = fixture.documents['protected-running.json'].before;
+      const { nativeStore, session, seedJournal } = createSuccessorFloorSession(snapshot);
+      const reserveSuffix = parseCanonicalJsonBytes(reserveDocument.documentBytes).entries;
+      const reserveEntry = reserveSuffix[0];
+      const reserveTransaction = transactionOf(reserveEntry);
+      const candidate = { applicationManifestFingerprint: reserveEntry.plan.candidate.applicationManifestFingerprint,
+        releaseSequence: reserveEntry.plan.candidate.releaseSequence };
+      try {
+        seedJournal(reserveDocument.documentBytes);
+        const reservedResult = await session.withLease(() => reserveLinuxSuccessorFloor({ session,
+          transaction: reserveTransaction, candidate, documentBytes: reserveDocument.documentBytes,
+          retainedBytes: reserveDocument.retainedBytes }));
+        assert.equal(reservedResult.revision, 3);
+        // Three creates plus three CAS replacements charged at two writes each.
+        assert.equal(reservedResult.writes, 3 + 3 * 2);
+        assert.equal(parseCanonicalJsonBytes(nativeStore.bytesAt(['floor', 'application-linux-x64.json'])).revision, 3);
+        assert.equal(nativeStore.namesAt(['floor', 'history']).length, 4);
+
+        const commitSuffix = parseCanonicalJsonBytes(commitDocument.documentBytes).entries;
+        const commitTransaction = transactionOf(commitSuffix[7]);
+        const publication = { bindingFingerprint: commitSuffix[6].evidence.bindingFingerprint,
+          manifestFingerprint: commitSuffix[6].evidence.manifestFingerprint };
+        seedJournal(commitDocument.documentBytes);
+        const committedResult = await session.withLease(() => commitLinuxSuccessorFloor({ session,
+          transaction: commitTransaction, publication, documentBytes: commitDocument.documentBytes,
+          retainedBytes: commitDocument.retainedBytes }));
+        assert.equal(committedResult.revision, 4);
+        assert.equal(committedResult.writes, 3 + 3 * 2);
+        const floor = parseCanonicalJsonBytes(nativeStore.bytesAt(['floor', 'application-linux-x64.json']));
+        assert.equal(floor.revision, 4);
+        assert.equal(floor.committedSequence, 16);
+        assert.equal(floor.committedManifestFingerprint, candidate.applicationManifestFingerprint);
+        assert.equal(floor.activeReservation, null);
+        assert.equal(nativeStore.namesAt(['floor', 'history']).length, 5);
+      } finally {
+        session.close();
+      }
+      assert.equal(nativeStore.openHandles(), 0);
+    });
+  }
+});
+
+test('native CONTROL sessions reject mismatched 35/38-entry candidates without writes', async (t) => {
+  for (const [label, fixture, reserveDocument] of [
+    ['35-entry', reportFixture35, reportReserveInput35],
+    ['38-entry', reportFixture38, reportReserveInput38],
+  ]) {
+    await t.test(label, async () => {
+      const snapshot = fixture.documents['protected-running.json'].before;
+      const { nativeStore, session, seedJournal } = createSuccessorFloorSession(snapshot);
+      const reserveEntry = parseCanonicalJsonBytes(reserveDocument.documentBytes).entries[0];
+      const transaction = transactionOf(reserveEntry);
+      const candidate = { applicationManifestFingerprint: sha('mismatching generated candidate'),
+        releaseSequence: reserveEntry.plan.candidate.releaseSequence };
+      try {
+        seedJournal(reserveDocument.documentBytes);
+        await assert.rejects(session.withLease(() => reserveLinuxSuccessorFloor({ session, transaction, candidate,
+          documentBytes: reserveDocument.documentBytes, retainedBytes: reserveDocument.retainedBytes })), (error) => {
+          assert.equal(error.code, 'SERVICE_LINUX_SUCCESSOR_FLOOR_REFUSED');
+          assert.equal(error.writes, 0);
+          assert.equal(error.ambiguous, false);
+          return true;
+        });
+        assert.equal(session.writes, 0);
+        assert.equal(nativeStore.calls.filter(({ method, args }) => method === 'publish_service_file_atomic' ||
+          method === 'remove_service_object_exact' || (method === 'open_service_directory' && args[2] === 'create-new')).length, 0);
+        assert.equal(nativeStore.namesAt(['floor', 'history']).length, 3);
+      } finally {
+        session.close();
+      }
+      assert.equal(nativeStore.openHandles(), 0);
+    });
+  }
 });
 
 test('reserve reads before it writes and re-reads floor, witness and history after the last write', () => {

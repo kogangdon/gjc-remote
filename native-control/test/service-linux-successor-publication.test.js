@@ -36,13 +36,34 @@ const roles = Object.freeze(Object.fromEntries(['management', 'bot', 'recovery',
 const inventory = APPLICATION_BUNDLE_INVENTORY_PATH;
 const root = `/opt/gjc-remote/releases/${hash('archive')}`;
 const refusal = 'SERVICE_LINUX_SUCCESSOR_PUBLICATION_REFUSED';
+const nativeExternalHistoryLimits = Object.freeze({ entries: 100_000, nameBytes: 64 * 1024 * 1024 });
+
+function nativeExternalHistoryCharge(relative, entries) {
+  const segments = relative === '' ? [] : relative.split('/');
+  let prefix = '';
+  const charge = { entries: segments.length + 1, nameBytes: Buffer.byteLength(relative, 'utf8') };
+  for (const segment of segments) {
+    prefix = prefix === '' ? segment : `${prefix}/${segment}`;
+    charge.nameBytes += Buffer.byteLength(prefix, 'utf8');
+  }
+  if (entries !== null) {
+    charge.entries += entries.length;
+    for (const entry of entries) {
+      const child = relative === '' ? entry.name : `${relative}/${entry.name}`;
+      charge.nameBytes += Buffer.byteLength(child, 'utf8');
+    }
+  }
+  return charge;
+}
 
 function fixture({ version = 1, fault, count = 2, nested = false, deepCount = 0 } = {}) {
   const controller = new AbortController();
   const handles = new Set();
   const batches = new Map();
   const hashed = [];
-  const state = { scans: 0, opens: 0, inspections: 0, now: 0, acls: [], externalRoots: [], parentReads: [], externalModes: [] };
+  const externalHistory = new Map();
+  const state = { scans: 0, opens: 0, inspections: 0, now: 0, acls: [], externalRoots: [], parentReads: [],
+    selectionParentReads: [], externalModes: [], historyOverflows: 0, selectionActive: false };
   const deepSegments = deepCount === 0 ? [] : Array.from({ length: 16 }, (_, index) =>
     `segment-${String(index).padStart(2, '0')}${'x'.repeat(230)}`);
   const deepDirectory = ['daemon', ...deepSegments].join('/');
@@ -123,6 +144,8 @@ function fixture({ version = 1, fault, count = 2, nested = false, deepCount = 0 
       if (fault === 'ambiguous-open') throw Object.assign(new Error('private open error'), { ambiguous: true });
       const handle = { id: ++state.opens };
       handles.add(handle);
+      externalHistory.set(handle, { entries: 0, nameBytes: 0 });
+      if (state.scans === 1 && handles.size === 1) state.selectionActive = true;
       state.externalRoots.push(absolutePath);
       const identity = objects.get(absolutePath.slice(root.length + 1)).identity;
       if (fault === 'root-security' && handle.id === 2) identity.securitySha256 = hash('changed');
@@ -139,6 +162,7 @@ function fixture({ version = 1, fault, count = 2, nested = false, deepCount = 0 
       if (mode === 'directory' && path !== '') state.parentReads.push({ handle: handle.id, path });
       if (path === '') {
         state.scans++;
+        if (state.scans !== 1) state.selectionActive = false;
         if (fault === 'timeout') state.now += 300_000;
         if (fault === 'recreated' && state.scans === 2) file.inode = '9876';
         if (fault === 'abort') controller.abort(new Error('private'));
@@ -149,6 +173,19 @@ function fixture({ version = 1, fault, count = 2, nested = false, deepCount = 0 
         return (separator < 0 ? '' : name.slice(0, separator)) === path;
       }).map(([name, row]) =>
         ({ name: name.split('/').at(-1), kind: row.kind, identity: { ...row.identity } })) : null;
+      if (mode === 'directory' && path !== '' && state.selectionActive) {
+        state.selectionParentReads.push({ handle: handle.id, path });
+      }
+      const charge = nativeExternalHistoryCharge(path, entries);
+      const history = externalHistory.get(handle);
+      assert.ok(history);
+      if (history.entries + charge.entries > nativeExternalHistoryLimits.entries ||
+          history.nameBytes + charge.nameBytes > nativeExternalHistoryLimits.nameBytes) {
+        state.historyOverflows++;
+        throw new Error('native external history limit exceeded');
+      }
+      history.entries += charge.entries;
+      history.nameBytes += charge.nameBytes;
       const bytes = mode === 'bytes' ? Buffer.from(fault === 'metadata' ? path.toUpperCase() : path) : null;
       if (mode === 'bytes' && fault === 'selection-security') identity.securitySha256 = hash('new');
       return { kind, identity: { ...identity }, entries, bytes, absence: null, writes: 0 };
@@ -157,8 +194,8 @@ function fixture({ version = 1, fault, count = 2, nested = false, deepCount = 0 
       const path = absolute.slice(root.length + 1);
       assert.equal(absolute, `${root}/${path}`);
       assert.equal(maximum, path.length);
-      assert.equal(handles.size, 1);
-      const [handle] = handles;
+      assert.ok(handles.size > 0);
+      const handle = [...handles].reduce((latest, candidate) => candidate.id > latest.id ? candidate : latest);
       batches.set(handle, (batches.get(handle) ?? 0) + 1);
       hashed.push(path);
       if (fault === 'ambiguous-facts') throw Object.assign(new Error('private facts error'), { ambiguous: true });
@@ -168,6 +205,7 @@ function fixture({ version = 1, fault, count = 2, nested = false, deepCount = 0 
     },
     close_service_handle(handle) {
       assert.equal(handles.delete(handle), true);
+      externalHistory.delete(handle);
       if (fault === 'close') throw new Error('private');
       if (fault === 'ambiguous' && handle.id === 3) return false;
     },
@@ -191,8 +229,7 @@ function fixture({ version = 1, fault, count = 2, nested = false, deepCount = 0 
 }
 
 function selectionParentReads(model) {
-  const selectedHandles = new Set([...model.batches.keys()].map((handle) => handle.id));
-  return model.state.parentReads.filter(({ handle }) => selectedHandles.has(handle)).map(({ path }) => path);
+  return model.state.selectionParentReads.map(({ path }) => path);
 }
 
 function scanFixtureTree(model) {
@@ -234,7 +271,7 @@ for (const version of [1, 3]) {
       rootIdentity: model.rootIdentity, entryCount: model.paths.length + 1, baseline: 'retained', writes: 0 });
     assert.ok(Object.isFrozen(result) && Object.isFrozen(result.rootIdentity));
     assert.deepEqual(model.hashed, model.paths.filter((path) => path !== 'package.json'));
-    assert.deepEqual([...model.batches.values()], [79, 4]);
+    assert.deepEqual([...model.batches.values()], [1, 78, 4]);
     assert.equal(model.state.scans, 2);
     const paths = [root, `${root}/daemon`, ...model.paths.map(path => `${root}/${path}`)];
     assert.deepEqual(model.state.acls.sort(), [...paths, ...paths].sort());
@@ -252,7 +289,8 @@ test('nested publication paths use supported relative directory reads across sel
   assert.equal(result.entryCount, model.paths.length + 2);
   assert.equal(result.writes, 0);
   assert.deepEqual(selectionParentReads(model), ['daemon', 'daemon/nested']);
-  assert.deepEqual([...model.batches.values()], [79, 5]);
+  assert.deepEqual([...model.batches.values()], [1, 2, 76, 5]);
+  assert.notEqual(model.state.selectionParentReads[0].handle, model.state.selectionParentReads[1].handle);
   assert.equal(model.handles.size, 0);
 });
 
@@ -261,6 +299,26 @@ test('publication tree rotates after prefix and listed-child charges exhaust nat
   const tree = scanFixtureTree(model);
   assert.equal(tree.entryCount, model.paths.length + 1);
   assert.ok(model.state.opens > 1);
+  assert.equal(model.state.historyOverflows, 0);
+  assert.equal(model.handles.size, 0);
+});
+
+test('directory listing rotates before native child charges exceed the remaining history budget', () => {
+  const model = fixture({ count: nativeExternalHistoryLimits.entries - 5 });
+  const daemonChildren = model.paths.filter((path) => path.startsWith('daemon/')).length;
+  const daemonListingCharge = 2 + daemonChildren;
+  const priorRootHistory = 4 + 2 + 2;
+  assert.equal(daemonListingCharge, nativeExternalHistoryLimits.entries - 1);
+  assert.ok(priorRootHistory + 2 < nativeExternalHistoryLimits.entries);
+  assert.ok(priorRootHistory + daemonListingCharge > nativeExternalHistoryLimits.entries);
+
+  const tree = scanFixtureTree(model);
+  const rootListing = model.state.externalModes.find(({ mode, path }) => mode === 'directory' && path === '');
+  const daemonListing = model.state.externalModes.find(({ mode, path }) => mode === 'directory' && path === 'daemon');
+  assert.equal(tree.entryCount, nativeExternalHistoryLimits.entries);
+  assert.equal(rootListing.handle, 1);
+  assert.notEqual(daemonListing.handle, rootListing.handle);
+  assert.equal(model.state.historyOverflows, 0);
   assert.equal(model.handles.size, 0);
 });
 

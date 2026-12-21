@@ -1825,7 +1825,11 @@ function createLinuxPublicationReader(native, binding, initial) {
   const read = (relative, mode, maximum = 0) => {
     relativePath(relative, 'relative-path', true, 'linux');
     const base = linuxExternalHistoryBase(relative);
-    if (linuxExternalHistoryExceeded(used, base)) rotate();
+    // Native charges the listed children before it returns a directory. Start
+    // each noninitial listing on an empty handle so that child charges cannot
+    // make an otherwise recoverable observation fail inside the native call.
+    if ((mode === 'directory' && (used.entries !== 0 || used.nameBytes !== 0)) ||
+        linuxExternalHistoryExceeded(used, base)) rotate();
     if (linuxExternalHistoryExceeded({ entries: 0, nameBytes: 0 }, base)) refuse('inventory-limit');
     const observation = externalObject(native, opened.handle, relative, mode, maximum);
     const charge = linuxExternalHistoryCharge(relative, observation);
