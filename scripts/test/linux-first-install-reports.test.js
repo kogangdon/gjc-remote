@@ -75,7 +75,7 @@ for (const createEnablementDirectory of [false, true]) {
     const journal = exerciseSuccessorJournal(f.documents['protected-running.json'].before, f.candidate,
       { fenceHeadSha256: fenceProvider.fenceHeadSha256 });
     const evidence = fenceProvider.finish(journal);
-    assert.deepEqual(exerciseSuccessorEvidence(evidence), { accepted: 11, rejected: 33 });
+    assert.deepEqual(exerciseSuccessorEvidence(evidence), { accepted: 12, rejected: 34 });
     const stepSample = (records, action, substep) => {
       const fence = records.find(record => record.kind === 'step-fence' &&
         record.nextEntryPosition.action === action && record.nextEntryPosition.substep === substep);

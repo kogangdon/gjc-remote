@@ -329,17 +329,22 @@ function externalNative(publications, roles) {
   };
 }
 
-export function createSuccessorLeaseProof({ publication = null, originalBinding: originalBindingInput = null } = {}) {
-  const binding = freezeTree(structuredClone(publication ?? defaultBinding()));
-  const originalBinding = freezeTree(structuredClone(originalBindingInput ?? defaultOriginalBinding()));
+function assembleSuccessorLeaseProof({
+  binding,
+  originalBinding,
+  candidate,
+  originalCandidate,
+  payloads,
+  originalPayloads,
+  inspectLinuxSuccessorPublication,
+}) {
   if (originalBinding.schemaVersion !== 3 || originalBinding.artifactFingerprint === binding.artifactFingerprint) {
     throw new Error('successor fixture requires a distinct schema-three original binding');
   }
-  const keyPair = generateKeyPairSync('ed25519');
-  const pins = new WeakMap();
-  const { candidate: originalCandidate, payloads: originalPayloads } = createPinnedCandidate(originalBinding, pins, keyPair);
-  const { candidate, payloads } = createPinnedCandidate(binding, pins, keyPair);
-  const inspectLinuxSuccessorPublication = publicationInspector(pins, keyPair);
+  if (typeof inspectLinuxSuccessorPublication !== 'function' ||
+      !(payloads instanceof Map) || !(originalPayloads instanceof Map)) {
+    throw new TypeError('successor fixture requires verified candidates and publication inspection');
+  }
   const session = compileSession(inspectLinuxSuccessorPublication);
   const floor = compileFloor(floorDependencies(session.consumeLinuxSuccessorPublicationReceipt));
   const models = [];
@@ -389,4 +394,19 @@ export function createSuccessorLeaseProof({ publication = null, originalBinding:
     openExternalHandles: () => models.reduce((count, model) => count + model.handles.size, 0),
     externalRootInspections: () => models.flatMap((model) => model.rootListings),
   });
+}
+
+export function createSuccessorLeaseProofFromCandidates(input) {
+  return assembleSuccessorLeaseProof(input);
+}
+
+export function createSuccessorLeaseProof({ publication = null, originalBinding: originalBindingInput = null } = {}) {
+  const binding = freezeTree(structuredClone(publication ?? defaultBinding()));
+  const originalBinding = freezeTree(structuredClone(originalBindingInput ?? defaultOriginalBinding()));
+  const keyPair = generateKeyPairSync('ed25519');
+  const pins = new WeakMap();
+  const { candidate: originalCandidate, payloads: originalPayloads } = createPinnedCandidate(originalBinding, pins, keyPair);
+  const { candidate, payloads } = createPinnedCandidate(binding, pins, keyPair);
+  return assembleSuccessorLeaseProof({ binding, originalBinding, candidate, originalCandidate,
+    payloads, originalPayloads, inspectLinuxSuccessorPublication: publicationInspector(pins, keyPair) });
 }

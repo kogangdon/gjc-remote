@@ -77,9 +77,12 @@ function history(anchor, direct, fenceHeadSha256, scenario = direct ? 'direct' :
       : { ...first.final, serviceGeneration, manifestFingerprint: manifest.manifestFingerprint,
         resourceProof: resource.resourceProof, applicationManifestFingerprint: candidate.applicationManifestFingerprint }, 'linux');
     const trialA = first.transition.platformResourceFingerprint;
+    const trialB = hash({ kind: 'linux-service-resource/v1', component: 'daemon', serviceKey: first.serviceKey,
+      botUnitSha256: null, templateSha256: anchor.installation.templateSha256,
+      dropinSha256: 'c'.repeat(64), enablementLink: 'absent' });
     const plan = { old, candidate, final: last, beforeResource, afterResource,
-      suppressedOld: operation === 'rollback' ? hash('trial B') : trialA,
-      suppressedCandidate: removing ? null : operation === 'update' ? hash('trial B') : trialA,
+      suppressedOld: operation === 'rollback' ? trialB : trialA,
+      suppressedCandidate: removing ? null : operation === 'update' ? trialB : trialA,
       authorityFingerprint: hash(['authority', index]) };
     let ordinal = 0;
     function append(action, substep, evidence = null) {

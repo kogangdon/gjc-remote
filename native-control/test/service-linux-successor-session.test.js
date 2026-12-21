@@ -10,6 +10,7 @@ import { successorNativeContract } from '../src/service-successor-native-provena
 import { LINUX_SUCCESSOR_SESSION_REFUSED, openLinuxSuccessorSession } from '../src/service-linux-successor-session.js';
 import { SUCCESSOR_FAKE_KEY as KEY, createSuccessorStoreNative } from '../test-fixtures/successor-store-native.mjs';
 import { createSuccessorLeaseProof } from '../test-fixtures/successor-lease-proof.mjs';
+import { createSuccessorLeaseTrustFixture } from '../test-fixtures/successor-lease-trust.mjs';
 
 const TX = ['transaction', KEY];
 const MANIFEST = ['manifest', KEY];
@@ -178,6 +179,87 @@ test('publication receipt is opaque, lease- and transaction-bound, and cannot be
     session.close();
   }
   assert.equal(fake.openHandles(), 0);
+});
+
+test('isolated product pin, Linux SDK inspection, publication scan and receipt compose without verifier doubles', async (t) => {
+  const trust = await createSuccessorLeaseTrustFixture();
+  t.after(() => trust.dispose());
+
+  for (const release of [trust.original, trust.successor]) {
+    const inspected = await trust.inspectLinuxCandidate(release.candidate, release.captured);
+    assert.equal(inspected.subject.sdkContract.packageName, '@gajae-code/coding-agent');
+    assert.equal(inspected.subject.sdkContract.packageVersion, '0.20.0');
+    assert.equal(inspected.nativeMetadata.addonBytesVerification, 'required');
+  }
+
+  const proof = trust.createProof();
+  const nativeStore = createSuccessorStoreNative();
+  const session = proof.openLinuxSuccessorSession({ native: nativeStore.native, ...nativeStore.openInput() });
+  const input = proof.receiptInput({ transactionId: 'tx-real-inspection', transactionNonce: 'b'.repeat(32),
+    preparedFingerprint: 'c'.repeat(64), reserveObservedFingerprint: 'd'.repeat(64),
+    publicationObservedFingerprint: 'e'.repeat(64) });
+  const expected = proof.receiptBindings(input);
+  try {
+    const receipt = await session.withLease(async () => {
+      const observed = await proof.inspectLinuxSuccessorPublicationForSession(session, input);
+      assert.equal(proof.consumeLinuxSuccessorPublicationReceipt(session, observed, expected), true);
+      return observed;
+    });
+    assert.equal(Object.getPrototypeOf(receipt), null);
+    assert.deepEqual(Reflect.ownKeys(receipt), []);
+    assert.equal(session.writes, 0);
+
+    const unpinnedManifest = Object.freeze({ ...trust.successor.candidate.manifest });
+    const unpinnedCandidate = Object.freeze({ manifest: unpinnedManifest,
+      inspection: trust.successor.candidate.inspection });
+    const unpinnedProof = trust.createProof();
+    const unpinnedStore = createSuccessorStoreNative();
+    const unpinnedSession = unpinnedProof.openLinuxSuccessorSession({ native: unpinnedStore.native,
+      ...unpinnedStore.openInput() });
+    try {
+      const unpinnedInput = Object.freeze({ ...unpinnedProof.receiptInput({ transactionId: 'tx-unpinned',
+        transactionNonce: 'f'.repeat(32), preparedFingerprint: '1'.repeat(64),
+        reserveObservedFingerprint: '2'.repeat(64), publicationObservedFingerprint: '3'.repeat(64) }),
+      candidate: unpinnedCandidate });
+      await assert.rejects(unpinnedSession.withLease(() =>
+        unpinnedProof.inspectLinuxSuccessorPublicationForSession(unpinnedSession, unpinnedInput)), (error) => {
+        assert.equal(error.code, 'SERVICE_LINUX_SUCCESSOR_PUBLICATION_REFUSED');
+        assert.equal(error.writes, 0);
+        assert.equal(error.ambiguous, false);
+        return true;
+      });
+      assert.equal(unpinnedProof.openExternalHandles(), 0);
+    } finally {
+      unpinnedSession.close();
+    }
+    assert.equal(unpinnedStore.openHandles(), 0);
+
+    await assert.rejects(trust.inspectLinuxCandidate(trust.badNativeSignature.candidate,
+      trust.badNativeSignature.captured), { code: 'NATIVE_PROVENANCE_SIGNATURE_INVALID' });
+    const badProof = trust.createProof(trust.badNativeSignature);
+    const badStore = createSuccessorStoreNative();
+    const badSession = badProof.openLinuxSuccessorSession({ native: badStore.native, ...badStore.openInput() });
+    try {
+      const badInput = badProof.receiptInput({ transactionId: 'tx-bad-native-signature',
+        transactionNonce: '4'.repeat(32), preparedFingerprint: '5'.repeat(64),
+        reserveObservedFingerprint: '6'.repeat(64), publicationObservedFingerprint: '7'.repeat(64) });
+      await assert.rejects(badSession.withLease(() =>
+        badProof.inspectLinuxSuccessorPublicationForSession(badSession, badInput)), (error) => {
+        assert.equal(error.code, 'SERVICE_LINUX_SUCCESSOR_PUBLICATION_REFUSED');
+        assert.equal(error.writes, 0);
+        assert.equal(error.ambiguous, false);
+        return true;
+      });
+      assert.equal(badProof.openExternalHandles(), 0);
+    } finally {
+      badSession.close();
+    }
+    assert.equal(badStore.openHandles(), 0);
+  } finally {
+    session.close();
+  }
+  assert.equal(nativeStore.openHandles(), 0);
+  assert.equal(proof.openExternalHandles(), 0);
 });
 
 test('a receipt issued by another session cannot authorize this session', async () => {

@@ -567,6 +567,14 @@ function checkPhysicalEffects(chain, ctx, stepFences) {
     if (entry.substep !== 'action' || !physicalActions.has(entry.action)) continue;
     const intent = sampleFor(ctx.entries[i - 1]), observed = sampleFor(ctx.entries[i + 1]);
     check(same(physicalView(intent), physicalView(sampleFor(entry))));
+    if (entry.action === 'suppress-old' || entry.action === 'publish-trial') {
+      const { template, dropin, enablementLink } = observed.objects;
+      check(template !== null && dropin !== null && enablementLink === null);
+      const resource = journalHash({ kind: 'linux-service-resource/v1', component: 'daemon',
+        serviceKey: ctx.serviceKey, botUnitSha256: null, templateSha256: template.sha256,
+        dropinSha256: dropin.sha256, enablementLink: 'absent' });
+      check(resource === ctx.entries[i + 1].evidence); // rule:measured-trial-resource
+    }
     switch (entry.action) {
       case 'unlink-enable':
         check(intent.objects.enablementLink !== null && observed.objects.enablementLink === null &&
@@ -613,8 +621,12 @@ function checkPhysicalEffects(chain, ctx, stepFences) {
         break;
       case 'reload-removed':
         check(intent.manager.Restart === 'no' && intent.manager.NeedDaemonReload === 'yes' &&
-          observed.manager.Restart === 'no' && observed.manager.NeedDaemonReload === 'no' &&
-          physicalEqualExcept(intent, observed, [], ['NeedDaemonReload'])); // rule:reload-removed-observed
+          ((observed.manager.LoadState === 'loaded' && observed.manager.Restart === 'on-failure') ||
+           (observed.manager.LoadState === 'not-found' && observed.manager.Restart === 'no')) &&
+          observed.manager.NeedDaemonReload === 'no' && observed.manager.MainPID === '0' &&
+          observed.process === null && !observed.cgroupExists && observed.objects.dropin === null &&
+          observed.objects.enablementLink === null &&
+          physicalEqualExcept(intent, observed, [], ['Restart', 'NeedDaemonReload'])); // rule:reload-removed-observed
         break;
       default:
         break;

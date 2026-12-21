@@ -148,16 +148,18 @@ export function buildSuccessorEvidence(document, options = {}) {
         break;
       case 'suppress-old':
         changeDropin('suppress-old');
+        physical.dropin.sha256 = (entry.operation === 'rollback' ? 'c' : 'b').repeat(64);
         physical.needDaemonReload = 'yes';
         break;
       case 'reload-old':
       case 'reload-trial':
       case 'reload-removed':
         physical.needDaemonReload = 'no';
-        physical.restart = 'no';
+        physical.restart = entry.action === 'reload-removed' && !o.unloaded ? 'on-failure' : 'no';
         break;
       case 'publish-trial':
         changeDropin('publish-trial');
+        physical.dropin.sha256 = (entry.operation === 'update' ? 'c' : 'b').repeat(64);
         physical.needDaemonReload = 'yes';
         physical.restart = 'no';
         break;
@@ -861,6 +863,19 @@ export function exerciseSuccessorEvidence({ documents, fenceRecordsByScenario })
 
   accept(documents.full);
   accept(documents.direct);
+  accept(documents.direct, { unloaded: false });
+  rejectLinkedMutation(documents.full, records => {
+    let changed = 0;
+    for (const record of records) {
+      if (record.kind === 'sample' && record.objects.dropin?.sha256 === 'c'.repeat(64)) {
+        record.objects.dropin.sha256 = 'b'.repeat(64);
+        changed++;
+      }
+      if (changed && record.kind === 'step-fence' && record.nextEntryPosition.action === 'arm-restart' &&
+          record.nextEntryPosition.substep === 'action') break;
+    }
+    assert.ok(changed > 0);
+  });
   const r1 = acceptContinuation('R1', documents.r1);
   const r2 = acceptContinuation('R2', documents.r2);
   acceptContinuation('R2', documents.r2, 'not-found');

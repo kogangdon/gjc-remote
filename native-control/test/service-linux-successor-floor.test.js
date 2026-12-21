@@ -29,6 +29,7 @@ import { after } from 'node:test';
 import { firstInstallReportFixture } from '../test-fixtures/successor-floor.mjs';
 import { createSuccessorFloorSession } from '../test-fixtures/successor-floor-session.mjs';
 import { createSuccessorFloorUnitSeam, createSuccessorLeaseProof } from '../test-fixtures/successor-lease-proof.mjs';
+import { createSuccessorLeaseTrustFixture } from '../test-fixtures/successor-lease-trust.mjs';
 import { successorJournalFloorInput } from '../../scripts/test-fixtures/linux-successor-journal.mjs';
 
 const floorUnit = createSuccessorFloorUnitSeam();
@@ -928,6 +929,61 @@ test('native CONTROL sessions consume generated plan/append/head bytes for 35/38
       assert.equal(leaseProof.openExternalHandles(), 0);
     });
   }
+});
+
+test('a real pinned synthetic-SDK receipt cannot authorize a different floor journal', async (t) => {
+  const trust = await createSuccessorLeaseTrustFixture();
+  t.after(() => trust.dispose());
+  const proof = trust.createProof();
+  const snapshot = reportSnapshot35;
+  const { nativeStore, session, seedJournal } = createSuccessorFloorSession(snapshot,
+    { openSession: proof.openLinuxSuccessorSession });
+  const reserveSuffix = parseCanonicalJsonBytes(reportReserveInput35.documentBytes).entries;
+  const reserveEntry = reserveSuffix[0];
+  const reserveTransaction = transactionOf(reserveEntry);
+  const candidate = { applicationManifestFingerprint: reserveEntry.plan.candidate.applicationManifestFingerprint,
+    releaseSequence: reserveEntry.plan.candidate.releaseSequence };
+  const commitSuffix = parseCanonicalJsonBytes(reportCommitInput35.documentBytes).entries;
+  const commitTransaction = transactionOf(commitSuffix[7]);
+  const publication = { bindingFingerprint: commitSuffix[6].evidence.bindingFingerprint,
+    manifestFingerprint: commitSuffix[6].evidence.manifestFingerprint };
+  try {
+    seedJournal(reportReserveInput35.documentBytes);
+    const reserveResult = await session.withLease(() => proof.reserveLinuxSuccessorFloor({ session,
+      transaction: reserveTransaction, candidate, documentBytes: reportReserveInput35.documentBytes,
+      retainedBytes: reportReserveInput35.retainedBytes }));
+    assert.equal(reserveResult.revision, 3);
+    seedJournal(reportCommitInput35.documentBytes);
+
+    const receiptInput = proof.receiptInput({ transactionId: commitSuffix[0].transactionId,
+      transactionNonce: commitSuffix[0].transactionNonce, preparedFingerprint: commitSuffix[0].transactionFingerprint,
+      reserveObservedFingerprint: commitSuffix.find((entry) => entry.action === 'reserve' &&
+        entry.substep === 'observed').transactionFingerprint,
+      publicationObservedFingerprint: commitSuffix[6].transactionFingerprint });
+    const writesBeforeReceipt = session.writes;
+    await session.withLease(async () => {
+      const receipt = await proof.inspectLinuxSuccessorPublicationForSession(session, receiptInput);
+      assert.equal(proof.consumeLinuxSuccessorPublicationReceipt(session, receipt, proof.receiptBindings(receiptInput)), true);
+    });
+    assert.equal(session.writes, writesBeforeReceipt, 'publication inspection and receipt consumption are write-free');
+
+    const floorReceiptInput = proof.receiptInput({ transactionId: commitSuffix[0].transactionId,
+      transactionNonce: commitSuffix[0].transactionNonce, preparedFingerprint: commitSuffix[0].transactionFingerprint,
+      reserveObservedFingerprint: commitSuffix.find((entry) => entry.action === 'reserve' &&
+        entry.substep === 'observed').transactionFingerprint,
+      publicationObservedFingerprint: commitSuffix[6].transactionFingerprint });
+    const beforeCommit = session.writes;
+    await assert.rejects(session.withLease(async () => {
+      const receipt = await proof.inspectLinuxSuccessorPublicationForSession(session, floorReceiptInput);
+      return proof.commitLinuxSuccessorFloor({ session, transaction: commitTransaction, publication, receipt,
+        documentBytes: reportCommitInput35.documentBytes, retainedBytes: reportCommitInput35.retainedBytes });
+    }), floorRefusedWithoutWrites);
+    assert.equal(session.writes, beforeCommit, 'a real receipt for another pinned publication cannot write this floor');
+    assert.equal(proof.openExternalHandles(), 0);
+  } finally {
+    session.close();
+  }
+  assert.equal(nativeStore.openHandles(), 0);
 });
 
 test('native CONTROL sessions reject mismatched 35/38-entry candidates without writes', async (t) => {
