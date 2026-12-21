@@ -118,8 +118,10 @@ test('systemd scopes retain every protected canonical ancestor and all success p
   assert.match(read, /const bool closed = close\(parent\) == 0/);
   assert.match(section('bool ReadLinuxSystemdFile(', 'bool ReadLinuxSymlink('), /const bool closed = file\.Close\(\)/);
   const remove = section('napi_value RemoveLinuxServiceObject(', 'bool ResidualTargetUnderRoot(');
-  assert.match(remove, /CaptureLinuxSystemdIdentity\(directory\.value, true, &identity\)/);
-  assert.match(remove, /LinuxSystemdNamedIdentityMatches\(parent, quarantine, identity, true\)/);
+  const descriptor = section('bool RevalidateLinuxSystemdNamedDescriptor(', 'napi_value RemoveLinuxServiceObject(');
+  assert.match(descriptor, /CaptureLinuxSystemdIdentity\(object, true, actual\) &&\s*SameServicePhysicalIdentity\(\*actual, expected\) &&\s*LinuxSystemdNamedIdentityMatches\(parent, name, \*actual, true\)/);
+  assert.match(remove, /RevalidateLinuxSystemdNamedDescriptor\(\s*parent, spec\.leaf_name, directory\.value,\s*before\.directory_identity, &identity\)/);
+  assert.match(remove, /RevalidateLinuxSystemdNamedDescriptor\(\s*parent, quarantine, moved\.value,\s*before\.directory_identity, &moved_identity\)/);
   assert.match(remove, /const bool closed = moved\.Close\(\)/);
   assert.match(remove, /const bool closed = directory\.Close\(\)/);
   assert.match(remove, /if \(close\(parent\) != 0\) removed = false/);
