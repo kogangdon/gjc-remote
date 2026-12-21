@@ -47,3 +47,16 @@ test('nested chain accessors are rejected without execution before journal work'
   assert.throws(() => verifyLinuxSuccessorEvidence(input), invalid);
   assert.equal(called, false);
 });
+
+test('publication-revalidation payload accessors are rejected before journal work', () => {
+  let called = false;
+  const record = { kind: 'publication-revalidation', current: {} };
+  Object.defineProperty(record.current, 'manifestFingerprint', {
+    enumerable: true,
+    get() { called = true; throw new Error('getter executed'); },
+  });
+  const input = { records: [record, {}], headSha256: '0'.repeat(64),
+    journal: { document: Buffer.alloc(0), retained: Buffer.alloc(0) }, checkpoint: null, recoveryDelegationSha256: null };
+  assert.throws(() => verifyLinuxSuccessorEvidence(input), invalid);
+  assert.equal(called, false);
+});

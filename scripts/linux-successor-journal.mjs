@@ -243,12 +243,14 @@ function observe(entry, state) {
 
 function advance(entry, state) {
   exact(entry, ['schemaVersion','kind','profile','serviceKey','serviceGeneration','operation','transactionId','transactionNonce',
-    'anchorFingerprint','plan','ordinal','action','substep','evidence','floor','references','tombstoneFingerprint',
+    'anchorFingerprint','plan','ordinal','action','substep','evidence','fenceHeadSha256','floor','references','tombstoneFingerprint',
     'previousJournalFingerprint','transactionFingerprint']);
   const { transactionFingerprint, ...body } = entry;
   check(entry.schemaVersion === 4 && entry.kind === 'service-lifecycle-transaction' && entry.profile === profile &&
     entry.anchorFingerprint === state.anchor && entry.serviceKey === state.first.serviceKey &&
-    entry.previousJournalFingerprint === state.tail.transactionFingerprint && hash(body) === transactionFingerprint);
+    entry.previousJournalFingerprint === state.tail.transactionFingerprint && isHex64(entry.fenceHeadSha256) &&
+    !state.fenceHeads.has(entry.fenceHeadSha256) && hash(body) === transactionFingerprint);
+  state.fenceHeads.add(entry.fenceHeadSha256);
   if (!state.transaction) start(entry, state);
   const current = state.transaction;
   check(entry.transactionId === current.transactionId && entry.transactionNonce === current.transactionNonce &&
@@ -322,6 +324,7 @@ function replay(documentBytes, retainedBytes) {
       initialFloor: origin.applicationFloor.floorFingerprint, reservation: null,
       resource: resource.platformResourceFingerprint, floor: 15, tombstone: null, removed: false,
       ids: new Set([committed.transactionId]), nonces: new Set([committed.transactionNonce]), approvals: new Set(),
+      fenceHeads: new Set(),
       refs: { current: slot(committed, original), previous: null, provisional: null } };
     const firstReferences = hash(state.refs);
     for (let i = 0; i < published; i++) advance(entries[i], state);
@@ -477,7 +480,8 @@ export function nextLinuxSuccessorStep(documentBytes, retainedBytes) {
 // manager-resource digests. The checker bounds every one of them: the
 // operation by the generation, the release's compatibility digest by G1. A
 // rollback takes its release from G1; an uninstall has none. Returns the new
-// document bytes with that prepared entry pending.
+// document bytes with that prepared entry pending. The caller must also supply
+// the physical fence head for this entry; it is committed by the entry digest.
 export function planLinuxSuccessorTransaction(documentBytes, retainedBytes, input) {
   try {
     const replayed = replay(documentBytes, retainedBytes);
@@ -486,7 +490,7 @@ export function planLinuxSuccessorTransaction(documentBytes, retainedBytes, inpu
     // refused here: the prepared entry proposed below fails the checker's own
     // replay in each of those cases.
     exact(input, ['operation', 'transactionId', 'transactionNonce', 'authorityFingerprint', 'candidate',
-      'suppressedCandidate', 'afterResource']);
+      'suppressedCandidate', 'afterResource', 'fenceHeadSha256']);
     const { operation, transactionId, transactionNonce, authorityFingerprint } = input;
     const base = derived(state);
     const { first } = state;
@@ -524,7 +528,8 @@ export function planLinuxSuccessorTransaction(documentBytes, retainedBytes, inpu
         applicationManifestFingerprint: candidate.applicationManifestFingerprint }, 'linux') };
     }
     return propose(replayed, parse(retainedBytes), { serviceGeneration: identity.serviceGeneration, operation,
-      transactionId, transactionNonce, plan, ordinal: 0, action: 'prepared', substep: 'none', evidence: null });
+      transactionId, transactionNonce, plan, ordinal: 0, action: 'prepared', substep: 'none', evidence: null,
+      fenceHeadSha256: input.fenceHeadSha256 });
   } catch (error) {
     refused(error);
   }
@@ -541,6 +546,7 @@ function propose(replayed, retained, fields) {
     serviceGeneration: fields.serviceGeneration, operation: fields.operation, transactionId: fields.transactionId,
     transactionNonce: fields.transactionNonce, anchorFingerprint: retained.anchorFingerprint, plan: fields.plan,
     ordinal: fields.ordinal, action: fields.action, substep: fields.substep, evidence: fields.evidence,
+    fenceHeadSha256: fields.fenceHeadSha256,
     floor: after.floor, references: after.references, tombstoneFingerprint: after.tombstone,
     previousJournalFingerprint: state.tail.transactionFingerprint };
   const entry = { ...body, transactionFingerprint: hash(body) };
@@ -551,12 +557,12 @@ function propose(replayed, retained, fields) {
 }
 
 // Append the next entry of the open transaction as the single unpublished
-// entry. The input is {evidence} for every observed step and {} for an intent,
-// an action and the final committed entry. Evidence is what the caller
-// observed, also where the history fixes its value: nothing is filled in
-// here, so the checker's replay compares the observation itself and an entry
-// never records an observation that was not made. Returns the new document
-// bytes. No head is produced.
+// entry. The input is {evidence, fenceHeadSha256} for every observed step and
+// {fenceHeadSha256} for an intent, an action and the final committed entry.
+// Evidence is what the caller observed, also where the history fixes its value:
+// nothing is filled in here, so the checker's replay compares the observation
+// itself and an entry never records an observation that was not made. Returns
+// the new document bytes. No head is produced.
 export function appendLinuxSuccessorEntry(documentBytes, retainedBytes, input) {
   try {
     const replayed = replay(documentBytes, retainedBytes);
@@ -566,12 +572,13 @@ export function appendLinuxSuccessorEntry(documentBytes, retainedBytes, input) {
     const { expected: unused, ...identity } = step;
     let evidence = null;
     if (step.substep === 'observed' && step.action !== 'committed') {
-      exact(input, ['evidence']);
+      exact(input, ['evidence', 'fenceHeadSha256']);
       ({ evidence } = input);
     } else {
-      exact(input, []);
+      exact(input, ['fenceHeadSha256']);
     }
-    return propose(replayed, parse(retainedBytes), { ...identity, plan: replayed.state.transaction.plan, evidence });
+    return propose(replayed, parse(retainedBytes), { ...identity, plan: replayed.state.transaction.plan, evidence,
+      fenceHeadSha256: input.fenceHeadSha256 });
   } catch (error) {
     refused(error);
   }

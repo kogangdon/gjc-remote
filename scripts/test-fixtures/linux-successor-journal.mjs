@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { canonicalJsonBytes, canonicalJsonHash as hash } from '../../shared/strict-json.js';
+import { createSuccessorEvidenceFenceProvider } from './linux-successor-evidence.mjs';
+import { canonicalJsonBytes, canonicalJsonHash as hash, isHex64 } from '../../shared/strict-json.js';
 import {
   buildServiceArtifactBinding, buildServiceCandidateProof, buildServiceFinalProof, serviceJournalHeadFingerprint,
   buildServiceManifest, buildServiceOldProof, buildServiceResourceProof, buildServiceTombstone, buildServiceStartupProof,
@@ -22,7 +23,7 @@ const activate = ['retain-old-resource', 'retain-old-manifest', 'publish-current
 const remove = ['publish-tombstone', 'remove-dropin', 'remove-directory', 'reload-removed', 'verify-instance-absent', 'remove-startup'];
 const retire = ['remove-current-manifest', 'remove-current-resource', 'release-references'];
 
-function history(anchor, direct) {
+function history(anchor, direct, fenceHeadSha256, scenario = direct ? 'direct' : 'full', limit = Infinity) {
   const { records, journalEntries } = anchor.snapshot;
   const first = journalEntries.at(-1).value;
   const scope = { serviceKey: first.serviceKey, component: 'daemon', platform: 'linux', architecture: 'x64' };
@@ -38,6 +39,17 @@ function history(anchor, direct) {
   let manifest = records.manifest.value, resource = records.resource.value;
   let startup = records.startup.value, older = null, reservation;
   let last = first.final, floor = 15, tombstoneFingerprint = null;
+  const origin = records.journalHead.value;
+  const anchorFingerprint = fingerprint(anchor);
+  function pairFor(prefix) {
+    const tail = prefix.at(-1);
+    const head = tail ? { ...origin, serviceGeneration: tail.serviceGeneration, transactionId: tail.transactionId,
+      transactionNonce: tail.transactionNonce, sequence: origin.sequence + prefix.length,
+      transactionFingerprint: tail.transactionFingerprint, previousJournalFingerprint: tail.previousJournalFingerprint } : origin;
+    if (tail) head.headFingerprint = serviceJournalHeadFingerprint(head);
+    const retained = { anchorFingerprint, headFingerprint: head.headFingerprint, pendingFingerprint: null };
+    return [encode({ anchor, entries: prefix, head }), encode(retained)];
+  }
   const operations = direct ? ['uninstall'] : ['update', 'rollback', 'uninstall'];
   for (const [index, operation] of operations.entries()) {
     const serviceGeneration = index + 2;
@@ -70,14 +82,53 @@ function history(anchor, direct) {
       suppressedCandidate: removing ? null : operation === 'update' ? hash('trial B') : trialA,
       authorityFingerprint: hash(['authority', index]) };
     let ordinal = 0;
-    const anchorFingerprint = fingerprint(anchor);
     function append(action, substep, evidence = null) {
+      const previousJournalFingerprint = (entries.at(-1) ?? first).transactionFingerprint;
+      const entryOrdinal = ordinal++;
+      const position = Object.freeze({ sequence: origin.sequence + entries.length + 1, serviceGeneration,
+        operation, transactionId: identity.transactionId, transactionNonce: identity.transactionNonce, ordinal: entryOrdinal, action, substep });
       const entry = { schemaVersion: 4, kind: 'service-lifecycle-transaction', profile: 'linux-daemon-successor-v1',
-        serviceKey: first.serviceKey, ...identity, anchorFingerprint, plan, ordinal: ordinal++, action, substep, evidence,
-        floor, references: structuredClone(references), tombstoneFingerprint,
-        previousJournalFingerprint: (entries.at(-1) ?? first).transactionFingerprint };
-      entries.push({ ...entry, transactionFingerprint: hash(entry) });
-      return hash(entry);
+        serviceKey: first.serviceKey, ...identity, anchorFingerprint, plan, ordinal: entryOrdinal, action, substep, evidence,
+        fenceHeadSha256: '0'.repeat(64), floor, references: structuredClone(references), tombstoneFingerprint,
+        previousJournalFingerprint };
+      const provisional = { ...entry, transactionFingerprint: hash(entry) };
+      let publicationRevalidation = null;
+      if (scenario === 'r1' && operation === 'update' && action === 'commit-floor' && substep === 'intent') {
+        const reserve = entries.find(row => row.operation === 'update' && row.action === 'reserve' && row.substep === 'observed');
+        const publication = entries.find(row => row.operation === 'update' && row.action === 'publish-release' && row.substep === 'observed');
+        if (!reserve || !publication) throw new Error('fixture: R1 publication revalidation has no reservation');
+        const bind = item => ({ manifestFingerprint: item.manifestFingerprint,
+          releaseTreeFingerprint: item.treeFingerprint, bindingFingerprint: item.bindingFingerprint });
+        publicationRevalidation = { point: 'R1', mode: 'read-only',
+          transaction: { serviceGeneration: publication.serviceGeneration, operation: publication.operation,
+            transactionId: publication.transactionId, transactionNonce: publication.transactionNonce },
+          reservationFingerprint: reserve.evidence, current: bind(records.references.value.current.artifacts[0]),
+          candidate: bind(publication.evidence) };
+      }
+      const [document, retained] = pairFor([...entries, provisional]);
+      const fence = fenceHeadSha256(Object.freeze({
+        scenario,
+        bootId: anchor.boot,
+        position,
+        operation,
+        serviceGeneration,
+        transactionId: identity.transactionId,
+        transactionNonce: identity.transactionNonce,
+        ordinal: entryOrdinal,
+        action,
+        substep,
+        evidence: structuredClone(evidence),
+        previousJournalFingerprint,
+        document,
+        retained,
+        publicationRevalidation,
+      }));
+      if (!isHex64(fence)) throw new Error('fixture: fenceHeadSha256 must be a lowercase SHA-256 digest');
+      if (entries.some(entry => entry.fenceHeadSha256 === fence)) throw new Error('fixture: fenceHeadSha256 must be unique');
+      entry.fenceHeadSha256 = fence;
+      const committed = { ...entry, transactionFingerprint: hash(entry) };
+      entries.push(committed);
+      return committed.transactionFingerprint;
     }
     const actions = removing ? [...stop, ...remove, ...(direct ? [] : previous), ...retire]
       : operation === 'update' ? [...releaseActions, ...stop, ...trial, ...activate]
@@ -87,6 +138,7 @@ function history(anchor, direct) {
     for (const action of actions) {
       const intent = append(action, 'intent');
       append(action, 'action');
+      if (entries.length === limit) return entries;
       let evidence = hash([action, serviceGeneration]);
       switch (action) {
         case 'reserve':
@@ -146,14 +198,6 @@ function history(anchor, direct) {
   return entries;
 }
 
-function externalAnchor(snapshot, candidate) {
-  return { machine: 'b'.repeat(32), boot: snapshot.bootId, collector: snapshot.actor.codeSha256,
-    physicalFingerprint: hash('G1 external observations'), snapshot,
-    installation: { serviceKey: candidate.subjects.serviceKey, roles: candidate.subjects.roles,
-      configuration: candidate.subjects.configuration, treeFingerprint: candidate.release.treeFingerprint,
-      templateSha256: candidate.template.staged.sha256 } };
-}
-
 function journalInput(anchor, origin, entries, pending = 0, changes = {}, originData = anchor) {
   const anchorFingerprint = fingerprint(anchor);
   const count = entries.length - pending;
@@ -173,6 +217,7 @@ function generateJournalInput(anchor, origin, expectedEntries) {
     if (expected.ordinal === 0) {
       const release = expected.operation === 'update';
       documentBytes = planLinuxSuccessorTransaction(documentBytes, retainedBytes, {
+        fenceHeadSha256: expected.fenceHeadSha256,
         operation: expected.operation,
         transactionId: expected.transactionId,
         transactionNonce: expected.transactionNonce,
@@ -187,8 +232,9 @@ function generateJournalInput(anchor, origin, expectedEntries) {
       });
     } else {
       const observed = expected.substep === 'observed' && expected.action !== 'committed';
-      documentBytes = appendLinuxSuccessorEntry(documentBytes, retainedBytes,
-        observed ? { evidence: expected.evidence } : {});
+      documentBytes = appendLinuxSuccessorEntry(documentBytes, retainedBytes, {
+        fenceHeadSha256: expected.fenceHeadSha256, ...(observed ? { evidence: expected.evidence } : {}),
+      });
     }
 
     const pendingDocument = JSON.parse(documentBytes);
@@ -207,12 +253,36 @@ function generateJournalInput(anchor, origin, expectedEntries) {
 export function successorJournalFloorInput(snapshot, candidate, stage) {
   assert.ok(stage === 'reserve' || stage === 'commit');
   const anchor = externalAnchor(snapshot, candidate);
-  const entries = history(anchor, false).slice(0, stage === 'reserve' ? 3 : 9);
+  const entries = history(anchor, false, createSuccessorEvidenceFenceProvider().fenceHeadSha256,
+    'full', stage === 'reserve' ? 3 : 9);
   return generateJournalInput(anchor, snapshot.records.journalHead.value, entries);
 }
 
-export function exerciseSuccessorJournal(snapshot, candidate) {
+function externalAnchor(snapshot, candidate) {
+  const installation = { serviceKey: candidate.subjects.serviceKey, roles: candidate.subjects.roles,
+    configuration: candidate.subjects.configuration, treeFingerprint: candidate.release.treeFingerprint,
+    templateSha256: candidate.template.staged.sha256 };
+  const anchor = { machine: 'b'.repeat(32), boot: snapshot.bootId, collector: snapshot.actor.codeSha256,
+    physicalFingerprint: '0'.repeat(64), snapshot, installation,
+  };
+  const serviceKey = installation.serviceKey;
+  const g1Process = { pid: 4242, startTicks: '123456' };
+  const g1Objects = { dropin: { dev: '2049', ino: '1001', mode: '33188', uid: '0', sha256: hash({ label: 'object' }) },
+    enablementLink: { dev: '2049', ino: '1002', mode: '33188', uid: '0', sha256: hash({ label: 'object' }) },
+    template: { dev: '2049', ino: '1003', mode: '33188', uid: '0', sha256: installation.templateSha256 } };
+  const g1Sample = { sampler: { pid: 777, startTicks: '9999' },
+    manager: { InvocationID: hash({ label: 'invocation 0' }).slice(0, 32), MainPID: String(g1Process.pid),
+      ExecMainPID: String(g1Process.pid), ControlGroup: `/system.slice/gjc-remote-daemon@${serviceKey}.service` },
+    process: g1Process, cgroupExists: true, objects: g1Objects };
+  anchor.physicalFingerprint = linuxSuccessorG1PhysicalFingerprint(anchor, g1Sample);
+  return anchor;
+}
+
+export function exerciseSuccessorJournal(snapshot, candidate, { fenceHeadSha256 } = {}) {
+  if (typeof fenceHeadSha256 !== 'function') throw new TypeError('fixture: fenceHeadSha256 callback is required');
   const anchor = externalAnchor(snapshot, candidate);
+  const { installation } = anchor;
+  const { serviceKey } = installation;
   const anchorFingerprint = fingerprint(anchor);
   const origin = snapshot.records.journalHead.value;
   const input = (entries, pending = 0, changes = {}, originData = anchor) =>
@@ -221,7 +291,10 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
   const exercised = new Set();
   const documents = {};
   for (const direct of [false, true]) {
-    const entries = history(anchor, direct);
+    const scenario = direct ? 'direct' : 'full';
+    const entries = history(anchor, direct, fenceHeadSha256, scenario);
+    assert.ok(entries.every(entry => isHex64(entry.fenceHeadSha256)));
+    assert.equal(new Set(entries.map(entry => entry.fenceHeadSha256)).size, entries.length);
     // Prefixes as [document, retained] bytes. A published prefix has no pending entry.
     const cut = (operation, action, extra = 0, pending = 0, substep = 'observed') => input(entries.slice(0, extra + 1 + entries.findIndex(row =>
       row.operation === operation && row.action === action && row.substep === substep)), pending);
@@ -358,6 +431,8 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
     invalidTail(0, row => { row.transactionId = 'bad:id'; });
     invalidTail(0, row => { row.plan.suppressedOld = hash('substitute'); });
     invalidTail(0, row => { row.anchorFingerprint = hash('other anchor'); });
+    invalidTail(0, row => { row.fenceHeadSha256 = 'not-a-fence'; });
+    invalidTail(1, row => { row.fenceHeadSha256 = entries[0].fenceHeadSha256; });
     invalidTail(0, row => { row.plan.old = buildServiceOldProof({ ...row.plan.old, resourceProof: hash('other') }, 'linux'); });
     invalidTail(1, row => { row.action = 'release-references'; });
     invalidTail(2, row => { row.transactionId = 'substitute'; });
@@ -424,6 +499,7 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
         const release = row.operation === 'update';
         const request = { operation: row.operation, transactionId: row.transactionId, transactionNonce: row.transactionNonce,
           authorityFingerprint: row.plan.authorityFingerprint,
+          fenceHeadSha256: row.fenceHeadSha256,
           candidate: release ? { applicationManifestFingerprint: row.plan.candidate.applicationManifestFingerprint,
             releaseTreeFingerprint: row.plan.candidate.releaseTreeFingerprint,
             compatibilityFingerprint: row.plan.candidate.compatibilityFingerprint } : null,
@@ -446,6 +522,9 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
             { authorityFingerprint: entries[0].plan.authorityFingerprint }] : [])]) {
           refuses(() => planLinuxSuccessorTransaction(...before, { ...request, ...change }), JSON.stringify(Object.keys(change)));
         }
+        const withoutFence = { ...request };
+        delete withoutFence.fenceHeadSha256;
+        refuses(() => planLinuxSuccessorTransaction(...before, withoutFence), 'planner requires an explicit fence');
         document = planLinuxSuccessorTransaction(...before, request);
       } else {
         const step = nextLinuxSuccessorStep(...before);
@@ -460,25 +539,31 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
           if (observed) {
             // An observation is always supplied. Where the history fixes its value,
             // a different observation is refused instead of being overwritten.
-            refuses(() => appendLinuxSuccessorEntry(...before, {}), 'observation omitted');
-            refuses(() => appendLinuxSuccessorEntry(...before, { evidence: row.evidence, extra: true }), 'extra input');
+            refuses(() => appendLinuxSuccessorEntry(...before, { fenceHeadSha256: row.fenceHeadSha256 }), 'observation omitted');
+            refuses(() => appendLinuxSuccessorEntry(...before, { evidence: row.evidence, fenceHeadSha256: row.fenceHeadSha256, extra: true }), 'extra input');
             if (step.expected !== null) {
-              refuses(() => appendLinuxSuccessorEntry(...before, { evidence: different(row.evidence) }), `${row.action} differs`);
+              refuses(() => appendLinuxSuccessorEntry(...before, { evidence: different(row.evidence),
+                fenceHeadSha256: row.fenceHeadSha256 }), `${row.action} differs`);
             }
           } else {
             // An intent, an action and the committed entry take no evidence.
-            refuses(() => appendLinuxSuccessorEntry(...before, { evidence: null }), 'evidence where none belongs');
-            refuses(() => appendLinuxSuccessorEntry(...before, { evidence: hash('unasked') }), 'evidence where none belongs');
+            refuses(() => appendLinuxSuccessorEntry(...before, { evidence: null,
+              fenceHeadSha256: row.fenceHeadSha256 }), 'evidence where none belongs');
+            refuses(() => appendLinuxSuccessorEntry(...before, { evidence: hash('unasked'),
+              fenceHeadSha256: row.fenceHeadSha256 }), 'evidence where none belongs');
           }
         }
+        const withoutFence = observed ? { evidence: row.evidence } : {};
+        refuses(() => appendLinuxSuccessorEntry(...before, withoutFence), 'append requires an explicit fence');
         if (row.ordinal === 1) {
           // A second transaction is not planned while one is open, and a published entry has no head to make.
           refuses(() => planLinuxSuccessorTransaction(...before, { operation: row.operation, transactionId: 'another',
             transactionNonce: 'f'.repeat(32), authorityFingerprint: hash('another'), candidate: null,
-            suppressedCandidate: null, afterResource: null }), 'plan during a transaction');
+            suppressedCandidate: null, afterResource: null, fenceHeadSha256: hash('another fence') }), 'plan during a transaction');
           refuses(() => headLinuxSuccessorEntry(...before), 'head without a pending entry');
         }
-        document = appendLinuxSuccessorEntry(...before, observed ? { evidence: row.evidence } : {});
+        document = appendLinuxSuccessorEntry(...before, observed ? { evidence: row.evidence,
+          fenceHeadSha256: row.fenceHeadSha256 } : { fenceHeadSha256: row.fenceHeadSha256 });
       }
       const proposed = JSON.parse(document).entries;
       assert.equal(proposed.length, built.length + 1);
@@ -499,6 +584,7 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
         refuses(() => planLinuxSuccessorTransaction(...pendingParts, { operation: following.operation,
           transactionId: following.transactionId, transactionNonce: following.transactionNonce,
           authorityFingerprint: following.plan.authorityFingerprint,
+          fenceHeadSha256: following.fenceHeadSha256,
           candidate: release ? { applicationManifestFingerprint: following.plan.candidate.applicationManifestFingerprint,
             releaseTreeFingerprint: following.plan.candidate.releaseTreeFingerprint,
             compatibilityFingerprint: following.plan.candidate.compatibilityFingerprint } : null,
@@ -514,7 +600,7 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
     // Nothing can be planned once the service is removed.
     refuses(() => planLinuxSuccessorTransaction(...parts(), { operation: 'uninstall', transactionId: 'late',
       transactionNonce: 'e'.repeat(32), authorityFingerprint: hash('late'), candidate: null, suppressedCandidate: null,
-      afterResource: null }), 'plan after removal');
+      afterResource: null, fenceHeadSha256: hash('late fence') }), 'plan after removal');
     // The generator does not accept a head or commitment that the checker refuses.
     for (const changes of [{ headFingerprint: hash('wrong') }, { anchorFingerprint: hash('wrong') }]) {
       const wrong = input(entries.slice(0, 4), 0, changes);
@@ -526,7 +612,8 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
     // A defect is not a refusal: a reference error raised while a generator runs
     // is rethrown as itself, any other error becomes the module error.
     const raising = (error) => ({ get operation() { throw error; }, transactionId: 'defect', transactionNonce: 'd'.repeat(32),
-      authorityFingerprint: hash('defect'), candidate: null, suppressedCandidate: null, afterResource: null });
+      authorityFingerprint: hash('defect'), candidate: null, suppressedCandidate: null, afterResource: null,
+      fenceHeadSha256: hash('defect fence') });
     assert.throws(() => planLinuxSuccessorTransaction(...input([]), raising(new ReferenceError('defect'))),
       (error) => error instanceof ReferenceError && error.message === 'defect');
     refuses(() => planLinuxSuccessorTransaction(...input([]), raising(new TypeError('not a defect'))), 'other errors are refusals');
@@ -541,6 +628,21 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
       }
     }
   }
+  for (const scenario of ['r1', 'r2']) {
+    const entries = history(anchor, false, fenceHeadSha256, scenario);
+    assert.ok(entries.every(entry => isHex64(entry.fenceHeadSha256)));
+    assert.equal(new Set(entries.map(entry => entry.fenceHeadSha256)).size, entries.length);
+    const action = scenario === 'r1' ? 'publish-release' : 'stop-old';
+    const end = entries.findIndex(entry => entry.operation === 'update' && entry.action === action && entry.substep === 'observed');
+    if (end < 0) throw new Error(`fixture: missing ${scenario} checkpoint prefix`);
+    const full = input(entries);
+    const checkpoint = input(entries.slice(0, end + 1));
+    const fullEntries = JSON.parse(full[0]).entries;
+    const prefixEntries = JSON.parse(checkpoint[0]).entries;
+    assert.deepEqual(encode(prefixEntries), encode(fullEntries.slice(0, prefixEntries.length)));
+    documents[`${scenario}Full`] = full;
+    documents[scenario] = checkpoint;
+  }
   const reboot = structuredClone(anchor);
   reboot.boot = reboot.snapshot.bootId = 'abcd1234-0000-0000-0000-0123456789ab';
   assert.throws(() => inspect([], 0, { anchorFingerprint: fingerprint(reboot) }, reboot), invalid);
@@ -550,5 +652,6 @@ export function exerciseSuccessorJournal(snapshot, candidate) {
     change(changed.snapshot);
     assert.throws(() => inspect([], 0, { anchorFingerprint: fingerprint(changed) }, changed), invalid);
   }
+  for (const pair of Object.values(documents)) assert.deepEqual(JSON.parse(pair[0]).anchor.snapshot, snapshot);
   return Object.freeze(documents);
 }

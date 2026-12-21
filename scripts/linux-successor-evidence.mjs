@@ -71,14 +71,16 @@ const ENVELOPE = ['schemaVersion', 'profile', 'index', 'previous', 'kind', 'boot
 const KINDS = {
   sample: ['manager', 'managerLogLevel', 'unitLogLevelMax', 'process', 'cgroupExists', 'objects'],
   excerpt: ['fromCursor', 'toCursor', 'range', 'records'],
-  'registry-stop': ['request', 'response', 'socketObservation'],
+  'registry-stop': ['request', 'response'],
   'registry-retire': ['request', 'response'],
   g1: ['anchorFingerprint', 'physicalFingerprint', 'fenceHeadSha256', 'daemon'],
   checkpoint: ['point', 'anchorFingerprint', 'headFingerprint', 'pendingFingerprint', 'fenceHeadSha256', 'transaction',
     'stopCommitment', 'stopExpectedAtNs', 'predecessor'],
   handover: ['point', 'transaction', 'delegationSha256', 'checkpointHeadFingerprint', 'checkpointFenceHeadSha256', 'predecessor'],
   'controller-retirement': ['point', 'predecessor', 'loadState', 'activeState', 'mainPid', 'process', 'cgroupExists', 'eventSeqnum'],
-  'step-fence': ['nextEntryFingerprint', 'previousJournalFingerprint', 'fenceHeadSha256'],
+  'step-fence': ['nextEntryPosition', 'previousJournalFingerprint', 'fenceHeadSha256'],
+  'publication-revalidation': ['point', 'mode', 'transaction', 'reservationFingerprint', 'current', 'candidate',
+    'fenceHeadSha256'],
 };
 const MANAGER = ['ActiveState', 'ControlGroup', 'ExecMainCode', 'ExecMainPID', 'ExecMainStartTimestampMonotonic',
   'ExecMainStatus', 'InvocationID', 'LoadState', 'MainPID', 'NRestarts', 'NeedDaemonReload', 'Restart', 'Result',
@@ -223,6 +225,7 @@ function journalContext(journal) {
   check(status.pending === false); // rule:journal-published
   const { anchor, head, entries } = parseCanonicalJsonBytes(document, journalLimits);
   const pins = parseCanonicalJsonBytes(retained, journalLimits);
+  check(Number.isSafeInteger(head.sequence) && head.sequence >= entries.length); // rule:entry-sequence-domain
   const byGeneration = new Map();
   for (const entry of entries) {
     if (!byGeneration.has(entry.serviceGeneration)) {
@@ -240,6 +243,7 @@ function journalContext(journal) {
     anchor, anchorFingerprint: pins.anchorFingerprint, physicalFingerprint: anchor.physicalFingerprint,
     headFingerprint: head.headFingerprint, pendingFingerprint: pins.pendingFingerprint, entries,
     head: { operation: entries.at(-1)?.operation ?? null, action: entries.at(-1)?.action ?? null, substep: entries.at(-1)?.substep ?? null },
+    firstEntrySequence: head.sequence - entries.length + 1,
     stopped: picked('stop-old'), retired: picked('prove-quiescence'), started: picked('start-trial'),
     update: all.find(item => item.transaction.operation === 'update') ?? null,
   });
@@ -349,6 +353,8 @@ const startLike = row => row.JOB_TYPE === 'start' || row.MESSAGE_ID === ID.start
   START_RECORD.test(row.MESSAGE);
 const failedLike = row => row.MESSAGE_ID === ID.failed || /entered failed state|Failed to start/.test(row.MESSAGE);
 const restartLike = row => row.MESSAGE_ID === ID.restartScheduled || /Scheduled restart job/.test(row.MESSAGE);
+const abnormalControllerExit = row => row.MESSAGE_ID === ID.processExit &&
+  /^Main process exited, code=exited, status=[1-9][0-9]*(?:\/[A-Z0-9_-]+)?$/.test(row.MESSAGE);
 
 // A record of a stopped invocation (or of none) that shows a forced, late or
 // unclean stop. The manager's own LogLevel must be info (checked per sample):
@@ -437,7 +443,7 @@ function checkpointContext(input, ctx) {
   const { point, journal, fenceHeadSha256, predecessor } = own(input, ['point', 'journal', 'fenceHeadSha256', 'predecessor']);
   check(point === 'R1' || point === 'R2');
   check(pattern(fenceHeadSha256, HEX));
-  checkPredecessor(predecessor);
+  const safePredecessor = checkPredecessor(predecessor);
   const pinned = journalContext(journal);
   check(pinned.anchorFingerprint === ctx.anchorFingerprint && pinned.boot === ctx.boot &&
     pinned.machine === ctx.machine && pinned.serviceKey === ctx.serviceKey && pinned.pendingFingerprint === null);
@@ -459,35 +465,81 @@ function checkpointContext(input, ctx) {
   return Object.freeze({ ...pinned, point, fenceHeadSha256, last, transaction: {
     serviceGeneration: last.serviceGeneration, operation: last.operation, transactionId: last.transactionId,
     transactionNonce: last.transactionNonce,
-  }, predecessor });
+  }, predecessor: safePredecessor });
 }
 
 function checkPredecessor(value) {
-  exact(value, ['unit', 'invocationId', 'pid', 'startTicks', 'cgroup']);
-  check(pattern(value.unit, CONTROLLER_UNIT) && pattern(value.invocationId, HEX32) && Number.isSafeInteger(value.pid) &&
-    value.pid > 0 && pattern(value.startTicks, /^[1-9][0-9]{0,19}$/) && value.cgroup === `/system.slice/${value.unit}`);
+  const predecessor = own(value, ['unit', 'invocationId', 'pid', 'startTicks', 'cgroup']);
+  check(pattern(predecessor.unit, CONTROLLER_UNIT) && pattern(predecessor.invocationId, HEX32) && Number.isSafeInteger(predecessor.pid) &&
+    predecessor.pid > 0 && pattern(predecessor.startTicks, /^[1-9][0-9]{0,19}$/) &&
+    predecessor.cgroup === `/system.slice/${predecessor.unit}`);
+  return Object.freeze(predecessor);
+}
+
+function checkArtifactReadback(value, expected) {
+  exact(value, ['manifestFingerprint', 'releaseTreeFingerprint', 'bindingFingerprint']);
+  check(value.manifestFingerprint === expected.manifestFingerprint &&
+    value.releaseTreeFingerprint === expected.treeFingerprint && value.bindingFingerprint === expected.bindingFingerprint);
+}
+
+function checkPublicationRevalidation(record, ctx, transaction, reserve, publication) {
+  check(record.kind === 'publication-revalidation' && record.fenceHeadSha256 === record.previous &&
+    record.point === 'R1' && record.mode === 'read-only' && same(record.transaction, transaction) &&
+    record.reservationFingerprint === reserve.evidence && pattern(record.reservationFingerprint, HEX));
+  const current = ctx.anchor.snapshot.records.references.value.current.artifacts[0];
+  checkArtifactReadback(record.current, current);
+  checkArtifactReadback(record.candidate, publication.evidence);
+}
+
+// Entry fences are the physical preconditions for one journal entry. Keep the
+// R1 read-only artifact revalidation as a separate physical record before the
+// resumed commit-floor intent, rather than folding it into that entry's fence.
+function checkStepFences(chain, ctx) {
+  const stepFences = chain.filter(entry => entry.kind === 'step-fence');
+  check(stepFences.length === ctx.entries.length); // rule:every-journal-entry-fenced
+  let previousPosition = -1;
+  const used = new Set();
+  for (const [index, entry] of ctx.entries.entries()) {
+    const fence = stepFences[index];
+    check(fence.i > previousPosition && fence.i >= 2 && chain[fence.i - 1].kind === 'excerpt' &&
+      chain[fence.i - 2].kind === 'sample' && fence.r.fenceHeadSha256 === fence.r.previous); // rule:entry-fence-sample
+    const position = exact(fence.r.nextEntryPosition, ['sequence', 'serviceGeneration', 'transactionId', 'transactionNonce',
+      'ordinal', 'action', 'substep']);
+    const fingerprint = hash(fence.r);
+    check(Number.isSafeInteger(position.sequence) && position.sequence === ctx.firstEntrySequence + index &&
+      position.serviceGeneration === entry.serviceGeneration && position.transactionId === entry.transactionId &&
+      position.transactionNonce === entry.transactionNonce && position.ordinal === entry.ordinal &&
+      position.action === entry.action && position.substep === entry.substep &&
+      fence.r.previousJournalFingerprint === entry.previousJournalFingerprint && entry.fenceHeadSha256 === fingerprint &&
+      !used.has(fingerprint)); // rule:entry-fence-position
+    used.add(fingerprint);
+    previousPosition = fence.i;
+  }
+  return stepFences;
 }
 
 function checkCheckpointBinding(chain, fences, ctx, checkpoint, recovery) {
   const markers = chain.filter(entry => entry.kind === 'checkpoint');
   const handovers = chain.filter(entry => entry.kind === 'handover');
   const retirements = chain.filter(entry => entry.kind === 'controller-retirement');
-  const stepFences = chain.filter(entry => entry.kind === 'step-fence');
+  const publicationRevalidations = chain.filter(entry => entry.kind === 'publication-revalidation');
+  const stepFences = checkStepFences(chain, ctx);
   if (checkpoint === null) {
-    check(markers.length === 0 && handovers.length === 0 && retirements.length === 0 && stepFences.length === 0 && recovery === null);
+    check(markers.length === 0 && handovers.length === 0 && retirements.length === 0 &&
+      publicationRevalidations.length === 0 && recovery === null);
     check(!(ctx.head.operation === 'update' && ctx.head.substep === 'observed' &&
       (ctx.head.action === 'publish-release' || ctx.head.action === 'stop-old'))); // rule:checkpoint-required
     return null;
   }
   check(markers.length === 1);
   const marker = markers[0], external = checkpoint;
-  check(marker.i >= 2 && chain[marker.i - 1].kind === 'excerpt' && chain[marker.i - 2].kind === 'sample');
+  const boundaryIndex = external.entries.length - 1;
+  const boundaryFence = stepFences[boundaryIndex];
+  check(boundaryFence !== undefined && marker.i === boundaryFence.i + 1 && marker.r.previous === hash(boundaryFence.r));
   check(marker.r.point === external.point && marker.r.anchorFingerprint === external.anchorFingerprint &&
     marker.r.headFingerprint === external.headFingerprint && marker.r.pendingFingerprint === null &&
     marker.r.fenceHeadSha256 === marker.r.previous && marker.r.fenceHeadSha256 === external.fenceHeadSha256 &&
     same(marker.r.transaction, external.transaction) && same(marker.r.predecessor, external.predecessor)); // rule:checkpoint-fence
-  const fence = fences.find(item => item.excerpt === marker.i - 1);
-  check(fence !== undefined);
   const r2Stop = marker.r.point === 'R2';
   if (r2Stop) {
     check(pattern(marker.r.stopCommitment, HEX) && marker.r.stopExpectedAtNs !== null && pattern(marker.r.stopExpectedAtNs, UINT));
@@ -497,49 +549,57 @@ function checkCheckpointBinding(chain, fences, ctx, checkpoint, recovery) {
   const expectedContinuation = ctx.entries.slice(external.entries.length);
   const expectedNext = external.point === 'R1' ? ['commit-floor', 'intent'] : ['prove-quiescence', 'intent'];
   if (handovers.length === 0) {
-    check(retirements.length === 0 && stepFences.length === 0 && recovery === null && expectedContinuation.length === 0);
-    return Object.freeze({ ...external, marker, fence, continued: false, handover: null });
+    check(retirements.length === 0 && recovery === null && expectedContinuation.length === 0 &&
+      publicationRevalidations.length === 0);
+    return Object.freeze({ ...external, marker, fence: boundaryFence, continued: false, handover: null });
   }
   check(handovers.length === 1 && retirements.length === 1 && recovery !== null);
   const handover = handovers[0];
-  check(handover.i === marker.i + 1 && handover.r.point === external.point &&
+  check(handover.r.point === external.point &&
     same(handover.r.transaction, external.transaction) && handover.r.delegationSha256 === recovery &&
     handover.r.checkpointHeadFingerprint === external.headFingerprint &&
     handover.r.checkpointFenceHeadSha256 === external.fenceHeadSha256 && same(handover.r.predecessor, external.predecessor)); // rule:handover-checkpoint
-  checkPredecessor(handover.r.predecessor);
+  const handoverPredecessor = checkPredecessor(handover.r.predecessor);
   const retirement = retirements[0];
-  check(retirement.i >= handover.i + 3 && retirement.i >= 2 && chain[retirement.i - 1].kind === 'excerpt' &&
-    chain[retirement.i - 2].kind === 'sample'); // rule:controller-retirement-fence
-  const expectedRetirement = retirement.r.predecessor;
-  checkPredecessor(expectedRetirement);
-  check(same(expectedRetirement, handover.r.predecessor) && retirement.r.point === external.point &&
-    (retirement.r.loadState === 'failed' || retirement.r.loadState === 'not-found') &&
-    (retirement.r.activeState === 'failed' || retirement.r.activeState === 'inactive') &&
+  check(retirement.i > marker.i && retirement.i >= 2 && chain[retirement.i - 1].kind === 'excerpt' &&
+    chain[retirement.i - 2].kind === 'sample' && handover.i === retirement.i + 1); // rule:controller-retired-before-handover
+  const expectedRetirement = checkPredecessor(retirement.r.predecessor);
+  check(same(expectedRetirement, handoverPredecessor) && retirement.r.point === external.point &&
+    ((retirement.r.loadState === 'loaded' && retirement.r.activeState === 'failed') ||
+      (retirement.r.loadState === 'not-found' && retirement.r.activeState === 'inactive')) &&
     retirement.r.mainPid === '0' && retirement.r.process === null && retirement.r.cgroupExists === false &&
     pattern(retirement.r.eventSeqnum, UINT)); // rule:controller-absence
   check(expectedContinuation.length > 0 && expectedContinuation[0].action === expectedNext[0] &&
     expectedContinuation[0].substep === expectedNext[1]); // rule:resume-next-step
-  check(stepFences.length === expectedContinuation.length);
-  let previousPosition = retirement.i;
-  for (const [index, entry] of expectedContinuation.entries()) {
-    const fenceRecord = stepFences[index];
-    check(fenceRecord.i > previousPosition && fenceRecord.i >= 2 && chain[fenceRecord.i - 1].kind === 'excerpt' &&
-      chain[fenceRecord.i - 2].kind === 'sample' && fenceRecord.r.fenceHeadSha256 === fenceRecord.r.previous &&
-      fenceRecord.r.nextEntryFingerprint === entry.transactionFingerprint &&
-      fenceRecord.r.previousJournalFingerprint === entry.previousJournalFingerprint); // rule:resumed-step-fence
-    previousPosition = fenceRecord.i;
-  }
+  const continuationFences = stepFences.slice(external.entries.length);
+  check(continuationFences.length === expectedContinuation.length && continuationFences[0].i > handover.i); // rule:resumed-step-fence
   if (external.point === 'R1') {
+    const reserve = external.entries.find(entry => entry.action === 'reserve' && entry.substep === 'observed');
+    const publication = external.entries.find(entry => entry.action === 'publish-release' && entry.substep === 'observed');
+    const revalidation = publicationRevalidations[0];
+    // Handover -> sample -> cursor excerpt -> revalidation; commit-floor intent
+    // then gets its own later sample/cursor/step-fence sequence.
+    check(reserve !== undefined && publication !== undefined && publicationRevalidations.length === 1 &&
+      revalidation.i === handover.i + 3 && chain[revalidation.i - 2].kind === 'sample' &&
+      chain[revalidation.i - 1].kind === 'excerpt' && revalidation.r.fenceHeadSha256 === revalidation.r.previous &&
+      revalidation.i < continuationFences[0].i &&
+      expectedContinuation[0].operation === 'update' && expectedContinuation[0].action === 'commit-floor' &&
+      expectedContinuation[0].substep === 'intent' &&
+      continuationFences[0].r.nextEntryPosition.sequence === ctx.firstEntrySequence + external.entries.length);
+    checkPublicationRevalidation(revalidation.r, ctx,
+      external.transaction, reserve, publication);
     const verified = expectedContinuation.findIndex(entry => entry.operation === 'update' &&
       entry.action === 'verify-publications' && entry.substep === 'observed');
     const protectedAt = expectedContinuation.findIndex(entry => entry.operation === 'update' &&
       entry.action === 'protect-provisional' && entry.substep === 'observed');
     check(verified >= 0 && protectedAt > verified); // rule:r1-reverify-publications
   } else {
+    check(publicationRevalidations.length === 0);
     check(expectedContinuation.some(entry => entry.operation === 'update' && entry.action === 'prove-quiescence' &&
       entry.substep === 'observed')); // rule:r2-full-quiescence
   }
-  return Object.freeze({ ...external, marker, fence, continued: true, handover, retirement, stepFences });
+  return Object.freeze({ ...external, marker, fence: boundaryFence, continued: true, handover, retirement,
+    stepFences: continuationFences });
 }
 
 function checkG1Binding(chain, fences, journal, ctx) {
@@ -561,6 +621,8 @@ function checkG1Binding(chain, fences, journal, ctx) {
 function walk(chain, fences, journal, recovery, ctx, checkpoint) {
   const { rows, epochs, byInv } = journal;
   const fenceOf = new Map(fences.map(fence => [fence.sample, fence]));
+  const stepFences = chain.filter(entry => entry.kind === 'step-fence');
+  const stepFenceByEntry = new Map(ctx.entries.map((entry, index) => [entry, stepFences[index]]));
   const samples = [], stops = [], challenges = new Set();
   let scopeSeen = null, handover = null, cur = null, retirements = 0, maxGap = 0n;
   const zeroed = m => m.InvocationID === '' && m.ExecMainPID === '0' && m.ExecMainStartTimestampMonotonic === '0';
@@ -652,23 +714,26 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
     check(request.trial === tx.serviceGeneration - 1); // rule:stop-trial
     check(same(request.transaction, tx)); // rule:stop-transaction
     check(Number.isSafeInteger(request.ordinal) && request.ordinal >= 1); // rule:stop-request
-    exact(request.socket, ['localAddress', 'localPort', 'remoteAddress', 'remotePort']);
+    exact(request.socket, ['localAddress', 'localPort', 'remoteAddress', 'remotePort', 'inode', 'fds']);
     check(request.socket.localAddress === '127.0.0.1' && request.socket.remoteAddress === '127.0.0.1' &&
       Number.isSafeInteger(request.socket.localPort) && request.socket.localPort > 0 && request.socket.localPort <= 65535 &&
-      Number.isSafeInteger(request.socket.remotePort) && request.socket.remotePort > 0 && request.socket.remotePort <= 65535);
-    const observation = entry.r.socketObservation;
-    exact(observation, ['localAddress', 'localPort', 'remoteAddress', 'remotePort', 'inode', 'fds']);
-    check(observation.localAddress === request.socket.localAddress && observation.localPort === request.socket.localPort &&
-      observation.remoteAddress === request.socket.remoteAddress && observation.remotePort === request.socket.remotePort &&
-      pattern(observation.inode, UINT) && observation.inode !== '0' && Array.isArray(observation.fds) &&
-      observation.fds.length >= 1 && observation.fds.length <= 16 &&
-      observation.fds.every((fd, i) => Number.isSafeInteger(fd) && fd >= 0 && (i === 0 || observation.fds[i - 1] < fd)));
+      Number.isSafeInteger(request.socket.remotePort) && request.socket.remotePort > 0 && request.socket.remotePort <= 65535 &&
+      pattern(request.socket.inode, UINT) && request.socket.inode !== '0' && Array.isArray(request.socket.fds) &&
+      request.socket.fds.length >= 1 && request.socket.fds.length <= 16 &&
+      request.socket.fds.every((fd, i) => Number.isSafeInteger(fd) && fd >= 0 &&
+        (i === 0 || request.socket.fds[i - 1] < fd)));
     consume(request.challenge);
     const at = tick(response.stopExpectedAtNs);
     check(entry.mono >= at); // rule:announcement-tick
     check(response.stopCommitment === hash({ scope: request.scope, trial: request.trial, transaction: request.transaction,
       socket: request.socket, ordinal: request.ordinal, challenge: request.challenge })); // rule:stop-commitment
     cur.stop = { pos: entry.i, at, tx, commitment: response.stopCommitment, trial: tx.serviceGeneration - 1 };
+    const observed = ctx.entries.find(row => row.action === 'stop-old' && row.substep === 'observed' &&
+      row.serviceGeneration === tx.serviceGeneration && row.transactionId === tx.transactionId && row.transactionNonce === tx.transactionNonce);
+    const fence = stepFenceByEntry.get(observed);
+    check(observed !== undefined && fence !== undefined && entry.i < fence.i &&
+      chain[fence.i - 2].r.process === null && chain[fence.i - 2].r.manager.MainPID === '0' &&
+      chain[fence.i - 2].r.cgroupExists === false); // rule:stop-effect-before-observed-entry
     stops.push(cur.stop);
   }
 
@@ -696,6 +761,7 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
   // record up to the cursor read after the last sample of the interval.
   function window(epoch, lastSeq) {
     for (const { row, seq } of rows) {
+      if (row.UNIT !== ctx.unit) continue;
       check(!(seq >= epoch.stopped.seq && seq <= lastSeq && (startLike(row) || failedLike(row) || restartLike(row)))); // rule:restart-window
     }
   }
@@ -732,6 +798,14 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
     check(closed - stop.at <= stopNs); // rule:close-bound
     check(entry.mono >= closed + quietNs); // rule:registry-quiet
     check(response.retirementCommitment === hash({ statement: request, closedAtNs: response.closedAtNs })); // rule:retirement-commitment
+    const observed = ctx.entries.find(row => row.action === 'prove-quiescence' && row.substep === 'observed' &&
+      row.serviceGeneration === request.transaction.serviceGeneration && row.transactionId === request.transaction.transactionId &&
+      row.transactionNonce === request.transaction.transactionNonce);
+    const fence = stepFenceByEntry.get(observed);
+    const observedSample = fence && fences.find(item => item.excerpt === fence.i - 1);
+    check(observed !== undefined && observedSample !== undefined && entry.i < fence.i && observedSample.k >= samples[end].k &&
+      chain[fence.i - 2].r.process === null && chain[fence.i - 2].r.manager.MainPID === '0' &&
+      chain[fence.i - 2].r.cgroupExists === false); // rule:quiescence-before-observed-entry
     epoch.retire = { pos: entry.i, at: entry.mono };
     retirements++;
   }
@@ -770,6 +844,13 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
       tick(checkpoint.marker.r.stopExpectedAtNs) === stop.at); // rule:r2-stop-preserved
   }
   check(epochs.every(epoch => epoch.seen)); // rule:epoch-seen
+  for (const entry of ctx.entries.filter(row => row.action === 'start-trial' && row.substep === 'observed')) {
+    const fence = stepFenceByEntry.get(entry);
+    const sample = fence === undefined ? null : chain[fence.i - 2]?.r;
+    const epoch = sample?.manager.InvocationID ? byInv.get(sample.manager.InvocationID) : null;
+    check(epoch !== null && epoch !== undefined && epoch.startedAt <= chain[fence.i - 2].mono + 999n && sample.process !== null &&
+      sample.manager.MainPID === String(sample.process.pid) && epoch.inv === sample.manager.InvocationID); // rule:start-effect-before-observed-entry
+  }
   // A start is read after the retirement of the epoch before it, not merely sampled after it.
   for (const epoch of epochs.slice(1)) {
     const prior = epochs[epoch.n - 1].retire;
@@ -798,15 +879,12 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
     const predecessor = handoverEntry.r.predecessor;
     const start = rows.find(item => item.row.UNIT === predecessor.unit && item.row.INVOCATION_ID === predecessor.invocationId &&
       item.kind === 'controller' && item.row.MESSAGE_ID === ID.started && item.row.JOB_TYPE === 'start' && item.row.JOB_RESULT === 'done');
-    const stopped = rows.find(item => item.seq.toString() === retirement.r.eventSeqnum && item.row.UNIT === predecessor.unit &&
-      item.row.INVOCATION_ID === predecessor.invocationId && item.row.MESSAGE_ID === ID.stopped &&
-      item.row.JOB_TYPE === 'stop' && item.row.JOB_RESULT === 'done' && item.row.MESSAGE === `Stopped ${predecessor.unit} - gjc successor controller.`);
+    const exited = rows.find(item => item.seq.toString() === retirement.r.eventSeqnum && item.row.UNIT === predecessor.unit &&
+      item.row.INVOCATION_ID === predecessor.invocationId && abnormalControllerExit(item.row));
     check(start !== undefined && start.eventNs < chain[checkpoint.marker.i].mono &&
-      stopped !== undefined && stopped.eventNs >= chain[handoverEntry.i].mono &&
-      stopped.k === fences.find(fence => fence.excerpt === retirement.i - 1)?.k &&
-      stopped.eventNs <= chain[retirement.i - 2].mono + 999n); // rule:controller-pid1-retirement
-    if (retirement.r.loadState === 'failed') check(retirement.r.activeState === 'failed');
-    else check(retirement.r.activeState === 'inactive');
+      exited !== undefined && exited.eventNs >= chain[checkpoint.marker.i].mono &&
+      exited.k === fences.find(fence => fence.excerpt === retirement.i - 1)?.k &&
+      exited.eventNs <= chain[retirement.i - 2].mono + 999n); // rule:controller-pid1-abnormal-retirement
   }
   return { stops: stops.length, retirements, starts: epochs.length - 1, epochs: epochs.length, samples: samples.length,
     handover, maxGap };
@@ -814,7 +892,8 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
 
 /**
  * @param {{records: object[], headSha256: string, journal: {document: Buffer, retained: Buffer},
- *   checkpoint: {point: 'R1'|'R2', journal: {document: Buffer, retained: Buffer}, fenceHeadSha256: string}|null,
+ *   checkpoint: {point: 'R1'|'R2', journal: {document: Buffer, retained: Buffer}, fenceHeadSha256: string,
+ *     predecessor: {unit: string, invocationId: string, pid: number, startTicks: string, cgroup: string}}|null,
  *   recoveryDelegationSha256: string|null}} input
  *   records: the hash-chained evidence records, in order.
  *   headSha256: the chain head, retained independently of the records.

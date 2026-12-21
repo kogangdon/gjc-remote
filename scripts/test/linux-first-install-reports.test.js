@@ -15,7 +15,7 @@ import { FIRST_INSTALL_FIXED } from '../linux-first-install-stage.mjs';
 import { statusPins } from '../prepare-linux-v3-status.mjs';
 import { exerciseSuccessorJournal, successorJournalFloorInput } from '../test-fixtures/linux-successor-journal.mjs';
 import { firstInstallReportFixture, floorHistory } from '../../native-control/test-fixtures/successor-floor.mjs';
-import { exerciseSuccessorEvidence } from '../test-fixtures/linux-successor-evidence.mjs';
+import { createSuccessorEvidenceFenceProvider, exerciseSuccessorEvidence } from '../test-fixtures/linux-successor-evidence.mjs';
 
 // Controlled OFFLINE JOIN tests. Only candidate inspection is a data-only double;
 // real public/shared/exact-stop validators and bounded filesystem reads execute.
@@ -71,11 +71,26 @@ for (const createEnablementDirectory of [false, true]) {
     const commit = successorJournalFloorInput(f.documents['protected-running.json'].before, f.candidate, 'commit');
     assert.ok(Buffer.isBuffer(reserve.documentBytes) && Buffer.isBuffer(reserve.retainedBytes));
     assert.ok(Buffer.isBuffer(commit.documentBytes) && Buffer.isBuffer(commit.retainedBytes));
-    assert.deepEqual(exerciseSuccessorEvidence(
-      exerciseSuccessorJournal(f.documents['protected-running.json'].before, f.candidate)),
-    { accepted: 11, rejected: 30 });
+    const fenceProvider = createSuccessorEvidenceFenceProvider();
+    const journal = exerciseSuccessorJournal(f.documents['protected-running.json'].before, f.candidate,
+      { fenceHeadSha256: fenceProvider.fenceHeadSha256 });
+    assert.deepEqual(exerciseSuccessorEvidence(fenceProvider.finish(journal)), { accepted: 11, rejected: 30 });
   });
 }
+
+test('schema 4 successor entries bind unique physical fence heads without changing G1', async t => {
+  const f = await fixture(t);
+  const fenceProvider = createSuccessorEvidenceFenceProvider();
+  const documents = exerciseSuccessorJournal(f.documents['protected-running.json'].before, f.candidate,
+    { fenceHeadSha256: fenceProvider.fenceHeadSha256 });
+  const { anchor, entries } = JSON.parse(documents.full[0]);
+  assert.deepEqual(anchor.snapshot, f.documents['protected-running.json'].before);
+  assert.ok(entries.length > 0);
+  assert.ok(entries.every(entry => /^[0-9a-f]{64}$/.test(entry.fenceHeadSha256)));
+  assert.equal(new Set(entries.map(entry => entry.fenceHeadSha256)).size, entries.length);
+  assert.equal(entries[0].action, 'prepared');
+  assert.equal(entries.at(-1).action, 'committed');
+});
 
 test('V3 status binds the final journal head and two distinct manager projections', async t => {
   const { candidate, journal } = await fixture(t);
