@@ -241,7 +241,7 @@ function checkSuccessorJournalSuffix(entries, g1, stage, transaction) {
   const [prepared, ...suffix] = entries;
   const entryKeys = ['schemaVersion', 'kind', 'profile', 'serviceKey', 'serviceGeneration', 'operation',
     'transactionId', 'transactionNonce', 'anchorFingerprint', 'plan', 'ordinal', 'action', 'substep',
-    'evidence', 'floor', 'references', 'tombstoneFingerprint', 'previousJournalFingerprint', 'transactionFingerprint'];
+    'evidence', 'fenceHeadSha256', 'floor', 'references', 'tombstoneFingerprint', 'previousJournalFingerprint', 'transactionFingerprint'];
   check(exactData(prepared, entryKeys) && prepared.schemaVersion === 4 &&
     prepared.kind === 'service-lifecycle-transaction' && prepared.profile === 'linux-daemon-successor-v1' &&
     prepared.serviceKey === g1[0].serviceKey && prepared.serviceGeneration === 2 && prepared.operation === 'update' &&
@@ -282,6 +282,7 @@ function checkSuccessorJournalSuffix(entries, g1, stage, transaction) {
     const entry = entries[index];
     const [action, substep] = steps[index];
     check(exactData(entry, entryKeys) && entry.schemaVersion === 4 &&
+      isHex64(entry.fenceHeadSha256) &&
       entry.kind === 'service-lifecycle-transaction' && entry.profile === 'linux-daemon-successor-v1' &&
       entry.serviceKey === prepared.serviceKey && entry.serviceGeneration === prepared.serviceGeneration &&
       entry.operation === prepared.operation && entry.transactionId === prepared.transactionId &&

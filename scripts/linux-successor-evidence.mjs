@@ -731,7 +731,9 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
     const observed = ctx.entries.find(row => row.action === 'stop-old' && row.substep === 'observed' &&
       row.serviceGeneration === tx.serviceGeneration && row.transactionId === tx.transactionId && row.transactionNonce === tx.transactionNonce);
     const fence = stepFenceByEntry.get(observed);
-    check(observed !== undefined && fence !== undefined && entry.i < fence.i &&
+    const action = stepFences[ctx.entries.indexOf(observed) - 1];
+    check(observed !== undefined && fence !== undefined && action !== undefined &&
+      action.i < entry.i && action.mono <= at && entry.i < fence.i &&
       chain[fence.i - 2].r.process === null && chain[fence.i - 2].r.manager.MainPID === '0' &&
       chain[fence.i - 2].r.cgroupExists === false); // rule:stop-effect-before-observed-entry
     stops.push(cur.stop);
@@ -803,7 +805,9 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
       row.transactionNonce === request.transaction.transactionNonce);
     const fence = stepFenceByEntry.get(observed);
     const observedSample = fence && fences.find(item => item.excerpt === fence.i - 1);
-    check(observed !== undefined && observedSample !== undefined && entry.i < fence.i && observedSample.k >= samples[end].k &&
+    const action = stepFences[ctx.entries.indexOf(observed) - 1];
+    check(observed !== undefined && observedSample !== undefined && action !== undefined &&
+      action.i < entry.i && entry.i < fence.i && observedSample.k >= samples[end].k &&
       chain[fence.i - 2].r.process === null && chain[fence.i - 2].r.manager.MainPID === '0' &&
       chain[fence.i - 2].r.cgroupExists === false); // rule:quiescence-before-observed-entry
     epoch.retire = { pos: entry.i, at: entry.mono };
@@ -848,7 +852,9 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
     const fence = stepFenceByEntry.get(entry);
     const sample = fence === undefined ? null : chain[fence.i - 2]?.r;
     const epoch = sample?.manager.InvocationID ? byInv.get(sample.manager.InvocationID) : null;
-    check(epoch !== null && epoch !== undefined && epoch.startedAt <= chain[fence.i - 2].mono + 999n && sample.process !== null &&
+    const action = stepFences[ctx.entries.indexOf(entry) - 1];
+    check(epoch !== null && epoch !== undefined && action !== undefined && epoch.startedAt > action.mono &&
+      epoch.startedAt <= chain[fence.i - 2].mono + 999n && sample.process !== null &&
       sample.manager.MainPID === String(sample.process.pid) && epoch.inv === sample.manager.InvocationID); // rule:start-effect-before-observed-entry
   }
   // A start is read after the retirement of the epoch before it, not merely sampled after it.

@@ -368,14 +368,9 @@ export function buildSuccessorEvidence(document, options = {}) {
       startTicks: o.processes[0].startTicks, cgroup: `/system.slice/${unit}` } });
   function processEntry(entry, index) {
     let at = lastAt + o.spacing;
-    if (entry.action === 'stop-old' && entry.substep === 'intent') {
-      if (!running || o.skipStop) throw new Error('fixture: stop intent needs a running epoch');
+    if (entry.action === 'stop-old' && entry.substep === 'observed') {
+      if (!running || o.skipStop) throw new Error('fixture: stop needs a running epoch');
       announceStop(entry);
-      at = lastAt + ms(20);
-    } else if (entry.action === 'stop-old' && entry.substep === 'action') {
-      at = stopState.at + ms(500);
-      stopState.lastAlive = at;
-    } else if (entry.action === 'stop-old' && entry.substep === 'observed') {
       while (stopState.exit - lastAt > S) {
         sample(lastAt + S, alive());
         stopState.lastAlive = lastAt;
@@ -389,12 +384,10 @@ export function buildSuccessorEvidence(document, options = {}) {
     } else if (entry.action === 'prove-quiescence' && entry.substep === 'observed') {
       retireStop();
       at = lastAt + o.retireLag + ms(10);
-    } else if (entry.action === 'start-trial' && entry.substep === 'action') {
+    } else if (entry.action === 'start-trial' && entry.substep === 'observed') {
       if (o.skipStart) throw new Error('fixture: start action was skipped');
       startTrial();
       at = lastAt + ms(200);
-    } else if (entry.action === 'start-trial' && entry.substep === 'observed') {
-      at = lastAt + o.spacing;
     }
     if (o.checkpoint?.point === 'R1' && o.checkpoint.continued === true &&
       index === checkpoint.entries.length && entry.operation === 'update' && entry.action === 'commit-floor' && entry.substep === 'intent') {
@@ -677,8 +670,7 @@ export function successorExtraRow(built, excerpt, extra, where = 'last') {
 export const SUCCESSOR_FIXTURE = Object.freeze({ MESSAGE_ID, SEQNUM_ID, SAMPLER, PROCESSES, ZERO, OFFSET });
 
 /** Exercise the sampled profile against published journal prefixes from the G1 fixture. */
-export function exerciseSuccessorEvidence(inputDocuments) {
-  const documents = inputDocuments?.documents ?? inputDocuments;
+export function exerciseSuccessorEvidence({ documents, fenceRecordsByScenario }) {
   const invalid = /LINUX_SUCCESSOR_EVIDENCE_INVALID/;
   let accepted = 0, rejected = 0;
   const input = (built, pair, checkpoint = null, recovery = built.recoveryDelegationSha256) => ({
@@ -690,7 +682,10 @@ export function exerciseSuccessorEvidence(inputDocuments) {
     recoveryDelegationSha256: recovery,
   });
   const verify = (pair, options = {}, recovery) => {
-    const built = buildSuccessorEvidence(pair[0], options);
+    const built = Object.keys(options).length === 0
+      ? { ...fenceRecordsByScenario[pair === documents.direct ? 'direct' : 'full'], journalPair: pair,
+        recoveryDelegationSha256: null }
+      : buildSuccessorEvidence(pair[0], options);
     return { built, result: verifyLinuxSuccessorEvidence(input(built, pair,
       null, recovery === undefined ? built.recoveryDelegationSha256 : recovery)) };
   };
@@ -742,7 +737,8 @@ export function exerciseSuccessorEvidence(inputDocuments) {
     const options = { spacing: point === 'R1' ? 7n * S : 8n * S,
       checkpoint: { point, journal: { document: pair[0], retained: pair[1] }, continued: false } };
     const independent = buildSuccessorEvidence(pair[0], options);
-    const built = buildSuccessorEvidence(pair[0], options);
+    const built = { ...fenceRecordsByScenario[`${point.toLowerCase()}Checkpoint`], journalPair: pair,
+      checkpointJournalPair: null, predecessor: independent.predecessor };
     const checkpoint = checkpointInput(point, pair, built, independent.checkpointFenceHeadSha256);
     const result = verifyLinuxSuccessorEvidence(input(built, pair, checkpoint, null));
     assert.equal(result.scope, 'offline-validation');
@@ -758,7 +754,11 @@ export function exerciseSuccessorEvidence(inputDocuments) {
     const options = { spacing: baseOptions.spacing, checkpoint: { ...baseOptions.checkpoint, continued: true, controllerLoadState,
       predecessor: independent.predecessor } };
     const full = point === 'R1' ? documents.r1Full : documents.r2Full;
-    const built = buildSuccessorEvidence(full[0], options);
+    const built = controllerLoadState === 'loaded'
+      ? { ...fenceRecordsByScenario[point.toLowerCase()], journalPair: full, checkpointJournalPair: prefix,
+        checkpointFenceHeadSha256: independent.checkpointFenceHeadSha256, predecessor: independent.predecessor,
+        recoveryDelegationSha256: sha('recovery delegation') }
+      : buildSuccessorEvidence(full[0], options);
     const checkpoint = checkpointInput(point, prefix, built, independent.checkpointFenceHeadSha256);
     assert.equal(built.checkpointFenceHeadSha256, independent.checkpointFenceHeadSha256);
     const result = verifyLinuxSuccessorEvidence(input(built, full, checkpoint));
