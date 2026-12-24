@@ -321,6 +321,7 @@ function deferredWitness(fixture, launch, binding) {
     },
     observeApplication(trial) { if (closed || witness === null) deny('SERVICE_PENDING'); return witness.observeApplication(trial); },
     revalidate(trial, phase) { if (closed || witness === null) deny('SERVICE_PENDING'); return witness.revalidate(trial, phase); },
+    startupObservation() { return closed || witness === null ? null : witness.startupObservation(); },
     close: retire,
   });
 }

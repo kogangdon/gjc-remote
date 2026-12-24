@@ -256,6 +256,16 @@ binds the attempt to this boot and process, not to a transferable approval.
 Retain even a partial attempt on failure. Count these setup effects separately
 from CLI writes and do not retry or remove the marker.
 
+For successor qualification the private installer also retains the original
+startup observation and the pre-enable observation, each with its own journal,
+in `install-attempt/startup-witness.json` (root only, 0400). This requires a
+newly measured controller copy. Do not patch a staged copy or substitute a
+later observation. The guest gate checks the same file and parent for durable
+publication after a successful install. Retain its digest independently and
+verify the bytes transferred to the UID 1000 anchor assembler against it.
+Missing or incomplete evidence blocks qualification even when the service
+was installed successfully. Preserve the CLI receipt and do not retry.
+
 Launch evidence and `commands.json` bind the operator authorization and
 independent review digests, the reviewed and observed copy hashes, launcher,
 first execution and runtime, and the administrator-controlled OS resolution.
@@ -602,6 +612,20 @@ commitment and announcement tick; its continuation starts at
 `prove-quiescence` and includes the complete quiescence observation. Neither
 prefix can be reconstructed from the final head and then presented as an
 independent checkpoint.
+
+Every sampled-profile record includes the raw decimal nanosecond readings
+`monotonicNs`, `boottimeNs`, `monotonicAfterNs`, in that order of acquisition.
+The two monotonic reads bracket the boot clock read by at most 10 microseconds.
+Reject overlapping brackets and require a possible nonnegative, nondecreasing
+boot-minus-monotonic offset across the entire chain. In particular, carry the
+greatest lower bound seen so far (`boottimeNs - monotonicAfterNs`, at least
+zero); it must not exceed `boottimeNs - monotonicNs` for any new record.
+Check maximum intervals from the earlier bracket's start to the later end,
+minimum intervals from the earlier end to the later start, and check the boot
+clock intervals separately. The registry's announcement tick is unchanged.
+Check the observer, registry and controller against PID 1's initial time
+namespace before use. These are guest-clock bounds, not proof of uninterrupted
+host execution or absence of a VM pause.
 
 The verifier requires contiguous, loss-free unfiltered journal ranges and a
 sample immediately followed by each cursor read. It bounds gaps between

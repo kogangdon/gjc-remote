@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { WebSocket } from 'ws';
 import { serviceKeyForTarget } from '@gjc-remote/shared/service-lifecycle-envelope';
-import { canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
+import { canonicalJsonBytes, canonicalJsonHash } from '@gjc-remote/shared/strict-json';
 import { namespaceMatchesProfile } from '../src/service-linux-install-observation.js';
 import {
   createLinuxInstallPeerAuthenticator,
@@ -303,7 +303,9 @@ test('prior sockets, bad REGISTER token, and replacement sockets cannot produce 
 test('fixed actor composition returns credential-free evidence and accepts only its declared resource transition', controlled, async (t) => {
   const f = await fixture(t);
   const c = composition(f);
-  assert.deepEqual(Object.keys(await complete(c, f)).sort(), ['applicationEvidenceFingerprint', 'connectivityObservation']);
+  const initial = await complete(c, f);
+  assert.deepEqual(Object.keys(initial).sort(), ['applicationEvidenceFingerprint', 'connectivityObservation']);
+  assert.equal(c.witness.startupObservation(), null);
   assert.equal((await c.witness.revalidate(c.trial)).connectivityObservation, 'startup-only');
   const receipt = c.witness.receipt();
   assert.equal(receipt.daemon.startTime, c.trial.mainStartTime);
@@ -316,7 +318,16 @@ test('fixed actor composition returns credential-free evidence and accepts only 
   c.state.resource = c.binding.restartArmedResourceFingerprint;
   await c.witness.revalidate(c.trial, 'final-restart-armed');
   assert.equal(c.witness.receipt().resourceFingerprint, c.binding.restartArmedResourceFingerprint);
+  const captured = c.witness.startupObservation();
+  assert.equal(canonicalJsonHash(captured.applicationWitness), initial.applicationEvidenceFingerprint);
+  assert.equal(canonicalJsonHash(captured.journalEvidence), captured.applicationWitness.journalEvidenceFingerprint);
+  assert.equal(canonicalJsonHash(captured.preEnableJournalEvidence), captured.preEnableWitness.journalEvidenceFingerprint);
+  assert.equal(captured.preEnableWitness.resourceFingerprint, c.binding.restartArmedResourceFingerprint);
+  assert.equal(JSON.stringify(captured).includes(f.hostToken), false);
+  assert.ok(Object.isFrozen(captured.journalEvidence.journalRecords));
   await assert.rejects(c.witness.revalidate(c.trial, 'trial'), refusal);
+  c.witness.close();
+  assert.equal(c.witness.startupObservation(), null);
 });
 
 test('journal tails may advance from an empty original cursor but required original evidence cannot rotate away', controlled, async (t) => {

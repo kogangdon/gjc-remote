@@ -281,8 +281,8 @@ test('retained controller FD profile checks the unchanged source, verified callb
   const source = await readFile(new URL(`../../${path}`, import.meta.url), 'utf8');
   const checked = inspectFirstInstallControllerFdSource(source, source);
   assert.equal(checked.kind, 'verified-controller-source-fd');
-  assert.equal(Buffer.byteLength(source), 25692);
-  assert.equal(checked.sourceSha256, 'cc8b543a55c2370c8f6cbf4b9425b77319798602c1fb9384dc96a9f547625e59');
+  assert.equal(Buffer.byteLength(source), 25795);
+  assert.equal(checked.sourceSha256, '3fd5292311132d9a4d6630757c307da0af4e56a6c79bfe6d551ab328ba85f68c');
   assert.equal(checked.functionSha256, '0b240e582161fc024fd46c28cc4b07f29c85875f8b22f4420a0295de0c591eea');
   assert.equal(checked.protectedFileSha256, '99bddd9dd2752facbccc556c4a668cf87aef07e2004ce47657196f099f2e9c99');
   assert.equal(checked.matchesBytesSha256, 'cdaf69ff18e00a22e9e3b337805256dbc2cc7be2ffa879292c28cfda96e636d9');

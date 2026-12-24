@@ -332,6 +332,12 @@ fix together with the cursor rule above. The dispatch tick in the
 observer's acknowledgement is the registry's announcement tick, the exit
 tick is the first absent sample, and the evidence digest is the chain head.
 
+Bracket the boot clock read between two raw monotonic readings, no more
+than 10 microseconds apart. Use the conservative ends of those brackets
+for upper and lower bounds and retain all three readings. The observer,
+registry and controllers must use the guest's initial time namespace.
+These checks bound guest time only; they cannot exclude a host pause.
+
 This profile cannot show:
 
 - that the original process was held and seen to exit. It shows only that

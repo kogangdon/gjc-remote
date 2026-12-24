@@ -70,7 +70,7 @@ const declaredRoots = Object.freeze({
 });
 const controllerFdRoute = '/proc/self/fd/${fd}';
 const controllerFdInvariant = Object.freeze({
-  sourceSha256: 'cc8b543a55c2370c8f6cbf4b9425b77319798602c1fb9384dc96a9f547625e59',
+  sourceSha256: '3fd5292311132d9a4d6630757c307da0af4e56a6c79bfe6d551ab328ba85f68c',
   loadController: '0b240e582161fc024fd46c28cc4b07f29c85875f8b22f4420a0295de0c591eea',
   protectedFile: '99bddd9dd2752facbccc556c4a668cf87aef07e2004ce47657196f099f2e9c99',
   matchesBytes: 'cdaf69ff18e00a22e9e3b337805256dbc2cc7be2ffa879292c28cfda96e636d9',
@@ -1855,6 +1855,7 @@ function effects(subject) {
     privilegedDispatch: false, stopDispatch: false, liveGuestWrites: false,
     futureSetup: [generation, `${generation}/controller/${stagedDaemonTemplate}`, '/etc/gjc-first-install/g003-first-install-v1',
       '/etc/gjc-first-install/g003-first-install-v1/install-attempt', '/etc/gjc-first-install/g003-first-install-v1/install-attempt/launch.json',
+      '/etc/gjc-first-install/g003-first-install-v1/install-attempt/startup-witness.json',
       '/etc/gjc-remote', `/etc/gjc-remote/daemon-${key}.env`,
       '/var/lib/gjc-first-install/work', '/var/lib/gjc-first-install/home', '/var/log/gjc-first-install', '/run/gjc-first-install/peer/registry.sock'],
     futureProduct: ['/var/lib/gjc-remote', '/var/lib/gjc-remote/service-control', '/var/lib/gjc-remote/host-state',

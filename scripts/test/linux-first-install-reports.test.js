@@ -16,6 +16,8 @@ import { statusPins } from '../prepare-linux-v3-status.mjs';
 import { exerciseSuccessorJournal, successorJournalFloorInput } from '../test-fixtures/linux-successor-journal.mjs';
 import { firstInstallReportFixture, floorHistory } from '../../native-control/test-fixtures/successor-floor.mjs';
 import { createSuccessorEvidenceFenceProvider, exerciseSuccessorEvidence } from '../test-fixtures/linux-successor-evidence.mjs';
+import { inspectLinuxSuccessorRecoveryBoundary } from '../../native-control/src/service-linux-successor-recovery.js';
+import { collectLinuxSuccessorAnchor } from '../collect-linux-successor-anchor.mjs';
 
 // Controlled OFFLINE JOIN tests. Only candidate inspection is a data-only double;
 // real public/shared/exact-stop validators and bounded filesystem reads execute.
@@ -64,6 +66,66 @@ async function fixture(t, options = {}) {
   return firstInstallReportFixture(t, options);
 }
 
+function checkRecoveryBoundary(point, evidence, fixture) {
+  const name = point.toLowerCase();
+  const [document, retained] = evidence.documents[name];
+  const { records, headSha256 } = evidence.fenceRecordsByScenario[`${name}Checkpoint`];
+  const { anchor, head, entries } = JSON.parse(document);
+  const marker = records.find(record => record.kind === 'checkpoint');
+  const last = entries.at(-1);
+  const original = { ...marker.transaction, anchorFingerprint: last.anchorFingerprint, stopPoint: point };
+  const request = { schemaVersion: 1, target: { component: 'daemon', hostId: 'gjc-first-install-daemon' },
+    roles: anchor.installation.roles, acceptServiceDisruption: true,
+    expected: { transactionId: last.transactionId, journalFingerprint: last.transactionFingerprint } };
+  const control = { head: { bytes: canonicalJsonBytes(head) }, pending: null,
+    entries: [...anchor.snapshot.journalEntries.map(row => row.value), ...entries].map((value, i) =>
+      ({ sequence: i + 1, bytes: canonicalJsonBytes(value) })) };
+  const checkpoint = { point, journal: { document, retained }, fenceHeadSha256: marker.fenceHeadSha256,
+    predecessor: marker.predecessor };
+  const snapshot = fixture.documents['protected-running.json'].before;
+  const g1 = collectLinuxSuccessorAnchor({
+    expected: { machineId: 'b'.repeat(32), bootId: snapshot.bootId, collectorSha256: snapshot.actor.codeSha256,
+      startupWitnessSha256: canonicalJsonHash(fixture.documents['startup-witness.json']) },
+    snapshotBytes: canonicalJsonBytes(snapshot, { maxBytes: 16 << 20, maxDepth: 48, maxNodes: 500000 }),
+    startupWitnessBytes: canonicalJsonBytes(fixture.documents['startup-witness.json']),
+    sampleBytes: canonicalJsonBytes(records[0]), excerptBytes: canonicalJsonBytes(records[1]),
+    g1Clock: { monotonicNs: records[2].monotonicNs, boottimeNs: records[2].boottimeNs,
+      monotonicAfterNs: records[2].monotonicAfterNs },
+  });
+  const input = { machine: anchor.machine, boot: anchor.boot, sampler: records[0].sampler, checkpoint,
+    verifiedG1MarkerSha256: g1.proposedG1RecordSha256,
+    originalDelegationBytes: canonicalJsonBytes(original), requestBytes: canonicalJsonBytes(request),
+    control, records, headSha256 };
+  const result = inspectLinuxSuccessorRecoveryBoundary(input);
+  assert.equal(result.scope, 'checkpoint-only');
+  assert.equal(result.writes, 0);
+  assert.equal(result.next.action, point === 'R1' ? 'commit-floor' : 'prove-quiescence');
+  assert.equal(result.next.substep, 'intent');
+  const wrongPoint = point === 'R1' ? 'R2' : 'R1';
+  let accessed = false;
+  const accessor = { ...input, get requestBytes() { accessed = true; return input.requestBytes; } };
+  assert.throws(() => inspectLinuxSuccessorRecoveryBoundary(accessor), { code: 'SERVICE_PENDING', writes: 0 });
+  assert.equal(accessed, false);
+  for (const change of [
+    { verifiedG1MarkerSha256: '0'.repeat(64) },
+    { originalDelegationBytes: canonicalJsonBytes({ ...original, stopPoint: 'none' }) },
+    { originalDelegationBytes: canonicalJsonBytes({ ...original, stopPoint: wrongPoint }) },
+    { originalDelegationBytes: canonicalJsonBytes({ ...original, extra: true }) },
+    { requestBytes: canonicalJsonBytes({ ...request, acceptServiceDisruption: false }) },
+    { requestBytes: canonicalJsonBytes({ ...request, expected: { ...request.expected, journalFingerprint: head.headFingerprint } }) },
+    { checkpoint: { ...checkpoint, point: wrongPoint } },
+    { control: { ...control, pending: control.entries.at(-1) } },
+    { control: { ...control, entries: control.entries.slice(1) } },
+    { control: { ...control, entries: [{ sequence: 1, bytes: control.entries[1].bytes }, ...control.entries.slice(1)] } },
+    { control: { ...control, head: { bytes: retained } } },
+    { machine: 'a'.repeat(32) }, { boot: 'abcd1234-0000-0000-0000-0123456789ab' },
+    { sampler: { ...input.sampler, pid: input.sampler.pid + 1 } }, { headSha256: '0'.repeat(64) },
+  ]) {
+    assert.throws(() => inspectLinuxSuccessorRecoveryBoundary({ ...input, ...change }),
+      { code: 'SERVICE_PENDING', writes: 0, ambiguous: false });
+  }
+}
+
 for (const createEnablementDirectory of [false, true]) {
   test(`successor sampled evidence requires a complete ${createEnablementDirectory ? 38 : 35}-entry installation and socket binding`, async t => {
     const f = await fixture(t, { createEnablementDirectory });
@@ -76,6 +138,8 @@ for (const createEnablementDirectory of [false, true]) {
       { fenceHeadSha256: fenceProvider.fenceHeadSha256 });
     const evidence = fenceProvider.finish(journal);
     assert.deepEqual(exerciseSuccessorEvidence(evidence), { accepted: 12, rejected: 34 });
+    checkRecoveryBoundary('R1', evidence, f);
+    checkRecoveryBoundary('R2', evidence, f);
     const stepSample = (records, action, substep) => {
       const fence = records.find(record => record.kind === 'step-fence' &&
         record.nextEntryPosition.action === action && record.nextEntryPosition.substep === substep);

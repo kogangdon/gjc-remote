@@ -83,7 +83,9 @@ function history(anchor, direct, fenceHeadSha256, scenario = direct ? 'direct' :
     const plan = { old, candidate, final: last, beforeResource, afterResource,
       suppressedOld: operation === 'rollback' ? trialB : trialA,
       suppressedCandidate: removing ? null : operation === 'update' ? trialB : trialA,
-      authorityFingerprint: hash(['authority', index]) };
+      authorityFingerprint: operation === 'update' && (scenario === 'r1' || scenario === 'r2')
+        ? hash({ ...identity, anchorFingerprint, stopPoint: scenario.toUpperCase() })
+        : hash(['authority', index]) };
     let ordinal = 0;
     function append(action, substep, evidence = null) {
       const previousJournalFingerprint = (entries.at(-1) ?? first).transactionFingerprint;
@@ -269,12 +271,12 @@ function externalAnchor(snapshot, candidate) {
     physicalFingerprint: '0'.repeat(64), snapshot, installation,
   };
   const serviceKey = installation.serviceKey;
-  const g1Process = { pid: 4242, startTicks: '123456' };
-  const g1Objects = { dropin: { dev: '2049', ino: '1001', mode: '33188', uid: '0', sha256: hash({ label: 'object' }) },
+  const g1Process = { pid: 42001, startTicks: '123456' };
+  const g1Objects = { dropin: { dev: '2049', ino: '1001', mode: '33188', uid: '0', sha256: '8'.repeat(64) },
     enablementLink: { dev: '2049', ino: '1002', mode: '33188', uid: '0', sha256: hash({ label: 'object' }) },
     template: { dev: '2049', ino: '1003', mode: '33188', uid: '0', sha256: installation.templateSha256 } };
   const g1Sample = { sampler: { pid: 777, startTicks: '9999' },
-    manager: { InvocationID: hash({ label: 'invocation 0' }).slice(0, 32), MainPID: String(g1Process.pid),
+    manager: { InvocationID: 'c'.repeat(32), MainPID: String(g1Process.pid),
       ExecMainPID: String(g1Process.pid), ControlGroup: `/system.slice/gjc-remote-daemon@${serviceKey}.service` },
     process: g1Process, cgroupExists: true, objects: g1Objects };
   anchor.physicalFingerprint = linuxSuccessorG1PhysicalFingerprint(anchor, g1Sample);

@@ -13,7 +13,8 @@ import {
   LINUX_INSTALL_WITNESS_LIMITS, readLinuxInstallSocketEvidence,
 } from '../src/service-linux-install-witness.js';
 import {
-  createLinuxSuccessorPeerClient, LINUX_SUCCESSOR_GUEST, LINUX_SUCCESSOR_PEER_LIMITS,
+  createLinuxSuccessorPeerClient, LINUX_SUCCESSOR_ACTIVATED_PATHS,
+  LINUX_SUCCESSOR_ACTIVATED_SCOPE_FINGERPRINT, LINUX_SUCCESSOR_GUEST, LINUX_SUCCESSOR_PEER_LIMITS,
 } from '../test-fixtures/service-linux-successor-peer.mjs';
 
 // Controlled NONROOT loopback fixture only. The registry, WebSocket frames,
@@ -775,4 +776,39 @@ test('the transaction plan and credentials are fixed, and a refused start create
     assert.deepEqual(refusedStart.refused, { kind: 'PEER_REFUSED', code: 'SERVICE_LINUX_SUCCESSOR_PEER_REFUSED' });
     await assert.rejects(lstat(refusedStart.ipcPath), { code: 'ENOENT' });
   }
+});
+
+test('G002 activated entrypoint isolates the systemd observer channel and keeps the default fixture intact', async () => {
+  assert.deepEqual(LINUX_SUCCESSOR_ACTIVATED_PATHS, {
+    ipc: '/run/gjc-first-install/peer/registry.sock',
+    scope: '/run/gjc-first-install/peer/scope.json',
+    observer: '/run/gjc-successor/retire/registry.sock',
+  });
+  assert.equal(LINUX_SUCCESSOR_ACTIVATED_SCOPE_FINGERPRINT,
+    '22f81038341766e869e14529498854c55cf3839afa7ede649f472689a429aabb');
+  const [fixtureSource, startSource, launcherSource] = await Promise.all([
+    readFile(new URL('../test-fixtures/service-linux-successor-peer.mjs', import.meta.url), 'utf8'),
+    readFile(new URL('../../scripts/start-linux-successor-registry.mjs', import.meta.url), 'utf8'),
+    readFile(new URL('../../scripts/linux-successor-registry-exec.py', import.meta.url), 'utf8'),
+  ]);
+  assert.match(fixtureSource, /export async function startLinuxSuccessorPeer\(input\)\s*\{\s*try \{ return await start\(input\); \}/);
+  assert.match(fixtureSource, /export async function startLinuxSuccessorPeerActivated\(input\)/);
+  assert.match(fixtureSource, /LISTEN_PID.*LISTEN_FDS.*LISTEN_FDNAMES/s);
+  assert.match(fixtureSource, /entry\.name !== '3' \|\| target !== activatedListener\.target/);
+  assert.match(fixtureSource, /observerServer\.listen\(\{ fd: 3 \}/);
+  assert.match(fixtureSource, /listenerPath !== LINUX_SUCCESSOR_ACTIVATED_PATHS\.observer/);
+  assert.match(fixtureSource, /route === 'observer' && \(channel !== 'observer' \|\| body\?\.operation !== 'retired'\)/);
+  assert.match(fixtureSource, /O_CREAT \| constants\.O_EXCL \| constants\.O_NOFOLLOW, 0o600/);
+  assert.match(fixtureSource, /requestCount > LINUX_INSTALL_WITNESS_LIMITS\.requests \* LINUX_SUCCESSOR_PEER_LIMITS\.trials/);
+  assert.match(startSource, /const HOST_ID = 'gjc-first-install-daemon'/);
+  assert.match(startSource, /const PORT = 13791/);
+  assert.match(startSource, /const CREDENTIALS = \['daemon', 'ipc', 'transition', 'observer', 'plan'\]/);
+  assert.match(startSource, /gjc-successor-registry-ready:\$\{plan\.scopeFingerprint\}/);
+  assert.match(startSource, /startLinuxSuccessorPeerActivated/);
+  assert.match(launcherSource, /getsockopt\(socket\.SOL_SOCKET, socket\.SO_ACCEPTCONN\) == 1/);
+  assert.match(launcherSource, /handle\.getsockname\(\) == LISTENER/);
+  assert.match(launcherSource, /inherited == \{'0', '1', '2', '3'\}/);
+  assert.match(launcherSource, /LISTEN_FDNAMES.*observer/);
+  assert.match(launcherSource, /NODE_SHA256 = 'e9808148eec2028d0274b28cd495aa871c8d0b4982a1f600187664e903f98d0f'/);
+  assert.match(launcherSource, /os\.execve\(NODE, \[str\(NODE\), str\(ENTRYPOINT\)\], environment\)/);
 });

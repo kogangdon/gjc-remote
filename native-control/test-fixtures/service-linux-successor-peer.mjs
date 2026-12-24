@@ -57,6 +57,12 @@ const HEX = /^[0-9a-f]{64}$/;
 const TICK = /^(?:0|[1-9][0-9]{0,19})$/;
 const PLAN = ['update', 'rollback', 'uninstall'];
 const EVENTS = ['registeredAtNs', 'registerOkAtNs', 'pingAtNs', 'pongAtNs'];
+export const LINUX_SUCCESSOR_ACTIVATED_PATHS = Object.freeze({
+  ipc: '/run/gjc-first-install/peer/registry.sock',
+  scope: '/run/gjc-first-install/peer/scope.json',
+  observer: '/run/gjc-successor/retire/registry.sock',
+});
+export const LINUX_SUCCESSOR_ACTIVATED_SCOPE_FINGERPRINT = '22f81038341766e869e14529498854c55cf3839afa7ede649f472689a429aabb';
 
 function refused() {
   const error = new Error('SERVICE_LINUX_SUCCESSOR_PEER_REFUSED');
@@ -158,10 +164,20 @@ export function createLinuxSuccessorPeerClient(options) {
       return result;
     } catch { refused(); }
   }
-  return Object.freeze({ seal, send, request: (operation, fields) => send(seal(operation, fields)) });
+  const client = { seal, send, request: (operation, fields) => send(seal(operation, fields)) };
+  if (channel === 'observer') {
+    const scopeHash = digest(scope);
+    client.verifyStop = (request, response, observerMac) => {
+      try {
+        return request.operation === 'stop-expect' && request.schemaVersion === 1 &&
+          digest(request.scope) === scopeHash && auth.check('stop-announcement', { request, response }, observerMac);
+      } catch { return false; }
+    };
+  }
+  return Object.freeze(client);
 }
 
-async function checkInheritedHandles() {
+async function checkInheritedHandles(activatedListener = null) {
   const directory = await opendir('/proc/self/fd');
   let count = 0;
   try {
@@ -174,7 +190,16 @@ async function checkInheritedHandles() {
         if (error?.code === 'ENOENT') continue;
         throw error;
       }
-      if (target.startsWith('socket:[') && Number(entry.name) > 2) refused();
+      if (target.startsWith('socket:[') && Number(entry.name) > 2) {
+        if (activatedListener === null || entry.name !== '3' || target !== activatedListener.target) refused();
+        const metadata = await stat(`/proc/self/fd/${entry.name}`, { bigint: true });
+        const info = await readFile(`/proc/self/fdinfo/${entry.name}`, 'utf8');
+        const flags = /^flags:\s+([0-7]+)$/m.exec(info);
+        const inode = /^ino:\s+([0-9]+)$/m.exec(info);
+        if (!metadata.isSocket() || metadata.dev !== activatedListener.dev || metadata.ino !== activatedListener.ino ||
+            flags === null || (BigInt(`0o${flags[1]}`) & 3n) !== 2n || inode?.[1] !== String(metadata.ino)) refused();
+        continue;
+      }
       if (!target.startsWith('/')) continue;
       const flags = /^flags:\s+([0-7]+)$/m.exec(await readFile(`/proc/self/fdinfo/${entry.name}`, 'utf8'));
       if (!flags) refused();
@@ -186,6 +211,20 @@ async function checkInheritedHandles() {
       }
     }
   } finally { await directory.close(); }
+}
+
+async function checkActivatedListener() {
+  if (process.env.LISTEN_PID !== String(process.pid) || process.env.LISTEN_FDS !== '1' ||
+      process.env.LISTEN_FDNAMES !== 'observer') refused();
+  const target = await readlink('/proc/self/fd/3');
+  const metadata = await stat('/proc/self/fd/3', { bigint: true });
+  const info = await readFile('/proc/self/fdinfo/3', 'utf8');
+  const inode = /^socket:\[([1-9][0-9]*)\]$/.exec(target);
+  const flags = /^flags:\s+([0-7]+)$/m.exec(info);
+  const fdInode = /^ino:\s+([0-9]+)$/m.exec(info);
+  if (!metadata.isSocket() || inode === null || inode[1] !== String(metadata.ino) ||
+      flags === null || (BigInt(`0o${flags[1]}`) & 3n) !== 2n || fdInode?.[1] !== String(metadata.ino)) refused();
+  return Object.freeze({ target, dev: metadata.dev, ino: metadata.ino });
 }
 
 // The successor transactions are fixed before G1: a key holder cannot later
@@ -212,7 +251,17 @@ export async function startLinuxSuccessorPeer(input) {
   try { return await start(input); } catch { refused(); }
 }
 
-async function start(input) {
+export async function startLinuxSuccessorPeerActivated(input) {
+  try {
+    const fields = exact(input, ['hostId', 'hostToken', 'port', 'ipcPath', 'ipcKey', 'transitionKey', 'observerKey',
+      'machineId', 'bootId', 'transactions', 'scopeFingerprint']);
+    if (fields.scopeFingerprint !== LINUX_SUCCESSOR_ACTIVATED_SCOPE_FINGERPRINT) refused();
+    const { scopeFingerprint, ...options } = fields;
+    return await start(options, Object.freeze({ scopeFingerprint }));
+  } catch { refused(); }
+}
+
+async function start(input, activated = null) {
   // Check the OS actor before any listener or runtime effect.
   if (process.platform !== 'linux' || typeof process.getuid !== 'function' ||
       process.getuid() === 0 || process.geteuid() !== process.getuid()) refused();
@@ -226,6 +275,9 @@ async function start(input) {
       ipcPath.split('/').some((part) => part === '.' || part === '..') ||
       Buffer.byteLength(ipcPath) > 100 || !Number.isInteger(port) || port < 0 || port > 65535 ||
       secrets.some((key) => !Buffer.isBuffer(key) || key.length !== 32)) refused();
+  if (activated !== null && (hostId !== 'gjc-first-install-daemon' || port !== 13791 ||
+      ipcPath !== LINUX_SUCCESSOR_ACTIVATED_PATHS.ipc || process.getuid() !== 999 || process.getgid() !== 989 ||
+      process.geteuid() !== 999 || process.getegid() !== 989 || process.getgroups().some((gid) => gid !== 989))) refused();
   // Three independent credentials, none of them the daemon's HOST_TOKEN.
   if (new Set(secrets.map((key) => key.toString('hex'))).size !== secrets.length ||
       secrets.some((key) => key.toString('base64url') === hostToken || key.toString('hex') === hostToken)) refused();
@@ -240,12 +292,25 @@ async function start(input) {
     serviceKey: serviceKeyForTarget({ component: 'daemon', hostId }), registryInvocation: randomBytes(32).toString('hex') });
   const scopeDigest = digest(scope);
   const parentPath = ipcPath.slice(0, ipcPath.lastIndexOf('/')) || '/';
+  if (activated !== null) {
+    let ancestor = '';
+    const parts = parentPath.split('/').filter(Boolean);
+    for (const part of parts.slice(0, -1)) {
+      ancestor += `/${part}`;
+      const entry = await lstat(ancestor, { bigint: true });
+      if (!entry.isDirectory() || entry.uid !== 0n || (entry.mode & 0o022n) !== 0n) refused();
+    }
+  }
   const parent = await lstat(parentPath, { bigint: true });
-  if (!parent.isDirectory() || parent.uid !== BigInt(process.getuid()) || (parent.mode & 0o777n) !== 0o700n) refused();
+  if (!parent.isDirectory() || parent.uid !== BigInt(process.getuid()) || (parent.mode & 0o777n) !== 0o700n ||
+      (activated !== null && (parent.gid !== 989n || (parent.mode & 0o7777n) !== 0o700n))) refused();
   const parentHandle = await open(parentPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   let ipcIdentity = null;
+  let scopeIdentity = null;
   let registry = null;
   let server = null;
+  let observerServer = null;
+  let activatedListener = null;
   let closing = false;
   let poisoned = false;
   let processing = false;
@@ -276,11 +341,17 @@ async function start(input) {
     const currentParent = await lstat(parentPath, { bigint: true });
     const heldParent = await parentHandle.stat({ bigint: true });
     if (identity(parent) !== identity(currentParent) || identity(parent) !== identity(heldParent) ||
-        currentParent.uid !== parent.uid || (currentParent.mode & 0o777n) !== 0o700n) refused();
+        currentParent.uid !== parent.uid || (currentParent.mode & 0o777n) !== 0o700n ||
+        (activated !== null && (currentParent.gid !== 989n || (currentParent.mode & 0o7777n) !== 0o700n))) refused();
     if (ipcIdentity !== null) {
       const current = await lstat(ipcPath, { bigint: true });
       if (!current.isSocket() || identity(current) !== ipcIdentity ||
           current.uid !== BigInt(process.getuid()) || (current.mode & 0o777n) !== 0o600n) refused();
+    }
+    if (scopeIdentity !== null) {
+      const current = await lstat(LINUX_SUCCESSOR_ACTIVATED_PATHS.scope, { bigint: true });
+      if (!current.isFile() || identity(current) !== scopeIdentity || current.uid !== 999n ||
+          current.gid !== 989n || current.nlink !== 1n || (current.mode & 0o7777n) !== 0o600n) refused();
     }
   }
   function currentSocket() {
@@ -412,15 +483,18 @@ async function start(input) {
     stopAt = now();
     stopCommitment = digest({ scope, trial, transaction: transactions[trial - 1], socket: live, ordinal: f.ordinal,
       challenge: f.challenge });
-    return { stopExpectedAtNs: String(stopAt), stopCommitment };
+    const response = { stopExpectedAtNs: String(stopAt), stopCommitment };
+    const observerMac = channels.observer.seal('stop-announcement', { request: body, response }).mac;
+    return { ...response, observerMac };
   }
 
-  async function handle(wire) {
+  async function handle(wire, route) {
     settle();
     const envelope = JSON.parse(wire.toString('utf8'));
     if (!canonicalJsonBytes(envelope).equals(wire)) refused();
     if (envelope === null || typeof envelope !== 'object' || !Object.hasOwn(envelope, 'channel')) {
       // Unchanged first-install contract, for the first epoch only.
+      if (activated !== null && route !== 'peer') refused();
       const request = g1.verifyRequest(envelope);
       if (challenges.has(request.challenge)) refused();
       challenges.add(request.challenge);
@@ -433,6 +507,9 @@ async function start(input) {
       return g1.response({ ...request, ok: true, evidence });
     }
     const { channel, body, mac } = exact(envelope, ['channel', 'body', 'mac']);
+    if (activated !== null && ((route === 'peer' && channel === 'observer') ||
+        (route === 'observer' && (channel !== 'observer' || body?.operation !== 'retired')) ||
+        (route !== 'peer' && route !== 'observer'))) refused();
     const auth = typeof channel === 'string' ? channels[channel] : undefined;
     if (!auth || !auth.check('request', body, mac) || typeof body.challenge !== 'string' || !HEX.test(body.challenge) ||
         challenges.has(body.challenge)) refused();
@@ -449,6 +526,10 @@ async function start(input) {
       try { await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve())); }
       catch (error) { failures.push(error); }
     }
+    if (observerServer !== null) {
+      try { await new Promise((resolve, reject) => observerServer.close((error) => error ? reject(error) : resolve())); }
+      catch (error) { failures.push(error); }
+    }
     if (registry !== null) {
       try { await registry.close(); } catch (error) { failures.push(error); }
     }
@@ -459,13 +540,43 @@ async function start(input) {
         await unlink(ipcPath);
       } catch (error) { if (error?.code !== 'ENOENT') failures.push(error); }
     }
+    if (scopeIdentity !== null) {
+      try {
+        const current = await lstat(LINUX_SUCCESSOR_ACTIVATED_PATHS.scope, { bigint: true });
+        if (identity(current) !== scopeIdentity) refused();
+        await unlink(LINUX_SUCCESSOR_ACTIVATED_PATHS.scope);
+      } catch (error) { if (error?.code !== 'ENOENT') failures.push(error); }
+    }
     try { await parentHandle.close(); } catch (error) { failures.push(error); }
     if (failures.length > 0) refused();
   }
 
   try {
-    await checkInheritedHandles();
+    if (activated !== null) activatedListener = await checkActivatedListener();
+    await checkInheritedHandles(activatedListener);
     const peerIdentity = await capture(null);
+    if (activated !== null) {
+      const record = { schemaVersion: 1, scopeFingerprint: activated.scopeFingerprint, scope, peerIdentity };
+      const handle = await open(LINUX_SUCCESSOR_ACTIVATED_PATHS.scope,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      try {
+        const created = await handle.stat({ bigint: true });
+        scopeIdentity = identity(created);
+        if (!created.isFile() || created.uid !== 999n || created.gid !== 989n || created.nlink !== 1n ||
+            (created.mode & 0o7777n) !== 0o600n) refused();
+        await handle.writeFile(canonicalJsonBytes(record));
+        await handle.sync();
+        await parentHandle.sync();
+      } finally { await handle.close(); }
+      const currentParent = await lstat(parentPath, { bigint: true });
+      if (identity(parent) !== identity(currentParent) || identity(parent) !== identity(await parentHandle.stat({ bigint: true }))) refused();
+    }
+    if (activated !== null) {
+      // HostRegistry logs listener and daemon lifecycle details by default.
+      // The activated process exposes only its bounded ready MESSAGE.
+      console.log = () => {};
+      console.error = () => {};
+    }
     registry = new HostRegistry({ port, tokensByHostId: new Map([[hostId, hostToken]]), loopbackOnly: true,
       workspaceServingEnabled: false, heartbeatIntervalMs: 250, heartbeatTimeoutMs: 2000,
       onError: () => { poisoned = true; } });
@@ -547,7 +658,7 @@ async function start(input) {
       registry.wss.once('listening', resolve);
       registry.wss.once('error', reject);
     });
-    server = createServer((socket) => {
+    const acceptControl = (route) => (socket) => {
       if (controlSockets.size >= 4 || closing) { socket.destroy(); return; }
       controlSockets.add(socket);
       socket.setTimeout(LINUX_INSTALL_WITNESS_LIMITS.readMs, () => socket.destroy());
@@ -567,7 +678,7 @@ async function start(input) {
               ++requestCount > LINUX_INSTALL_WITNESS_LIMITS.requests * LINUX_SUCCESSOR_PEER_LIMITS.trials) refused();
           processing = true;
           owns = true;
-          const response = await handle(bytes.subarray(0, newline));
+          const response = await handle(bytes.subarray(0, newline), route);
           socket.end(Buffer.concat([canonicalJsonBytes(response), Buffer.from('\n')]));
         } catch {
           // A refusal never becomes a success-shaped response and returns
@@ -575,20 +686,34 @@ async function start(input) {
           socket.destroy();
         } finally { if (owns) processing = false; }
       });
-    });
+    };
+    server = createServer(acceptControl(activated === null ? 'all' : 'peer'));
     await new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(ipcPath, resolve);
     });
     await chmod(ipcPath, 0o600);
     const ipc = await lstat(ipcPath, { bigint: true });
-    if (!ipc.isSocket() || ipc.uid !== BigInt(process.getuid()) || (ipc.mode & 0o777n) !== 0o600n) refused();
+    if (!ipc.isSocket() || ipc.uid !== BigInt(process.getuid()) || (ipc.mode & 0o777n) !== 0o600n ||
+        (activated !== null && (ipc.gid !== 989n || (ipc.mode & 0o7777n) !== 0o600n))) refused();
     ipcIdentity = identity(ipc);
     await checkIpc();
+    if (activated !== null) {
+      observerServer = createServer(acceptControl('observer'));
+      await new Promise((resolve, reject) => {
+        observerServer.once('error', reject);
+        observerServer.listen({ fd: 3 }, resolve);
+      });
+      const listenerAddress = observerServer.address();
+      const listenerPath = typeof listenerAddress === 'string' ? listenerAddress :
+        listenerAddress?.address ?? listenerAddress?.path;
+      if (listenerPath !== LINUX_SUCCESSOR_ACTIVATED_PATHS.observer) refused();
+    }
     const address = registry.wss.address();
-    if (!address || typeof address === 'string' || address.address !== '127.0.0.1') refused();
+    if (!address || typeof address === 'string' || address.address !== '127.0.0.1' ||
+        (activated !== null && address.port !== 13791)) refused();
     return Object.freeze({ peerIdentity, address: Object.freeze({ address: address.address, port: address.port }),
-      ipcPath, scope, close });
+      ipcPath, scope, ...(activated === null ? {} : { scopeFingerprint: activated.scopeFingerprint }), close });
   } catch {
     try { await close(); } catch { /* Report only the bounded fixture refusal. */ }
     refused();

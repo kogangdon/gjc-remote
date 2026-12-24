@@ -29,8 +29,10 @@ export const LINUX_SUCCESSOR_EVIDENCE_PROFILE = 'linux-daemon-successor-sampled-
 // stopNs, quietNs and intervalGapNs equal LINUX_SUCCESSOR_PEER_LIMITS of the
 // registry fixture. looseGapNs is a decision of this profile (the ADR leaves the
 // bound outside the one-second interval to it); it is not a registry value.
+// clockBracketNs bounds each monotonic-before/after read pair.
 export const LINUX_SUCCESSOR_EVIDENCE_LIMITS = Object.freeze({
   stopNs: 35_000_000_000n, quietNs: 30_000_000_000n, intervalGapNs: 1_000_000_000n, looseGapNs: 10_000_000_000n,
+  clockBracketNs: 10_000n,
 });
 export const LINUX_SUCCESSOR_EVIDENCE_NOT_SHOWN = Object.freeze([
   'original-process-held-and-seen-to-exit', 'exit-time-finer-than-sample-gap',
@@ -51,7 +53,7 @@ const BOOT = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const CURSOR = /^s=([0-9a-f]{32});i=([0-9a-f]{1,16});b=([0-9a-f]{32});m=[0-9a-f]{1,16};t=[0-9a-f]{1,16};x=[0-9a-f]{1,16}$/;
 const U64 = 18446744073709551615n;
 const GUEST = 'gjc-issue240-successor';
-const { stopNs, quietNs, intervalGapNs, looseGapNs } = LINUX_SUCCESSOR_EVIDENCE_LIMITS;
+const { stopNs, quietNs, intervalGapNs, looseGapNs, clockBracketNs } = LINUX_SUCCESSOR_EVIDENCE_LIMITS;
 
 // MESSAGE_ID values. started, stopping, success, stopped, processExit and
 // failureResult are the values of the PID 1 records measured on systemd 255.4
@@ -67,7 +69,8 @@ const ID = Object.freeze({
   restartScheduled: '5eb03494b6584516a5e9c6e1af7a8ca5',
 });
 
-const ENVELOPE = ['schemaVersion', 'profile', 'index', 'previous', 'kind', 'bootId', 'sampler', 'monotonicNs', 'boottimeNs'];
+const ENVELOPE = ['schemaVersion', 'profile', 'index', 'previous', 'kind', 'bootId', 'sampler', 'monotonicNs', 'boottimeNs',
+  'monotonicAfterNs'];
 const KINDS = {
   sample: ['manager', 'managerLogLevel', 'unitLogLevelMax', 'process', 'cgroupExists', 'objects'],
   excerpt: ['fromCursor', 'toCursor', 'range', 'records'],
@@ -300,7 +303,7 @@ function checkJournalRow(row) {
 
 function shape(records, headSha256, ctx) {
   check(Array.isArray(records) && records.length >= 2 && records.length <= MAX_RECORDS);
-  let previous = ZERO, sampler = null, last = 0n, offset = 0n;
+  let previous = ZERO, sampler = null, lastAfter = 0n, offsetLower = 0n;
   const chain = records.map((record, index) => {
     check(plain(record) && Object.hasOwn(KINDS, record.kind));
     exact(record, [...ENVELOPE, ...KINDS[record.kind]]);
@@ -313,14 +316,17 @@ function shape(records, headSha256, ctx) {
       pattern(record.sampler.startTicks, /^[1-9][0-9]{0,19}$/));
     sampler ??= record.sampler;
     check(same(record.sampler, sampler)); // rule:one-sampler
-    const mono = tick(record.monotonicNs), boot = tick(record.boottimeNs);
-    check(mono >= last); // rule:clock-monotonic
-    check(boot - mono >= offset); // rule:boottime-offset
-    last = mono;
-    offset = boot - mono;
+    const mono = tick(record.monotonicNs), boot = tick(record.boottimeNs), after = tick(record.monotonicAfterNs);
+    check(after >= mono && after - mono <= clockBracketNs); // rule:clock-read-bracket
+    check(mono >= lastAfter); // rule:clock-monotonic
+    const possibleOffsetLower = boot - after > offsetLower ? boot - after : offsetLower;
+    const nextOffsetLower = possibleOffsetLower > 0n ? possibleOffsetLower : 0n;
+    check(nextOffsetLower <= boot - mono); // rule:boottime-offset-interval
+    lastAfter = after;
+    offsetLower = nextOffsetLower;
     if (record.kind === 'sample') checkSample(record);
     previous = hash(record);
-    return { r: record, i: index, mono, boot, kind: record.kind };
+    return { r: record, i: index, mono, after, boot, kind: record.kind };
   });
   check(previous === headSha256); // rule:head
   return chain;
@@ -390,6 +396,7 @@ function readJournal(chain, fences, ctx) {
     check(e.range.seqnumId === from.s); // rule:range-domain
     check(first === from.i + 1n && last === to.i); // rule:range-cursors
     check(Number.isSafeInteger(e.range.count) && e.range.count >= 0 && BigInt(e.range.count) === last - first + 1n); // rule:range-contiguous
+    check(e.range.count !== 0 || e.fromCursor === e.toCursor);
     check(e.range.lossNotices === 0); // rule:no-loss-notice
     check(Array.isArray(e.records));
     fence.last = last;
@@ -642,7 +649,7 @@ function ordinaryFencesBetween(chain, from, to) {
   return true;
 }
 
-function checkCheckpointBinding(chain, fences, ctx, checkpoint, recovery) {
+function checkCheckpointBinding(chain, fences, ctx, checkpoint, recovery, handoverPending = false) {
   const markers = chain.filter(entry => entry.kind === 'checkpoint');
   const handovers = chain.filter(entry => entry.kind === 'handover');
   const retirements = chain.filter(entry => entry.kind === 'controller-retirement');
@@ -675,6 +682,21 @@ function checkCheckpointBinding(chain, fences, ctx, checkpoint, recovery) {
   const expectedContinuation = ctx.entries.slice(external.entries.length);
   const expectedNext = external.point === 'R1' ? ['commit-floor', 'intent'] : ['prove-quiescence', 'intent'];
   if (handovers.length === 0) {
+    if (handoverPending) {
+      check(retirements.length === 1 && recovery === null &&
+        expectedContinuation.length === 0 && publicationRevalidations.length === 0);
+      const retirement = retirements[0];
+      check(retirement.i > marker.i && retirement.i >= 2 && chain[retirement.i - 1].kind === 'excerpt' &&
+        chain[retirement.i - 2].kind === 'sample' && ordinaryFencesBetween(chain, marker.i, retirement.i));
+      const expectedRetirement = checkPredecessor(retirement.r.predecessor);
+      check(same(expectedRetirement, external.predecessor) && retirement.r.point === external.point &&
+        ((retirement.r.loadState === 'loaded' && retirement.r.activeState === 'failed') ||
+          (retirement.r.loadState === 'not-found' && retirement.r.activeState === 'inactive')) &&
+        retirement.r.mainPid === '0' && retirement.r.process === null && retirement.r.cgroupExists === false &&
+        pattern(retirement.r.eventSeqnum, UINT)); // rule:controller-retirement-pre-handover
+      return Object.freeze({ ...external, marker, fence: boundaryFence, continued: false, preHandover: true,
+        handover: null, retirement, stepFences: [] });
+    }
     check(retirements.length === 0 && recovery === null && expectedContinuation.length === 0 &&
       publicationRevalidations.length === 0);
     return Object.freeze({ ...external, marker, fence: boundaryFence, continued: false, handover: null });
@@ -775,12 +797,12 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
     }
     const j = samples.length, previous = samples[j - 1] ?? null;
     if (previous !== null) {
-      const gap = entry.mono - previous.mono, boot = entry.boot - previous.boot;
+      const gap = entry.after - previous.mono, boot = entry.boot - previous.boot;
       check(gap > 0n && boot > 0n); // rule:sample-order
       check(gap <= looseGapNs && boot <= looseGapNs); // rule:loose-gap
       if (gap > maxGap) maxGap = gap;
     }
-    samples.push({ s, k: fence.k, mono: entry.mono, boot: entry.boot });
+    samples.push({ s, k: fence.k, mono: entry.mono, after: entry.after, boot: entry.boot });
     const before = cur;
     let epoch = null;
     if (m.InvocationID !== '') {
@@ -872,17 +894,17 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
   // announcement. Returns the exit tick.
   function exitTick(epoch) {
     check(epoch.F !== null); // rule:exit-seen
-    const exit = samples[epoch.F].mono;
+    const exit = samples[epoch.F].after;
     check(exit - epoch.stop.at <= stopNs); // rule:exit-bound
     return exit;
   }
-  // From the last sample that still shows the process to `end`, every sample is
-  // at most one second after the previous one, on both clocks. Returns the
-  // largest monotonic gap.
+  // From the last sample that still shows the process to `end`, every sample's
+  // after-before upper gap and BOOTTIME gap are at most one second. Returns the
+  // largest monotonic upper gap.
   function oneSecond(epoch, end) {
     let largest = 0n;
     for (let j = epoch.L + 1; j <= end; j++) {
-      const gap = samples[j].mono - samples[j - 1].mono, boot = samples[j].boot - samples[j - 1].boot;
+      const gap = samples[j].after - samples[j - 1].mono, boot = samples[j].boot - samples[j - 1].boot;
       check(gap <= intervalGapNs && boot <= intervalGapNs); // rule:one-second
       if (gap > largest) largest = gap;
     }
@@ -897,9 +919,13 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
     }
   }
 
-  // The last sample of the quiet interval: the first sample at least 30 seconds
-  // after the first absent one. -1 while the chain does not reach it.
-  const quietEnd = (epoch, exit) => samples.findIndex((row, j) => j > epoch.F && row.mono - exit >= quietNs);
+  // The last sample of the quiet interval: both before2-after1 and BOOTTIME2-
+  // BOOTTIME1 are at least 30 seconds from the first absent sample. -1 if absent.
+  const quietEnd = (epoch, exit) => {
+    const exited = samples[epoch.F];
+    return samples.findIndex((row, j) => j > epoch.F && row.mono - exit >= quietNs &&
+      row.boot - exited.boot >= quietNs);
+  };
 
   function onRetire(entry) {
     const { request, response } = entry.r;
@@ -1002,16 +1028,17 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
     check(BigInt(epoch.stopped.row.__MONOTONIC_TIMESTAMP) * 1000n <= epoch.stop.at + stopNs); // rule:stopped-record-bound
     if (epoch.retire === null) {
       // Open stop: only a hand-over at R2 leaves one. The exit was seen and the records so far are consistent.
-      check(handover === 'R2' || (checkpoint?.continued === false && checkpoint.point === 'R2')); // rule:open-stop
+      check(handover === 'R2' || checkpoint?.preHandover === true ||
+        (checkpoint?.continued === false && checkpoint.point === 'R2')); // rule:open-stop
       const end = quietEnd(epoch, exitTick(epoch));
       const through = end >= 0 ? end : samples.length - 1;
       oneSecond(epoch, through);
       window(epoch, fences[samples[through].k].last);
     }
   }
-  if (checkpoint?.continued === true) {
+  if (checkpoint?.continued === true || checkpoint?.preHandover === true) {
     const { handover: handoverEntry, retirement } = checkpoint;
-    const predecessor = handoverEntry.r.predecessor;
+    const predecessor = handoverEntry?.r.predecessor ?? retirement.r.predecessor;
     const start = rows.find(item => item.row.UNIT === predecessor.unit && item.row.INVOCATION_ID === predecessor.invocationId &&
       item.kind === 'controller' && item.row.MESSAGE_ID === ID.started && item.row.JOB_TYPE === 'start' && item.row.JOB_RESULT === 'done');
     const exited = rows.find(item => item.seq.toString() === retirement.r.eventSeqnum && item.row.UNIT === predecessor.unit &&
@@ -1025,45 +1052,76 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
     handover, maxGap };
 }
 
-/**
- * @param {{records: object[], headSha256: string, journal: {document: Buffer, retained: Buffer},
- *   checkpoint: {point: 'R1'|'R2', journal: {document: Buffer, retained: Buffer}, fenceHeadSha256: string,
- *     predecessor: {unit: string, invocationId: string, pid: number, startTicks: string, cgroup: string}}|null,
- *   recoveryDelegationSha256: string|null}} input
- *   records: the hash-chained evidence records, in order.
- *   headSha256: the chain head, retained independently of the records.
- *   journal: the successor journal document bytes and its independently retained commitment bytes.
- *   checkpoint: an independently pinned canonical journal prefix and its fence head. A matching
- *   prefix without a resumed continuation is reported only as `checkpoint-only`.
- *   recoveryDelegationSha256: the SHA-256 of the recovery delegation file when the chain holds a
- *   hand-over record, otherwise null.
- */
+function freezeTree(value) {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return Object.freeze(value.map(freezeTree));
+  return Object.freeze(Object.fromEntries(Object.entries(value).map(([key, item]) => [key, freezeTree(item)])));
+}
+
+function inspectEvidence(input, handoverPending = false) {
+  const { records, headSha256, journal, checkpoint, recoveryDelegationSha256 } =
+    own(input, ['records', 'headSha256', 'journal', 'checkpoint', 'recoveryDelegationSha256']);
+  check(Array.isArray(records) && !types.isProxy(records) && records.length >= 2 && records.length <= MAX_RECORDS && pattern(headSha256, HEX) &&
+    (checkpoint === null || (plain(checkpoint) && !types.isProxy(checkpoint))) &&
+    (recoveryDelegationSha256 === null || pattern(recoveryDelegationSha256, HEX))); // rule:input-shape
+  const copied = recordData(records);
+  const ctx = journalContext(journal);
+  const chain = shape(copied, headSha256, ctx);
+  const fences = layout(chain);
+  const checkpointData = checkpoint === null ? null : checkpointContext(checkpoint, ctx);
+  const boundCheckpoint = checkCheckpointBinding(chain, fences, ctx, checkpointData, recoveryDelegationSha256, handoverPending);
+  const journalEvidence = readJournal(chain, fences, ctx);
+  checkG1Binding(chain, fences, journalEvidence, ctx);
+  const result = walk(chain, fences, journalEvidence, recoveryDelegationSha256, ctx, boundCheckpoint);
+  if (handoverPending) {
+    check(boundCheckpoint?.preHandover === true &&
+      boundCheckpoint.retirement !== undefined && recoveryDelegationSha256 === null);
+    const marker = boundCheckpoint.marker.r;
+    const stopRows = copied.filter(record => record.kind === 'registry-stop' && same(record.request.transaction, marker.transaction));
+    check(stopRows.length === (boundCheckpoint.point === 'R2' ? 1 : 0));
+    const stop = stopRows[0];
+    if (stop) check(stop.response.stopExpectedAtNs === marker.stopExpectedAtNs && stop.response.stopCommitment === marker.stopCommitment);
+    const retirementIndex = boundCheckpoint.retirement.i;
+    const sample = copied[retirementIndex - 2];
+    const excerpt = copied[retirementIndex - 1];
+    const retirement = copied[retirementIndex];
+    const retirementFenceSha256 = hash({ sampleSha256: hash(sample), excerptSha256: hash(excerpt), retirementSha256: hash(retirement) });
+    return Object.freeze({
+      scope: 'handover-preflight-evidence', point: boundCheckpoint.point, writes: 0, headSha256,
+      bootId: chain[0].r.bootId, sampler: freezeTree(chain[0].r.sampler),
+      observerStop: stop ? freezeTree({ request: stop.request, response: stop.response }) : null,
+      stopExpectedAtNs: marker.stopExpectedAtNs, stopCommitment: marker.stopCommitment,
+      checkpointHeadFingerprint: boundCheckpoint.headFingerprint,
+      checkpointFenceHeadSha256: boundCheckpoint.fenceHeadSha256,
+      predecessor: freezeTree(retirement.predecessor), retirementEventSeqnum: retirement.eventSeqnum,
+      retirementFenceSha256,
+    });
+  }
+  return Object.freeze({
+    scope: 'offline-validation', consistent: true, profile: LINUX_SUCCESSOR_EVIDENCE_PROFILE,
+    assurance: boundCheckpoint?.continued === false ? 'checkpoint-only' : 'sampled',
+    stops: result.stops, retirements: result.retirements, starts: result.starts, epochs: result.epochs,
+    samples: result.samples, handover: result.handover, maxSampleGapNs: String(result.maxGap), headSha256,
+    checkpoint: boundCheckpoint === null ? null : Object.freeze({ point: boundCheckpoint.point,
+      headFingerprint: boundCheckpoint.headFingerprint, fenceHeadSha256: boundCheckpoint.fenceHeadSha256,
+      resumed: boundCheckpoint.continued }),
+    notShown: LINUX_SUCCESSOR_EVIDENCE_NOT_SHOWN,
+  });
+}
+
+/** Validate one complete sampled evidence chain without granting resumption authority. */
 export function verifyLinuxSuccessorEvidence(input) {
   try {
-    const { records, headSha256, journal, checkpoint, recoveryDelegationSha256 } =
-      own(input, ['records', 'headSha256', 'journal', 'checkpoint', 'recoveryDelegationSha256']);
-    check(Array.isArray(records) && !types.isProxy(records) && records.length >= 2 && records.length <= MAX_RECORDS && pattern(headSha256, HEX) &&
-      (checkpoint === null || (plain(checkpoint) && !types.isProxy(checkpoint))) &&
-      (recoveryDelegationSha256 === null || pattern(recoveryDelegationSha256, HEX))); // rule:input-shape
-    const copied = recordData(records);
-    const ctx = journalContext(journal);
-    const chain = shape(copied, headSha256, ctx);
-    const fences = layout(chain);
-    const checkpointData = checkpoint === null ? null : checkpointContext(checkpoint, ctx);
-    const boundCheckpoint = checkCheckpointBinding(chain, fences, ctx, checkpointData, recoveryDelegationSha256);
-    const journalEvidence = readJournal(chain, fences, ctx);
-    checkG1Binding(chain, fences, journalEvidence, ctx);
-    const result = walk(chain, fences, journalEvidence, recoveryDelegationSha256, ctx, boundCheckpoint);
-    return Object.freeze({
-      scope: 'offline-validation', consistent: true, profile: LINUX_SUCCESSOR_EVIDENCE_PROFILE,
-      assurance: boundCheckpoint?.continued === false ? 'checkpoint-only' : 'sampled',
-      stops: result.stops, retirements: result.retirements, starts: result.starts, epochs: result.epochs,
-      samples: result.samples, handover: result.handover, maxSampleGapNs: String(result.maxGap), headSha256,
-      checkpoint: boundCheckpoint === null ? null : Object.freeze({ point: boundCheckpoint.point,
-        headFingerprint: boundCheckpoint.headFingerprint, fenceHeadSha256: boundCheckpoint.fenceHeadSha256,
-        resumed: boundCheckpoint.continued }),
-      notShown: LINUX_SUCCESSOR_EVIDENCE_NOT_SHOWN,
-    });
+    return inspectEvidence(input);
+  } catch {
+    throw new Error('LINUX_SUCCESSOR_EVIDENCE_INVALID');
+  }
+}
+
+/** Verify the read-only handover prefix through predecessor retirement, before appending handover. */
+export function inspectLinuxSuccessorHandoverEvidence(input) {
+  try {
+    return inspectEvidence(input, true);
   } catch {
     throw new Error('LINUX_SUCCESSOR_EVIDENCE_INVALID');
   }

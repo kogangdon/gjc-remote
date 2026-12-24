@@ -513,6 +513,8 @@ export function createLinuxInstallWitness(options) {
   let lastPeerTick = 0n;
   let lastDaemonTick = 0n;
   let acceptedReceipt = null;
+  let startup = null;
+  let preEnable = null;
 
   function current() {
     if (closed || cancellation.signal.aborted) refuse('observation-cancelled');
@@ -655,6 +657,14 @@ export function createLinuxInstallWitness(options) {
         socketGeneration: finalPeer.socketGeneration, events: finalPeer.events, observedAtNs,
         expiresAtNs: String(startedAt + BigInt(LINUX_INSTALL_WITNESS_LIMITS.windowMs) * 1_000_000n) });
       acceptedReceipt = receipt;
+      // The startup proof binds the first successful observation. Later
+      // revalidations must not replace its original journal and receipt.
+      if (phase === 'trial' && !requireAccepted && startup === null) {
+        startup = freeze({ trial, applicationWitness: receipt, journalEvidence: finalJournal });
+      }
+      if (phase === 'final-restart-armed' && preEnable === null) {
+        preEnable = freeze({ preEnableWitness: receipt, preEnableJournalEvidence: finalJournal });
+      }
       requiredJournalRecord = required;
       if (phase === 'final-restart-armed') restartArmed = true;
       return freeze({ applicationEvidenceFingerprint: canonicalJsonHash(receipt), connectivityObservation: 'startup-only' });
@@ -674,6 +684,10 @@ export function createLinuxInstallWitness(options) {
     observeApplication: (trial) => observe(trial, 'trial', false),
     revalidate: (trial, phase = 'trial') => observe(trial, phase, true),
     receipt() { current(); return acceptedReceipt; },
-    close() { closed = true; acceptedReceipt = null; cancellation.abort(); },
+    startupObservation() {
+      if (closed || !startup || !preEnable) return null;
+      return Object.freeze({ ...startup, ...preEnable });
+    },
+    close() { closed = true; acceptedReceipt = null; startup = null; preEnable = null; cancellation.abort(); },
   });
 }

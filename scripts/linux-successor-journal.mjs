@@ -385,6 +385,27 @@ export function projectLinuxSuccessorReferences(documentBytes, retainedBytes) {
   return replay(documentBytes, retainedBytes).references;
 }
 
+// Project the exact reference record after the next checker-determined
+// reference transition. This is a pure projection for a controller that must
+// compare the current CONTROL bytes and perform the corresponding CAS; it does
+// not append an entry or supply evidence to the journal.
+export function projectLinuxSuccessorReferencesAfterStep(documentBytes, retainedBytes) {
+  try {
+    const replayed = replay(documentBytes, retainedBytes);
+    const step = position(replayed);
+    check(step !== null && step.substep === 'observed' && step.expected !== null &&
+      ['protect-provisional', 'promote-references', 'release-references'].includes(step.action));
+    const { state } = replayed;
+    const transaction = state.transaction;
+    observe({ serviceGeneration: transaction.serviceGeneration, transactionId: transaction.transactionId,
+      transactionNonce: transaction.transactionNonce, action: step.action, evidence: step.expected }, state);
+    const firstReferences = hash({ current: slot(state.first, state.original), previous: null, provisional: null });
+    return projectReferences(state, replayed.anchor.snapshot.records.references.value, firstReferences);
+  } catch (error) {
+    refused(error);
+  }
+}
+
 export function checkLinuxSuccessorReferences(documentBytes, retainedBytes, candidateBytes) {
   const expected = projectLinuxSuccessorReferences(documentBytes, retainedBytes);
   try {

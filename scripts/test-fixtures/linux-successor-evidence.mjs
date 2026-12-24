@@ -21,16 +21,16 @@ const journalHash = value => canonicalJsonHash(value, journalLimits);
 const hex = value => BigInt(value).toString(16).padStart(8, '0');
 const sha = label => digest({ label });
 const incrementalSession = Symbol('incremental successor evidence session');
-export const successorInvocation = n => sha(`invocation ${n}`).slice(0, 32);
+export const successorInvocation = n => n === 0 ? 'c'.repeat(32) : sha(`invocation ${n}`).slice(0, 32);
 const MESSAGE_ID = Object.freeze({
   started: '39f53479d3a045ac8e11786248231fbf', stopping: 'de5b426a63be47a7b6ac3eaac82e2f6f',
   success: '7ad2d189f7e94e70a38c781354912448', stopped: '9d1aaa27d60140bd96365438aad20286',
   processExit: '98e322203f7a4ed290d09fe03c09fe15', failureResult: 'd9b373ed55a64feb8242e02dbe79a49c',
 });
 const SAMPLER = Object.freeze({ pid: 777, startTicks: '9999' });
-const PROCESSES = [{ pid: 4242, startTicks: '123456' }, { pid: 5252, startTicks: '223456' }, { pid: 6262, startTicks: '323456' }];
+const PROCESSES = [{ pid: 42001, startTicks: '123456' }, { pid: 5252, startTicks: '223456' }, { pid: 6262, startTicks: '323456' }];
 const FACTS = { dev: '2049', ino: '1000', mode: '33188', uid: '0', sha256: sha('object') };
-const OBJECTS = { dropin: { ...FACTS, ino: '1001' }, enablementLink: { ...FACTS, ino: '1002' }, template: { ...FACTS, ino: '1003' } };
+const OBJECTS = { dropin: { ...FACTS, ino: '1001', sha256: '8'.repeat(64) }, enablementLink: { ...FACTS, ino: '1002' }, template: { ...FACTS, ino: '1003' } };
 
 /** The facts of a journal document the builder needs; the verifier derives the same from the same bytes. */
 export function readSuccessorJournal(document) {
@@ -210,7 +210,8 @@ export function buildSuccessorEvidence(document, options = {}) {
   }
   const push = (kind, at, fields) => {
     const record = { schemaVersion: 1, profile: 'linux-daemon-successor-sampled-v1', index: 0, previous: ZERO, kind,
-      bootId: journal.boot, sampler: { ...SAMPLER }, monotonicNs: String(at), boottimeNs: String(at + OFFSET), ...fields };
+      bootId: journal.boot, sampler: { ...SAMPLER }, monotonicNs: String(at), boottimeNs: String(at + OFFSET),
+      monotonicAfterNs: String(at), ...fields };
     records.push(record);
     if (incremental) sealIncrementalRecord(record);
     return record;
@@ -339,11 +340,12 @@ export function buildSuccessorEvidence(document, options = {}) {
       end += ms(1);
       sample(end, after());
     }
-    const sampledAt = records.filter(record => record.kind === 'sample').map(record => BigInt(record.monotonicNs))
-      .filter(at => at >= stop.lastAlive && at <= end);
+    const sampledAt = records.filter(record => record.kind === 'sample').map(record => ({
+      before: BigInt(record.monotonicNs), after: BigInt(record.monotonicAfterNs),
+    })).filter(sample => sample.before >= stop.lastAlive && sample.before <= end);
     let largest = 0n;
     for (let index = 1; index < sampledAt.length; index++) {
-      const gap = sampledAt[index] - sampledAt[index - 1];
+      const gap = sampledAt[index].after - sampledAt[index - 1].before;
       if (gap > largest) largest = gap;
     }
     const request = { schemaVersion: 1, operation: 'retired', scope, trial: stop.request.trial,
@@ -416,14 +418,15 @@ export function buildSuccessorEvidence(document, options = {}) {
   }
 
   // Genesis: the daemon runs, with its Started record in the first excerpt.
-  if (o.checkpoint !== null || o.controllerStarted) {
-    pending.push(row('controllerStarted', 190n * S, predecessor.invocationId, {}, predecessor.unit));
-  }
   pending.push(row('started', 199n * S, invocation(0)));
   sample(200n * S, alive());
   push('g1', lastAt + ms(1), { anchorFingerprint: journal.anchorFingerprint, physicalFingerprint: journal.physicalFingerprint,
     fenceHeadSha256: ZERO, sampler: { ...SAMPLER }, daemon: { unit, invocationId: invocation(0), pid: o.processes[0].pid,
       startTicks: o.processes[0].startTicks, cgroup: `/system.slice/${unit}` } });
+  // The successor controller starts only after the independently sealed G1.
+  if (o.checkpoint !== null || o.controllerStarted) {
+    pending.push(row('controllerStarted', lastAt + ms(1), predecessor.invocationId, {}, predecessor.unit));
+  }
   function processEntry(entry, index) {
     let at = lastAt + o.spacing;
     applyPhysicalAction(entry);
