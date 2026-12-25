@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const sourceUrl = new URL('../linux-successor-observer-ipc.py', import.meta.url);
@@ -28,6 +34,7 @@ test('credentials and process identities are fixed to the approved transaction a
   assert.match(source, /listener\.listen\(1\)/);
   assert.match(source, /connection, _address = listener\.accept\(\)/);
   assert.match(source, /FRAME_TIMEOUT_SECONDS = 15\.0/);
+  assert.match(source, /ACCEPT_TIMEOUT_SECONDS = 120\.0/);
   assert.equal(source.match(/reader\.read\(idle=True\)/g).length, 2);
   assert.match(source, /'startTicks': start_ticks/);
   assert.match(source, /'cgroup': cgroup, 'invocationId': invocation/);
@@ -230,6 +237,36 @@ ipc.FRAME_TIMEOUT_SECONDS = 0.05
 result['unfinished'] = framed(b'{"a":1}\n{"b"', close=False)
 print(json.dumps(result))
 `;
+// Runs the real server() on a socket in a test directory. The account, the limit
+// and the reading of processes are replaced; "serving" is printed before each
+// wait for a request. argv: module, socket path, seconds to wait for a connection.
+const SERVER = String.raw`
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location('ipc', sys.argv[1])
+ipc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ipc)
+ipc.SOCKET_PATH = sys.argv[2]
+ipc.ACCEPT_TIMEOUT_SECONDS = float(sys.argv[3])
+ipc.OBSERVER_UID = ipc.ROOT_UID = os.geteuid()
+actor = lambda name: {'unit': name + '.service', 'invocationId': '1' * 32, 'cgroup': '/' + name}
+config = {'bootId': 'boot', 'observer': actor('observer'), 'controller': actor('controller')}
+
+def identity(pid, include_invocation=True):
+    own = pid == os.getpid()
+    return {**config['observer' if own else 'controller'], 'uid': os.geteuid(), 'startTicks': 1, 'parentPid': 1}
+
+def boot_id():
+    print('serving', flush=True)
+    return 'boot'
+
+ipc.proc_identity = identity
+ipc.validate_actor_process = lambda actor, uid, pid, include_invocation=True: {'startTicks': 1}
+ipc.boot_id = boot_id
+try:
+    ipc.server(config, {'startTicks': 1}, {**config['observer'], 'pid': 1, 'startTicks': '1'})
+except (ipc.Refused, OSError):
+    sys.exit(3)
+`;
 const python = process.platform === 'win32' ? 'python' : '/usr/bin/python3';
 const noPython = spawnSync(python, ['-I', '-S', '-c', ''], { windowsHide: true }).status === 0 ? false : 'requires Python 3';
 
@@ -249,6 +286,55 @@ test('the frame reader separates frames and refuses a cut or unfinished one',
   { skip: noPython || (process.platform === 'win32' ? 'selects on socket descriptors' : false) }, () => {
     assert.deepEqual(runPython(FRAMES), { two: [{ a: 1 }, { b: 2 }], one: [{ a: 1 }, null], cut: 'refused', unfinished: 'refused' });
   });
+
+async function startServer(t, seconds) {
+  const directory = await mkdtemp(join(tmpdir(), 'gjc-observer-ipc-'));
+  const socket = join(directory, 'observer.sock');
+  const child = spawn(python, ['-I', '-S', '-B', '-c', SERVER, fileURLToPath(sourceUrl), socket, String(seconds)],
+    { stdio: ['ignore', 'pipe', 'inherit'] });
+  const exited = once(child, 'exit');
+  t.after(async () => {
+    child.kill('SIGKILL');
+    await exited;
+    await rm(directory, { recursive: true });
+  });
+  const ended = async () => {
+    const [code, signal] = await Promise.race([exited, delay(10_000, ['still running', null], { ref: false })]);
+    return { code, signal, socket: existsSync(socket) };
+  };
+  return { child, socket, ended };
+}
+const linuxPython = { skip: noPython || (process.platform === 'linux' ? false : 'requires Linux sockets and signals') };
+
+test('a server that nobody connects to ends by itself and removes its socket', linuxPython, async (t) => {
+  const { ended } = await startServer(t, 0.2);
+  assert.deepEqual(await ended(), { code: 3, signal: null, socket: false });
+});
+
+test('a stopped server removes its socket, before and after a controller connects', linuxPython, async (t) => {
+  for (const connected of [false, true]) {
+    const { child, socket, ended } = await startServer(t, 60);
+    for (let tries = 0; !existsSync(socket); tries += 1) {
+      assert.ok(tries < 200, 'the server never listened');
+      await delay(50);
+    }
+    if (connected) {
+      const serving = once(child.stdout, 'data');
+      // The socket file exists shortly before the server listens on it.
+      for (let tries = 0; ; tries += 1) {
+        const client = connect(socket);
+        t.after(() => client.destroy());
+        try { await once(client, 'connect'); break; } catch (error) {
+          assert.ok(error.code === 'ECONNREFUSED' && tries < 200, error.code);
+          await delay(50);
+        }
+      }
+      await serving;
+    }
+    child.kill('SIGTERM');
+    assert.deepEqual(await ended(), { code: 1, signal: null, socket: false }, `connected: ${connected}`);
+  }
+});
 
 test('a path or command argument is rejected before credential or socket access', { skip: process.platform !== 'linux' }, () => {
   const scriptPath = fileURLToPath(sourceUrl);

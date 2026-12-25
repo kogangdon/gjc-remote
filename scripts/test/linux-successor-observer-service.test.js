@@ -214,6 +214,9 @@ test('a recovery credential is not read before the predecessor has retired', asy
   await r.later(5000);
   assert.equal(r.service.accepting(), true);
   await r.service.openSession(credential(SECOND));
+  // A controller that never connected has still used the one recovery.
+  await r.service.closeSession();
+  await assert.rejects(r.service.openSession(credential(SECOND)), refusal);
 });
 
 test('R2 hands over a stopped daemon without a publication check', async () => {

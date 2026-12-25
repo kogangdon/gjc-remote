@@ -719,7 +719,11 @@ export function createLinuxSuccessorSystemdEffects(options) {
           stopCalls += 1;
           if (stopCalls !== 1) refuse(action, 'stop-repeated', safeWrites(stopCommand?.writes), true);
           try { stopCommand = validateCommandResult(await controller.stop(), action); }
-          catch (error) { callFailure(action, error, 'stop', safeWrites(stopCommand?.writes), true); }
+          catch (error) {
+            // The witness hides this error's fields; the refusal below reports the count.
+            attempts.set(key, safeWrites(descriptorValue(error, 'writes')));
+            callFailure(action, error, 'stop', attempts.get(key), true);
+          }
           attempts.set(key, stopCommand.writes);
         } }));
     } catch (error) { callFailure(action, error, 'witness-stop', attempts.get(key), true); }

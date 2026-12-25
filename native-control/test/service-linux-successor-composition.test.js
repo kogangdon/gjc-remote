@@ -140,6 +140,35 @@ test('a request made for another installed state is refused before any write', a
   }
 });
 
+test('a planned stop or refusal whose lock was not released is unknown, with its code and writes kept', async (t) => {
+  const outcome = async (stopPoint, options) => {
+    const guest = await createSuccessorGuest(t, { trust, operations: ['update'] });
+    let failure;
+    await assert.rejects(guest.transact('update', stopPoint, options), (error) => { failure = error; return true; });
+    return { code: failure.code, writes: failure.writes, ambiguous: failure.ambiguous };
+  };
+  for (const [stopPoint, options] of [['R1', {}], ['R2', {}], ['R1', { stale: { applicationSequenceFloor: 14 } }]]) {
+    const released = await outcome(stopPoint, options);
+    assert.equal(released.ambiguous, false);
+    assert.deepEqual(await outcome(stopPoint, { ...options, lockStuck: true }), { ...released, ambiguous: true });
+  }
+});
+
+test('a stop command that ran and failed counts as one more write than one that never ran', async (t) => {
+  const outcome = async (stopResult) => {
+    const guest = await createSuccessorGuest(t, { trust, operations: ['uninstall'] });
+    let failure;
+    await assert.rejects(guest.transact('uninstall', 'none', { stopResult }), (error) => { failure = error; return true; });
+    assert.deepEqual(guest.commands, ['daemon-reload', 'stop']);
+    assert.equal(failure.ambiguous, true);
+    return failure.writes;
+  };
+  const neverRan = await outcome({ pid: 0, status: null, signal: null, stdout: null, stderr: null,
+    error: Object.assign(new Error('spawn'), { code: 'ENOENT' }) });
+  assert.ok(neverRan > 0);
+  assert.equal(await outcome({ pid: 99, status: 1, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }), neverRan + 1);
+});
+
 test('a committed transaction whose journal was not kept is reported as unknown with its writes', async (t) => {
   const guest = await createSuccessorGuest(t, { trust, operations: ['uninstall'] });
   await assert.rejects(guest.transact('uninstall', 'none', { keep() { throw new Error('disk'); } }),

@@ -232,7 +232,12 @@ export function composeLinuxSuccessorHostOptions(deps) {
     } catch (error) { failure = { error }; }
     active?.witness.close();
     active = null;
-    try { session.close(); } catch (error) { failure ??= { error }; }
+    try { session.close(); } catch (error) {
+      // A lock may still be held, so not even a planned stop is a clean one.
+      failure = { error: failure === null ? error : Object.assign(new Error('Linux successor session was not closed'), {
+        code: failure.error?.code, writes: failure.error?.writes, ambiguous: true,
+      }) };
+    }
     if (failure !== null) {
       // The transaction ended, but its journal was not kept or a lock not released.
       if (committed) {
