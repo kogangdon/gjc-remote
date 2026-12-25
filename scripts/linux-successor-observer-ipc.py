@@ -14,6 +14,7 @@ import json
 import os
 import re
 import selectors
+import signal
 import socket
 import stat
 import struct
@@ -34,6 +35,9 @@ MAX_CHAIN_BYTES = 256 * 1024 * 1024
 MAX_SAMPLE_FENCE_BYTES = 20 * 1024 * 1024
 CHAIN_CHUNK_BYTES = 45 * 1024
 FRAME_TIMEOUT_SECONDS = 15.0
+# A controller connects with its first request. An update inspects the whole new
+# release before that, which took up to 13 s in the qualification guests.
+ACCEPT_TIMEOUT_SECONDS = 120.0
 MAX_SEQUENCE = 1_000_000
 OPERATIONS = frozenset(('recordStop', 'retire', 'sampleFence', 'readChain', 'commitHandover',
                         'stepFence', 'checkpoint', 'publicationRevalidation'))
@@ -577,6 +581,12 @@ def validate_chunk(value, request, config, expected_actor, part, offset, total, 
     return sender, chunk, value['totalBytes'], value['sha256']
 
 
+def stopped(*_):
+    # A second SIGTERM must not interrupt the removal of the socket.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(1)
+
+
 def server(config, own_details, own_sender):
     require(os.geteuid() == OBSERVER_UID and config['observer'] == {
         'unit': own_sender['unit'], 'invocationId': own_sender['invocationId'], 'cgroup': own_sender['cgroup']})
@@ -588,6 +598,9 @@ def server(config, own_details, own_sender):
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     connection = None
     bound = None
+    # The observer stops this helper with SIGTERM. Hold it until the socket that
+    # has to be removed is known.
+    signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGTERM,))
     try:
         previous_umask = os.umask(0o177)
         try:
@@ -595,9 +608,12 @@ def server(config, own_details, own_sender):
         finally:
             os.umask(previous_umask)
         bound = os.stat(SOCKET_PATH, follow_symlinks=False)
+        signal.signal(signal.SIGTERM, stopped)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGTERM,))
         require(stat.S_ISSOCK(bound.st_mode) and bound.st_uid == OBSERVER_UID and
                 stat.S_IMODE(bound.st_mode) == 0o600)
         listener.listen(1)
+        listener.settimeout(ACCEPT_TIMEOUT_SECONDS)
         connection, _address = listener.accept()
         peer_pid, peer_uid = peer_credentials(connection)
         require(peer_uid == ROOT_UID)
@@ -642,17 +658,21 @@ def server(config, own_details, own_sender):
                 break
             sequence += 1
     finally:
-        listener.close()
-        if connection is not None:
-            connection.close()
-        if bound is not None:
-            try:
-                current = os.stat(SOCKET_PATH, follow_symlinks=False)
-                if (current.st_dev, current.st_ino, current.st_uid, current.st_mode) == (
-                        bound.st_dev, bound.st_ino, bound.st_uid, bound.st_mode):
-                    os.unlink(SOCKET_PATH)
-            except FileNotFoundError:
-                pass
+        try:
+            # Raises if a SIGTERM is already waiting for its handler.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        finally:
+            listener.close()
+            if connection is not None:
+                connection.close()
+            if bound is not None:
+                try:
+                    current = os.stat(SOCKET_PATH, follow_symlinks=False)
+                    if (current.st_dev, current.st_ino, current.st_uid, current.st_mode) == (
+                            bound.st_dev, bound.st_ino, bound.st_uid, bound.st_mode):
+                        os.unlink(SOCKET_PATH)
+                except FileNotFoundError:
+                    pass
 
 
 def forward_stream_response(request, config, connection, observer_sender):

@@ -73,7 +73,15 @@ function updateEffects(events = [], entries = allEntries) {
   })])));
 }
 
-function makeSession(initial, events = [], { tamperFirst = false, mismatchReread = false } = {}) {
+// An error as the step effects and the locked session throw it: it counts only its own writes.
+const refused = (writes) => Object.assign(new Error('refused'), { code: 'SERVICE_TEST_REFUSED', writes, ambiguous: false });
+const outcomeOf = ({ code, writes, ambiguous }) => ({ code, writes, ambiguous });
+
+function failingEffect(effects, action, writes) {
+  return Object.freeze({ ...effects, [action]: frozen(async () => { throw refused(writes); }) });
+}
+
+function makeSession(initial, events = [], { tamperFirst = false, mismatchReread = false, refuseAppendAfter = Infinity } = {}) {
   const state = { document: Buffer.from(initial.document), retained: Buffer.from(initial.retained), appends: 0 };
   const session = Object.freeze({
     readJournal() {
@@ -88,6 +96,7 @@ function makeSession(initial, events = [], { tamperFirst = false, mismatchReread
         entries: Object.freeze(entries.map((entry) => Object.freeze(entry))), pending: null });
     },
     appendEntry(entryBytes, headBytes) {
+      if (state.appends >= refuseAppendAfter) throw refused(1);
       events.push('entry');
       const document = parseCanonicalJsonBytes(state.document, LIMITS);
       const entry = parseCanonicalJsonBytes(entryBytes, LIMITS);
@@ -107,7 +116,7 @@ function makeSession(initial, events = [], { tamperFirst = false, mismatchReread
 const sealed = ({ point, headFingerprint }) => ({ point, headFingerprint, headSha256: 'c'.repeat(64), durable: true });
 
 function ordinaryHost({ stopPoint = 'none', start = initialJournal(), events = [], sessionOptions = {},
-  checkpoint = sealed } = {}) {
+  checkpoint = sealed, effects = updateEffects(events) } = {}) {
   const { session, state } = makeSession(start, events, sessionOptions);
   const plan = updatePlan();
   const host = createLinuxSuccessorExecutionHost({
@@ -120,7 +129,7 @@ function ordinaryHost({ stopPoint = 'none', start = initialJournal(), events = [
       events.push('fence');
       return rowFor(step).fenceHeadSha256;
     }),
-    effects: updateEffects(events),
+    effects,
     checkpoint: frozen(async (context) => {
       events.push('checkpoint');
       assert.equal(context.session.appendEntry, undefined);
@@ -171,7 +180,7 @@ function recoveryBoundary(point) {
   return { input, request, document, retained };
 }
 
-function recoveryHost(point, events = [], { failCommit = false } = {}) {
+function recoveryHost(point, events = [], { failCommit = false, refuseReadAfterHandover = false, failAction = null } = {}) {
   const boundary = recoveryBoundary(point);
   const continuation = JSON.parse(evidence.documents[`${point.toLowerCase()}Full`][0]).entries;
   const { session, state } = makeSession({ document: boundary.document, retained: boundary.retained }, events);
@@ -183,12 +192,16 @@ function recoveryHost(point, events = [], { failCommit = false } = {}) {
       events.push('locked');
       return callback(session);
     }),
-    readJournalState: frozen(async () => ({ document: Buffer.from(state.document), retained: Buffer.from(state.retained) })),
+    readJournalState: frozen(async () => {
+      if (refuseReadAfterHandover && events.includes('commit-handover')) throw refused(0);
+      return { document: Buffer.from(state.document), retained: Buffer.from(state.retained) };
+    }),
     fence: frozen(async ({ step }) => {
       events.push('fence');
       return rowFor(step, continuation).fenceHeadSha256;
     }),
-    effects: updateEffects(events, continuation),
+    effects: failAction === null ? updateEffects(events, continuation)
+      : failingEffect(updateEffects(events, continuation), failAction, 3),
     recovery: Object.freeze({
       readBoundary: frozen(async ({ session: active }) => {
         events.push(active === null ? 'read-only-boundary' : 'locked-boundary');
@@ -220,6 +233,19 @@ function recoveryHost(point, events = [], { failCommit = false } = {}) {
     }),
   });
   return { host, session, state, events, request: boundary.request };
+}
+
+/** The fixed recovery sequence of the CLI adapter. */
+async function recover({ host, request }) {
+  const authority = Object.freeze({ oneShot: true });
+  const checkpoint = await host.precheckRecovery(request, authority);
+  const authorization = await host.authenticateRecoveryDelegation({ request, authority, checkpoint });
+  const predecessorRetirement = await host.confirmPredecessorRetirement({ request, authority, checkpoint, authorization });
+  const context = { request, authority, checkpoint, authorization, predecessorRetirement };
+  return host.withRecoverySession(context, async (session) => {
+    const revalidation = await host.revalidateRecoveryCheckpoint({ ...context, session });
+    return host.resumeRecovery({ ...context, revalidation, session });
+  });
 }
 
 test('the execution host rejects a missing action effect instead of treating it as a no-op success', () => {
@@ -310,19 +336,7 @@ for (const point of ['R1', 'R2']) {
   test(`recovery ${point} reruns read-only and locked predecessor checks before continuing the update`, async () => {
     const events = [];
     const setup = recoveryHost(point, events);
-    const authority = Object.freeze({ oneShot: true });
-    const checkpoint = await setup.host.precheckRecovery(setup.request, authority);
-    const authorization = await setup.host.authenticateRecoveryDelegation({ request: setup.request, authority, checkpoint });
-    const predecessorRetirement = await setup.host.confirmPredecessorRetirement({
-      request: setup.request, authority, checkpoint, authorization,
-    });
-    const outcome = await setup.host.withRecoverySession({ request: setup.request, authority, checkpoint,
-      authorization, predecessorRetirement }, async (session) => {
-      const revalidation = await setup.host.revalidateRecoveryCheckpoint({ request: setup.request, authority,
-        checkpoint, authorization, predecessorRetirement, session });
-      return setup.host.resumeRecovery({ request: setup.request, authority, checkpoint, authorization,
-        predecessorRetirement, revalidation, session });
-    });
+    const outcome = await recover(setup);
 
     assert.equal(outcome.assurance, 'sampled');
     assert.equal(outcome.continuation, 'complete');
@@ -348,21 +362,47 @@ for (const point of ['R1', 'R2']) {
 test('ambiguous handover CAS refuses before R1 revalidation or journal continuation', async () => {
   const events = [];
   const setup = recoveryHost('R1', events, { failCommit: true });
-  const authority = Object.freeze({ oneShot: true });
-  const checkpoint = await setup.host.precheckRecovery(setup.request, authority);
-  const authorization = await setup.host.authenticateRecoveryDelegation({ request: setup.request, authority, checkpoint });
-  const predecessorRetirement = await setup.host.confirmPredecessorRetirement({
-    request: setup.request, authority, checkpoint, authorization,
-  });
-  await assert.rejects(setup.host.withRecoverySession({ request: setup.request, authority, checkpoint,
-    authorization, predecessorRetirement }, async (session) => {
-    const revalidation = await setup.host.revalidateRecoveryCheckpoint({ request: setup.request, authority,
-      checkpoint, authorization, predecessorRetirement, session });
-    return setup.host.resumeRecovery({ request: setup.request, authority, checkpoint, authorization,
-      predecessorRetirement, revalidation, session });
-  }), (error) => error.code === 'SERVICE_PENDING' && error.ambiguous === true && error.writes === 1);
+  await assert.rejects(recover(setup), (error) =>
+    error.code === 'SERVICE_PENDING' && error.ambiguous === true && error.writes === 1);
   assert.equal(events.includes('commit-handover'), true);
   assert.equal(events.includes('revalidate-publications'), false);
   assert.equal(events.some((event) => event.startsWith('effect:')), false);
   assert.equal(setup.state.appends, 0);
+});
+
+for (const point of ['R1', 'R2']) {
+  test(`a journal read refused right after the ${point} hand-over still reports the hand-over record`, async () => {
+    const setup = recoveryHost(point, [], { refuseReadAfterHandover: true });
+    await assert.rejects(recover(setup), (error) => {
+      assert.deepEqual(outcomeOf(error), { code: 'SERVICE_TEST_REFUSED', writes: 1, ambiguous: false });
+      return true;
+    });
+    assert.equal(setup.events.includes('commit-handover'), true);
+    assert.equal(setup.state.appends, 0);
+  });
+}
+
+// Each append in these fixtures counts two writes and a successful effect none.
+test('the writes of a failed step are added once to the writes before it', async () => {
+  const update = ordinaryHost({ effects: failingEffect(updateEffects(), 'commit-floor', 3) });
+  await assert.rejects(update.host.update(Object.freeze({}), Object.freeze({})), (error) => {
+    assert.ok(update.state.appends > 0);
+    assert.deepEqual(outcomeOf(error), { code: 'SERVICE_TEST_REFUSED', writes: 2 * update.state.appends + 3, ambiguous: false });
+    return true;
+  });
+  const recovery = recoveryHost('R1', [], { failAction: 'verify-publications' });
+  await assert.rejects(recover(recovery), (error) => {
+    assert.ok(recovery.state.appends > 0);
+    assert.deepEqual(outcomeOf(error), { code: 'SERVICE_TEST_REFUSED', writes: 1 + 2 * recovery.state.appends + 3, ambiguous: false });
+    return true;
+  });
+});
+
+test('the writes of a failed journal append are added once to the writes before it', async () => {
+  const setup = ordinaryHost({ sessionOptions: { refuseAppendAfter: 4 } });
+  await assert.rejects(setup.host.update(Object.freeze({}), Object.freeze({})), (error) => {
+    assert.deepEqual(outcomeOf(error), { code: 'SERVICE_TEST_REFUSED', writes: 2 * 4 + 1, ambiguous: false });
+    return true;
+  });
+  assert.equal(setup.state.appends, 4);
 });

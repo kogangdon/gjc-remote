@@ -125,6 +125,7 @@ export async function createSuccessorGuest(t, { trust, operations }) {
     remotePort: 40000 + trial, inode: String(500 + trial * 2), fds: [9] });
   const registry = { stops: [], retirements: [], epochs: [{ socket: socketFor(1) }] };
   const commands = [];
+  let stopFailure = null;
   const properties = linuxServiceShowArgv(UNIT)[3].slice('--property='.length).split(',');
   const invoke = createLinuxSuccessorInvokeForTest({ unit: UNIT }, (_program, [verb]) => {
     let text = '';
@@ -133,6 +134,7 @@ export async function createSuccessorGuest(t, { trust, operations }) {
       text = `${properties.map((name) => `${name}=${values[name] ?? ''}`).join('\n')}\n`;
     } else {
       commands.push(verb);
+      if (verb === 'stop' && stopFailure !== null) return stopFailure;
       if (verb === 'daemon-reload') {
         manager.reloads += 1;
         load();
@@ -228,6 +230,7 @@ export async function createSuccessorGuest(t, { trust, operations }) {
   const external = (name) => (...args) => reader().wrap({})[name](...args);
   const inStore = (handle) => store.ownsHandle(handle);
   const lock = artifact.locks.artifact;
+  let stuckLock = null;
   const native = { ...artifact.native, ...store.native,
     ...Object.fromEntries(SUCCESSOR_SYSTEMD_NATIVE_NAMES.map((name) => [name, units.native[name]])),
     ...Object.fromEntries(['open_service_external_root', 'read_service_external_object', 'read_file_facts_no_follow',
@@ -244,6 +247,7 @@ export async function createSuccessorGuest(t, { trust, operations }) {
     publish_service_directory_no_replace: (from, to, name, identity) =>
       artifact.native.publish_service_directory_no_replace(from, to, name, identity, lock),
     close_service_handle(handle) {
+      if (handle === stuckLock) throw Object.assign(new Error('close'), { writes: 0, ambiguous: true });
       if (inStore(handle)) return store.native.close_service_handle(handle);
       if (artifact.handles().includes(handle)) return artifact.native.close_service_handle(handle);
       for (const { handles } of readers.values()) if (handles.delete(handle)) return undefined;
@@ -340,9 +344,13 @@ export async function createSuccessorGuest(t, { trust, operations }) {
 
   /**
    * Run one transaction in its own controller, as the launcher and the CLI adapter
-   * would. `stale` replaces fields of the stated state; `keep` replaces saving the journal.
+   * would. `stale` replaces fields of the stated state; `keep` replaces saving the journal;
+   * `lockStuck` makes the release of the service-key lock fail when the session closes;
+   * `stopResult` is returned for `systemctl stop` instead of stopping the daemon.
    */
-  async function transact(operation, stopPoint = 'none', { stale = {}, keep = (value) => { saved.journal = value; } } = {}) {
+  async function transact(operation, stopPoint = 'none',
+    { stale = {}, keep = (value) => { saved.journal = value; }, lockStuck = false, stopResult = null } = {}) {
+    stopFailure = stopResult;
     const recovering = operation === 'recover';
     const transaction = recovering ? plan[0] : plan.find((item) => item.operation === operation);
     const { transactionId, transactionNonce } = transaction;
@@ -394,6 +402,7 @@ export async function createSuccessorGuest(t, { trust, operations }) {
       openSession(value) {
         const session = openLinuxSuccessorSession(value);
         units.setContext({ roles: session.roles, locks: session.locks });
+        if (lockStuck) stuckLock = session.locks.serviceKey;
         return session;
       },
       invoke, transitionClient, peerIdentity, captureProcess, inspectAuthority: () => grant,

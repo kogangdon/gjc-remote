@@ -415,6 +415,18 @@ a pending result with a non-zero exit, and never reports success. The
 controller currently accepts an update only with `R1` or `R2`; an update
 that runs through in one controller is not admitted.
 
+If a refused controller cannot confirm the release of its locks, the result
+is ambiguous, whatever it would have reported otherwise, and it keeps its
+error code and write count. The write count of a refusal is the sum of the
+writes reported by the journal and by the step effects, including those of
+the step that failed, and, in a recovery, the hand-over record. Other records
+in the sampling chain and the controller's own state files are not counted.
+
+The sampling process waits at most 120 seconds for the admitted controller to
+connect. After that, or when it is stopped with SIGTERM, its socket is removed. The
+transaction or recovery that was opened for that controller stays used and
+cannot be opened again.
+
 Recovery is accepted only at the point the original delegation named. A
 run whose delegation named `none` and which happens to end at one of the
 two heads is refused like any other interruption. Recovery needs a new

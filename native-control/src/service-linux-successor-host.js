@@ -135,6 +135,13 @@ function safeFailure(error, writes) {
   return failure('SERVICE_PENDING', writes, true);
 }
 
+// A failed step or journal append counts only its own writes. Use this once,
+// where it is caught: `safeFailure` keeps an accumulated count, it adds nothing.
+function stepFailure(error, writesBefore) {
+  const { code, writes, ambiguous } = safeFailure(error, 0);
+  return failure(code, addWrites(writesBefore, writes), ambiguous);
+}
+
 function requireJournalState(value) {
   const fields = dataFields(value, ['document', 'retained']);
   const document = fields === null ? null : copyBytes(fields.document);
@@ -323,7 +330,7 @@ function createHost(input) {
     try {
       result = await invoke(effects[action], effects, Object.freeze(context));
     } catch (error) {
-      throw safeFailure(error, writesRef.value);
+      throw stepFailure(error, writesRef.value);
     }
     const fields = dataFields(result, ['evidence', 'writes', 'ambiguous']);
     if (fields === null || !Number.isSafeInteger(fields.writes) || fields.writes < 0 || typeof fields.ambiguous !== 'boolean') {
@@ -352,7 +359,7 @@ function createHost(input) {
     try {
       appended = await session.appendEntry(canonicalJsonBytes(entry, LIMITS), headBytes);
     } catch (error) {
-      throw safeFailure(error, writesRef.value);
+      throw stepFailure(error, writesRef.value);
     }
     const appendResult = dataFields(appended, ['sequence', 'writes']);
     const parsedDurable = parseCanonicalJsonBytes(durableDocument, LIMITS);
@@ -393,7 +400,7 @@ function createHost(input) {
     const protectAsync = async (action) => {
       try { return await action(); } catch (error) { throw safeFailure(error, writesRef.value); }
     };
-    let { document, retained } = await readState(request, authority, session);
+    let { document, retained } = await protectAsync(() => readState(request, authority, session));
     let actualNext = protect(() => nextLinuxSuccessorStep(document, retained));
     if (expectedNext !== null && (actualNext === null || canonicalJsonHash(actualNext, LIMITS) !== canonicalJsonHash(expectedNext, LIMITS))) {
       throw failure('SERVICE_PENDING', writesRef.value, false);
