@@ -21,16 +21,16 @@ const journalHash = value => canonicalJsonHash(value, journalLimits);
 const hex = value => BigInt(value).toString(16).padStart(8, '0');
 const sha = label => digest({ label });
 const incrementalSession = Symbol('incremental successor evidence session');
-export const successorInvocation = n => sha(`invocation ${n}`).slice(0, 32);
+export const successorInvocation = n => n === 0 ? 'c'.repeat(32) : sha(`invocation ${n}`).slice(0, 32);
 const MESSAGE_ID = Object.freeze({
   started: '39f53479d3a045ac8e11786248231fbf', stopping: 'de5b426a63be47a7b6ac3eaac82e2f6f',
   success: '7ad2d189f7e94e70a38c781354912448', stopped: '9d1aaa27d60140bd96365438aad20286',
   processExit: '98e322203f7a4ed290d09fe03c09fe15', failureResult: 'd9b373ed55a64feb8242e02dbe79a49c',
 });
 const SAMPLER = Object.freeze({ pid: 777, startTicks: '9999' });
-const PROCESSES = [{ pid: 4242, startTicks: '123456' }, { pid: 5252, startTicks: '223456' }, { pid: 6262, startTicks: '323456' }];
+const PROCESSES = [{ pid: 42001, startTicks: '123456' }, { pid: 5252, startTicks: '223456' }, { pid: 6262, startTicks: '323456' }];
 const FACTS = { dev: '2049', ino: '1000', mode: '33188', uid: '0', sha256: sha('object') };
-const OBJECTS = { dropin: { ...FACTS, ino: '1001' }, enablementLink: { ...FACTS, ino: '1002' }, template: { ...FACTS, ino: '1003' } };
+const OBJECTS = { dropin: { ...FACTS, ino: '1001', sha256: '8'.repeat(64) }, enablementLink: { ...FACTS, ino: '1002' }, template: { ...FACTS, ino: '1003' } };
 
 /** The facts of a journal document the builder needs; the verifier derives the same from the same bytes. */
 export function readSuccessorJournal(document) {
@@ -94,7 +94,7 @@ function defaults(options) {
   return {
     spacing: 5n * S, fast: ms(500), exitDelay: ms(1500), quiet: 30n * S, closeAfter: ms(1200), retireLag: ms(50),
     checkpoint: null, controllerStarted: false, predecessor: null, rowEnd: null, fastStep: null, quietStep: null,
-    stayAlive: false, unloaded: true, retained: false,
+    stayAlive: false, unloaded: false, retained: false,
     skipStart: false, skipStop: false, afterSpacing: 5n * S, waitRegistry: true, processes: PROCESSES, extraStart: false, unseenStart: false,
     stoppingAt: null, stoppingStamp: null, retireAfterStart: false, startRowLate: false, earlyStartRow: false,
     ...options };
@@ -144,7 +144,6 @@ export function buildSuccessorEvidence(document, options = {}) {
     switch (entry.action) {
       case 'unlink-enable':
         physical.enablementLink = null;
-        physical.unitFileState = 'disabled';
         break;
       case 'suppress-old':
         changeDropin('suppress-old');
@@ -152,16 +151,14 @@ export function buildSuccessorEvidence(document, options = {}) {
         physical.needDaemonReload = 'yes';
         break;
       case 'reload-old':
-      case 'reload-trial':
-      case 'reload-removed':
         physical.needDaemonReload = 'no';
-        physical.restart = entry.action === 'reload-removed' && !o.unloaded ? 'on-failure' : 'no';
+        physical.restart = 'no';
+        physical.unitFileState = 'disabled';
         break;
       case 'publish-trial':
         changeDropin('publish-trial');
+        // The stopped unit is unloaded: no reload is pending after this change.
         physical.dropin.sha256 = (entry.operation === 'update' ? 'c' : 'b').repeat(64);
-        physical.needDaemonReload = 'yes';
-        physical.restart = 'no';
         break;
       case 'arm-restart':
         changeDropin('arm-restart');
@@ -173,11 +170,14 @@ export function buildSuccessorEvidence(document, options = {}) {
         break;
       case 'enable':
         physical.enablementLink = { ...OBJECTS.enablementLink, ino: '3001', sha256: sha('enablement link enabled') };
+        break;
+      case 'reload-enabled':
         physical.unitFileState = 'enabled';
         break;
       case 'remove-dropin':
+        // Only the template's own settings are left, visible at once.
         physical.dropin = null;
-        physical.needDaemonReload = 'yes';
+        physical.restart = 'on-failure';
         break;
       default:
         break;
@@ -210,7 +210,8 @@ export function buildSuccessorEvidence(document, options = {}) {
   }
   const push = (kind, at, fields) => {
     const record = { schemaVersion: 1, profile: 'linux-daemon-successor-sampled-v1', index: 0, previous: ZERO, kind,
-      bootId: journal.boot, sampler: { ...SAMPLER }, monotonicNs: String(at), boottimeNs: String(at + OFFSET), ...fields };
+      bootId: journal.boot, sampler: { ...SAMPLER }, monotonicNs: String(at), boottimeNs: String(at + OFFSET),
+      monotonicAfterNs: String(at), ...fields };
     records.push(record);
     if (incremental) sealIncrementalRecord(record);
     return record;
@@ -294,6 +295,8 @@ export function buildSuccessorEvidence(document, options = {}) {
     const retiredRow = excerpt.records.find(item => item.UNIT === predecessor.unit && item.INVOCATION_ID === predecessor.invocationId &&
       item.MESSAGE_ID === MESSAGE_ID.processExit);
     if (!retiredRow) throw new Error('fixture: controller abnormal exit row was not sampled');
+    // A background sample can read the exit row before the retirement's own fence.
+    if (o.checkpoint.exitReadEarly) sample(lastAt + ms(3), running ? alive() : gone());
     const unitState = o.checkpoint.controllerLoadState ?? 'loaded';
     push('controller-retirement', lastAt + ms(1), { point, predecessor: { ...predecessor },
       loadState: unitState, activeState: unitState === 'not-found' ? 'inactive' : 'failed', mainPid: '0', process: null,
@@ -339,11 +342,12 @@ export function buildSuccessorEvidence(document, options = {}) {
       end += ms(1);
       sample(end, after());
     }
-    const sampledAt = records.filter(record => record.kind === 'sample').map(record => BigInt(record.monotonicNs))
-      .filter(at => at >= stop.lastAlive && at <= end);
+    const sampledAt = records.filter(record => record.kind === 'sample').map(record => ({
+      before: BigInt(record.monotonicNs), after: BigInt(record.monotonicAfterNs),
+    })).filter(sample => sample.before >= stop.lastAlive && sample.before <= end);
     let largest = 0n;
     for (let index = 1; index < sampledAt.length; index++) {
-      const gap = sampledAt[index] - sampledAt[index - 1];
+      const gap = sampledAt[index].after - sampledAt[index - 1].before;
       if (gap > largest) largest = gap;
     }
     const request = { schemaVersion: 1, operation: 'retired', scope, trial: stop.request.trial,
@@ -416,14 +420,15 @@ export function buildSuccessorEvidence(document, options = {}) {
   }
 
   // Genesis: the daemon runs, with its Started record in the first excerpt.
-  if (o.checkpoint !== null || o.controllerStarted) {
-    pending.push(row('controllerStarted', 190n * S, predecessor.invocationId, {}, predecessor.unit));
-  }
   pending.push(row('started', 199n * S, invocation(0)));
   sample(200n * S, alive());
   push('g1', lastAt + ms(1), { anchorFingerprint: journal.anchorFingerprint, physicalFingerprint: journal.physicalFingerprint,
     fenceHeadSha256: ZERO, sampler: { ...SAMPLER }, daemon: { unit, invocationId: invocation(0), pid: o.processes[0].pid,
       startTicks: o.processes[0].startTicks, cgroup: `/system.slice/${unit}` } });
+  // The successor controller starts only after the independently sealed G1.
+  if (o.checkpoint !== null || o.controllerStarted) {
+    pending.push(row('controllerStarted', lastAt + ms(1), predecessor.invocationId, {}, predecessor.unit));
+  }
   function processEntry(entry, index) {
     let at = lastAt + o.spacing;
     applyPhysicalAction(entry);
@@ -821,14 +826,14 @@ export function exerciseSuccessorEvidence({ documents, fenceRecordsByScenario })
     assert.equal(result.checkpoint.resumed, false);
     accepted++;
   };
-  const acceptContinuation = (point, prefix, controllerLoadState = 'loaded') => {
+  const acceptContinuation = (point, prefix, controllerLoadState = 'loaded', exitReadEarly = false) => {
     const baseOptions = { spacing: point === 'R1' ? 7n * S : 8n * S,
       checkpoint: { point, journal: { document: prefix[0], retained: prefix[1] }, continued: false } };
     const independent = buildSuccessorEvidence(prefix[0], baseOptions);
     const options = { spacing: baseOptions.spacing, checkpoint: { ...baseOptions.checkpoint, continued: true, controllerLoadState,
-      predecessor: independent.predecessor } };
+      exitReadEarly, predecessor: independent.predecessor } };
     const full = point === 'R1' ? documents.r1Full : documents.r2Full;
-    const built = controllerLoadState === 'loaded'
+    const built = controllerLoadState === 'loaded' && !exitReadEarly
       ? { ...fenceRecordsByScenario[point.toLowerCase()], journalPair: full, checkpointJournalPair: prefix,
         checkpointFenceHeadSha256: independent.checkpointFenceHeadSha256, predecessor: independent.predecessor,
         recoveryDelegationSha256: sha('recovery delegation') }
@@ -863,7 +868,23 @@ export function exerciseSuccessorEvidence({ documents, fenceRecordsByScenario })
 
   accept(documents.full);
   accept(documents.direct);
-  accept(documents.direct, { unloaded: false });
+  // The template is always installed, so a removed instance is never not-found.
+  reject(documents.direct, { unloaded: true });
+  // A reload that seems pending while the unit is stopped means that something
+  // still holds the old unit in memory.
+  const pendingReload = (pair, changed, reloaded, manager) => rejectLinkedMutation(pair, records => {
+    const sampleOf = action => {
+      const fence = records.findIndex(record => record.kind === 'step-fence' &&
+        record.nextEntryPosition.action === action && record.nextEntryPosition.substep === 'observed');
+      assert.ok(fence >= 2);
+      return fence - 2;
+    };
+    for (const record of records.slice(sampleOf(changed), sampleOf(reloaded))) {
+      if (record.kind === 'sample') Object.assign(record.manager, manager);
+    }
+  });
+  pendingReload(documents.full, 'publish-trial', 'reload-trial', { NeedDaemonReload: 'yes' });
+  pendingReload(documents.direct, 'remove-dropin', 'reload-removed', { NeedDaemonReload: 'yes', Restart: 'no' });
   rejectLinkedMutation(documents.full, records => {
     let changed = 0;
     for (const record of records) {
@@ -879,6 +900,7 @@ export function exerciseSuccessorEvidence({ documents, fenceRecordsByScenario })
   const r1 = acceptContinuation('R1', documents.r1);
   const r2 = acceptContinuation('R2', documents.r2);
   acceptContinuation('R2', documents.r2, 'not-found');
+  acceptContinuation('R1', documents.r1, 'loaded', true);
   acceptCheckpointOnly('R1', documents.r1);
   acceptCheckpointOnly('R2', documents.r2);
   accept(documents.full, { spacing: 10n * S });

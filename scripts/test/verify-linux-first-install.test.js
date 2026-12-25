@@ -281,8 +281,8 @@ test('retained controller FD profile checks the unchanged source, verified callb
   const source = await readFile(new URL(`../../${path}`, import.meta.url), 'utf8');
   const checked = inspectFirstInstallControllerFdSource(source, source);
   assert.equal(checked.kind, 'verified-controller-source-fd');
-  assert.equal(Buffer.byteLength(source), 25692);
-  assert.equal(checked.sourceSha256, 'cc8b543a55c2370c8f6cbf4b9425b77319798602c1fb9384dc96a9f547625e59');
+  assert.equal(Buffer.byteLength(source), 25795);
+  assert.equal(checked.sourceSha256, '3fd5292311132d9a4d6630757c307da0af4e56a6c79bfe6d551ab328ba85f68c');
   assert.equal(checked.functionSha256, '0b240e582161fc024fd46c28cc4b07f29c85875f8b22f4420a0295de0c591eea');
   assert.equal(checked.protectedFileSha256, '99bddd9dd2752facbccc556c4a668cf87aef07e2004ce47657196f099f2e9c99');
   assert.equal(checked.matchesBytesSha256, 'cdaf69ff18e00a22e9e3b337805256dbc2cc7be2ffa879292c28cfda96e636d9');
@@ -789,6 +789,15 @@ test('a full controlled declared-load specification validates without claiming e
     wrongMode.controller.find((item) => item.path === 'native-control/src/service-entrypoint.js').mode = 0o755;
     await assert.rejects(verifyFirstInstallDeclaredLoads(f.roots, f.specification, wrongMode),
       (error) => error.missing.includes('protected-executable-mode'));
+    // A writable collector costs the installation its startup evidence. At 0444
+    // this inert entry gets past the mode check and is refused as unlisted.
+    for (const [mode, reason] of [[0o644, 'protected-package-mode'], [0o444, 'unlisted-tree-file']]) {
+      const collector = structuredClone(f.tree);
+      collector.controller.push({ ...collector.controller.find((item) => item.path === 'native-control/package.json'),
+        path: 'native-control/scripts/observe-linux-first-install-process.mjs', mode });
+      await assert.rejects(verifyFirstInstallDeclaredLoads(f.roots, f.specification, collector),
+        (error) => error.missing.includes(reason));
+    }
     const invented = structuredClone(f.specification);
     invented.elf.find((item) => item.object === 'state').runtimeLoads.push('node');
     await assert.rejects(verifyFirstInstallDeclaredLoads(f.roots, invented, f.tree),

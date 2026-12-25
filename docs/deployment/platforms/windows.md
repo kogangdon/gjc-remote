@@ -249,8 +249,9 @@ The selected primary supervisor is Shawl v1.9.0. Its tested distributed binary i
 The repository contains the source-level lifecycle CLI, orchestration,
 protected store, Linux/Windows service controller contracts, and fake-native transaction
 tests. These artifacts establish the source contract only; signed deployment
-assets, production signing/trust, real systemd or SCM mutation, and
-disposable-host evidence remain unclaimed.
+assets, production signing/trust, real SCM mutation, and disposable Windows
+host evidence remain unclaimed. ADR 0006 records the disposable Linux guest
+runs and their limits.
 
 The Shawl contract uses absolute Node/Bun paths, a protected log directory, `--kill-process-tree`, restart on non-zero exit (`--restart-if-not 0`, not `--restart`), and a restart delay. Its stop bounds are 20 seconds for the daemon and 30 seconds for the bot. The daemon's `GJC_SHUTDOWN_TIMEOUT_MS` must remain below its supervisor stop timeout.
 

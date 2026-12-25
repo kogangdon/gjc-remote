@@ -57,7 +57,7 @@ function nativeExternalHistoryCharge(relative, entries) {
   return charge;
 }
 
-function fixture({ version = 1, fault, count = 2, nested = false, deepCount = 0 } = {}) {
+function fixture({ version = 1, fault, count = 2, nested = false, deepCount = 0, scanMs = 0 } = {}) {
   const controller = new AbortController();
   const handles = new Set();
   const batches = new Map();
@@ -164,7 +164,7 @@ function fixture({ version = 1, fault, count = 2, nested = false, deepCount = 0 
       if (path === '') {
         state.scans++;
         if (state.scans !== 1) state.selectionActive = false;
-        if (fault === 'timeout') state.now += 300_000;
+        state.now += fault === 'timeout' ? 900_000 : scanMs;
         if (fault === 'recreated' && state.scans === 2) file.inode = '9876';
         if (fault === 'abort') controller.abort(new Error('private'));
       }
@@ -385,6 +385,15 @@ test('invalid target, roles, deadline controls, inspection or original digest ca
     await refuses(model);
     assert.equal(model.state.opens, 0);
   }
+});
+
+test('one release may take just under 1800 seconds and is refused at 1800', async () => {
+  const inside = fixture({ scanMs: 899_999.5 });
+  assert.equal((await inside.inspect(inside.input)).writes, 0);
+  assert.equal(inside.state.now, 1_799_999);
+  const outside = fixture({ scanMs: 900_000 });
+  await refuses(outside);
+  assert.equal(outside.state.scans, 2);
 });
 
 test('a valid but different original listing stops before content reads', async () => {

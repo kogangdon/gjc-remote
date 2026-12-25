@@ -213,9 +213,11 @@ positional operation — `install`, `status`, `update`, `rollback`, `uninstall`,
 or `recover` — and one strict UTF-8 JSON request on non-terminal stdin. There
 are no flags, URL sources, ambient role fallbacks, or portable filesystem
 fallback. `status` is read-only and reports `writes: 0`; the other operations
-are proof-bound transactions. This CLI contract is implemented, but a real
-service controller, production deployment asset, and disposable-host evidence are
-not claimed by this repository.
+are proof-bound transactions. This CLI contract is implemented. ADR 0006
+records three disposable-guest runs of a private Linux x64 daemon controller,
+which an installed product cannot use. A production service controller,
+production deployment assets and Windows host evidence are not claimed by this
+repository.
 
 The lifecycle controller owns only service resources and protected proof
 records. Runtime binaries, accounts, component configuration, credentials,

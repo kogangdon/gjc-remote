@@ -178,8 +178,12 @@ root, 0755 or 0555 for subdirectories, readable 0644/0444 data and 0755/0555
 executables, respecting the stricter 0555 pins on the runtime and helpers.
 The source files `service-status-native-policy-binding.js` and
 `service-platform-dependencies.js` must be 0644 for offline substitution;
-their resulting staged files are 0444. Set input modes before measuring,
-never on an approved copy.
+their resulting staged files are 0444. The process collector
+`native-control/scripts/observe-linux-first-install-process.mjs` must
+already be 0444: the installer keeps no startup evidence if it is writable.
+The same holds for
+`/opt/gjc-successor/management/native-control/test-fixtures/service-linux-successor-peer.mjs`.
+Set input modes before measuring, never on an approved copy.
 The administrator must check effective access through all installed
 ancestors for the peer, daemon and status account, including ACLs.
 
@@ -255,6 +259,16 @@ directory, then replaces itself with `gjc-remote-service install`. The record
 binds the attempt to this boot and process, not to a transferable approval.
 Retain even a partial attempt on failure. Count these setup effects separately
 from CLI writes and do not retry or remove the marker.
+
+For successor qualification the private installer also retains the original
+startup observation and the pre-enable observation, each with its own journal,
+in `install-attempt/startup-witness.json` (root only, 0400). This requires a
+newly measured controller copy. Do not patch a staged copy or substitute a
+later observation. The guest gate checks the same file and parent for durable
+publication after a successful install. Retain its digest independently and
+verify the bytes transferred to the UID 1000 anchor assembler against it.
+Missing or incomplete evidence blocks qualification even when the service
+was installed successfully. Preserve the CLI receipt and do not retry.
 
 Launch evidence and `commands.json` bind the operator authorization and
 independent review digests, the reviewed and observed copy hashes, launcher,
@@ -447,11 +461,21 @@ checks both archive passes, native aliases and SDK metadata. Each addon
 is checked against its own signed build, not the other version's hash.
 
 The separate publication reader compares two complete SDK tree listings
-against the independently retained original listing. It checks the stricter
+with each other and, if the caller retained an original listing, with that
+one. The successor controller retains none, so its first listing is the
+baseline. The reader checks the stricter
 release ACL on the root and every descendant during both scans and reads
-all file bodies between them, including `bundle-files.json`. Its ten-minute
-per-call ceiling cannot extend an enclosing operation's deadline. These
-observations are not an installation receipt, a lock, or proof of an
+all file bodies between them, including `bundle-files.json`. Its 1,800-second
+per-release ceiling cannot extend an enclosing operation's deadline. On a
+WSL2 guest one inspection took 907 seconds for rc.15 and 976 seconds for
+rc.16. Both releases are inspected twice in an update that stops at R2,
+three times in a recovery from R1 and once in a rollback; an update that
+stops at R1, a recovery from R2 and an uninstall do not inspect them. At
+that speed the inspections in a recovery from R1 alone take about 5,650
+seconds, and their ceilings add up to 10,800. Put no overall time limit on
+the controller: a recovery session opens only once.
+
+The observations of both readers are not an installation receipt, a lock, or proof of an
 uninterrupted mount or process lifetime. Neither reader authorizes
 `update`, `rollback`, `recover` or `uninstall`.
 
@@ -602,6 +626,25 @@ commitment and announcement tick; its continuation starts at
 `prove-quiescence` and includes the complete quiescence observation. Neither
 prefix can be reconstructed from the final head and then presented as an
 independent checkpoint.
+
+Every sampled-profile record includes the raw decimal nanosecond readings
+`monotonicNs`, `boottimeNs`, `monotonicAfterNs`, in that order of acquisition.
+The two monotonic reads bracket the boot clock read by at most 10 microseconds.
+Reject overlapping brackets and require a possible nonnegative, nondecreasing
+boot-minus-monotonic offset across the entire chain. In particular, carry the
+greatest lower bound seen so far (`boottimeNs - monotonicAfterNs`, at least
+zero); it must not exceed `boottimeNs - monotonicNs` for any new record.
+Check maximum intervals from the earlier bracket's start to the later end,
+minimum intervals from the earlier end to the later start, and check the boot
+clock intervals separately. The registry's announcement tick is unchanged.
+Check the observer, registry and controller against PID 1's initial time
+namespace. The G1 gate does this for the observer and registry. No script
+does it for a controller: as soon as its unit has a `MainPID`, run
+`[[ /proc/PID/ns/time -ef /proc/1/ns/time ]]` as root with that PID and keep
+the result.
+
+The intervals above are guest-clock bounds, not proof of uninterrupted
+host execution or absence of a VM pause.
 
 The verifier requires contiguous, loss-free unfiltered journal ranges and a
 sample immediately followed by each cursor read. It bounds gaps between

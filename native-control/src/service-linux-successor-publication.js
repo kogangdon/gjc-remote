@@ -17,6 +17,10 @@ import {
 } from './service-compatibility.js';
 
 const aborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get;
+// One bound per release, on a monotonic clock. Under the three successor locks a
+// WSL2 guest took 907.1 s for rc.15 (35,519 entries) and 975.5 s for rc.16
+// (35,614), so 1800 s leaves a factor of about 1.8.
+const BOUND_MS = 1800 * 1000;
 const BINDING_KEYS = Object.freeze(['schemaVersion', 'kind', 'artifactKind', 'rootKind', 'artifactFingerprint',
   'manifestFingerprint', 'treeFingerprint', 'directoryIdentity', 'directoryIdentityFingerprint', 'bindingFingerprint']);
 const PACKAGE_BINDING_KEYS = Object.freeze([...BINDING_KEYS, 'evidenceProfile', 'layoutSha256', 'settlementFingerprint']);
@@ -174,7 +178,7 @@ function scan(reader, scope, original, profiles) {
 export async function inspectLinuxSuccessorPublication(input) {
   const cleanup = { uncertain: false };
   try {
-    const deadline = performance.now() + 10 * 60_000;
+    const deadline = performance.now() + BOUND_MS;
     const keys = ['native', 'roles', 'candidate', 'binding', 'originalListingFingerprint'];
     if (Object.hasOwn(input, 'signal')) keys.push('signal');
     requireObservation(exactData(input, keys));

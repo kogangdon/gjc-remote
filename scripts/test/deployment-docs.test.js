@@ -119,7 +119,12 @@ test("lifecycle guidance reflects source implementation without claiming product
   assert.match(documents.get("docs/process-supervision.md"), /source tree contains the protected transaction\/journal implementation/);
   assert.match(documents.get("docs/deployment/platforms/windows.md"), /source-level lifecycle CLI/);
   assert.match(documents.get("docs/adr/0006-native-service-lifecycle.md"), /source-level\s+lifecycle CLI\/entrypoint/);
-  assert.match(lifecycleDocs, /signed deployment assets[\s\S]+real systemd\/SCM/);
+  // The ADR may record the disposable-guest runs, but only with their limits.
+  const adr = documents.get("docs/adr/0006-native-service-lifecycle.md").replaceAll(/\s+/g, " ");
+  assert.match(adr, /in three disposable Linux x64 guests, using the signed rc\.15 and rc\.16 application bundles/);
+  assert.match(adr, /It is sampled evidence with the limits listed above, and the daemon talked to a test registry, not to the bot\./);
+  assert.match(adr, /These runs do not show a production trust root, production release assets or a production deployment\. They also do not show the Linux bot service, Linux arm64, any Windows SCM change, or recovery after controller loss, power loss or reboot\. All of these remain unclaimed/);
+  assert.match(repositoryReadme.replaceAll(/\s+/g, " "), /private Linux x64 daemon controller, which an installed product cannot use\. A production service controller, production deployment assets and Windows host evidence are not claimed by this repository\./);
 });
 
 test("Docker guidance preserves scope, authority, secrets, and rollback boundaries", () => {

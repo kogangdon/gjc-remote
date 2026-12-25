@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { LINUX_SUCCESSOR_UNIT as UNIT } from '../src/service-linux-successor-command.js';
 
 // Deterministic in-memory double of the seven successor native calls that touch
 // the unit objects, the cgroup, process facts and the boot id. It models only
@@ -62,9 +63,11 @@ export function createSuccessorSystemdNative({ serviceKey, roles, locks, cgroupP
 
   const snapshot = (kind) => {
     const object = objects[kind];
+    // Without its directory the drop-in is reported as parent-absent, with no container.
+    const contained = kind === 'daemon-dropin' && objects['daemon-dropin-directory'].state === 'directory';
     const base = {
-      objectKind: kind, state: object.state, parentIdentity: { ...PARENT },
-      containerIdentity: kind === 'daemon-dropin' ? { ...PARENT } : null,
+      objectKind: kind, state: kind === 'daemon-dropin' && !contained ? 'parent-absent' : object.state,
+      parentIdentity: { ...PARENT }, containerIdentity: contained ? { ...PARENT } : null,
       bytes: null, facts: null, target: null,
     };
     if (object.state === 'file') {
@@ -201,5 +204,42 @@ export function createSuccessorSystemdNative({ serviceKey, roles, locks, cgroupP
     setCgroup(value) { cgroup = value; },
     latchNativeGate() { nativeGateLatched = true; },
     snapshot,
+  };
+}
+
+// PID 1 as measured on systemd 255.4 with the real template: a running unit keeps
+// what it last loaded until a reload, while a stopped unit is unloaded and read
+// from disk again for every query, with its dependency lists in any order.
+export function successorManager(state) {
+  const { dropin: file, enablementLink } = state.objects;
+  const disk = { dropin: file.state === 'file' ? file.bytes.toString('utf8') : null, linked: enablementLink.state === 'symlink',
+    foreign: [...state.foreign] };
+  const live = state.process !== null;
+  const { pid = 77, invocationId = '1'.repeat(32), reported } = state.process ?? {};
+  if (!live) state.loaded = disk;
+  const { dropin, linked, foreign } = state.loaded;
+  const setting = (name) => dropin?.split('\n').findLast((line) => line.startsWith(`${name}=`))?.slice(name.length + 1);
+  const command = setting('ExecStart') ?? '/usr/bin/false';
+  const turn = live ? state.reloads : (state.queries += 1);
+  const list = (...names) => names.map((_, index) => names[(index + turn) % names.length]).join(' ');
+  const ran = live && reported;
+  return {
+    Type: 'simple', Restart: setting('Restart') ?? 'on-failure', RestartUSec: '10s', TimeoutStopUSec: '35s',
+    MainPID: live ? String(pid) : '0', UID: live ? '997' : '[not set]',
+    ExecMainStartTimestamp: live ? 'Thu 2026-12-24 08:46:20 UTC' : '',
+    ExecStart: `{ path=${command.split(' ')[0]} ; argv[]=${command} ; ignore_errors=${state.ignoreErrors ?? 'no'} ; ` +
+      `start_time=[${ran ? 'Thu 2026-12-24 08:46:20 UTC' : 'n/a'}] ; stop_time=[n/a] ; pid=${ran ? pid : 0} ; code=(null) ; status=0/0 }`,
+    Slice: 'system.slice', ControlGroup: live ? `/system.slice/${UNIT}` : '', Environment: setting('Environment') ?? '',
+    WorkingDirectory: setting('WorkingDirectory') ?? '', User: 'gjc-daemon', KillMode: 'control-group',
+    Requires: list('system.slice', 'sysinit.target'), WantedBy: linked ? 'multi-user.target' : '',
+    Before: linked ? list('multi-user.target', 'shutdown.target') : 'shutdown.target',
+    After: list('network-online.target', ...(dropin === null ? [] : ['-.mount']), 'sysinit.target', 'system.slice', 'basic.target'),
+    LoadState: 'loaded', ActiveState: live ? 'active' : 'inactive', SubState: live ? 'running' : 'dead',
+    FragmentPath: '/etc/systemd/system/gjc-remote-daemon@.service',
+    DropInPaths: [...(dropin === null ? [] : [`/etc/systemd/system/${UNIT}.d/50-gjc-release.conf`]), ...foreign].join(' '),
+    UnitFileState: linked ? 'enabled' : 'disabled',
+    NeedDaemonReload: state.held ?? (live && (dropin !== disk.dropin || foreign.join() !== disk.foreign.join()) ? 'yes' : 'no'),
+    ConditionResult: live ? 'yes' : 'no', AssertResult: live ? 'yes' : 'no',
+    InvocationID: live || state.retained ? invocationId : '',
   };
 }

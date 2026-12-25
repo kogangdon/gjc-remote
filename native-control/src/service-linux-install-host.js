@@ -1,6 +1,6 @@
 // Post-admission only: the fixed, independently protected installation supplies
 // the bound native facade and observers. There is no root escalation here.
-import { constants, openSync, closeSync, fstatSync, readSync, writeSync, lstatSync, realpathSync } from 'node:fs';
+import { constants, openSync, closeSync, fstatSync, fsyncSync, readSync, writeSync, lstatSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname } from 'node:path';
 import { types } from 'node:util';
@@ -127,6 +127,40 @@ function reportTrialFailure(serviceController) {
   } catch { /* Diagnostics cannot replace the settled failure. */ }
 }
 
+// Preserve only the validated process and journal observations. The external
+// runner separately verifies both collector identities and the protected
+// startup proof. This artifact is not a service receipt or a CONTROL write.
+function retainStartupObservation(observed) {
+  const collectorHash = path => withFile(path, mode => (mode & 0o222n) === 0n, 1 << 20, (fd, size) => {
+    const content = Buffer.alloc(size);
+    if (readSync(fd, content, 0, size, 0) !== size) throw installRefusal();
+    return createHash('sha256').update(content).digest('hex');
+  });
+  const bytes = canonicalJsonBytes({
+    schemaVersion: 1, kind: 'gjc-first-install-startup-observation',
+    collectorSha256: collectorHash(`${CONTROLLER_ROOT}/native-control/scripts/observe-linux-first-install-process.mjs`),
+    peerCollectorSha256: collectorHash('/opt/gjc-successor/management/native-control/test-fixtures/service-linux-successor-peer.mjs'),
+    ...fields(observed, ['trial', 'applicationWitness', 'journalEvidence', 'preEnableWitness', 'preEnableJournalEvidence']),
+  }, { maxBytes: 1 << 20, maxDepth: 16, maxNodes: 200000 });
+  const path = '/etc/gjc-first-install/g003-first-install-v1/install-attempt';
+  if (realpathSync(path) !== path) throw installRefusal();
+  const dir = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const parent = fstatSync(dir, { bigint: true });
+    if (parent.uid !== 0n || parent.gid !== 0n || parent.mode !== 0o40700n) throw installRefusal();
+    const name = `/proc/self/fd/${dir}/startup-witness.json`;
+    const file = openSync(name, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o400);
+    try {
+      if (writeSync(file, bytes) !== bytes.length) throw installRefusal();
+      fsyncSync(file);
+      const result = fstatSync(file, { bigint: true });
+      if (result.mode !== 0o100400n || result.nlink !== 1n || result.uid !== 0n || result.gid !== 0n ||
+          !sameFile(result, lstatSync(name, { bigint: true }))) throw installRefusal();
+    } finally { closeSync(file); }
+    fsyncSync(dir);
+  } finally { closeSync(dir); }
+}
+
 export function createLinuxFirstInstallHost({ installation, context }) {
   if (process.platform !== 'linux' || process.arch !== 'x64' || process.getuid() !== 0 || process.geteuid() !== 0 ||
       context.platform !== 'linux' || context.architecture !== 'x64' || context.operation !== 'install') throw installRefusal('SERVICE_UNSUPPORTED');
@@ -146,6 +180,7 @@ export function createLinuxFirstInstallHost({ installation, context }) {
     if (used || context.request !== request) throw installRefusal();
     used = true;
     let writes = 0, ambiguous = false, invoked = false, lifecycleWrites = 0, result, primary, observation, candidate, serviceController;
+    let startupObservation = null;
     const checkpoint = () => { if (context.signal?.aborted) throw installRefusal('SERVICE_ABORTED'); };
     try {
       if (!acceptedRequest.equals(canonicalJsonBytes(request))) throw installRefusal('SERVICE_STALE');
@@ -267,12 +302,20 @@ export function createLinuxFirstInstallHost({ installation, context }) {
         try { await closeLinuxFirstInstallCandidate(candidate); }
         catch { ambiguous = true; primary = installRefusal('SERVICE_MANUAL_CLEANUP'); }
       }
+      if (!primary && result) {
+        try { startupObservation = witness.startupObservation(); }
+        catch { /* Missing evidence disqualifies the run, not the committed install. */ }
+      }
       try { await witness.close(); } catch { ambiguous = true; primary ??= installRefusal('SERVICE_MANUAL_CLEANUP'); }
     }
     const total = writes + lifecycleWrites;
     if (primary) reportTrialFailure(serviceController);
     if (!validCount(total)) throw installRefusal('SERVICE_MANUAL_CLEANUP', Math.max(writes,lifecycleWrites), true);
     if (primary) throw installRefusal(primary.code,total,ambiguous);
+    if (startupObservation !== null) {
+      try { retainStartupObservation(startupObservation); }
+      catch { /* The independent G1 gate requires durable readback before qualification. */ }
+    }
     return Object.freeze({...result,writes:total});
   } });
 }

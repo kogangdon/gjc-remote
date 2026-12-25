@@ -225,6 +225,7 @@ export function createSuccessorStoreNative({ layout = true, registration: suppli
       if (state.children !== 0 || (state.kind === 'lock' && locks.at(-1) !== state)) throw nativeError('SERVICE_PENDING', 'close_service_handle');
       const failing = closeFaults.has(closes);
       state.closed = true;
+      if (state === root) root = null;
       if (state.kind === 'lock') { locks.pop(); state.parent.children -= 1; }
       else if (state.kind === 'dir') state.parent.children -= 1;
       if (failing) throw nativeError('SERVICE_MANUAL_CLEANUP', 'close_service_handle', 0, true);
