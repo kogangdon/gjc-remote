@@ -43,6 +43,7 @@ import {
 } from '../shared/service-lifecycle-envelope.js';
 import {
   CONTROL, JSON_LIMITS, digest, exact, hash, invalid, jsonHash, linuxPath, require, same, tick, validateFirstInstallSnapshot,
+  validateInstallWitnessContinuity,
 } from './linux-first-install-snapshot.mjs';
 import { validateBundleInventory } from '../shared/deployment-envelope.js';
 import { canonicalServiceReceipt, REQUEST_LIMITS } from '../native-control/src/service-cli.js';
@@ -305,35 +306,13 @@ function startupWitness(value, candidate, binding, protectedState, original, fin
     }
     require(receipt.clientSocket.remotePort === 13791 && receipt.clientSocket.inode === original.trialSocketInode && receipt.clientSocket.inode !== receipt.peerSocket.inode &&
       receipt.clientSocket.localPort === receipt.peerSocket.remotePort && receipt.clientSocket.remotePort === receipt.peerSocket.localPort);
-    exact(receipt.events, ['registeredAtNs', 'registerOkAtNs', 'pingAtNs', 'pongAtNs']);
-    // Canonical JSON sorts object keys lexically, not in protocol order.
-    const sequence = ['registeredAtNs', 'registerOkAtNs', 'pingAtNs', 'pongAtNs'].map((key) => tick(receipt.events[key]));
-    require(sequence.every((at, index) => at > 0n && (index === 0 || at > sequence[index - 1])) &&
-      sequence.at(-1) <= tick(receipt.observedAtNs) && tick(receipt.observedAtNs) <= tick(receipt.expiresAtNs) &&
-      tick(receipt.expiresAtNs) - sequence[0] <= 60_000_000_000n);
-    exact(evidence, ['manager', 'originalBoundary', 'journalRecords']);
-    require(same(evidence.originalBoundary, { preStartCursor: trial.preStartCursor, boundaryMs: trial.boundaryMs, bootId: trial.bootId }) &&
-      receipt.originalBoundaryFingerprint === jsonHash(evidence.originalBoundary));
     exact(evidence.manager, ['unitName', 'bootId', 'invocationId', 'mainPid', 'activeState', 'subState', 'cgroupPath', 'cgroupIdentity',
       'releaseFingerprint', 'configurationFingerprint', 'resourceFingerprint', 'transactionFingerprint']);
     require(same(evidence.manager, { unitName: unit, bootId: trial.bootId, invocationId: original.invocationId, mainPid: original.pid, activeState: 'active', subState: 'running',
       cgroupPath: trial.cgroupPath, cgroupIdentity: trial.cgroupIdentity, releaseFingerprint: FIRST_INSTALL_FIXED.applicationFingerprint,
       configurationFingerprint: manifest.configurationFingerprint, resourceFingerprint: resource, transactionFingerprint: trial.transactionFingerprint }));
-    require(Array.isArray(evidence.journalRecords) && evidence.journalRecords.length >= 1 && evidence.journalRecords.length <= 256);
-    const cursors = new Set(); let last = 0n;
-    for (const event of evidence.journalRecords) {
-      exact(event, ['cursor', 'unitName', 'bootId', 'invocationId', 'pid', 'realtimeMs', 'monotonicUsec']);
-      require(typeof event.cursor === 'string' && event.cursor.length >= 1 && event.cursor.length <= 2048 && event.cursor !== trial.preStartCursor && !cursors.has(event.cursor) &&
-        event.unitName === unit && event.bootId === trial.bootId && event.invocationId === original.invocationId && event.pid === original.pid &&
-        number(event.realtimeMs) >= trial.boundaryMs && tick(event.monotonicUsec) >= last && tick(event.monotonicUsec) * 1000n <= tick(receipt.observedAtNs));
-      cursors.add(event.cursor); last = tick(event.monotonicUsec);
-    }
   }
-  require(value.applicationWitness.operationId === value.preEnableWitness.operationId &&
-    same(value.applicationWitness.events, value.preEnableWitness.events) && same(value.applicationWitness.daemon, value.preEnableWitness.daemon) &&
-    same(value.applicationWitness.peer, value.preEnableWitness.peer) && same(value.applicationWitness.clientSocket, value.preEnableWitness.clientSocket) &&
-    same(value.applicationWitness.peerSocket, value.preEnableWitness.peerSocket) &&
-    value.journalEvidence.journalRecords.every((entry) => value.preEnableJournalEvidence.journalRecords.some((actual) => same(actual, entry))));
+  validateInstallWitnessContinuity(value);
 }
 function retention(value, candidate, binding, original, protectedState, commands, stoppedAt) {
   exact(value, ['schemaVersion', 'kind', 'collectorSha256', 'owner', 'snapshots', 'operationCloseout']);

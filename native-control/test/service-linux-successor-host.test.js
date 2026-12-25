@@ -104,7 +104,10 @@ function makeSession(initial, events = [], { tamperFirst = false, mismatchReread
   return { session, state };
 }
 
-function ordinaryHost({ stopPoint = 'none', start = initialJournal(), events = [], sessionOptions = {} } = {}) {
+const sealed = ({ point, headFingerprint }) => ({ point, headFingerprint, headSha256: 'c'.repeat(64), durable: true });
+
+function ordinaryHost({ stopPoint = 'none', start = initialJournal(), events = [], sessionOptions = {},
+  checkpoint = sealed } = {}) {
   const { session, state } = makeSession(start, events, sessionOptions);
   const plan = updatePlan();
   const host = createLinuxSuccessorExecutionHost({
@@ -118,6 +121,12 @@ function ordinaryHost({ stopPoint = 'none', start = initialJournal(), events = [
       return rowFor(step).fenceHeadSha256;
     }),
     effects: updateEffects(events),
+    checkpoint: frozen(async (context) => {
+      events.push('checkpoint');
+      assert.equal(context.session.appendEntry, undefined);
+      assert.equal(context.headFingerprint, parseCanonicalJsonBytes(state.document, LIMITS).head.headFingerprint);
+      return checkpoint(context);
+    }),
   });
   return { host, session, state, events };
 }
@@ -196,8 +205,8 @@ function recoveryHost(point, events = [], { failCommit = false } = {}) {
       }),
       commitHandover: frozen(async ({ expectedHeadSha256, authorization, predecessorRetirement }) => {
         events.push('commit-handover');
-        return Object.freeze({ scope: 'recovery-handover-committed', point,
-          previousHeadSha256: expectedHeadSha256,
+        return Object.freeze({ scope: 'recovery-handover-committed', point, expectedHeadSha256,
+          previousHeadSha256: hash({ sampledAfter: expectedHeadSha256 }),
           headSha256: hash({ previousHeadSha256: expectedHeadSha256, delegationSha256: authorization.delegationSha256 }),
           recoveryDelegationSha256: authorization.delegationSha256,
           retirementFenceSha256: predecessorRetirement.retirementFenceSha256,
@@ -222,6 +231,7 @@ test('the execution host rejects a missing action effect instead of treating it 
     readJournalState: frozen(async () => initialJournal()),
     delegation: frozen(async () => Object.freeze({ authorityFingerprint: 'a'.repeat(64), stopPoint: 'none' })),
     preparePlan: frozen(async () => updatePlan()),
+    checkpoint: frozen(async () => null),
     fence: frozen(async () => 'b'.repeat(64)),
     effects: Object.freeze(effects),
   }), /effect/);
@@ -267,11 +277,27 @@ for (const [point, action] of [['R1', 'publish-release'], ['R2', 'stop-old']]) {
       entry.substep === 'observed');
     const persisted = parseCanonicalJsonBytes(setup.state.document, LIMITS).entries.at(-1);
     assert.equal(persisted.transactionFingerprint, observed.transactionFingerprint);
-    assert.equal(setup.events.slice(-5).join(','), 'read,fence,entry,head,read');
+    assert.equal(setup.events.slice(-6).join(','), 'read,fence,entry,head,read,checkpoint');
+    assert.equal(setup.events.filter((event) => event === 'checkpoint').length, 1);
     assert.equal(setup.events.includes(`effect:${action}`), true);
     assert.equal(setup.events.includes('effect:commit-floor'), point === 'R2');
   });
 }
+
+test('a stop without the observer\'s exact checkpoint receipt is ambiguous, not a planned hand-over', async () => {
+  for (const checkpoint of [
+    () => { throw new Error('response unavailable'); },
+    (context) => ({ ...sealed(context), durable: false }),
+    (context) => ({ ...sealed(context), point: 'R2' }),
+    (context) => ({ ...sealed(context), headFingerprint: 'd'.repeat(64) }),
+  ]) {
+    const setup = ordinaryHost({ stopPoint: 'R1', checkpoint });
+    await assert.rejects(setup.host.update(Object.freeze({}), Object.freeze({})), (error) =>
+      error.code === 'SERVICE_PENDING' && error.ambiguous === true && error.writes > 0);
+    assert.equal(setup.events.filter((event) => event === 'checkpoint').length, 1);
+    assert.equal(setup.events.includes('effect:commit-floor'), false);
+  }
+});
 
 test('a failed durable reread cannot be reported as a successful or planned hand-over', async () => {
   const setup = ordinaryHost({ stopPoint: 'R1', sessionOptions: { mismatchReread: true } });

@@ -4,7 +4,6 @@ import { createLinuxSuccessorObserver } from '../service-linux-successor-observe
 import { linuxSuccessorEvidenceDigest } from '../linux-successor-evidence.mjs';
 import { createLinuxSuccessorRetirement } from '../linux-successor-retirement.mjs';
 import { LINUX_SUCCESSOR_JOURNAL_RANGE_DAEMON_UNIT as UNIT } from '../linux-successor-journal-range.mjs';
-import { canonicalJsonBytes } from '../../shared/strict-json.js';
 import { buildServiceJournalHead } from '../../shared/service-lifecycle-envelope.js';
 
 const CODE = 'LINUX_SUCCESSOR_RETIREMENT_REFUSED';
@@ -147,8 +146,8 @@ async function appendStepFence(observer, state, action, substep) {
   const { operation, ...identity } = TX;
   const head = buildServiceJournalHead({ ...identity, serviceKey: SCOPE.serviceKey, component: 'daemon',
     platform: 'linux', architecture: 'x64', sequence, transactionFingerprint, previousJournalFingerprint: state.previous });
-  state.journal.head = { bytes: canonicalJsonBytes(head) };
-  state.journal.entries.push({ sequence, bytes: canonicalJsonBytes({ ...body, transactionFingerprint }) });
+  state.journal.head = head;
+  state.journal.tail = [...state.journal.tail, { ...body, transactionFingerprint }].slice(-4);
   state.previous = transactionFingerprint;
 }
 
@@ -160,9 +159,10 @@ function makeFixture({ verify = true, sendFails = false, forced = false } = {}) 
     running: true,
     rows: [],
     sequence: 2,
-    journal: { pending: null, entries: [{ sequence: 1 }] },
+    journal: { head: null, tail: [], pending: null },
     previous: '1'.repeat(64),
     ordinal: 1,
+    managerState: {},
     sent: [],
   };
   state.store = store;
@@ -181,7 +181,7 @@ function makeFixture({ verify = true, sendFails = false, forced = false } = {}) 
       };
     },
     readSample: () => ({
-      manager: manager(state.running),
+      manager: { ...manager(state.running), ...(state.running ? state.managerState : {}) },
       managerLogLevel: 'info',
       unitLogLevelMax: '-1',
       process: state.running ? { pid: 4242, startTicks: '90001' } : null,
@@ -250,8 +250,7 @@ function makeFixture({ verify = true, sendFails = false, forced = false } = {}) 
       return { retirementCommitment: hash({ statement: envelope.body, closedAtNs }), closedAtNs };
     },
   };
-  const retirement = createLinuxSuccessorRetirement({ observer, observerClient, readChain: () => store.records,
-    readLockedJournal: () => state.journal });
+  const retirement = createLinuxSuccessorRetirement({ observer, observerClient, readChain: () => store.records });
 
   async function begin() {
     await observer.sampleFence();
@@ -313,14 +312,14 @@ test('retirement waits until announcement plus 65 seconds and keeps the first el
   assert.equal(fixture.receipt.headSha256, hash(fixture.store.records.find(record => record.kind === 'registry-stop')));
 
   await fixture.sampleAtNs(64n * S);
-  const waiting = await fixture.retirement.retire({ stopCommitment: fixture.receipt.stopCommitment });
+  const waiting = await fixture.retirement.retire({ stopCommitment: fixture.receipt.stopCommitment, journal: fixture.state.journal });
   assert.deepEqual(waiting, {
     pending: true, retryable: true, phase: 'waiting-for-quiet', stopCommitment: fixture.receipt.stopCommitment,
   });
   assert.equal(fixture.state.sent.length, 0);
 
   await fixture.sampleAtNs(65n * S);
-  const ack = await fixture.retirement.retire({ stopCommitment: fixture.receipt.stopCommitment });
+  const ack = await fixture.retirement.retire({ stopCommitment: fixture.receipt.stopCommitment, journal: fixture.state.journal });
   assert.equal(ack.stopCommitment, fixture.receipt.stopCommitment);
   assert.equal(ack.response.closedAtNs, String(BigInt(fixture.stopResponse.stopExpectedAtNs) + 5n * S));
   assert.equal(ack.request.dispatchAtNs, fixture.stopResponse.stopExpectedAtNs);
@@ -358,34 +357,56 @@ test('retirement waits until announcement plus 65 seconds and keeps the first el
   assert.equal(fixture.state.sent.length, 1);
   assert.equal(JSON.stringify(fixture.store.records).includes(MAC), false);
   assert.equal(JSON.stringify(fixture.store.records).includes('8'.repeat(64)), false);
-  assert.deepEqual(await fixture.retirement.retire({ stopCommitment: fixture.receipt.stopCommitment }), ack);
+  assert.deepEqual(await fixture.retirement.retire({ stopCommitment: fixture.receipt.stopCommitment, journal: fixture.state.journal }), ack);
+  assert.equal(fixture.state.sent.length, 1);
+});
+
+test('samples taken while the announced stop is in progress count as alive', async () => {
+  const fixture = makeFixture();
+  const receipt = await fixture.begin();
+  fixture.state.managerState = { ActiveState: 'deactivating', SubState: 'stop-sigterm' };
+  await fixture.sampleAtNs(100_000_000n);
+  await fixture.finishActionFences();
+  for (let offsetMs = 500; offsetMs <= 31_100; offsetMs += 900) await fixture.sampleAtNs(BigInt(offsetMs) * 1_000_000n);
+  for (const seconds of [40n, 49n, 58n, 65n]) await fixture.sampleAtNs(seconds * S);
+  const ack = await fixture.retirement.retire({ stopCommitment: receipt.stopCommitment, journal: fixture.state.journal });
+  const exit = fixture.store.records.find(record => record.kind === 'sample' && record.process === null);
+  assert.equal(ack.request.exitedAtNs, exit.monotonicAfterNs);
   assert.equal(fixture.state.sent.length, 1);
 });
 
 test('a proposed action without a settled locked journal cannot retire', async () => {
   const fixture = await prepareQuietFixture();
   await fixture.sampleAtNs(65n * S);
-  fixture.state.journal.pending = fixture.state.journal.entries.at(-1);
-  await assert.rejects(fixture.retirement.retire({ stopCommitment: fixture.receipt.stopCommitment }), { message: CODE });
+  const { head, tail } = fixture.state.journal;
+  for (const journal of [
+    { head, tail: tail.slice(1), pending: null },
+    { head, tail: [...tail.slice(0, 3), { ...tail[3], ordinal: tail[3].ordinal + 1 }], pending: null },
+    { head: { ...head, sequence: head.sequence + 1 }, tail, pending: null },
+  ]) {
+    await assert.rejects(fixture.retirement.retire({ stopCommitment: fixture.receipt.stopCommitment, journal }));
+  }
+  fixture.state.journal.pending = tail.at(-1);
+  await assert.rejects(fixture.retirement.retire({ stopCommitment: fixture.receipt.stopCommitment, journal: fixture.state.journal }), { message: CODE });
   assert.equal(fixture.state.sent.length, 0);
 });
 
 test('forced PID 1 evidence is refused without reaching the peer', async () => {
   const fixture = await prepareQuietFixture({ forced: true });
   await fixture.sampleAtNs(65n * S);
-  await assert.rejects(fixture.retirement.retire({ stopCommitment: fixture.receipt.stopCommitment }), { message: CODE });
+  await assert.rejects(fixture.retirement.retire({ stopCommitment: fixture.receipt.stopCommitment, journal: fixture.state.journal }), { message: CODE });
   assert.equal(fixture.state.sent.length, 0);
 });
 
 test('an ambiguous retirement send becomes terminal pending and is never retransmitted', async () => {
   const fixture = await prepareQuietFixture({ sendFails: true });
   await fixture.sampleAtNs(65n * S);
-  const first = await fixture.retirement.retire({ stopCommitment: fixture.receipt.stopCommitment });
+  const first = await fixture.retirement.retire({ stopCommitment: fixture.receipt.stopCommitment, journal: fixture.state.journal });
   assert.deepEqual(first, {
     pending: true, retryable: false, phase: 'acknowledgement-unknown', stopCommitment: fixture.receipt.stopCommitment,
   });
   fixture.state.mono += S;
-  const second = await fixture.retirement.retire({ stopCommitment: fixture.receipt.stopCommitment });
+  const second = await fixture.retirement.retire({ stopCommitment: fixture.receipt.stopCommitment, journal: fixture.state.journal });
   assert.deepEqual(second, first);
   assert.equal(fixture.state.sent.length, 1);
 });
@@ -401,6 +422,6 @@ test('a sample gap wider than one second is refused without acknowledging the st
   await fixture.sampleAtNs(49n * S);
   await fixture.sampleAtNs(58n * S);
   await fixture.sampleAtNs(65n * S);
-  await assert.rejects(fixture.retirement.retire({ stopCommitment: receipt.stopCommitment }), { message: CODE });
+  await assert.rejects(fixture.retirement.retire({ stopCommitment: receipt.stopCommitment, journal: fixture.state.journal }), { message: CODE });
   assert.equal(fixture.state.sent.length, 0);
 });

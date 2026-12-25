@@ -1,9 +1,12 @@
 """Validate systemd's one observer listener and exec the pinned G1 Node."""
+import errno
+import fcntl
 import hashlib
 import os
 import re
 import socket
 import stat
+import struct
 import sys
 from pathlib import Path
 
@@ -12,7 +15,10 @@ NODE_SHA256 = 'e9808148eec2028d0274b28cd495aa871c8d0b4982a1f600187664e903f98d0f'
 ENTRYPOINT = Path('/opt/gjc-successor/management/scripts/start-linux-successor-registry.mjs')
 LAUNCHER = Path('/opt/gjc-successor/management/scripts/linux-successor-registry-exec.py')
 LISTENER = '/run/gjc-successor/retire/registry.sock'
-CREDENTIAL_NAMES = {'daemon', 'ipc', 'transition', 'observer', 'plan'}
+CREDENTIAL_LIMITS = {'daemon': 4096, 'ipc': 32, 'transition': 32, 'observer': 32, 'plan': 65536}
+# Linux POSIX ACL xattr v2: owner, named user, group, mask, other.
+EXPECTED_ACL = struct.pack('<I', 2) + b''.join(struct.pack('<HHI', tag, mode, uid) for tag, mode, uid in (
+    (1, 4, 0xffffffff), (2, 4, 999), (4, 0, 0xffffffff), (16, 4, 0xffffffff), (32, 0, 0xffffffff)))
 
 
 def require(value):
@@ -64,7 +70,7 @@ def pinned_node():
 
 def credentials_directory():
     value = os.environ.get('CREDENTIALS_DIRECTORY', '')
-    require(value.startswith('/run/credentials/') and '\x00' not in value and '\n' not in value and '\r' not in value)
+    require(value == '/run/credentials/gjc-first-install-registry.service')
     path = Path(value)
     require(path.resolve(strict=True) == path)
     current = Path('/')
@@ -80,12 +86,57 @@ def credentials_directory():
             require(stat.S_ISDIR(entry.st_mode) and entry.st_uid == 0)
     require(os.access(path, os.R_OK | os.X_OK))
     names = set(os.listdir(path))
-    require(names == CREDENTIAL_NAMES)
-    for name in CREDENTIAL_NAMES:
-        entry = (path / name).lstat()
-        require(stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1 and not entry.st_mode & 0o077 and
-                os.access(path / name, os.R_OK))
-    return str(path)
+    require(names == set(CREDENTIAL_LIMITS))
+    return path
+
+
+def read_credential(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        entry = os.fstat(fd)
+        require(stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1 and 0 < entry.st_size <= limit)
+        require(os.fstatvfs(fd).f_flag & os.ST_RDONLY)
+        try:
+            acl = os.getxattr(fd, 'system.posix_acl_access')
+        except OSError as error:
+            if error.errno not in (errno.ENODATA, errno.EOPNOTSUPP):
+                raise
+            acl = None
+        owner = (entry.st_uid, entry.st_gid, stat.S_IMODE(entry.st_mode))
+        require((owner == (0, 0, 0o440) and acl == EXPECTED_ACL) or
+                (owner == (999, 989, 0o400) and acl is None))
+        data = os.read(fd, limit + 1)
+        require(len(data) == entry.st_size and not os.read(fd, 1))
+        for current in (os.fstat(fd), path.lstat()):
+            require(os.path.samestat(entry, current) and current.st_ctime_ns == entry.st_ctime_ns and
+                    current.st_mtime_ns == entry.st_mtime_ns and current.st_size == entry.st_size)
+        return data
+    finally:
+        os.close(fd)
+
+
+def sealed_credentials(directory):
+    # No key or key digest in argv, environment, logs or the filesystem.
+    fd = os.memfd_create('gjc-registry', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        require(fd == 4)
+        os.fchmod(fd, 0o400)
+        for name, limit in CREDENTIAL_LIMITS.items():
+            data = read_credential(directory / name, limit)
+            require(os.write(fd, struct.pack('>I', len(data)) + data) == len(data) + 4)
+        seals = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
+        require(fcntl.fcntl(fd, fcntl.F_GET_SEALS) == seals)
+        ro = os.open('/proc/self/fd/4', os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            require(os.path.samestat(os.fstat(fd), os.fstat(ro)))
+            os.dup2(ro, fd, inheritable=True)
+        finally:
+            os.close(ro)
+        return os.fstat(fd)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def activated_listener():
@@ -102,7 +153,7 @@ def activated_listener():
         inherited.add(fd)
     require(inherited == {'0', '1', '2', '3'})
     descriptor = 3
-    handle = socket.socket(family=socket.AF_UNIX, type=socket.SOCK_STREAM, fileno=descriptor)
+    handle = socket.socket(fileno=descriptor)
     try:
         require(handle.family == socket.AF_UNIX and handle.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_STREAM and
                 handle.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1 and handle.getsockname() == LISTENER)
@@ -117,10 +168,9 @@ def activated_listener():
                 flags is not None and (int(flags.group(1), 8) & os.O_ACCMODE) == os.O_RDWR and
                 inode is not None and int(inode.group(1)) == before.st_ino)
         os.set_inheritable(descriptor, True)
-        return handle.detach()
-    except BaseException:
+        return before
+    finally:
         handle.detach()
-        raise
 
 
 def main():
@@ -132,14 +182,16 @@ def main():
     protected_path(ENTRYPOINT)
     credentials = credentials_directory()
     pinned_node()
-    activated_listener()
+    listener = activated_listener()
+    sealed = sealed_credentials(credentials)
     environment = {
         'PATH': '/usr/bin:/bin',
         'HOME': '/nonexistent',
         'LANG': 'C',
         'LC_ALL': 'C',
         'TZ': 'UTC',
-        'CREDENTIALS_DIRECTORY': credentials,
+        'GJC_LISTENER_ID': f'{listener.st_dev}:{listener.st_ino}',
+        'GJC_HANDOFF_ID': f'{sealed.st_dev}:{sealed.st_ino}',
         'LISTEN_PID': str(os.getpid()),
         'LISTEN_FDS': '1',
         'LISTEN_FDNAMES': 'observer',

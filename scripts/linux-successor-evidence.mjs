@@ -594,7 +594,14 @@ function checkPhysicalEffects(chain, ctx, stepFences) {
           observed.manager.Restart === 'on-failure' && observed.manager.NeedDaemonReload === 'yes' &&
           physicalEqualExcept(intent, observed, ['dropin'], ['NeedDaemonReload'])); // rule:suppress-old-observed
         break;
+      // The stopped unit is unloaded: PID 1 reads it from disk for every query, so
+      // no reload is ever pending until the next start (ADR 0006).
       case 'publish-trial':
+        check(intent.manager.Restart === 'no' && intent.manager.NeedDaemonReload === 'no' &&
+          intent.objects.dropin !== null && !same(intent.objects.dropin, observed.objects.dropin) &&
+          observed.objects.dropin !== null &&
+          physicalEqualExcept(intent, observed, ['dropin'])); // rule:publish-trial-observed
+        break;
       case 'arm-restart':
         check(intent.manager.Restart === 'no' && intent.manager.NeedDaemonReload === 'no' &&
           intent.objects.dropin !== null && !same(intent.objects.dropin, observed.objects.dropin) &&
@@ -608,9 +615,8 @@ function checkPhysicalEffects(chain, ctx, stepFences) {
           physicalEqualExcept(intent, observed, [], ['Restart', 'NeedDaemonReload'])); // rule:reload-old-observed
         break;
       case 'reload-trial':
-        check(intent.manager.Restart === 'no' && intent.manager.NeedDaemonReload === 'yes' &&
-          observed.manager.Restart === 'no' && observed.manager.NeedDaemonReload === 'no' &&
-          physicalEqualExcept(intent, observed, [], ['NeedDaemonReload'])); // rule:reload-trial-observed
+        check(intent.manager.Restart === 'no' && intent.manager.NeedDaemonReload === 'no' &&
+          physicalEqualExcept(intent, observed)); // rule:reload-trial-observed
         break;
       case 'reload-restart':
         check(intent.manager.Restart === 'no' && intent.manager.NeedDaemonReload === 'yes' &&
@@ -623,17 +629,17 @@ function checkPhysicalEffects(chain, ctx, stepFences) {
         break;
       case 'remove-dropin':
         check(intent.objects.dropin !== null && observed.objects.dropin === null &&
-          observed.manager.Restart === intent.manager.Restart && observed.manager.NeedDaemonReload === 'yes' &&
-          physicalEqualExcept(intent, observed, ['dropin'], ['NeedDaemonReload'])); // rule:remove-dropin-observed
+          intent.manager.Restart === 'no' && intent.manager.NeedDaemonReload === 'no' &&
+          observed.manager.Restart === 'on-failure' &&
+          physicalEqualExcept(intent, observed, ['dropin'], ['Restart'])); // rule:remove-dropin-observed
         break;
       case 'reload-removed':
-        check(intent.manager.Restart === 'no' && intent.manager.NeedDaemonReload === 'yes' &&
-          ((observed.manager.LoadState === 'loaded' && observed.manager.Restart === 'on-failure') ||
-           (observed.manager.LoadState === 'not-found' && observed.manager.Restart === 'no')) &&
-          observed.manager.NeedDaemonReload === 'no' && observed.manager.MainPID === '0' &&
+        // The shared template stays, so the instance is still loadable.
+        check(intent.manager.Restart === 'on-failure' && intent.manager.NeedDaemonReload === 'no' &&
+          observed.manager.LoadState === 'loaded' && observed.manager.MainPID === '0' &&
           observed.process === null && !observed.cgroupExists && observed.objects.dropin === null &&
           observed.objects.enablementLink === null &&
-          physicalEqualExcept(intent, observed, [], ['Restart', 'NeedDaemonReload'])); // rule:reload-removed-observed
+          physicalEqualExcept(intent, observed)); // rule:reload-removed-observed
         break;
       default:
         break;
@@ -791,7 +797,11 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
           m.ControlGroup === '' && m.UnitFileState === ''); // rule:unloaded-manager-consistent
       }
     } else {
-      check(m.LoadState === 'loaded' && m.ActiveState === 'active' && m.SubState === 'running' && s.cgroupExists &&
+      // PID 1 reports an announced stop as deactivating until the process exits.
+      const terminating = m.ActiveState === 'deactivating' && m.SubState === 'stop-sigterm' &&
+        cur !== null && cur.stop !== null && cur.F === null && m.InvocationID === cur.inv;
+      check(m.LoadState === 'loaded' && s.cgroupExists &&
+        ((m.ActiveState === 'active' && m.SubState === 'running') || terminating) &&
         m.MainPID === String(s.process.pid) && m.ExecMainPID === String(s.process.pid) &&
         m.ControlGroup === `/system.slice/${ctx.unit}`); // rule:present-manager-consistent
     }
@@ -1045,7 +1055,8 @@ function walk(chain, fences, journal, recovery, ctx, checkpoint) {
       item.row.INVOCATION_ID === predecessor.invocationId && abnormalControllerExit(item.row));
     check(start !== undefined && start.eventNs < chain[checkpoint.marker.i].mono &&
       exited !== undefined && exited.eventNs >= chain[checkpoint.marker.i].mono &&
-      exited.k === fences.find(fence => fence.excerpt === retirement.i - 1)?.k &&
+      // A background sample may read the exit row before the cgroup is gone.
+      exited.k <= fences.find(fence => fence.excerpt === retirement.i - 1)?.k &&
       exited.eventNs <= chain[retirement.i - 2].mono + 999n); // rule:controller-pid1-abnormal-retirement
   }
   return { stops: stops.length, retirements, starts: epochs.length - 1, epochs: epochs.length, samples: samples.length,

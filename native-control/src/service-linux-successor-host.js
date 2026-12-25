@@ -29,13 +29,14 @@ const ROLLBACK = Object.freeze(['verify-publications', ...COMMON, 'publish-trial
 const UNINSTALL = Object.freeze([...COMMON, 'publish-tombstone', 'remove-dropin', 'remove-directory', 'reload-removed',
   'verify-instance-absent', 'remove-startup', 'remove-previous-manifest', 'remove-previous-resource',
   'remove-current-manifest', 'remove-current-resource', 'release-references']);
-const OPERATION_ACTIONS = Object.freeze({
+export const LINUX_SUCCESSOR_OPERATION_ACTIONS = Object.freeze({
   update: UPDATE,
   rollback: ROLLBACK,
   uninstall: UNINSTALL,
   recover: UPDATE,
 });
 const NORMAL_KEYS = Object.freeze(['operation', 'withSession', 'readJournalState', 'fence', 'delegation', 'preparePlan', 'effects']);
+const UPDATE_KEYS = Object.freeze([...NORMAL_KEYS, 'checkpoint']);
 const RECOVERY_KEYS = Object.freeze(['operation', 'withSession', 'readJournalState', 'fence', 'effects', 'recovery']);
 const RECOVERY_DEPENDENCY_KEYS = Object.freeze([
   'readBoundary', 'readHandoverBoundary', 'authenticateDelegation', 'commitHandover', 'revalidatePublications',
@@ -258,14 +259,14 @@ function invoke(fn, receiver, ...args) {
 function createHost(input) {
   if (!plain(input) || !OPERATIONS.includes(input.operation)) throw new TypeError('invalid Linux successor host operation');
   const operation = input.operation;
-  const keys = operation === 'recover' ? RECOVERY_KEYS : NORMAL_KEYS;
+  const keys = operation === 'recover' ? RECOVERY_KEYS : operation === 'update' ? UPDATE_KEYS : NORMAL_KEYS;
   const config = dataFields(input, keys);
   if (config === null || config.operation !== operation || !frozenFunction(config.withSession) ||
       !frozenFunction(config.readJournalState) || !frozenFunction(config.fence)) {
     throw new TypeError('invalid Linux successor host dependencies');
   }
 
-  const requiredActions = [...new Set(OPERATION_ACTIONS[operation])];
+  const requiredActions = [...new Set(LINUX_SUCCESSOR_OPERATION_ACTIONS[operation])];
   const effects = dataFields(config.effects, requiredActions, true);
   if (effects === null || requiredActions.some((action) => !frozenFunction(effects[action]))) {
     throw new TypeError('Linux successor host requires every operation-scoped effect');
@@ -277,6 +278,9 @@ function createHost(input) {
   }
   if (operation !== 'recover' && (!frozenFunction(config.delegation) || !frozenFunction(config.preparePlan))) {
     throw new TypeError('Linux successor operation requires a delegation and plan provider');
+  }
+  if (operation === 'update' && !frozenFunction(config.checkpoint)) {
+    throw new TypeError('Linux successor update requires a checkpoint provider');
   }
 
   async function withSession(context, callback) {
@@ -369,6 +373,17 @@ function createHost(input) {
     return { document: durableDocument, retained: durableRetained };
   }
 
+  // Recovery starts only from a checkpoint the observer sealed for this exact
+  // head. Without that receipt the stop is not a planned hand-over.
+  async function sealCheckpoint({ request, authority, session, point, document }) {
+    const { headFingerprint } = parseCanonicalJsonBytes(document, LIMITS).head;
+    const sealed = dataFields(await invoke(config.checkpoint, config, Object.freeze({
+      request, authority, session: scopedSession(session), point, headFingerprint,
+    })), ['point', 'headFingerprint', 'headSha256', 'durable']);
+    if (sealed === null || sealed.point !== point || sealed.headFingerprint !== headFingerprint ||
+        typeof sealed.headSha256 !== 'string' || !HASH.test(sealed.headSha256) || sealed.durable !== true) throw failure();
+  }
+
   async function executeJournal({ request, authority, session, journalOperation, stopPoint, authorityFingerprint,
     publicationRevalidation = null, handoverCommit = null, expectedNext = null, priorWrites = 0 }) {
     const writesRef = { value: priorWrites };
@@ -439,6 +454,7 @@ function createHost(input) {
       if (journalOperation === 'update' && actualNext.substep === 'observed' &&
           ((stopPoint === 'R1' && actualNext.action === 'publish-release') ||
            (stopPoint === 'R2' && actualNext.action === 'stop-old'))) {
+        await protectAsync(() => sealCheckpoint({ request, authority, session, point: stopPoint, document }));
         throw failure('SERVICE_PENDING', writesRef.value, false);
       }
       if (actualNext.action === 'committed' && actualNext.substep === 'observed') {
@@ -612,10 +628,13 @@ function createHost(input) {
         authorization: fields.authorization, predecessorRetirement: fields.predecessorRetirement,
         session: scopedSession(fields.session), expectedHeadSha256: handover.casHeadSha256,
       }));
-      const committedFields = dataFields(handoverCommitResult, ['scope', 'point', 'previousHeadSha256', 'headSha256',
+      // Background samples keep extending the chain, so the record's actual
+      // predecessor may be later than the head verified under these locks.
+      const committedFields = dataFields(handoverCommitResult, ['scope', 'point', 'expectedHeadSha256', 'previousHeadSha256', 'headSha256',
         'recoveryDelegationSha256', 'retirementFenceSha256', 'durable', 'writes', 'ambiguous'], true);
       if (committedFields === null || committedFields.scope !== 'recovery-handover-committed' ||
-          committedFields.point !== precheck.point || committedFields.previousHeadSha256 !== handover.casHeadSha256 ||
+          committedFields.point !== precheck.point || committedFields.expectedHeadSha256 !== handover.casHeadSha256 ||
+          typeof committedFields.previousHeadSha256 !== 'string' || !HASH.test(committedFields.previousHeadSha256) ||
           typeof committedFields.headSha256 !== 'string' || !HASH.test(committedFields.headSha256) ||
           committedFields.headSha256 === committedFields.previousHeadSha256 ||
           committedFields.recoveryDelegationSha256 !== authorization.delegationSha256 ||
@@ -693,11 +712,13 @@ function createHost(input) {
 /**
  * Build a frozen operation-scoped host for the reviewed management copy.
  * Normal options bind `withSession`, `readJournalState`, `fence`, `effects`,
- * `delegation`, and `preparePlan`; recovery replaces the latter two with the
+ * `delegation`, and `preparePlan`, and for update also `checkpoint`, which must
+ * return the observer's durable receipt; recovery replaces those with the
  * `recovery` boundary/authentication/revalidation dependencies. Each effect
  * returns `{ evidence, writes, ambiguous }`; no omitted effect is a no-op.
- * Recovery's `commitHandover` is a single CAS against `expectedHeadSha256` and
- * must durably reread before returning its bound commit receipt.
+ * Recovery's `commitHandover` is sent once. The observer appends it only if
+ * `expectedHeadSha256` is in its chain with nothing but complete sample/excerpt
+ * pairs after it, and rereads durably before returning the bound receipt.
  * Callbacks receive a session view without `readJournal`, `appendEntry`, or
  * `close`; the host is the sole journal writer and session closer.
  * `withSession(context, callback)` must hold the exclusive session until its

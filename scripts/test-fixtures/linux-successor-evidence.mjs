@@ -94,7 +94,7 @@ function defaults(options) {
   return {
     spacing: 5n * S, fast: ms(500), exitDelay: ms(1500), quiet: 30n * S, closeAfter: ms(1200), retireLag: ms(50),
     checkpoint: null, controllerStarted: false, predecessor: null, rowEnd: null, fastStep: null, quietStep: null,
-    stayAlive: false, unloaded: true, retained: false,
+    stayAlive: false, unloaded: false, retained: false,
     skipStart: false, skipStop: false, afterSpacing: 5n * S, waitRegistry: true, processes: PROCESSES, extraStart: false, unseenStart: false,
     stoppingAt: null, stoppingStamp: null, retireAfterStart: false, startRowLate: false, earlyStartRow: false,
     ...options };
@@ -144,7 +144,6 @@ export function buildSuccessorEvidence(document, options = {}) {
     switch (entry.action) {
       case 'unlink-enable':
         physical.enablementLink = null;
-        physical.unitFileState = 'disabled';
         break;
       case 'suppress-old':
         changeDropin('suppress-old');
@@ -152,16 +151,14 @@ export function buildSuccessorEvidence(document, options = {}) {
         physical.needDaemonReload = 'yes';
         break;
       case 'reload-old':
-      case 'reload-trial':
-      case 'reload-removed':
         physical.needDaemonReload = 'no';
-        physical.restart = entry.action === 'reload-removed' && !o.unloaded ? 'on-failure' : 'no';
+        physical.restart = 'no';
+        physical.unitFileState = 'disabled';
         break;
       case 'publish-trial':
         changeDropin('publish-trial');
+        // The stopped unit is unloaded: no reload is pending after this change.
         physical.dropin.sha256 = (entry.operation === 'update' ? 'c' : 'b').repeat(64);
-        physical.needDaemonReload = 'yes';
-        physical.restart = 'no';
         break;
       case 'arm-restart':
         changeDropin('arm-restart');
@@ -173,11 +170,14 @@ export function buildSuccessorEvidence(document, options = {}) {
         break;
       case 'enable':
         physical.enablementLink = { ...OBJECTS.enablementLink, ino: '3001', sha256: sha('enablement link enabled') };
+        break;
+      case 'reload-enabled':
         physical.unitFileState = 'enabled';
         break;
       case 'remove-dropin':
+        // Only the template's own settings are left, visible at once.
         physical.dropin = null;
-        physical.needDaemonReload = 'yes';
+        physical.restart = 'on-failure';
         break;
       default:
         break;
@@ -295,6 +295,8 @@ export function buildSuccessorEvidence(document, options = {}) {
     const retiredRow = excerpt.records.find(item => item.UNIT === predecessor.unit && item.INVOCATION_ID === predecessor.invocationId &&
       item.MESSAGE_ID === MESSAGE_ID.processExit);
     if (!retiredRow) throw new Error('fixture: controller abnormal exit row was not sampled');
+    // A background sample can read the exit row before the retirement's own fence.
+    if (o.checkpoint.exitReadEarly) sample(lastAt + ms(3), running ? alive() : gone());
     const unitState = o.checkpoint.controllerLoadState ?? 'loaded';
     push('controller-retirement', lastAt + ms(1), { point, predecessor: { ...predecessor },
       loadState: unitState, activeState: unitState === 'not-found' ? 'inactive' : 'failed', mainPid: '0', process: null,
@@ -824,14 +826,14 @@ export function exerciseSuccessorEvidence({ documents, fenceRecordsByScenario })
     assert.equal(result.checkpoint.resumed, false);
     accepted++;
   };
-  const acceptContinuation = (point, prefix, controllerLoadState = 'loaded') => {
+  const acceptContinuation = (point, prefix, controllerLoadState = 'loaded', exitReadEarly = false) => {
     const baseOptions = { spacing: point === 'R1' ? 7n * S : 8n * S,
       checkpoint: { point, journal: { document: prefix[0], retained: prefix[1] }, continued: false } };
     const independent = buildSuccessorEvidence(prefix[0], baseOptions);
     const options = { spacing: baseOptions.spacing, checkpoint: { ...baseOptions.checkpoint, continued: true, controllerLoadState,
-      predecessor: independent.predecessor } };
+      exitReadEarly, predecessor: independent.predecessor } };
     const full = point === 'R1' ? documents.r1Full : documents.r2Full;
-    const built = controllerLoadState === 'loaded'
+    const built = controllerLoadState === 'loaded' && !exitReadEarly
       ? { ...fenceRecordsByScenario[point.toLowerCase()], journalPair: full, checkpointJournalPair: prefix,
         checkpointFenceHeadSha256: independent.checkpointFenceHeadSha256, predecessor: independent.predecessor,
         recoveryDelegationSha256: sha('recovery delegation') }
@@ -866,7 +868,23 @@ export function exerciseSuccessorEvidence({ documents, fenceRecordsByScenario })
 
   accept(documents.full);
   accept(documents.direct);
-  accept(documents.direct, { unloaded: false });
+  // The template is always installed, so a removed instance is never not-found.
+  reject(documents.direct, { unloaded: true });
+  // A reload that seems pending while the unit is stopped means that something
+  // still holds the old unit in memory.
+  const pendingReload = (pair, changed, reloaded, manager) => rejectLinkedMutation(pair, records => {
+    const sampleOf = action => {
+      const fence = records.findIndex(record => record.kind === 'step-fence' &&
+        record.nextEntryPosition.action === action && record.nextEntryPosition.substep === 'observed');
+      assert.ok(fence >= 2);
+      return fence - 2;
+    };
+    for (const record of records.slice(sampleOf(changed), sampleOf(reloaded))) {
+      if (record.kind === 'sample') Object.assign(record.manager, manager);
+    }
+  });
+  pendingReload(documents.full, 'publish-trial', 'reload-trial', { NeedDaemonReload: 'yes' });
+  pendingReload(documents.direct, 'remove-dropin', 'reload-removed', { NeedDaemonReload: 'yes', Restart: 'no' });
   rejectLinkedMutation(documents.full, records => {
     let changed = 0;
     for (const record of records) {
@@ -882,6 +900,7 @@ export function exerciseSuccessorEvidence({ documents, fenceRecordsByScenario })
   const r1 = acceptContinuation('R1', documents.r1);
   const r2 = acceptContinuation('R2', documents.r2);
   acceptContinuation('R2', documents.r2, 'not-found');
+  acceptContinuation('R1', documents.r1, 'loaded', true);
   acceptCheckpointOnly('R1', documents.r1);
   acceptCheckpointOnly('R2', documents.r2);
   accept(documents.full, { spacing: 10n * S });

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canonicalJsonBytes } from '../../shared/strict-json.js';
+import { canonicalJsonBytes, canonicalJsonHash } from '../../shared/strict-json.js';
 import { buildServicePlatformState, buildServiceStartupProof } from '../../shared/service-lifecycle-envelope.js';
 import { createLinuxSuccessorSystemdEffects } from '../src/service-linux-successor-systemd-effects.js';
 import { LINUX_SUCCESSOR_SERVICE_KEY } from '../src/service-linux-successor-command.js';
 import { linuxServiceUnitName } from '../src/service-linux.js';
+import { successorManager } from '../test-fixtures/successor-systemd-native.mjs';
 
 const hash = (digit) => digit.toString(16).padStart(2, '0').repeat(32);
 const nonce = 'a'.repeat(32);
@@ -43,30 +44,21 @@ function snapshot(objectKind, state, extra = {}) {
     objectKind,
     state,
     parentIdentity: { device: '1', inode: '2' },
-    containerIdentity: null,
+    containerIdentity: objectKind === 'daemon-dropin' && state !== 'parent-absent' ? { device: '1', inode: '3' } : null,
     bytes: state === 'file' ? Buffer.from(extra.bytes ?? 'old') : null,
     facts: {},
     target: state === 'symlink' ? extra.target : null,
   };
 }
 
+const mainProcess = Object.freeze({ pid: 77, parentPid: 1, startTime: '12', executable: '/usr/bin/node', owner: 'uid:0',
+  state: 'S', depth: 0 });
+const epochOf = ({ pid, startTime, executable, owner }) =>
+  canonicalJsonHash({ kind: 'linux-process-epoch/v1', pid, startTime, executable, owner });
+const epoch = epochOf(mainProcess);
+
 function cgroup(tree = hash(4)) {
-  return { identity: { device: '1', inode: '12' }, processes: [{ pid: 77 }], treeFingerprint: tree, processCount: 1 };
-}
-
-function runningManager(overrides = {}) {
-  return {
-    LoadState: 'loaded', UnitFileState: 'disabled', ActiveState: 'active', SubState: 'running',
-    InvocationID: '1'.repeat(32), MainPID: '77', Restart: 'on-failure', NeedDaemonReload: 'no',
-    ControlGroup: cgroupPath, ...overrides,
-  };
-}
-
-function stoppedManager(overrides = {}) {
-  return {
-    LoadState: 'loaded', UnitFileState: 'disabled', ActiveState: 'inactive', SubState: 'dead',
-    InvocationID: '', MainPID: '0', Restart: 'on-failure', NeedDaemonReload: 'no', ControlGroup: '', ...overrides,
-  };
+  return { identity: { device: '1', inode: '12' }, processes: [{ ...mainProcess }], treeFingerprint: tree, processCount: 1 };
 }
 
 function validTrial(state) {
@@ -92,26 +84,33 @@ function validTrial(state) {
   };
 }
 
-function makeRig({ operation: configuredOperation = operation, active = false, link = false,
-  restart = active ? 'on-failure' : 'no', needReload = 'no' } = {}) {
+function makeRig({ operation: configuredOperation = operation, active = false, link = false, trial = false,
+  restart = active ? 'on-failure' : 'no' } = {}) {
   const state = {
-    calls: [],
-    resourceFingerprint: hash(4),
+    calls: [], queries: 0, reloads: 0, foreign: [],
+    process: active ? { reported: true } : null,
+    get manager() { return successorManager(state); },
+    resourceFingerprint: trial ? plan.suppressedCandidate : hash(4),
     cgroup: active ? cgroup() : null,
-    manager: active ? runningManager({ Restart: restart, NeedDaemonReload: needReload })
-      : stoppedManager({ Restart: restart, NeedDaemonReload: needReload }),
     objects: {
       template: snapshot('daemon-template', 'file', { bytes: 'template' }),
       dropinDirectory: snapshot('daemon-dropin-directory', 'directory'),
-      dropin: snapshot('daemon-dropin', 'file', { bytes: dropinBytes(releaseOld, restart) }),
+      dropin: snapshot('daemon-dropin', 'file', { bytes: dropinBytes(trial ? releaseCandidate : releaseOld, restart) }),
       enablementLink: link ? snapshot('enablement-link', 'symlink', {
         target: '/etc/systemd/system/gjc-remote-daemon@.service',
       }) : snapshot('enablement-link', 'absent'),
       enablementDirectory: snapshot('enablement-directory', 'directory'),
     },
   };
-  const observe = () => ({ objects: state.objects, manager: state.manager, cgroup: state.cgroup,
-    resourceFingerprint: state.resourceFingerprint });
+  const load = () => {
+    state.loaded = { dropin: state.objects.dropin.state === 'file' ? state.objects.dropin.bytes.toString('utf8') : null,
+      linked: state.objects.enablementLink.state === 'symlink', foreign: [...state.foreign] };
+  };
+  load();
+  // The daemon's threads are seen running or sleeping at random.
+  const observe = () => ({ objects: { ...state.objects }, manager: state.manager, resourceFingerprint: state.resourceFingerprint,
+    cgroup: state.cgroup === null ? null : { ...state.cgroup, processes: state.cgroup.processes.map((process) =>
+      ({ ...process, state: (state.queries += 1) % 2 === 0 ? 'S' : 'R' })) } });
   const controller = Object.freeze({
     async observe() { state.calls.push('observe'); return observe(); },
     async unlinkEnablement(expected) {
@@ -126,32 +125,27 @@ function makeRig({ operation: configuredOperation = operation, active = false, l
       assert.equal(input.expected, state.objects.dropin);
       const content = dropinBytes(input.release, input.restart);
       state.objects.dropin = snapshot('daemon-dropin', 'file', { bytes: content });
-      state.manager = { ...state.manager, NeedDaemonReload: 'yes' };
       state.resourceFingerprint = input.restart === 'on-failure' ? hash(11)
         : input.release.applicationManifestFingerprint === hash(1) ? plan.suppressedOld : plan.suppressedCandidate;
       return { snapshot: state.objects.dropin, writes: 1 };
     },
     async reload() {
       state.calls.push('reload');
-      if (state.objects.dropin.state === 'file') {
-        const text = state.objects.dropin.bytes.toString('utf8');
-        state.manager = { ...state.manager,
-          Restart: text.includes('Restart=on-failure\n') ? 'on-failure' : 'no', NeedDaemonReload: 'no' };
-      } else {
-        state.manager = { ...state.manager, LoadState: 'not-found', UnitFileState: '', ActiveState: 'inactive',
-          SubState: 'dead', InvocationID: '', MainPID: '0', Restart: 'no', NeedDaemonReload: 'no', ControlGroup: '' };
-      }
+      state.reloads += 1;
+      load();
+      if (state.process !== null) state.process = { reported: false };
       return { code: 0, stdout: '', stderr: '', writes: 1 };
     },
     async stop() {
       state.calls.push('stop');
-      state.manager = stoppedManager({ Restart: state.manager.Restart, NeedDaemonReload: state.manager.NeedDaemonReload });
+      state.process = null;
       state.cgroup = null;
       return { code: 0, stdout: '', stderr: '', writes: 1 };
     },
     async start() {
       state.calls.push('start');
-      state.manager = runningManager({ Restart: state.manager.Restart, NeedDaemonReload: state.manager.NeedDaemonReload });
+      load();
+      state.process = { reported: true };
       state.cgroup = cgroup();
       return { code: 0, stdout: '', stderr: '', writes: 1 };
     },
@@ -167,7 +161,6 @@ function makeRig({ operation: configuredOperation = operation, active = false, l
       state.calls.push('remove-dropin');
       assert.equal(expected, state.objects.dropin);
       state.objects.dropin = snapshot('daemon-dropin', 'absent');
-      state.manager = { ...state.manager, NeedDaemonReload: 'yes' };
       state.resourceFingerprint = hash(12);
       return { snapshot: state.objects.dropin, writes: 1 };
     },
@@ -175,6 +168,7 @@ function makeRig({ operation: configuredOperation = operation, active = false, l
       state.calls.push('remove-directory');
       assert.equal(expected, state.objects.dropinDirectory);
       state.objects.dropinDirectory = snapshot('daemon-dropin-directory', 'absent');
+      state.objects.dropin = snapshot('daemon-dropin', 'parent-absent');
       return { snapshot: state.objects.dropinDirectory, writes: 2 };
     },
   });
@@ -200,7 +194,7 @@ function makeRig({ operation: configuredOperation = operation, active = false, l
   const resolveTrial = Object.freeze(async () => validTrial(state));
   const resolveRelease = Object.freeze(async (context) =>
     context.step.action === 'suppress-old' ? releaseOld : releaseCandidate);
-  const resolveStartEvidence = Object.freeze(async () => ({ startBoundaryMs: 100, processEpochFingerprint: hash(17) }));
+  const resolveStartEvidence = Object.freeze(async () => ({ startBoundaryMs: 100, processEpochFingerprint: epoch }));
   const resolveStartupEvidence = Object.freeze(async (_context, transaction, observed) => buildServiceStartupProof({
     component: 'daemon', serviceKey: LINUX_SUCCESSOR_SERVICE_KEY, platform: 'linux', architecture: 'x64',
     serviceGeneration, transactionId,
@@ -214,6 +208,7 @@ function makeRig({ operation: configuredOperation = operation, active = false, l
   }));
   const dependencies = { operation: configuredOperation, controller, witness, resolveTrial, resolveRelease };
   if (configuredOperation !== 'uninstall') {
+    dependencies.captureStartBoundary = Object.freeze(async () => ({ startBoundaryMs: 100 }));
     dependencies.resolveStartEvidence = resolveStartEvidence;
     dependencies.resolveStartupEvidence = resolveStartupEvidence;
   }
@@ -241,9 +236,9 @@ function makeContext(action, { expected = null, contextOperation = operation, ha
 }
 
 function makeStartupContext() {
-  const startEvidence = { startBoundaryMs: 100, processEpochFingerprint: hash(17) };
+  const startEvidence = { startBoundaryMs: 100, processEpochFingerprint: epoch };
   return makeContext('observe-startup', { extraEntries: [{
-    operation, serviceGeneration, transactionId, transactionNonce: nonce, transactionFingerprint, plan,
+    operation, serviceGeneration, transactionId, transactionNonce: nonce, transactionFingerprint: hash(10), plan,
     action: 'start-trial', substep: 'observed', evidence: startEvidence,
   }] });
 }
@@ -276,7 +271,7 @@ test('factory returns only operation-scoped, frozen systemd effects and rejects 
 });
 
 test('unlink-enable and suppress-old CAS against the observed object and verify the exact post-state', async () => {
-  const rig = makeRig({ link: true, restart: 'on-failure' });
+  const rig = makeRig({ active: true, link: true });
   const unlink = await rig.effects['unlink-enable'](makeContext('unlink-enable'));
   assert.match(unlink.evidence, /^[0-9a-f]{64}$/);
   assert.equal(unlink.writes, 1);
@@ -288,8 +283,9 @@ test('unlink-enable and suppress-old CAS against the observed object and verify 
 });
 
 test('reload-old is a real manager command and an in-instance retry only observes its completed state', async () => {
-  const rig = makeRig({ active: true, restart: 'on-failure', needReload: 'yes' });
-  rig.state.objects.dropin = snapshot('daemon-dropin', 'file', { bytes: dropinBytes(releaseOld, 'no') });
+  const rig = makeRig({ active: true, link: true });
+  await rig.effects['unlink-enable'](makeContext('unlink-enable'));
+  await rig.effects['suppress-old'](makeContext('suppress-old', { expected: plan.suppressedOld }));
   const context = makeContext('reload-old');
   const first = await rig.effects['reload-old'](context);
   const retry = await rig.effects['reload-old'](context);
@@ -320,20 +316,63 @@ test('stop-old delegates exactly one stop to the witness and R2 recovery never r
   assert.equal(recovery.witnessState.retire, 1);
 });
 
-test('start-trial validates the fixed start evidence before its sole manager start', async () => {
-  const rig = makeRig({ restart: 'no' });
-  const result = await rig.effects['start-trial'](makeContext('start-trial'));
-  assert.deepEqual(result.evidence, { startBoundaryMs: 100, processEpochFingerprint: hash(17) });
+test('start-trial fixes its boundary before the sole start and identifies the process after it', async () => {
+  const rig = makeRig({ trial: true });
+  const order = [];
+  const effects = createLinuxSuccessorSystemdEffects({ ...rig.dependencies,
+    captureStartBoundary: Object.freeze(async (_context, _transaction, before) => {
+      order.push(`boundary:${before.manager.MainPID !== '0'}`);
+      return { startBoundaryMs: 100 };
+    }),
+    resolveStartEvidence: Object.freeze(async () => {
+      order.push(`process:${rig.state.manager.MainPID !== '0'}`);
+      return { startBoundaryMs: 100, processEpochFingerprint: epoch };
+    }) });
+  const result = await effects['start-trial'](makeContext('start-trial'));
+  assert.deepEqual(order, ['boundary:false', 'process:true']);
+  assert.deepEqual(result.evidence, { startBoundaryMs: 100, processEpochFingerprint: epoch });
   assert.equal(result.writes, 1);
   assert.equal(rig.witnessState.arm, 1);
   assert.equal(rig.state.calls.filter((name) => name === 'start').length, 1);
 
-  const bad = makeRig({ restart: 'no' });
+  const bad = makeRig({ trial: true });
   const broken = createLinuxSuccessorSystemdEffects({ ...bad.dependencies,
-    resolveStartEvidence: Object.freeze(async () => ({ startBoundaryMs: -1, processEpochFingerprint: 'invalid' })) });
+    captureStartBoundary: Object.freeze(async () => ({ startBoundaryMs: -1 })) });
   await rejectEffect(broken['start-trial'](makeContext('start-trial')));
   assert.equal(bad.witnessState.arm, 0);
   assert.equal(bad.state.calls.includes('start'), false);
+
+  // After the start a missing or shifted identity is an unknown outcome.
+  // So is a well-formed fingerprint of any process but the observed main one.
+  for (const evidence of [null, { startBoundaryMs: 101, processEpochFingerprint: epoch },
+    { startBoundaryMs: 100, processEpochFingerprint: hash(17) },
+    { startBoundaryMs: 100, processEpochFingerprint: epochOf({ ...mainProcess, pid: 78 }) },
+    { startBoundaryMs: 100, processEpochFingerprint: epochOf({ ...mainProcess, executable: '/usr/lib/systemd/systemd-executor' }) }]) {
+    const late = makeRig({ trial: true });
+    const unknown = createLinuxSuccessorSystemdEffects({ ...late.dependencies,
+      resolveStartEvidence: Object.freeze(async () => evidence) });
+    await assert.rejects(unknown['start-trial'](makeContext('start-trial')), (error) =>
+      error.reason === 'start-evidence' && error.writes === 1 && error.ambiguous === true);
+    await assert.rejects(unknown['start-trial'](makeContext('start-trial')), (error) =>
+      error.reason === 'start-repeated' && error.writes === 1 && error.ambiguous === true);
+    assert.equal(late.state.calls.filter((name) => name === 'start').length, 1);
+  }
+
+  // A dependency that calls its own failure clean cannot undo the start.
+  const clean = () => { throw Object.assign(new Error('clean'), { writes: 0, ambiguous: false }); };
+  const lost = makeRig({ trial: true });
+  await assert.rejects(createLinuxSuccessorSystemdEffects({ ...lost.dependencies,
+    resolveStartEvidence: Object.freeze(async () => clean()) })['start-trial'](makeContext('start-trial')),
+  (error) => error.reason === 'start-evidence-dependency' && error.writes === 1 && error.ambiguous === true);
+  const unseen = makeRig({ trial: true });
+  const controller = Object.freeze({ ...unseen.controller,
+    async observe() { return unseen.state.calls.includes('start') ? clean() : unseen.controller.observe(); } });
+  await assert.rejects(createLinuxSuccessorSystemdEffects({ ...unseen.dependencies, controller })['start-trial'](
+    makeContext('start-trial')), (error) => error.reason === 'start-observation' && error.writes === 1 && error.ambiguous === true);
+
+  const alreadyRunning = makeRig({ active: true, restart: 'no' });
+  await rejectEffect(alreadyRunning.effects['start-trial'](makeContext('start-trial')));
+  assert.equal(alreadyRunning.state.calls.includes('start'), false);
 });
 
 test('observe-startup binds witness evidence, start evidence, transaction identity, and the service proof', async () => {
@@ -341,9 +380,18 @@ test('observe-startup binds witness evidence, start evidence, transaction identi
   const result = await rig.effects['observe-startup'](makeStartupContext());
   assert.equal(result.evidence.kind, 'service-startup-proof');
   assert.equal(result.evidence.applicationEvidenceFingerprint, hash(16));
-  assert.equal(result.evidence.processEpochFingerprint, hash(17));
+  assert.equal(result.evidence.processEpochFingerprint, epoch);
   assert.equal(result.writes, 0);
   assert.equal(rig.witnessState.observe, 1);
+
+  // A trial of another process or boundary never reaches the witness.
+  for (const change of [{ mainStartTime: '13' }, { executable: '/usr/bin/other' }, { boundaryMs: 101 }]) {
+    const other = makeRig({ active: true, restart: 'no' });
+    const effects = createLinuxSuccessorSystemdEffects({ ...other.dependencies,
+      resolveTrial: Object.freeze(async () => ({ ...validTrial(other.state), ...change })) });
+    await rejectEffect(effects['observe-startup'](makeStartupContext()));
+    assert.equal(other.witnessState.observe, 0);
+  }
 });
 
 test('trial activation, restart arming, enablement, and final reload stay bound to planned resource fingerprints', async () => {
@@ -355,7 +403,7 @@ test('trial activation, restart arming, enablement, and final reload stay bound 
   assert.match(trialReload.evidence, /^[0-9a-f]{64}$/);
   assert.equal(trialReload.writes, 1);
   const start = await rig.effects['start-trial'](makeContext('start-trial'));
-  assert.equal(start.evidence.processEpochFingerprint, hash(17));
+  assert.equal(start.evidence.processEpochFingerprint, epoch);
   const startup = await rig.effects['observe-startup'](makeStartupContext());
   assert.equal(startup.evidence.applicationEvidenceFingerprint, hash(16));
 
@@ -390,8 +438,73 @@ test('uninstall removes only the observed drop-in and directory, reloads, then v
   assert.equal(absent.writes, 0);
 });
 
+test('a change by another party between two steps is refused before the next mutation', async () => {
+  const publish = makeContext('publish-trial', { expected: plan.suppressedCandidate });
+  for (const [action, context, options, change] of [
+    // NeedDaemonReload shows none of these while the unit is stopped.
+    ['publish-trial', publish, {}, (state) => { state.foreign = ['/etc/systemd/system/other.conf']; }],
+    ['reload-trial', makeContext('reload-trial'), { trial: true }, (state) => { state.foreign = ['/run/other.conf']; }],
+    ['start-trial', makeContext('start-trial'), { trial: true }, (state) => { state.foreign = ['/run/other.conf']; }],
+    // Another template or drop-in content changes the measured resource.
+    ['reload-trial', makeContext('reload-trial'), { trial: true }, (state) => { state.resourceFingerprint = hash(20); }],
+    ['start-trial', makeContext('start-trial'), { trial: true }, (state) => { state.resourceFingerprint = hash(20); }],
+    // A pending reload means that something still holds the old unit in memory.
+    ['publish-trial', publish, {}, (state) => { state.held = 'yes'; }],
+    ['start-trial', makeContext('start-trial'), { trial: true }, (state) => { state.held = 'yes'; }],
+    // So does an invocation that is still remembered after the stop.
+    ['publish-trial', publish, {}, (state) => { state.retained = true; }],
+    ['start-trial', makeContext('start-trial'), { trial: true }, (state) => { state.retained = true; }],
+    // A running unit shows a foreign drop-in only as a pending reload.
+    ['unlink-enable', makeContext('unlink-enable'), { active: true, link: true }, (state) => { state.foreign = ['/run/other.conf']; }],
+    ['enable', makeContext('enable'), { active: true }, (state) => { state.foreign = ['/run/other.conf']; }],
+    // A foreign reload after the link was removed already shows it as disabled.
+    ['suppress-old', makeContext('suppress-old', { expected: plan.suppressedOld }), { active: true }, () => {}],
+  ]) {
+    const rig = makeRig(options);
+    change(rig.state);
+    await rejectEffect(rig.effects[action](context));
+    assert.deepEqual(rig.state.calls.filter((name) => name !== 'observe'), [], action);
+    assert.equal(rig.witnessState.arm, 0);
+  }
+
+  // Configuration that changes together with our own reload is refused as well.
+  const rig = makeRig({ trial: true });
+  const controller = Object.freeze({ ...rig.controller,
+    async reload() { rig.state.ignoreErrors = 'yes'; return rig.controller.reload(); } });
+  const effects = createLinuxSuccessorSystemdEffects({ ...rig.dependencies, controller });
+  await rejectEffect(effects['reload-trial'](makeContext('reload-trial')), { ambiguous: true, writes: 1 });
+
+  // A foreign drop-in that our own reload applies is seen only afterwards. The
+  // reload happened, so this is an unknown outcome and never a clean refusal.
+  const armed = makeRig({ active: true, restart: 'no' });
+  await armed.effects['arm-restart'](makeContext('arm-restart'));
+  armed.state.foreign = ['/run/other.conf'];
+  await assert.rejects(armed.effects['reload-restart'](makeContext('reload-restart')), (error) =>
+    error.reason === 'loaded-files' && error.writes === 1 && error.ambiguous === true);
+  assert.equal(armed.state.calls.filter((name) => name === 'reload').length, 1);
+});
+
+test('a reload without a visible effect is never repeated or taken as done after an unknown outcome', async () => {
+  const uninstalled = makeRig({ operation: 'uninstall', restart: 'no' });
+  const uninstall = (action) => makeContext(action, { contextOperation: 'uninstall' });
+  await uninstalled.effects['remove-dropin'](uninstall('remove-dropin'));
+  await uninstalled.effects['remove-directory'](uninstall('remove-directory'));
+  for (const [rig, context] of [[makeRig({ trial: true }), makeContext('reload-trial')],
+    [uninstalled, uninstall('reload-removed')]]) {
+    const { action } = context.step;
+    let reloads = 0;
+    const controller = Object.freeze({ ...rig.controller,
+      async reload() { reloads += 1; throw Object.assign(new Error('uncertain'), { writes: 1, ambiguous: true }); } });
+    const effects = createLinuxSuccessorSystemdEffects({ ...rig.dependencies, controller });
+    await rejectEffect(effects[action](context), { ambiguous: true, writes: 1 });
+    await assert.rejects(effects[action](context), (error) =>
+      error.reason === 'retry-observation-mismatch' && error.ambiguous === true);
+    assert.equal(reloads, 1);
+  }
+});
+
 test('ambiguous native results fail closed and never issue a second CAS', async () => {
-  const rig = makeRig({ link: true });
+  const rig = makeRig({ active: true, link: true });
   const original = rig.controller.unlinkEnablement;
   const controller = Object.freeze({ ...rig.controller,
     async unlinkEnablement(expected) {

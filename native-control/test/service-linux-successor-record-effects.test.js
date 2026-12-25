@@ -12,7 +12,7 @@ import {
   planLinuxSuccessorTransaction,
   projectLinuxSuccessorReferences,
 } from '../../scripts/linux-successor-journal.mjs';
-import { createLinuxSuccessorRecordEffects } from '../src/service-linux-successor-record-effects.js';
+import { createLinuxSuccessorRecordEffects, publishLinuxSuccessorStartup } from '../src/service-linux-successor-record-effects.js';
 
 const LIMITS = { maxBytes: 16 << 20, maxDepth: 48, maxNodes: 500000 };
 const ACTIONS = Object.freeze({
@@ -226,6 +226,22 @@ test('each record effect uses checker-derived evidence and CONTROL CAS/readback'
     assert.deepEqual(result, { evidence: row.evidence, writes: 1, ambiguous: false },
       `${row.operation}/${row.action}`);
     assert.equal(world.writes, 1, `${row.operation}/${row.action} writes once`);
+  }
+});
+
+test('each trial replaces the startup record that the later uninstall removes', () => {
+  const scenario = scenarios.get('full');
+  const trials = scenario.entries.map((row, index) => ({ row, index }))
+    .filter(({ row }) => row.action === 'observe-startup' && row.substep === 'observed');
+  assert.deepEqual(trials.map(({ row }) => row.operation), ['update', 'rollback']);
+  for (const { row, index } of trials) {
+    const world = worldBefore(scenario, index);
+    const session = sessionFor(world);
+    assert.ok(publishLinuxSuccessorStartup(session, row.evidence) > 0);
+    assert.ok(world.records.get('startup').bytes.equals(encode(row.evidence)));
+    // The same or an older generation never replaces the record.
+    assert.throws(() => publishLinuxSuccessorStartup(session, row.evidence),
+      { code: 'SERVICE_LINUX_SUCCESSOR_RECORD_EFFECT_REFUSED', writes: 0, ambiguous: false });
   }
 });
 

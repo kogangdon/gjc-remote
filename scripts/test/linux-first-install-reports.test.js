@@ -137,7 +137,7 @@ for (const createEnablementDirectory of [false, true]) {
     const journal = exerciseSuccessorJournal(f.documents['protected-running.json'].before, f.candidate,
       { fenceHeadSha256: fenceProvider.fenceHeadSha256 });
     const evidence = fenceProvider.finish(journal);
-    assert.deepEqual(exerciseSuccessorEvidence(evidence), { accepted: 12, rejected: 34 });
+    assert.deepEqual(exerciseSuccessorEvidence(evidence), { accepted: 12, rejected: 37 });
     checkRecoveryBoundary('R1', evidence, f);
     checkRecoveryBoundary('R2', evidence, f);
     const stepSample = (records, action, substep) => {
@@ -183,8 +183,11 @@ for (const createEnablementDirectory of [false, true]) {
     assert.ok(beforeRemoval.objects.dropin);
     assert.deepEqual(removed.objects.dropin, beforeRemoval.objects.dropin);
     assert.equal(removedObserved.objects.dropin, null);
+    // The stopped unit is unloaded: the template's settings show at once.
     assert.equal(removed.manager.NeedDaemonReload, 'no');
-    assert.equal(removedObserved.manager.NeedDaemonReload, 'yes');
+    assert.equal(removed.manager.Restart, 'no');
+    assert.equal(removedObserved.manager.NeedDaemonReload, 'no');
+    assert.equal(removedObserved.manager.Restart, 'on-failure');
   });
 }
 

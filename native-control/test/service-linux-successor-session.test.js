@@ -181,6 +181,21 @@ test('publication receipt is opaque, lease- and transaction-bound, and cannot be
   assert.equal(fake.openHandles(), 0);
 });
 
+test('each release has its own inspection bound', async (t) => {
+  const proof = createSuccessorLeaseProof();
+  const fake = createSuccessorStoreNative();
+  const session = proof.openLinuxSuccessorSession({ native: fake.native, ...fake.openInput() });
+  t.after(() => session.close());
+  const input = proof.receiptInput({ transactionId: 'tx-slow', transactionNonce: '1'.repeat(32),
+    preparedFingerprint: '3'.repeat(64), reserveObservedFingerprint: '4'.repeat(64),
+    publicationObservedFingerprint: '5'.repeat(64) });
+  // Two root listings per release: 1,000 s each, 2,000 s for the pair.
+  t.mock.method(performance, 'now', () => proof.externalRootInspections().length * 500_000);
+  const receipt = await session.withLease(() => proof.inspectLinuxSuccessorPublicationForSession(session, input));
+  assert.equal(Object.isFrozen(receipt), true);
+  assert.equal(performance.now(), 2_000_000);
+});
+
 test('isolated product pin, Linux SDK inspection, publication scan and receipt compose without verifier doubles', async (t) => {
   const trust = await createSuccessorLeaseTrustFixture();
   t.after(() => trust.dispose());

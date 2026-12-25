@@ -20,7 +20,7 @@ import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canonicalJsonBytes, canonicalJsonHash, parseCanonicalJsonBytes } from '../shared/strict-json.js';
 import { LINUX_PACKAGE_PROFILE } from '../shared/service-lifecycle-envelope.js';
-import { JSON_LIMITS, validateFirstInstallSnapshot } from './linux-first-install-snapshot.mjs';
+import { JSON_LIMITS, validateFirstInstallSnapshot, validateInstallWitnessContinuity } from './linux-first-install-snapshot.mjs';
 import { inspectLinuxSuccessorJournal } from './linux-successor-journal.mjs';
 import {
   LINUX_SUCCESSOR_EVIDENCE_PROFILE, linuxSuccessorEvidenceDigest,
@@ -84,6 +84,25 @@ function profileRecord(value, kind, index, previous, bootId, sampler) {
     requireValue(canonicalJsonHash(value.sampler, RECORD_LIMITS) === canonicalJsonHash(sampler, RECORD_LIMITS));
   }
 }
+/** Check one G1 snapshot against its boot and collector pins; shared with the live collector. */
+export function validateLinuxSuccessorG1Snapshot(snapshot, { bootId, collectorSha256 }) {
+  const manifest = snapshot.records?.manifest?.value;
+  const artifacts = snapshot.records?.references?.value?.current?.artifacts;
+  requireValue(Array.isArray(artifacts) && artifacts.length === 2);
+  const candidate = {
+    subjects: {
+      serviceKey: manifest?.serviceKey,
+      roles: manifest?.roles,
+      configuration: manifest?.configuration,
+    },
+    release: { treeFingerprint: artifacts[0].treeFingerprint },
+    template: { staged: { sha256: artifacts[1].artifactFingerprint } },
+  };
+  requireValue(candidate.subjects.roles?.management?.value === 'uid:1000' && snapshot.actor?.uid === 1000 &&
+    snapshot.actor?.codeSha256 === collectorSha256);
+  const binding = { collectors: { management: collectorSha256 }, evidenceProfile: LINUX_PACKAGE_PROFILE };
+  return { candidate, origin: validateFirstInstallSnapshot(snapshot, candidate, binding, bootId) };
+}
 function requireLinuxUid1000() {
   requireValue(process.platform === 'linux' && process.arch === 'x64' && typeof process.getuid === 'function' &&
     process.getuid() === 1000 && process.geteuid() === 1000);
@@ -131,24 +150,7 @@ export function collectLinuxSuccessorAnchor(input) {
       tick(snapshot.atBootNs) <= tick(sample.boottimeNs) && tick(snapshot.atBootNs) <= g1Boot &&
       g1Mono >= tick(excerpt.monotonicAfterNs) && g1Boot >= tick(excerpt.boottimeNs));
 
-    const manifest = snapshot.records?.manifest?.value;
-    const references = snapshot.records?.references?.value;
-    const current = references?.current;
-    const artifacts = current?.artifacts;
-    requireValue(Array.isArray(artifacts) && artifacts.length === 2);
-    const candidate = {
-      subjects: {
-        serviceKey: manifest?.serviceKey,
-        roles: manifest?.roles,
-        configuration: manifest?.configuration,
-      },
-      release: { treeFingerprint: artifacts[0].treeFingerprint },
-      template: { staged: { sha256: artifacts[1].artifactFingerprint } },
-    };
-    requireValue(candidate.subjects.roles?.management?.value === 'uid:1000' && snapshot.actor?.uid === 1000 &&
-      snapshot.actor?.codeSha256 === expected.collectorSha256);
-    const binding = { collectors: { management: expected.collectorSha256 }, evidenceProfile: LINUX_PACKAGE_PROFILE };
-    const origin = validateFirstInstallSnapshot(snapshot, candidate, binding, expected.bootId);
+    const { candidate, origin } = validateLinuxSuccessorG1Snapshot(snapshot, expected);
 
     const startup = snapshot.records.startup.value;
     const resource = snapshot.records.resource.value;
@@ -205,6 +207,7 @@ export function collectLinuxSuccessorAnchor(input) {
       sample.objects.template.sha256 === candidate.template.staged.sha256 &&
       sample.objects.enablementLink !== null && resource.platformResourceFingerprint === canonicalJsonHash(observedResource));
     const preEnableResource = canonicalJsonHash({ ...observedResource, enablementLink: 'absent' });
+    validateInstallWitnessContinuity(witness);
     for (const [receipt, journal, fingerprint] of [
       [witness.applicationWitness, witness.journalEvidence, trial.resourceFingerprint],
       [witness.preEnableWitness, witness.preEnableJournalEvidence, preEnableResource],

@@ -222,7 +222,8 @@ async function checkActivatedListener() {
   const inode = /^socket:\[([1-9][0-9]*)\]$/.exec(target);
   const flags = /^flags:\s+([0-7]+)$/m.exec(info);
   const fdInode = /^ino:\s+([0-9]+)$/m.exec(info);
-  if (!metadata.isSocket() || inode === null || inode[1] !== String(metadata.ino) ||
+  if (`${metadata.dev}:${metadata.ino}` !== process.env.GJC_LISTENER_ID ||
+      !metadata.isSocket() || inode === null || inode[1] !== String(metadata.ino) ||
       flags === null || (BigInt(`0o${flags[1]}`) & 3n) !== 2n || fdInode?.[1] !== String(metadata.ino)) refused();
   return Object.freeze({ target, dev: metadata.dev, ino: metadata.ino });
 }
@@ -699,15 +700,18 @@ async function start(input, activated = null) {
     ipcIdentity = identity(ipc);
     await checkIpc();
     if (activated !== null) {
+      const beforeListen = await checkActivatedListener();
+      if (beforeListen.target !== activatedListener.target) refused();
       observerServer = createServer(acceptControl('observer'));
       await new Promise((resolve, reject) => {
         observerServer.once('error', reject);
         observerServer.listen({ fd: 3 }, resolve);
       });
-      const listenerAddress = observerServer.address();
-      const listenerPath = typeof listenerAddress === 'string' ? listenerAddress :
-        listenerAddress?.address ?? listenerAddress?.path;
-      if (listenerPath !== LINUX_SUCCESSOR_ACTIVATED_PATHS.observer) refused();
+      // Node has no pipe name for listen({fd}). Compare the actual descriptor
+      // checked by the launcher, rather than the null Server.address().
+      const afterListen = await checkActivatedListener();
+      if (!observerServer.listening || afterListen.dev !== beforeListen.dev ||
+          afterListen.ino !== beforeListen.ino) refused();
     }
     const address = registry.wss.address();
     if (!address || typeof address === 'string' || address.address !== '127.0.0.1' ||

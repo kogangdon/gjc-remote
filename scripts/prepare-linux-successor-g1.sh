@@ -4,14 +4,15 @@
 # independently pinned values. `preflight` is read-only and never executes
 # candidate code. `run` repeats preflight and consumes the fixed stage once.
 #
-# Only these new guests are in scope: gjc-240-b-s2-01, gjc-240-b-s1a-01, and
+# Only these new guests are in scope: gjc-240-b-s2-02, gjc-240-b-s1a-02, and
 # gjc-240-b-s1b-01. Preparation is separate:
 # `prepare GUEST MACHINE_ID BOOT_ID --inputs ABSOLUTE_INPUTS --output NEW_PATH`.
 # It requires Linux x64, systemd PID 1, management UID/GID 1000, Node 26.12.1,
 # a reviewed offline input bundle, this checkout's existing verifier, and
 # /usr/bin/{cmp,dirname,uname}, /bin/pwd.
 #
-# Preflight/run require root, already provisioned isolated accounts, the
+# Preflight/run require root, already provisioned isolated accounts, the empty
+# work, home and log directories of the daemon (997:988 0700, no other ACL), the
 # protected G1 stage and /etc setup, request.json and service-authority.json,
 # active registry/observer units, and externally installed review/readiness
 # records. Neither record is created here. Required tools are GNU bash/find,
@@ -73,7 +74,7 @@ usage() {
 fixed_guest() {
     local guest=$1 machine_id=$2 boot_id=$3 actual_kernel_hostname actual_file_machine actual_boot
     case "$guest" in
-        gjc-240-b-s2-01|gjc-240-b-s1a-01|gjc-240-b-s1b-01) ;;
+        gjc-240-b-s2-02|gjc-240-b-s1a-02|gjc-240-b-s1b-01) ;;
         *) refuse ;;
     esac
     [[ $machine_id =~ ^[a-f0-9]{32}$ && $boot_id =~ $boot_re ]] || refuse
@@ -498,7 +499,7 @@ if not isinstance(row, dict) or row.get("__CURSOR") != cursor or row.get("_BOOT_
 
 preflight_g1() {
     (( $# == 4 )) || usage
-    local guest=$1 machine_id=$2 boot_id=$3 review_sha=$4 record
+    local guest=$1 machine_id=$2 boot_id=$3 review_sha=$4 record directory entries path
     local -a facts
     [[ $UID == 0 && $EUID == 0 && $- == *p* ]] || refuse
     fixed_guest "$guest" "$machine_id" "$boot_id"
@@ -524,6 +525,27 @@ preflight_g1() {
     protected_directory "$generation"
     protected_directory "$setup"
     protected_directory /run/gjc-successor/observer
+    # The installer hashes these two collectors for the startup evidence only after
+    # it has committed. It drops the evidence, not the installation, if either file
+    # has a write bit, and that evidence cannot be made again.
+    protected_file "$controller/native-control/scripts/observe-linux-first-install-process.mjs" 444
+    protected_directory /opt/gjc-successor/management/native-control/test-fixtures
+    protected_file /opt/gjc-successor/management/native-control/test-fixtures/service-linux-successor-peer.mjs 444
+    # The installer looks at work and home only after it has used up the one
+    # attempt. The log directory is a documented requirement of the same kind.
+    protected_directory /var/lib/gjc-first-install
+    acl_is_exact /var/lib/gjc-first-install $'user::rwx\ngroup::r-x\nother::r-x'
+    for directory in /var/lib/gjc-first-install/work /var/lib/gjc-first-install/home /var/log/gjc-first-install; do
+        no_symlink_components "$directory"
+        [[ -d $directory && $(/usr/bin/stat -c '%u:%g:%a' -- "$directory") == 997:988:700 ]] || refuse
+        acl_is_exact "$directory" $'user::rwx\ngroup::---\nother::---'
+        entries=$(/usr/bin/find "$directory" -mindepth 1 -printf x -quit) || refuse
+        [[ -z $entries ]] || refuse
+    done
+    # It also opens a runtime configuration directory next to every parent.
+    for path in /var/lib/gjc-first-install/.gjc /var/lib/.gjc /var/.gjc /.gjc; do
+        [[ ! -e $path && ! -L $path ]] || refuse
+    done
     [[ ! -e $attempt && ! -L $attempt ]] || refuse
     [[ ! -e $setup/g1-install.stdout && ! -L $setup/g1-install.stdout &&
        ! -e $setup/g1-install.stderr && ! -L $setup/g1-install.stderr ]] || refuse

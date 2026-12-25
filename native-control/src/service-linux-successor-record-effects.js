@@ -460,6 +460,26 @@ function create(operation, session) {
 }
 
 /**
+ * Replace the CONTROL startup record with the proof that `observe-startup`
+ * returned, before its journal entry is appended. A later uninstall removes
+ * exactly the proof its journal names, so the record must follow every trial.
+ */
+export function publishLinuxSuccessorStartup(session, proof) {
+  const run = { writes: 0, ambiguous: false };
+  try {
+    validateServiceStartupProof(proof);
+    const previous = requiredRecord(run, session, 'startup', validateServiceStartupProof);
+    check(run, proof.serviceKey === previous.value.serviceKey &&
+      proof.serviceGeneration === previous.value.serviceGeneration + 1);
+    publish(run, session, 'startup', encode(proof), { bytes: previous.bytes, facts: previous.facts });
+    return run.writes;
+  } catch (error) {
+    if (failures.has(error)) throw error;
+    failure(run);
+  }
+}
+
+/**
  * Bind the CONTROL record mutations for one journal operation to its active
  * session. Recovery that resumes an update uses the `update` operation scope.
  * The host's handover receipt is accepted as context but is not used as record

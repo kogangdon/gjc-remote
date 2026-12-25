@@ -115,6 +115,27 @@ test('rejects independently expected boot/collector mismatches and incomplete G1
   assert.throws(() => collectLinuxSuccessorAnchor({
     ...input, startupWitnessBytes: canonicalJsonBytes(substituted, RECORD_LIMITS),
   }), invalid);
+  // Even an independently pinned file can contain inconsistent evidence.
+  for (const change of [
+    w => { w.preEnableWitness.peer.pid++; },
+    w => { w.preEnableWitness.daemon.startTime = '2'; },
+    w => { w.preEnableWitness.clientSocket.inode = '111'; },
+    w => { w.preEnableWitness.peerSocket.fds = [999]; },
+    w => { w.preEnableWitness.events.pongAtNs = w.preEnableWitness.events.pingAtNs; },
+    w => { w.preEnableJournalEvidence.journalRecords.unshift({ ...w.journalEvidence.journalRecords[0], cursor: 'inserted' }); },
+    w => { w.preEnableJournalEvidence.journalRecords.push({ ...w.journalEvidence.journalRecords[0], cursor: 'other', pid: 1 }); },
+    w => { w.preEnableJournalEvidence.journalRecords.push({ ...w.journalEvidence.journalRecords[0] }); },
+    w => { w.preEnableJournalEvidence.originalBoundary.bootId = 'linux:ffffffff-ffff-ffff-ffff-ffffffffffff'; },
+  ]) {
+    const changed = structuredClone(startupWitness);
+    change(changed);
+    changed.preEnableWitness.originalBoundaryFingerprint = hash(changed.preEnableJournalEvidence.originalBoundary);
+    changed.preEnableWitness.journalEvidenceFingerprint = hash(changed.preEnableJournalEvidence);
+    assert.throws(() => collectLinuxSuccessorAnchor({
+      ...input, expected: { ...input.expected, startupWitnessSha256: hash(changed) },
+      startupWitnessBytes: canonicalJsonBytes(changed, RECORD_LIMITS),
+    }), invalid);
+  }
   for (const name of ['journalEvidence', 'preEnableJournalEvidence', 'applicationWitness', 'preEnableWitness']) {
     const altered = structuredClone(startupWitness);
     if (name.endsWith('Evidence')) altered[name].journalRecords[0].cursor = 'replaced';

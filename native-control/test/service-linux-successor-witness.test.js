@@ -427,6 +427,28 @@ function resumedContract({ resume = contractResume(), retireResult, observerLink
     get recordStopCalls() { return recordStopCalls; } };
 }
 
+test('a later transaction begins at the epoch it stops, never by resuming one', async () => {
+  const binding = contractBinding();
+  const calls = [];
+  const create = (extra) => createLinuxSuccessorWitness({ transactions: plan, binding,
+    transitionClient: Object.freeze({ seal() { throw new Error('unused'); }, send() { throw new Error('unused'); },
+      async request(operation, fields) { calls.push({ operation, fields }); throw new Error('identified'); } }),
+    observerLink: Object.freeze({ recordStop() {}, retire() {} }), observer: Object.freeze({ sampleFence() {} }),
+    captureTreeEvidence() {}, ...extra });
+  const trial = { unitName: binding.unitName, bootId: binding.peerIdentity.bootId.slice('linux:'.length), boundaryMs: 1,
+    preStartCursor: null, invocationId: hash('1').slice(0, 32), mainPid: 456, mainStartTime: '20', executable: '/usr/bin/gjc-daemon',
+    owner: 'uid:1000', cgroupPath: '/sys/fs/cgroup/gjc-daemon', cgroupIdentity: { device: '1', inode: '6' },
+    treeFingerprint: hash('1'), cgroupTreeFingerprint: hash('1'), cgroupMemberFingerprint: hash('2'),
+    transactionFingerprint: hash('3'), resourceFingerprint: hash('4'), releaseFingerprint: hash('5'),
+    daemonImage: binding.peerIdentity.image };
+  const stop = { trial, ordinal: 4, invokeStop() { throw new Error('unused'); } };
+  await assert.rejects(create({ trial: 2 }).stop(stop), refusal);
+  await assert.rejects(create({}).stop(stop), refusal);
+  assert.deepEqual(calls, [2, 1].map((value) => ({ operation: 'identify', fields: { trial: value } })));
+  for (const value of [0, plan.length + 1, 1.5, '2', null]) assert.throws(() => create({ trial: value }), refusal);
+  assert.throws(() => create({ trial: 2, resume: contractResume() }), refusal);
+});
+
 test('R2 resume delegates a verified stop to the observer link without re-announcing it', async (t) => {
   const realClock = process.hrtime.bigint;
   process.hrtime.bigint = () => 100_000_000_000n;

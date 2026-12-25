@@ -352,6 +352,7 @@ function validatePair(peer, daemon) {
 function validatePeerPlan(options) {
   const fields = data(options, ['transitionClient', 'observerLink', 'observer', 'transactions', 'binding',
     'captureTreeEvidence', ...(Object.hasOwn(options, 'captureSocketEvidence') ? ['captureSocketEvidence'] : []),
+    ...(Object.hasOwn(options, 'trial') ? ['trial'] : []),
     ...(Object.hasOwn(options, 'resume') ? ['resume'] : [])]);
   const { transitionClient, observerLink, observer, binding, captureTreeEvidence } = fields;
   const transition = { seal: method(transitionClient, 'seal'), send: method(transitionClient, 'send'),
@@ -373,6 +374,11 @@ function validatePeerPlan(options) {
   const captureSocketEvidence = fields.captureSocketEvidence ?? readLinuxInstallSocketEvidence;
   if (typeof captureSocketEvidence !== 'function' || types.isProxy(captureSocketEvidence)) refuse();
   const transactions = transactionPlan(fields.transactions);
+  // Each transaction has its own controller process. It begins at the epoch its
+  // transaction stops, which is the first one only for the first transaction.
+  const trial = Object.hasOwn(fields, 'trial') ? fields.trial : 1;
+  if (!Number.isSafeInteger(trial) || trial < 1 || trial > transactions.length ||
+      (trial !== 1 && Object.hasOwn(fields, 'resume'))) refuse();
   let resume = null;
   if (Object.hasOwn(fields, 'resume')) {
     const resumed = data(fields.resume, ['currentTrial', 'stop']);
@@ -387,7 +393,7 @@ function validatePeerPlan(options) {
         socket: stop.request.socket }) });
   }
   return { transition, observerLink, observerLinkMethods: link, sampler,
-    transactions, resume, binding: { ...captured, peerIdentity }, captureSocketEvidence, captureTreeEvidence };
+    transactions, trial, resume, binding: { ...captured, peerIdentity }, captureSocketEvidence, captureTreeEvidence };
 }
 
 function validateStopExchange(requestValue, responseValue, trial, transaction, binding) {
@@ -477,7 +483,7 @@ export function createLinuxSuccessorWitness(options) {
 function create(options) {
   const config = validatePeerPlan(options);
   let phase = config.resume === null ? 'running' : 'stopped';
-  let currentTrial = config.resume?.currentTrial ?? 1;
+  let currentTrial = config.trial;
   let busy = false;
   let closed = false;
   let failed = false;

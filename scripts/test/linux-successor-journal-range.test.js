@@ -29,6 +29,7 @@ const BOOT32 = BOOT.replaceAll('-', '');
 const DOMAIN = '0123456789abcdef0123456789abcdef';
 const fromCursor = cursor(10n);
 const CONTROLLER = 'gjc-successor-controller-retired-1.service';
+const NOT_AFTER = '123456789000';
 
 function cursor(sequence, { domain = DOMAIN, boot = BOOT32 } = {}) {
   return `s=${domain};i=${sequence.toString(16)};b=${boot};m=1;t=2;x=3`;
@@ -169,7 +170,7 @@ test('collector invokes only fixed journalctl with explicit boot and previous cu
     return commandResult(calls.length === 1 ? stdout : Buffer.concat([Buffer.from(`${JSON.stringify(journalRow(10))}\n`), stdout]));
   });
 
-  const result = collectLinuxSuccessorJournalRange({ fromCursor, bootId: BOOT, controllerUnits: [] });
+  const result = collectLinuxSuccessorJournalRange({ fromCursor, bootId: BOOT, controllerUnits: [], notAfterNs: NOT_AFTER });
   assert.equal(calls.length, 2);
   assert.equal(calls[0][1].at(-1), '--lines=1');
   const [program, args, options] = calls[1];
@@ -187,7 +188,7 @@ test('collector invokes only fixed journalctl with explicit boot and previous cu
 });
 
 test('inclusive cursor and separately pinned end must both be present, even on rotation', () => {
-  const collect = () => collectLinuxSuccessorJournalRange({ fromCursor, bootId: BOOT, controllerUnits: [] });
+  const collect = () => collectLinuxSuccessorJournalRange({ fromCursor, bootId: BOOT, controllerUnits: [], notAfterNs: NOT_AFTER });
   const rows = (...seq) => commandResult(Buffer.from(seq.map(n => `${JSON.stringify(journalRow(n))}\n`).join('')));
   for (const batch of [rows(), rows(11), rows(10), rows(10, 12)]) {
     setRunner((_, args) => args.at(-1) === '--lines=1' ? rows(11) : batch);
@@ -195,6 +196,30 @@ test('inclusive cursor and separately pinned end must both be present, even on r
   }
   setRunner((_, args) => args.at(-1) === '--lines=1' ? rows(10) : rows(10, 11));
   assert.equal(collect().toCursor, fromCursor);
+});
+
+test('rows logged after the sample are left for the next excerpt without a gap', () => {
+  const at = { 10: '1', 11: '123456789', 12: '123456790', 13: '123456788' };
+  const rows = (...seq) => commandResult(Buffer.from(seq.map(n =>
+    `${JSON.stringify(journalRow(n, { __MONOTONIC_TIMESTAMP: at[n] }))}\n`).join('')));
+  const collect = (from, notAfterNs) => {
+    setRunner((_, args) => args.at(-1) === '--lines=1' ? rows(13)
+      : rows(...[10, 11, 12, 13].filter(n => n >= Number(from))));
+    return collectLinuxSuccessorJournalRange({ fromCursor: cursor(from), bootId: BOOT, controllerUnits: [], notAfterNs });
+  };
+  // Row 13 is older than row 12 but follows it in the journal, so it waits too.
+  const first = collect(10n, NOT_AFTER);
+  assert.equal(first.toCursor, cursor(11n));
+  assert.equal(first.range.count, 1);
+  const second = collect(11n, '123456790000');
+  assert.equal(second.fromCursor, first.toCursor);
+  assert.deepEqual(second.records.map(row => row.__SEQNUM), ['12', '13']);
+  // The journal truncates to microseconds: up to 999 ns later is still included.
+  assert.equal(collect(10n, '123456788001').toCursor, cursor(11n));
+  const none = collect(10n, '123456788000');
+  assert.equal(none.toCursor, cursor(10n));
+  assert.equal(none.range.count, 0);
+  assert.throws(() => collect(10n, '-1'), { code: CODE });
 });
 
 test('a skipped journal file or disabled debug output invalidates either read even with a valid tail', () => {
@@ -206,7 +231,7 @@ test('a skipped journal file or disabled debug output invalidates either read ev
       let count = 0;
       setRunner(() => commandResult(Buffer.from(`${JSON.stringify(journalRow(10))}\n`),
         ++count === badCall ? { stderr: Buffer.from(diagnostic) } : {}));
-      assert.throws(() => collectLinuxSuccessorJournalRange({ fromCursor, bootId: BOOT, controllerUnits: [] }), { code: CODE });
+      assert.throws(() => collectLinuxSuccessorJournalRange({ fromCursor, bootId: BOOT, controllerUnits: [], notAfterNs: NOT_AFTER }), { code: CODE });
       assert.equal(count, badCall);
     }
   }
@@ -223,7 +248,7 @@ test('collector rejects timeout, nonzero exit, stderr, oversized output, and mal
   ];
   for (const failed of failures) {
     setRunner(() => failed);
-    assert.throws(() => collectLinuxSuccessorJournalRange({ fromCursor, bootId: BOOT, controllerUnits: [] }), { code: CODE });
+    assert.throws(() => collectLinuxSuccessorJournalRange({ fromCursor, bootId: BOOT, controllerUnits: [], notAfterNs: NOT_AFTER }), { code: CODE });
   }
 });
 
@@ -231,7 +256,7 @@ test('collector refuses excessive row counts and invalid requests before invokin
   const calls = [];
   setRunner((...args) => { calls.push(args); return commandResult(Buffer.alloc(0)); });
   assert.throws(() => project(Array(LIMITS.records + 1).fill(journalRow(11))), { code: CODE });
-  assert.throws(() => collectLinuxSuccessorJournalRange({ fromCursor: 'invalid', bootId: BOOT, controllerUnits: [] }), { code: CODE });
+  assert.throws(() => collectLinuxSuccessorJournalRange({ fromCursor: 'invalid', bootId: BOOT, controllerUnits: [], notAfterNs: NOT_AFTER }), { code: CODE });
   assert.equal(calls.length, 0);
 });
 

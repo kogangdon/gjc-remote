@@ -34,15 +34,16 @@ MAX_CHAIN_BYTES = 256 * 1024 * 1024
 MAX_SAMPLE_FENCE_BYTES = 20 * 1024 * 1024
 CHAIN_CHUNK_BYTES = 45 * 1024
 FRAME_TIMEOUT_SECONDS = 15.0
-ACCEPT_TIMEOUT_SECONDS = 60.0
 MAX_SEQUENCE = 1_000_000
-OPERATIONS = frozenset(('recordStop', 'retire', 'sampleFence', 'readChain', 'commitHandover'))
+OPERATIONS = frozenset(('recordStop', 'retire', 'sampleFence', 'readChain', 'commitHandover',
+                        'stepFence', 'checkpoint', 'publicationRevalidation'))
 STREAM_OPERATIONS = frozenset(('sampleFence', 'readChain'))
 HEX32 = re.compile(r'^[0-9a-f]{32}$')
 HEX64 = re.compile(r'^[0-9a-f]{64}$')
 BOOT_ID = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
 UNIT = re.compile(r'^[A-Za-z0-9_.@:-]{1,128}\.(?:service|scope)$')
 CONTROLLER_UNIT = re.compile(r'^gjc-successor-controller-[a-z0-9-]{1,80}\.service$')
+ACTION = re.compile(r'^[a-z][a-z-]{0,63}$')
 TX_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
 UINT = re.compile(r'^(?:0|[1-9][0-9]{0,19})$')
 MAX_U64 = (1 << 64) - 1
@@ -220,12 +221,15 @@ def transaction(value):
 
 
 def validate_credential(value):
-    exact(value, ('schemaVersion', 'planBindingSha256', 'bootId', 'transaction', 'controller', 'observer'))
+    exact(value, ('schemaVersion', 'planBindingSha256', 'bootId', 'transaction', 'controller', 'observer', 'stopPoint'))
     require(type(value['schemaVersion']) is int and value['schemaVersion'] == 1 and
             type(value['planBindingSha256']) is str and
             HEX64.fullmatch(value['planBindingSha256']) is not None and type(value['bootId']) is str and
             BOOT_ID.fullmatch(value['bootId']) is not None)
     transaction(value['transaction'])
+    # The administrator's delegation names the stop point; a request cannot.
+    require(value['stopPoint'] == 'none' or
+            (value['stopPoint'] in ('R1', 'R2') and value['transaction']['operation'] == 'update'))
     actor(value['controller'])
     actor(value['observer'])
     require(value['controller']['unit'] != value['observer']['unit'] and value['controller'] != value['observer'])
@@ -311,7 +315,8 @@ def validate_runtime(config, role):
     require(details['uid'] == uid and details['cgroup'] == expected['cgroup'] and
             details['invocationId'] == expected['invocationId'])
     parent = validate_actor_process(expected, uid, details['parentPid'])
-    parent_start = proc_stat(details['parentPid'])[1]
+    # Tick counts cross the wire as decimal strings, never as JSON integers.
+    parent_start = str(parent['startTicks'])
     return details, {'unit': expected['unit'], 'invocationId': expected['invocationId'],
                      'pid': details['parentPid'], 'startTicks': parent_start, 'cgroup': parent['cgroup']}
 
@@ -331,8 +336,10 @@ class FrameReader:
         self.connection = connection
         self.buffer = bytearray()
 
-    def read(self):
-        deadline = time.monotonic() + FRAME_TIMEOUT_SECONDS
+    def read(self, idle=False):
+        # The next request can be minutes away. Only a frame that has begun, or
+        # an expected response, is bounded. A closed peer still ends the wait.
+        deadline = None if idle else time.monotonic() + FRAME_TIMEOUT_SECONDS
         with selectors.DefaultSelector() as selector:
             selector.register(self.fd, selectors.EVENT_READ)
             while True:
@@ -343,8 +350,10 @@ class FrameReader:
                     del self.buffer[:newline + 1]
                     return parse_canonical(raw)
                 require(len(self.buffer) <= MAX_FRAME_BYTES)
-                remaining = deadline - time.monotonic()
-                require(remaining > 0 and selector.select(remaining))
+                if deadline is None and self.buffer:
+                    deadline = time.monotonic() + FRAME_TIMEOUT_SECONDS
+                remaining = None if deadline is None else deadline - time.monotonic()
+                require((remaining is None or remaining > 0) and selector.select(remaining))
                 if self.connection is None:
                     block = os.read(self.fd, 4096)
                 else:
@@ -388,8 +397,37 @@ def validate_body(operation, body, config):
         exact(body, ())
         return
     if operation == 'retire':
-        exact(body, ('stopCommitment',))
-        require(valid_hash(body['stopCommitment']))
+        # The observer cannot open CONTROL. The controller sends the published
+        # head and the four entries it must match against the step fences.
+        exact(body, ('stopCommitment', 'journal'))
+        journal = exact(body['journal'], ('head', 'tail', 'pending'))
+        require(valid_hash(body['stopCommitment']) and journal['pending'] is None and
+                type(journal['head']) is dict and type(journal['tail']) is list and len(journal['tail']) == 4 and
+                all(type(entry) is dict for entry in journal['tail']))
+        return
+    if operation == 'stepFence':
+        exact(body, ('nextEntryPosition', 'previousJournalFingerprint'))
+        position = exact(body['nextEntryPosition'], ('sequence', 'serviceGeneration', 'transactionId',
+                                                     'transactionNonce', 'ordinal', 'action', 'substep'))
+        safe_integer(position['sequence'], 1, (1 << 31) - 1)
+        safe_integer(position['ordinal'], 0, (1 << 31) - 1)
+        require(valid_hash(body['previousJournalFingerprint']) and type(position['serviceGeneration']) is int and
+                all(position[key] == expected_tx[key]
+                    for key in ('serviceGeneration', 'transactionId', 'transactionNonce')) and
+                type(position['action']) is str and ACTION.fullmatch(position['action']) is not None and
+                position['substep'] in ('none', 'intent', 'action', 'observed'))
+        return
+    if operation == 'checkpoint':
+        exact(body, ('point', 'headFingerprint'))
+        require(body['point'] in ('R1', 'R2') and body['point'] == config['stopPoint'] and
+                valid_hash(body['headFingerprint']))
+        return
+    if operation == 'publicationRevalidation':
+        exact(body, ('reservationFingerprint', 'current', 'candidate'))
+        require(expected_tx['operation'] == 'update' and valid_hash(body['reservationFingerprint']))
+        for name in ('current', 'candidate'):
+            artifact = exact(body[name], ('manifestFingerprint', 'releaseTreeFingerprint', 'bindingFingerprint'))
+            require(all(valid_hash(value) for value in artifact.values()))
         return
     if operation == 'recordStop':
         exact(body, ('request', 'response', 'observerMac'))
@@ -422,7 +460,7 @@ def validate_body(operation, body, config):
         decimal(response['stopExpectedAtNs'])
         require(valid_hash(response['stopCommitment']))
         return
-    require(operation == 'commitHandover')
+    require(operation == 'commitHandover' and expected_tx['operation'] == 'update')
     exact(body, ('expectedHeadSha256', 'point', 'transaction', 'delegationSha256', 'checkpointHeadFingerprint',
                  'checkpointFenceHeadSha256', 'predecessor', 'retirementFenceSha256'))
     require(valid_hash(body['expectedHeadSha256']) and body['point'] in ('R1', 'R2') and
@@ -560,7 +598,6 @@ def server(config, own_details, own_sender):
         require(stat.S_ISSOCK(bound.st_mode) and bound.st_uid == OBSERVER_UID and
                 stat.S_IMODE(bound.st_mode) == 0o600)
         listener.listen(1)
-        listener.settimeout(ACCEPT_TIMEOUT_SECONDS)
         connection, _address = listener.accept()
         peer_pid, peer_uid = peer_credentials(connection)
         require(peer_uid == ROOT_UID)
@@ -584,21 +621,21 @@ def server(config, own_details, own_sender):
                     current_peer['parentPid'] == parent_pid and current_peer['cgroup'] == config['controller']['cgroup'] and
                     current_parent['startTicks'] == parent_ticks and server_details['startTicks'] == own_details['startTicks'] and
                     server_details['parentPid'] == own_sender['pid'])
-            request = reader.read()
+            request = reader.read(idle=True)
             if request is None:
                 break
             validate_wire_request(request, sequence, config, parent_pid, parent_ticks)
             write_frame(1, request)
             if request['operation'] in STREAM_OPERATIONS:
-                forward_stream_response(request, config, connection, peer_ticks, own_sender)
+                forward_stream_response(request, config, connection, own_sender)
             else:
                 answer = FrameReader(0).read()
                 require(answer is not None)
                 sender = validate_wire_response(answer, request, config, config['observer'])
                 require(answer['kind'] == 'response')
                 sender_details = validate_actor_process(config['observer'], OBSERVER_UID, sender['pid'])
-                require(sender == own_sender and sender_details['startTicks'] == sender['startTicks'] and
-                        sender_details['parentPid'] == os.getpid())
+                require(sender == own_sender and str(sender_details['startTicks']) == sender['startTicks'] and
+                        proc_stat(os.getpid())[0] == sender['pid'])
                 public_response(answer, sender, config, request)
                 write_frame(connection.fileno(), answer, connection)
             if sequence == MAX_SEQUENCE:
@@ -618,7 +655,7 @@ def server(config, own_details, own_sender):
                 pass
 
 
-def forward_stream_response(request, config, connection, peer_ticks, observer_sender):
+def forward_stream_response(request, config, connection, observer_sender):
     offset = 0
     part = 0
     total = None
@@ -631,8 +668,8 @@ def forward_stream_response(request, config, connection, peer_ticks, observer_se
         sender, chunk, new_total, sha = validate_chunk(answer, request, config, config['observer'], part,
                                                        offset, total, expected_digest)
         details = validate_actor_process(config['observer'], OBSERVER_UID, sender['pid'])
-        require(sender == observer_sender and details['startTicks'] == sender['startTicks'] and
-                details['parentPid'] == os.getpid())
+        require(sender == observer_sender and str(details['startTicks']) == sender['startTicks'] and
+                proc_stat(os.getpid())[0] == sender['pid'])
         total = new_total
         expected_digest = sha
         digest.update(chunk)
@@ -658,8 +695,8 @@ def client(config, own_details, own_sender):
             require(current['uid'] == ROOT_UID and current['cgroup'] == config['controller']['cgroup'] and
                     current['invocationId'] == config['controller']['invocationId'] and
                     current['startTicks'] == own_details['startTicks'] and current['parentPid'] == own_sender['pid'] and
-                    proc_stat(own_sender['pid'])[1] == own_sender['startTicks'] and boot_id() == config['bootId'])
-            request_value = reader.read()
+                    str(proc_stat(own_sender['pid'])[1]) == own_sender['startTicks'] and boot_id() == config['bootId'])
+            request_value = reader.read(idle=True)
             if request_value is None:
                 break
             request_value = public_request(request_value, sequence, config)
@@ -689,8 +726,9 @@ def client(config, own_details, own_sender):
                 sender = validate_wire_response(answer, wire, config, config['observer'])
                 observer = validate_actor_process(config['observer'], OBSERVER_UID, sender['pid'])
                 validate_helper_process(peer_pid, peer_ticks, OBSERVER_UID, config['observer'], observer_pid)
-                require(sender['pid'] == observer_pid and sender['startTicks'] == observer['startTicks'] and
-                        observer['parentPid'] == peer_pid)
+                # validate_helper_process proved the helper is the observer's child.
+                require(sender['pid'] == observer_pid and observer['startTicks'] == observer_ticks and
+                        sender['startTicks'] == str(observer_ticks))
                 write_frame(1, public_response(answer, sender, config, request_value))
             if sequence == MAX_SEQUENCE:
                 break
@@ -712,10 +750,10 @@ def forward_client_stream_response(request, config, connection, peer_pid, peer_t
         require(answer is not None)
         sender, chunk, new_total, sha = validate_chunk(answer, request, config, config['observer'], part,
                                                        offset, total, expected_digest)
-        require(sender['pid'] == observer_pid and sender['startTicks'] == observer_ticks)
+        require(sender['pid'] == observer_pid and sender['startTicks'] == str(observer_ticks))
         observer = validate_actor_process(config['observer'], OBSERVER_UID, sender['pid'])
         validate_helper_process(peer_pid, peer_ticks, OBSERVER_UID, config['observer'], observer_pid)
-        require(observer['startTicks'] == observer_ticks and observer['parentPid'] == peer_pid)
+        require(observer['startTicks'] == observer_ticks)
         total = new_total
         expected_digest = sha
         digest.update(chunk)

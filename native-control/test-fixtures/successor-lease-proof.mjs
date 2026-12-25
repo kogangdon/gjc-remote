@@ -208,7 +208,7 @@ function roleDescriptors(roles) {
     Object.freeze({ kind: 'uid', value: `uid:${uid}` })])));
 }
 
-function externalNative(publications, roles) {
+export function externalNative(publications, roles) {
   const roots = publications.map(({ binding, candidate, payloads }) => {
     const rootPath = `/opt/gjc-remote/releases/${binding.artifactFingerprint}`;
     const sdkRootIdentity = { ...binding.directoryIdentity, profile: 'service-sdk-install-directory',

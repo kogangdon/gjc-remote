@@ -9,7 +9,7 @@ import {
   readLinuxSuccessorProtectedFileInternal,
   validateLinuxSuccessorDelegationBytesInternal,
 } from '../native-control/src/service-linux-successor-delegation.js';
-import { firstInstallCopySha256 } from './linux-first-install-copy.mjs';
+import { managementCopySha256 } from './linux-first-install-copy.mjs';
 
 const PREPARATION_FILE = '/etc/gjc-remote/successor-management-preparation.json';
 // Protected preparation JSON pins a pristine source tree, fresh output path,
@@ -248,7 +248,7 @@ async function prepare(config, delegationBytes, identity) {
   const pins = validateLinuxSuccessorManagementPreparationInternal({ preparationBytes: canonicalJsonBytes(config, LIMITS),
     delegationBytes, machineId: identity.machineId, bootId: identity.bootId });
   config = pins.config;
-  const sourceHash = await firstInstallCopySha256(config.reviewedCopyPath);
+  const sourceHash = await managementCopySha256(config.reviewedCopyPath);
   if (sourceHash !== config.reviewedCopySha256) refuse('LINUX_SUCCESSOR_MANAGEMENT_SOURCE_HASH_MISMATCH');
   requireCopyRoot(config.reviewedCopyPath);
   requireOutputParent(config.outputCopyPath);
@@ -271,8 +271,8 @@ async function prepare(config, delegationBytes, identity) {
   cpSync(config.reviewedCopyPath, config.outputCopyPath, { recursive: true, verbatimSymlinks: true,
     force: false, errorOnExist: true });
   chmodSync(config.outputCopyPath, 0o700);
-  if (await firstInstallCopySha256(config.reviewedCopyPath) !== sourceHash ||
-      await firstInstallCopySha256(config.outputCopyPath) !== sourceHash) {
+  if (await managementCopySha256(config.reviewedCopyPath) !== sourceHash ||
+      await managementCopySha256(config.outputCopyPath) !== sourceHash) {
     refuse('LINUX_SUCCESSOR_MANAGEMENT_COPY_CHANGED_DURING_PREPARATION');
   }
   const outputSlot = join(config.outputCopyPath, SLOT_RELATIVE);
@@ -280,7 +280,7 @@ async function prepare(config, delegationBytes, identity) {
   const source = renderSource({ config, delegation: pins.delegation, operation: pins.operation,
     requestSha256: pins.requestSha256 });
   createSlotFile(outputSlot, source);
-  const preparedCopySha256 = await firstInstallCopySha256(config.outputCopyPath);
+  const preparedCopySha256 = await managementCopySha256(config.outputCopyPath);
   return Object.freeze({ schemaVersion: 1, kind: 'linux-successor-management-prepared-v1', status: 'prepared',
     operation: pins.operation, reviewedCopySha256: config.reviewedCopySha256,
     delegationSha256: config.delegationSha256, preparedCopySha256, serviceControlWrites: 0,

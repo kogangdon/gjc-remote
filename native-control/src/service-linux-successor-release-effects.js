@@ -266,8 +266,14 @@ async function pairFor(run, state, operation) {
     matchBinding(run, originalSource, originalBinding);
     matchBinding(run, candidateSource, candidateBinding);
   } else {
-    originalBinding = applicationBinding(run, ownData(references, 'previous'));
-    candidateBinding = applicationBinding(run, ownData(references, 'current'));
+    // The anchor is the state right after G1, so its current release is the one a
+    // rollback returns to. The release it leaves was published by this journal's
+    // update, which is another transaction than the prepared one.
+    originalBinding = applicationBinding(run, ownData(references, 'current'));
+    const published = state.document.entries.filter((entry) => entry.operation === 'update' &&
+      entry.action === 'publish-release' && entry.substep === 'observed');
+    check(run, published.length === 1);
+    candidateBinding = published[0].evidence;
     check(run, ownData(ownData(preparedReferences, 'previous'), 'bindingFingerprint') ===
       ownData(originalBinding, 'bindingFingerprint') &&
       ownData(ownData(preparedReferences, 'current'), 'bindingFingerprint') ===
@@ -451,8 +457,10 @@ async function verify(run, session, state, operation) {
     check(run, consumeLinuxSuccessorPublicationReceipt(session, receipt, bindings) === true);
   });
   const current = ownData(state.prepared.references, 'current');
+  // The journal's candidate is the release this transaction activates.
+  const activated = operation === 'rollback' ? pair.originalBinding : pair.candidateBinding;
   const evidence = hash({ current: ownData(current, 'bindingFingerprint'),
-    candidate: ownData(pair.candidateBinding, 'bindingFingerprint'), transaction: state.prepared.transactionFingerprint });
+    candidate: ownData(activated, 'bindingFingerprint'), transaction: state.prepared.transactionFingerprint });
   return evidence;
 }
 

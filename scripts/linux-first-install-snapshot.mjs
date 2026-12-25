@@ -49,6 +49,52 @@ function linuxPath(value) {
   return value;
 }
 
+// The first successful gate and the last check before enablement must be
+// observations of one connection. A longer journal may only append rows.
+export function validateInstallWitnessContinuity(value) {
+  const trial = value.trial;
+  const first = value.applicationWitness;
+  const last = value.preEnableWitness;
+  for (const [receipt, evidence] of [[first, value.journalEvidence], [last, value.preEnableJournalEvidence]]) {
+    exact(evidence, ['manager', 'originalBoundary', 'journalRecords']);
+    require(same(evidence.originalBoundary, { preStartCursor: trial.preStartCursor, boundaryMs: trial.boundaryMs, bootId: trial.bootId }) &&
+      receipt.originalBoundaryFingerprint === jsonHash(evidence.originalBoundary));
+    require(Array.isArray(evidence.journalRecords) && evidence.journalRecords.length >= 1 && evidence.journalRecords.length <= 256);
+    const cursors = new Set();
+    let previousTick = 0n;
+    for (const event of evidence.journalRecords) {
+      exact(event, ['cursor', 'unitName', 'bootId', 'invocationId', 'pid', 'realtimeMs', 'monotonicUsec']);
+      const timestamp = tick(event.monotonicUsec);
+      require(typeof event.cursor === 'string' && event.cursor.length >= 1 && event.cursor.length <= 2048 &&
+        event.cursor !== trial.preStartCursor && !cursors.has(event.cursor) && event.unitName === trial.unitName &&
+        event.bootId === trial.bootId && event.invocationId === trial.invocationId && event.pid === trial.mainPid &&
+        Number.isSafeInteger(event.realtimeMs) && event.realtimeMs >= trial.boundaryMs &&
+        timestamp >= previousTick && timestamp * 1000n <= tick(receipt.observedAtNs));
+      cursors.add(event.cursor);
+      previousTick = timestamp;
+    }
+  }
+  for (const key of ['operationId', 'daemon', 'peer', 'clientSocket', 'peerSocket', 'events',
+    'socketGeneration', 'expiresAtNs', 'releaseFingerprint', 'configurationFingerprint']) {
+    require(same(first[key], last[key]));
+  }
+  require(first.socketGeneration === 1 && tick(first.observedAtNs) <= tick(last.observedAtNs));
+  const keys = ['registeredAtNs', 'registerOkAtNs', 'pingAtNs', 'pongAtNs'];
+  const events = exact(first.events, keys);
+  let previous = 0n;
+  for (const key of keys) {
+    const at = tick(events[key]);
+    require(at > previous);
+    previous = at;
+  }
+  require(previous <= tick(first.observedAtNs) && tick(last.observedAtNs) <= tick(first.expiresAtNs) &&
+    tick(first.expiresAtNs) - tick(events.registeredAtNs) <= 60_000_000_000n);
+  const original = value.journalEvidence.journalRecords;
+  const final = value.preEnableJournalEvidence.journalRecords;
+  require(final.length >= original.length &&
+    original.every((row, index) => same(row, final[index])));
+}
+
 function scope(value, subject) {
   require(value.component === 'daemon' && value.platform === 'linux' && value.architecture === 'x64' &&
     value.serviceKey === subject.serviceKey && value.serviceGeneration === 1);

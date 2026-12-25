@@ -295,7 +295,7 @@ export function createLinuxSuccessorObserverStore(input) {
   const directory = openDirectory(values.directory);
   let lockFd = null;
   const lockToken = randomBytes(32).toString('hex');
-  const state = { failed: false, closed: false, head: ZERO, index: 0 };
+  const state = { failed: false, closed: false, head: ZERO, index: 0, bytes: 0 };
   try {
     check(directoryNames(directory.base).length === 0);
     lockFd = openSync(filePath(directory.base, LOCK_NAME), constants.O_RDWR | constants.O_CREAT | constants.O_EXCL |
@@ -336,35 +336,43 @@ export function createLinuxSuccessorObserverStore(input) {
     });
   }
 
+  // This process is the directory's only writer, so an append extends the chain
+  // it already verified. The lock, directory and stored head are checked every
+  // time; readChain, close and export re-read and re-link every record.
   function append(recordValue, expectedValue) {
     return run(() => {
       const expected = ownData(expectedValue, ['previousHeadSha256', 'proposedHeadSha256']);
       check(typeof expected.previousHeadSha256 === 'string' && HEX.test(expected.previousHeadSha256) &&
         typeof expected.proposedHeadSha256 === 'string' && HEX.test(expected.proposedHeadSha256));
-      const before = snapshot(directory, { lockToken, requiredHead: state.head });
-      check(before.records.length === state.index && expected.previousHeadSha256 === before.head);
+      const previousHeadSha256 = state.head;
+      check(expected.previousHeadSha256 === previousHeadSha256 &&
+        parseHead(directory.base, directory.uid) === previousHeadSha256);
 
       const record = copyJson(recordValue);
       const bytes = canonicalJsonBytes(record, RECORD_LIMITS);
-      check(bytes.length > 0 && record.index === before.records.length && record.previous === before.head);
+      check(bytes.length > 0 && bytes.length <= LINUX_SUCCESSOR_OBSERVER_STORE_LIMITS.recordBytes &&
+        record.index === state.index && record.previous === previousHeadSha256 &&
+        state.bytes + bytes.length <= LINUX_SUCCESSOR_OBSERVER_STORE_LIMITS.chainBytes);
       const proposed = linuxSuccessorEvidenceDigest(record);
       check(expected.proposedHeadSha256 === proposed);
 
-      createProtectedFile(directory.base, recordName(state.index), directory.uid, bytes);
+      const name = recordName(state.index);
+      createProtectedFile(directory.base, name, directory.uid, bytes);
       fsyncSync(directory.fd);
 
       const temporary = Buffer.from(`${proposed}\n`, 'ascii');
       createProtectedFile(directory.base, TEMP_HEAD_NAME, directory.uid, temporary);
       fsyncSync(directory.fd);
-      check(parseHead(directory.base, directory.uid) === before.head);
+      check(parseHead(directory.base, directory.uid) === previousHeadSha256);
       renameSync(filePath(directory.base, TEMP_HEAD_NAME), filePath(directory.base, HEAD_NAME));
       fsyncSync(directory.fd);
 
-      const after = snapshot(directory, { lockToken, requiredHead: proposed });
-      check(after.records.length === state.index + 1 && linuxSuccessorEvidenceDigest(after.records.at(-1)) === proposed);
+      check(readProtectedFile(directory.base, name, directory.uid, bytes.length, bytes.length).equals(bytes) &&
+        parseHead(directory.base, directory.uid) === proposed);
       state.head = proposed;
       state.index += 1;
-      return Object.freeze({ previousHeadSha256: before.head, headSha256: proposed, durable: true });
+      state.bytes += bytes.length;
+      return Object.freeze({ previousHeadSha256, headSha256: proposed, durable: true });
     });
   }
 

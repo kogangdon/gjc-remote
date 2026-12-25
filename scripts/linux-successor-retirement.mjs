@@ -1,5 +1,4 @@
 import { types } from 'node:util';
-import { parseCanonicalJsonBytes } from '../shared/strict-json.js';
 import { validateServiceJournalHead } from '../shared/service-lifecycle-envelope.js';
 import {
   LINUX_SUCCESSOR_EVIDENCE_LIMITS, linuxSuccessorEvidenceDigest,
@@ -251,11 +250,16 @@ function stepFences(records) {
 
 function sampleFences(records) {
   const result = [];
+  let stopping = false;
   for (let index = 0; index < records.length; index += 1) {
     if (records[index].kind === 'excerpt') refuse();
+    if (records[index].kind === 'registry-stop') stopping = true;
     if (records[index].kind !== 'sample') continue;
     check(index + 1 < records.length && records[index + 1].kind === 'excerpt');
+    const process = sampleProcess(records[index], stopping);
+    if (process === null) stopping = false;
     result.push({
+      process,
       k: result.length,
       sampleIndex: index,
       excerptIndex: index + 1,
@@ -268,7 +272,6 @@ function sampleFences(records) {
     index += 1;
   }
   check(result.length > 0);
-  for (const fence of result) sampleProcess(fence.sample);
   for (let index = 1; index < result.length; index += 1) {
     const monoGap = result[index].after - result[index - 1].mono;
     const bootGap = result[index].boot - result[index - 1].boot;
@@ -325,7 +328,9 @@ function journalRows(fences, bootId) {
   return result;
 }
 
-function sampleProcess(sample) {
+// `stopping` holds from an announced stop to the first sample without the
+// process. deriveRetirement pins the process identity over that interval.
+function sampleProcess(sample, stopping = false) {
   check(plain(sample) && typeof sample.cgroupExists === 'boolean');
   const manager = exact(sample.manager, MANAGER_KEYS);
   for (const key of MANAGER_KEYS) check(typeof manager[key] === 'string' && manager[key].length <= 256);
@@ -351,8 +356,9 @@ function sampleProcess(sample) {
   const process = exact(sample.process, ['pid', 'startTicks']);
   check(Number.isSafeInteger(process.pid) && process.pid > 0 && typeof process.startTicks === 'string' &&
     /^[1-9][0-9]{0,19}$/.test(process.startTicks) && manager.MainPID === String(process.pid) &&
-    manager.ExecMainPID === String(process.pid) && manager.LoadState === 'loaded' && manager.ActiveState === 'active' &&
-    manager.SubState === 'running' && sample.cgroupExists === true);
+    manager.ExecMainPID === String(process.pid) && manager.LoadState === 'loaded' && sample.cgroupExists === true &&
+    ((manager.ActiveState === 'active' && manager.SubState === 'running') ||
+      (stopping && manager.ActiveState === 'deactivating' && manager.SubState === 'stop-sigterm')));
   return process;
 }
 
@@ -391,13 +397,15 @@ function findStopProof(records, stopIndex, transaction) {
   return { stoppedAction, stoppedObserved, quiescenceAction };
 }
 
-// The observer reads this through the authenticated controller link, never by
-// opening CONTROL itself. Only accept the published tail, not a proposed step.
-function checkPublishedStop(journal, proof, records, request) {
-  const limits = { maxBytes: 16 << 20, maxDepth: 48, maxNodes: 500000 };
-  const head = parseCanonicalJsonBytes(journal.head.bytes, limits);
+// The controller sends this over the authenticated link while it holds the
+// locks; the observer never opens CONTROL. The controller has replayed the whole
+// journal. Here only the published head and its last four entries are matched
+// against the observer's own step fences, never a proposed step.
+function checkPublishedStop(value, proof, records, request) {
+  const journal = exact(value, ['head', 'tail', 'pending']);
+  const head = journal.head;
   validateServiceJournalHead(head);
-  check(journal.pending === null && head.sequence === journal.entries.length &&
+  check(journal.pending === null && Array.isArray(journal.tail) && journal.tail.length === 4 &&
     head.sequence === proof.quiescenceAction.position.sequence && head.serviceKey === request.scope.serviceKey &&
     head.platform === 'linux' && head.architecture === 'x64' && head.component === 'daemon' &&
     positionMatches(head, request.transaction));
@@ -408,9 +416,8 @@ function checkPublishedStop(journal, proof, records, request) {
   let previous = tail[0].record.previousJournalFingerprint;
   for (const [i, fence] of tail.entries()) {
     const sequence = head.sequence - 3 + i;
-    const file = journal.entries[sequence - 1];
-    check(file.sequence === sequence && fence.position.sequence === sequence && positionMatches(fence.position, request.transaction));
-    const { transactionFingerprint, ...entry } = parseCanonicalJsonBytes(file.bytes, limits);
+    check(plain(journal.tail[i]) && fence.position.sequence === sequence && positionMatches(fence.position, request.transaction));
+    const { transactionFingerprint, ...entry } = journal.tail[i];
     check(entry.schemaVersion === 4 && entry.profile === 'linux-daemon-successor-v1' &&
       entry.serviceKey === head.serviceKey && entry.operation === request.transaction.operation &&
       positionMatches(entry, request.transaction) && entry.action === fence.position.action &&
@@ -431,9 +438,9 @@ function deriveRetirement(records, stopIndex, stopRequest, stopResponse) {
   const proof = findStopProof(records, stopIndex, tx);
   if (proof === null) return null;
   const before = fences.filter(fence => fence.sampleIndex < stopIndex);
-  const runningFence = before.findLast(fence => sampleProcess(fence.sample) !== null);
+  const runningFence = before.findLast(fence => fence.process !== null);
   check(runningFence !== undefined);
-  const process = sampleProcess(runningFence.sample);
+  const process = runningFence.process;
   const unit = unitFromSample(runningFence.sample);
   const invocation = runningFence.sample.manager.InvocationID;
   check(HEX32.test(invocation) && runningFence.sample.managerLogLevel === 'info' &&
@@ -442,28 +449,28 @@ function deriveRetirement(records, stopIndex, stopRequest, stopResponse) {
   const after = fences.filter(fence => fence.sampleIndex > stopIndex);
   const stoppedAt = proof.stoppedObserved.index;
   const observed = after.find(fence => fence.sampleIndex === stoppedAt - 2);
-  check(observed !== undefined && sampleProcess(observed.sample) === null &&
+  check(observed !== undefined && observed.process === null &&
     observed.sample.manager.MainPID === '0' && observed.sample.cgroupExists === false);
-  const exitOffset = after.findIndex(fence => sampleProcess(fence.sample) === null);
+  const exitOffset = after.findIndex(fence => fence.process === null);
   if (exitOffset < 0) {
     if (fences.at(-1).after <= dispatch + LINUX_SUCCESSOR_RETIREMENT_LIMITS.stopNs) return null;
     refuse();
   }
   const exitFence = after[exitOffset];
-  const lastAlive = [...before, ...after.slice(0, exitOffset)].findLast(fence => sampleProcess(fence.sample) !== null);
+  const lastAlive = [...before, ...after.slice(0, exitOffset)].findLast(fence => fence.process !== null);
   check(lastAlive !== undefined);
-  const identity = sampleProcess(lastAlive.sample);
+  const identity = lastAlive.process;
   check(identity.pid === process.pid && identity.startTicks === process.startTicks &&
     lastAlive.sample.manager.InvocationID === invocation);
   for (const fence of after.slice(0, exitOffset)) {
-    const observed = sampleProcess(fence.sample);
+    const observed = fence.process;
     check(observed !== null && observed.pid === process.pid && observed.startTicks === process.startTicks &&
       fence.sample.manager.InvocationID === invocation);
   }
   const exit = exitFence.after;
   check(exit >= dispatch && exit - dispatch <= LINUX_SUCCESSOR_RETIREMENT_LIMITS.stopNs);
   for (const fence of after.slice(exitOffset)) {
-    check(sampleProcess(fence.sample) === null && fence.sample.managerLogLevel === 'info' &&
+    check(fence.process === null && fence.sample.managerLogLevel === 'info' &&
       fence.sample.unitLogLevelMax === '-1');
   }
   const quietOffset = after.findIndex((fence, index) => index > exitOffset &&
@@ -533,8 +540,7 @@ function pending(stopCommitment, retryable) {
  * live head is checked on every read so a second writer or stale copy is refused.
  */
 export function createLinuxSuccessorRetirement(input) {
-  const options = ownData(input, ['observer', 'observerClient', 'readChain', 'readLockedJournal']);
-  check(typeof options.readLockedJournal === 'function' && !types.isProxy(options.readLockedJournal));
+  const options = ownData(input, ['observer', 'observerClient', 'readChain']);
   const observer = options.observer;
   const observerClient = options.observerClient;
   const readChain = options.readChain;
@@ -640,19 +646,23 @@ export function createLinuxSuccessorRetirement(input) {
 
   async function retire(inputValue) {
     return exclusive(async () => {
-      const values = ownData(inputValue, ['stopCommitment']);
+      const values = ownData(inputValue, ['stopCommitment', 'journal']);
       const stopCommitment = values.stopCommitment;
       check(typeof stopCommitment === 'string' && HEX.test(stopCommitment) && verifiedStops.has(stopCommitment));
       if (acknowledgements.has(stopCommitment)) return acknowledgements.get(stopCommitment);
       if (attempted.has(stopCommitment)) return pending(stopCommitment, false);
       check(!poisoned);
+      const storedStop = verifiedStops.get(stopCommitment);
+      // Too early to retire: answer without re-reading the whole chain. The
+      // observer's own schedule keeps sampling, not this request.
+      if (clockFields(observer.observeClocks()).before <
+          tick(storedStop.response.stopExpectedAtNs) + 65_000_000_000n) return pending(stopCommitment, true);
       const before = await readVerifiedChain();
       const stopPositions = before.map((record, index) => record.kind === 'registry-stop' &&
         record.response.stopCommitment === stopCommitment ? index : -1).filter(index => index >= 0);
       check(stopPositions.length === 1);
       const stopIndex = stopPositions[0];
       const stopRecord = before[stopIndex];
-      const storedStop = verifiedStops.get(stopCommitment);
       check(same(stopRecord.request, storedStop.request) && same(stopRecord.response, storedStop.response));
       const proof = findStopProof(before, stopIndex, storedStop.request.transaction);
       if (proof === null) return pending(stopCommitment, true);
@@ -695,7 +705,7 @@ export function createLinuxSuccessorRetirement(input) {
         request.evidenceSha256 === evidenceHead && typeof request.challenge === 'string' && HEX.test(request.challenge));
       check(!records.some(record => ['registry-stop', 'registry-retire'].includes(record.kind) &&
         record.request.challenge === request.challenge));
-      checkPublishedStop(await options.readLockedJournal(), proof, records, storedStop.request);
+      checkPublishedStop(values.journal, proof, records, storedStop.request);
       check(observer.headSha256 === evidenceHead);
       const sendClock = clockFields(observer.observeClocks());
       check(sendClock.before >= dispatch + 65_000_000_000n);

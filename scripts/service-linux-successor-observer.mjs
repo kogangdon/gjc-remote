@@ -19,6 +19,7 @@ import {
 
 export const LINUX_SUCCESSOR_OBSERVER_LIMITS = Object.freeze({
   commandTimeoutMs: 5000,
+  settleMs: 1000,
   managerOutputBytes: 64 * 1024,
   recordBytes: 1 << 20,
   objectBytes: 1 << 20,
@@ -83,8 +84,12 @@ const SERVICE_KEY = UNIT.slice('gjc-remote-daemon@'.length, -'.service'.length);
 const UNIT_DROPIN = `${SYSTEMD_ROOT}/${UNIT}.d/50-gjc-release.conf`;
 const ENABLEMENT_LINK = `${SYSTEMD_ROOT}/multi-user.target.wants/${UNIT}`;
 const EXPECTED_CGROUP = `/system.slice/${UNIT}`;
+// A reading preempted between its brackets is discarded and taken again.
 const CLOCK_SCRIPT = `from time import clock_gettime_ns as now, CLOCK_MONOTONIC as mono, CLOCK_BOOTTIME as boot
-print(now(mono), now(boot), now(mono))`;
+for _ in range(100):
+  a, b, c = now(mono), now(boot), now(mono)
+  if c - a <= 10000: break
+print(a, b, c)`;
 const ENVIRONMENT = Object.freeze({
   __proto__: null,
   LANG: 'C', LC_ALL: 'C', TZ: 'UTC', SYSTEMD_COLORS: '0', SYSTEMD_URLIFY: '0',
@@ -198,7 +203,11 @@ function validateFacts(value) {
   check(typeof facts.sha256 === 'string' && HEX64.test(facts.sha256));
 }
 
-function validateSample(value) {
+const epochOf = (manager, process) => `${manager.InvocationID}:${process.pid}:${process.startTicks}`;
+
+// `stoppingEpoch` names the one process whose stop is announced but not yet
+// seen to end. PID 1 reports it as deactivating until it exits.
+function validateSample(value, stoppingEpoch = null) {
   const sample = ownData(value, SAMPLE_KEYS);
   const manager = ownData(sample.manager, MANAGER);
   for (const key of MANAGER) check(typeof manager[key] === 'string' && manager[key].length <= 256);
@@ -213,7 +222,10 @@ function validateSample(value) {
     process = ownData(sample.process, ['pid', 'startTicks']);
     check(Number.isSafeInteger(process.pid) && process.pid >= 1 && process.pid <= UINT32_MAX &&
       typeof process.startTicks === 'string' && /^[1-9][0-9]{0,19}$/.test(process.startTicks));
-    check(manager.LoadState === 'loaded' && manager.ActiveState === 'active' && manager.SubState === 'running' &&
+    const running = manager.ActiveState === 'active' && manager.SubState === 'running';
+    const terminating = manager.ActiveState === 'deactivating' && manager.SubState === 'stop-sigterm' &&
+      stoppingEpoch === epochOf(manager, process);
+    check(manager.LoadState === 'loaded' && (running || terminating) &&
       manager.MainPID === String(process.pid) && manager.ExecMainPID === String(process.pid) &&
       manager.ControlGroup === EXPECTED_CGROUP);
   } else {
@@ -231,7 +243,7 @@ function validateSample(value) {
     process, cgroupExists: sample.cgroupExists, objects };
 }
 
-function validateExcerpt(value, fromCursor, bootId, controllerUnits) {
+function validateExcerpt(value, fromCursor, bootId, controllerUnits, sampledNs) {
   const excerpt = copyJson(ownData(value, ['fromCursor', 'toCursor', 'range', 'records']));
   check(excerpt.fromCursor === fromCursor && Array.isArray(excerpt.records) &&
     excerpt.records.length <= MAX_RECORDS);
@@ -255,7 +267,7 @@ function validateExcerpt(value, fromCursor, bootId, controllerUnits) {
     check((row.UNIT === UNIT || controllerUnits.includes(row.UNIT)) && row._PID === '1' && row._BOOT_ID === bootId.replaceAll('-', '') &&
       row.__SEQNUM_ID === range.seqnumId && sequence > previousSelected && sequence <= last &&
       parsed.domain === range.seqnumId && parsed.sequence === sequence && /^[0-7]$/.test(row.PRIORITY));
-    decimal(row.__MONOTONIC_TIMESTAMP);
+    check(decimal(row.__MONOTONIC_TIMESTAMP) * 1000n <= decimal(sampledNs) + 999n);
     previousSelected = sequence;
     for (const key of ['INVOCATION_ID', 'MESSAGE_ID']) {
       check(row[key] === undefined || HEX32.test(row[key]));
@@ -333,16 +345,26 @@ function readBootId() {
   return value;
 }
 
-function readProcStartTicks(pid) {
+// Null means the process is gone; every other failure is refused.
+function procStartTicks(pid) {
   let text;
   try { text = readFileSync(`/proc/${pid}/stat`, 'utf8'); }
-  catch { refuse(); }
+  catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ESRCH') return null;
+    refuse();
+  }
   check(Buffer.byteLength(text, 'utf8') <= 16 * 1024 && text.startsWith(`${pid} (`));
   const end = text.lastIndexOf(') ');
   check(end >= 0);
   const fields = text.slice(end + 2).trim().split(/\s+/);
   check(fields.length >= 20 && /^[1-9][0-9]{0,19}$/.test(fields[19]));
   return fields[19];
+}
+
+function readProcStartTicks(pid) {
+  const ticks = procStartTicks(pid);
+  check(ticks !== null);
+  return ticks;
 }
 
 function readClockPair() {
@@ -478,7 +500,9 @@ function cgroupExists(manager) {
   }
 }
 
-function readSample() {
+// The manager, /proc and the cgroup are separate reads and can disagree while a
+// process exits. Return null for such a mixed view instead of recording it.
+function readSampleOnce() {
   const { manager, unitLogLevelMax } = readManager();
   const managerLogLevel = readManagerLogLevel();
   let process = null;
@@ -486,15 +510,31 @@ function readSample() {
     check(/^[1-9][0-9]{0,9}$/.test(manager.MainPID));
     const pid = Number(manager.MainPID);
     check(Number.isSafeInteger(pid) && pid <= UINT32_MAX);
-    process = { pid, startTicks: readProcStartTicks(pid) };
+    const startTicks = procStartTicks(pid);
+    if (startTicks === null) return null;
+    process = { pid, startTicks };
   }
   const exists = cgroupExists(manager);
+  if (exists !== (process !== null) || (process === null && manager.ActiveState === 'deactivating')) return null;
   const objects = {
     dropin: objectFacts(UNIT_DROPIN, 'file'),
     enablementLink: objectFacts(ENABLEMENT_LINK, 'symlink'),
     template: objectFacts(UNIT_TEMPLATE, 'file'),
   };
-  return validateSample({ manager, managerLogLevel, unitLogLevelMax, process, cgroupExists: exists, objects });
+  return { manager, managerLogLevel, unitLogLevelMax, process, cgroupExists: exists, objects };
+}
+
+export function settleLinuxSuccessorSample(readOnce, now = () => performance.now()) {
+  const deadline = now() + LINUX_SUCCESSOR_OBSERVER_LIMITS.settleMs;
+  for (;;) {
+    const sample = readOnce();
+    if (sample !== null) return sample;
+    check(now() < deadline);
+  }
+}
+
+function readSample() {
+  return settleLinuxSuccessorSample(readSampleOnce);
 }
 
 function liveSource() {
@@ -506,8 +546,8 @@ function liveSource() {
     readCursor: readInitialCursor,
     readClocks: readClockPair,
     readSample,
-    readJournalRange(fromCursor, bootId, controllerUnits) {
-      return collectLinuxSuccessorJournalRange({ fromCursor, bootId, controllerUnits });
+    readJournalRange(fromCursor, bootId, controllerUnits, notAfterNs) {
+      return collectLinuxSuccessorJournalRange({ fromCursor, bootId, controllerUnits, notAfterNs });
     },
   });
 }
@@ -574,7 +614,7 @@ export function createLinuxSuccessorObserver(input) {
     const state = {
       bootId, sampler: Object.freeze({ ...sampler }), lastCursor: initialCursor,
       head: ZERO, index: 0, lastMonotonic: null, lastOffset: null,
-      waitingForExcerpt: false, failed: false, busy: false,
+      waitingForExcerpt: false, failed: false, busy: false, epoch: null, stoppingEpoch: null,
     };
     const clockTokens = new WeakMap();
 
@@ -612,8 +652,12 @@ export function createLinuxSuccessorObserver(input) {
       state.index += 1;
       state.lastMonotonic = after;
       state.lastOffset = offset;
-      if (record.kind === 'sample') state.waitingForExcerpt = true;
-      else if (record.kind === 'excerpt') state.waitingForExcerpt = false;
+      if (record.kind === 'sample') {
+        state.waitingForExcerpt = true;
+        state.epoch = record.process === null ? null : epochOf(record.manager, record.process);
+        if (record.process === null) state.stoppingEpoch = null;
+      } else if (record.kind === 'excerpt') state.waitingForExcerpt = false;
+      else if (record.kind === 'registry-stop') state.stoppingEpoch = state.epoch;
       return record;
     }
 
@@ -622,15 +666,17 @@ export function createLinuxSuccessorObserver(input) {
       state.busy = true;
       try {
         assertFixedSampler();
-        const sample = validateSample(source.readSample(UNIT, state.bootId));
+        const sample = validateSample(source.readSample(UNIT, state.bootId), state.stoppingEpoch);
         assertFixedSampler();
         const sampleClock = ownData(source.readClocks(), CLOCK_FIELDS);
         validateClockValues(sampleClock, state);
         const sampleRecord = makeObserverRecord(state, 'sample', sample, sampleClock);
         await appendOwned(sampleRecord);
 
-        const excerptValue = source.readJournalRange(state.lastCursor, state.bootId, controllerUnits);
-        const excerpt = validateExcerpt(excerptValue, state.lastCursor, state.bootId, controllerUnits);
+        const excerptValue = source.readJournalRange(state.lastCursor, state.bootId, controllerUnits,
+          sampleClock.monotonicNs);
+        const excerpt = validateExcerpt(excerptValue, state.lastCursor, state.bootId, controllerUnits,
+          sampleClock.monotonicNs);
         assertFixedSampler();
         const excerptClock = ownData(source.readClocks(), CLOCK_FIELDS);
         validateClockValues(excerptClock, state);

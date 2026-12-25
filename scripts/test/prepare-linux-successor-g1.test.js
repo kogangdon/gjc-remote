@@ -14,7 +14,7 @@ test('prepare is tuple-pinned, non-root, and separate from fixed-stage execution
   const prepare = between('prepare_candidate() {', '\nrequire_tool() {');
   assert.match(source, /readonly generation=\/opt\/gjc-first-install\/g003-first-install-v1/);
   assert.match(source, /readonly setup=\/etc\/gjc-first-install\/g003-first-install-v1/);
-  assert.match(source, /gjc-240-b-s2-01\|gjc-240-b-s1a-01\|gjc-240-b-s1b-01\)/);
+  assert.match(source, /gjc-240-b-s2-02\|gjc-240-b-s1a-02\|gjc-240-b-s1b-01\)/);
   assert.match(source, /\/bin\/bash -p SCRIPT run GUEST MACHINE_ID BOOT_ID REVIEW_SHA256/);
   assert.match(source, /prepare-linux-successor-g1\.sh run GUEST MACHINE_ID BOOT_ID REVIEW_SHA256/);
   assert.match(prepare, /local guest=\$1 machine_id=\$2 boot_id=\$3/);
@@ -89,6 +89,42 @@ test('readiness and review are externally pinned and matched to trusted journal/
   assert.match(source, /acl_is_exact "\$authority"/);
   assert.match(source, /stat -c '%u:%g:%a:%h'/);
   assert.doesNotMatch(source, /stat -c '%F/);
+});
+
+test('preflight refuses collectors that the installer would not hash for the startup evidence', async () => {
+  const preflight = between('preflight_g1() {', '\nconfirm_startup_witness() {');
+  const host = await readFile(new URL('../../native-control/src/service-linux-install-host.js', import.meta.url), 'utf8');
+  const hashed = [...host.matchAll(/collectorHash\((?:`\$\{CONTROLLER_ROOT\}|')([^`']+)[`']\)/g)].map(([, path]) => path);
+  assert.equal(hashed.length, 2);
+  assert.equal(host.split('collectorHash(').length - 1, hashed.length);
+  assert.match(host, /collectorHash = path => withFile\(path, mode => \(mode & 0o222n\) === 0n,/);
+  // The candidate's parents are covered by the check of the whole generation.
+  assert.match(preflight, /^ *protected_directory "\$generation"$/m);
+  assert.match(preflight, /^ *protected_directory \/opt\/gjc-successor\/management\/native-control\/test-fixtures$/m);
+  for (const path of hashed) {
+    assert.ok(preflight.split('\n').some((line) => line.trim().startsWith('protected_file ') &&
+      line.replaceAll('"', '').trim().endsWith(`${path} 444`)), path);
+  }
+});
+
+test('preflight requires the daemon directories before the attempt is used up', () => {
+  const preflight = between('preflight_g1() {', '\nconfirm_startup_witness() {');
+  const loop = preflight.indexOf('for directory in /var/lib/gjc-first-install/work /var/lib/gjc-first-install/home /var/log/gjc-first-install; do');
+  assert.ok(loop > 0 && loop < preflight.indexOf('record=$(validate_readiness'));
+  const body = preflight.slice(loop, preflight.indexOf('    done\n', loop)).split('\n').map((line) => line.trim());
+  assert.deepEqual(body.slice(1, -1), [
+    'no_symlink_components "$directory"',
+    `[[ -d $directory && $(/usr/bin/stat -c '%u:%g:%a' -- "$directory") == 997:988:700 ]] || refuse`,
+    String.raw`acl_is_exact "$directory" $'user::rwx\ngroup::---\nother::---'`,
+    'entries=$(/usr/bin/find "$directory" -mindepth 1 -printf x -quit) || refuse',
+    '[[ -z $entries ]] || refuse',
+  ]);
+  const lines = preflight.split('\n').map((line) => line.trim());
+  for (const line of ['protected_directory /var/lib/gjc-first-install',
+    String.raw`acl_is_exact /var/lib/gjc-first-install $'user::rwx\ngroup::r-x\nother::r-x'`]) assert.ok(lines.includes(line), line);
+  const parents = lines.indexOf('for path in /var/lib/gjc-first-install/.gjc /var/lib/.gjc /var/.gjc /.gjc; do');
+  assert.ok(parents > 0);
+  assert.deepEqual(lines.slice(parents + 1, parents + 3), ['[[ ! -e $path && ! -L $path ]] || refuse', 'done']);
 });
 
 test('only the existing install-linux.sh path consumes the reviewed G1 handoff', () => {

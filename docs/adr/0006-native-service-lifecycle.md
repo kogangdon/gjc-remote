@@ -269,16 +269,21 @@ that case: it refuses. Deriving both candidates for that one step from the
 pending commitment is a requirement for a future store reader, which is
 not implemented, and such a reader must not loosen the byte comparison.
 The public reference validator rejects the schema 4
-record on purpose. Where a real store keeps it, and how sibling reference
-inventory and status read it, is undecided and unimplemented. A matching
+record on purpose. The private successor controller keeps it at the
+service's ordinary path in the CONTROL `reference` directory. The stock
+store accepts schema 1 only, so sibling reference inventory and stock
+status still cannot read it. A matching
 projection is neither a store receipt nor evidence that a file was read.
 
 For a first update there is no published B to inspect. Under the existing
-locks, authenticate all of installed A, the retained offline B, its signed
-inventory, compatibility and destination absence. Only then may a future
-management implementation prepare, reserve, acquire and publish B.
-Reopen and verify both publications in that same session before allowing
-service effects. Protect B in a provisional reference. Rollback instead
+locks, the private successor controller checks the CONTROL records, the
+retained offline B, its signed inventory and its compatibility before
+`prepared`. Only in `publish-release`, after the floor reservation, does it
+authenticate the retained A bundle and require that the destination is
+absent. An existing destination is refused, never overwritten, but the
+reservation then remains. Reopen both publications and verify them in full
+in the session that goes on to the service effects; after R1 that is the
+recovery session. Protect B in a provisional reference. Rollback instead
 reopens the exact previous publication without reservation or reacquisition.
 Use each build's own trusted signatures, not a manual digest-pair list.
 
@@ -322,6 +327,16 @@ unchanged `InvocationID`, `ExecMainPID` and start timestamp between samples
 do show that it was not started again. `NRestarts` alone shows nothing,
 because a manual start resets it.
 
+While nothing else references the stopped unit, every `show` loads it from
+disk again. Until the next start, `NeedDaemonReload` therefore stays `no`,
+a changed drop-in is visible before any reload, and the order of dependency
+lists is not stable. Step rules must not expect a pending reload while the
+unit is stopped. `NeedDaemonReload` also cannot reveal a foreign drop-in
+there, so the rules compare `FragmentPath` and `DropInPaths` with their
+exact expected values. The reload after the trial drop-in is published and
+the one after the instance is removed change nothing visible; their entries
+record only that the command ended normally.
+
 Measure 35 seconds from the registry's stop announcement to the first
 sample without the process, then 30 seconds in which the excerpt has no
 start record. The one-second rule covers one interval per stop: from the
@@ -331,11 +346,16 @@ interval a looser bound applies, which the sampled-evidence profile must
 fix together with the cursor rule above. The dispatch tick in the
 observer's acknowledgement is the registry's announcement tick, the exit
 tick is the first absent sample, and the evidence digest is the chain head.
+The observer verifies its whole chain before it answers an announcement, and
+that takes longer as the chain grows. It therefore takes one more sample last,
+after those reads, and refuses the stop if the process is already gone. The
+controller sends the stop only after that answer.
 
 Bracket the boot clock read between two raw monotonic readings, no more
 than 10 microseconds apart. Use the conservative ends of those brackets
 for upper and lower bounds and retain all three readings. The observer,
-registry and controllers must use the guest's initial time namespace.
+registry and controllers must use the guest's initial time namespace. The
+G1 gate checks this for the first two; for a controller the operator does.
 These checks bound guest time only; they cannot exclude a host pause.
 
 This profile cannot show:
@@ -391,7 +411,9 @@ after the observed entry is appended, the head is replaced and made
 durable and no pending entry remains, before the next intent. Normal and
 resumed execution run the same step loop from a different index. A
 controller that stops there releases its locks in reverse order, reports
-a pending result with a non-zero exit, and never reports success.
+a pending result with a non-zero exit, and never reports success. The
+controller currently accepts an update only with `R1` or `R2`; an update
+that runs through in one controller is not admitted.
 
 Recovery is accepted only at the point the original delegation named. A
 run whose delegation named `none` and which happens to end at one of the
@@ -427,16 +449,35 @@ nor demonstrates recovery after controller loss, power loss or reboot, nor
 fault injection at transaction boundaries, and the general recovery matrix
 and controller-loss rules below remain unimplemented for it.
 
-These are requirements for future host integration. Logical consistency
+The private successor controller implements these requirements for the
+isolated Linux x64 daemon qualification only. The stock installation slot
+stays `null`, so an installed product cannot run them. Logical consistency
 does not demonstrate signature verification, physical observations or
 authorization, and cannot activate a writer or advance a service journal.
 
 This ADR approves the contract. The repository now contains source-level
 lifecycle CLI/entrypoint, orchestration, protected-store, acquisition, and
-Linux/Windows fake service controller implementations with contract tests. Those artifacts
-are not production evidence: signed deployment assets, a production trust
-root, real systemd/SCM mutation, and disposable-host deployment evidence
-remain unclaimed and require their respective gates.
+Linux/Windows fake service controller implementations with contract tests.
+It also contains the private Linux x64 successor controller described above.
+That controller changed real systemd state for one daemon in three disposable
+Linux x64 guests, using the signed rc.15 and rc.16 application bundles:
+
+| Run | Completed after the G1 install |
+| --- | --- |
+| S1a | Update stopped at R1, its recovery, rollback, uninstall |
+| S1b | Update stopped at R2, its recovery |
+| S2 | Uninstall directly after G1 |
+
+The evidence of each run was checked on the host. It is sampled evidence with
+the limits listed above, and the daemon talked to a test registry, not to the
+bot. The controller's time namespace was compared with PID 1's only in the S1a
+rollback, where they were the same. For the other controllers it was not
+checked. This ADR records the result; it is not the evidence itself.
+
+These runs do not show a production trust root, production release assets or a
+production deployment. They also do not show the Linux bot service, Linux
+arm64, any Windows SCM change, or recovery after controller loss, power loss
+or reboot. All of these remain unclaimed and require their respective gates.
 
 ## Host topology and daemon startup
  A bot may

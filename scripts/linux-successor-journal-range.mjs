@@ -83,7 +83,7 @@ function arrayValues(value, limit) {
 }
 
 function request(value, withRecords) {
-  const keys = withRecords ? ['fromCursor', 'bootId', 'controllerUnits', 'records'] : ['fromCursor', 'bootId', 'controllerUnits'];
+  const keys = ['fromCursor', 'bootId', 'controllerUnits', withRecords ? 'records' : 'notAfterNs'];
   const input = ownData(value, keys);
   check(typeof input.bootId === 'string' && BOOT.test(input.bootId));
   check(typeof input.fromCursor === 'string');
@@ -101,9 +101,14 @@ function request(value, withRecords) {
     controllers.add(unit);
   }
 
-  let records;
+  let records, notAfterNs;
   if (withRecords) records = arrayValues(input.records, LINUX_SUCCESSOR_JOURNAL_RANGE_LIMITS.records);
-  return { bootId: input.bootId, boot32, fromCursor: input.fromCursor, fromSeq, seqnumId: match[1], controllers, records };
+  else {
+    check(typeof input.notAfterNs === 'string' && UINT.test(input.notAfterNs));
+    notAfterNs = BigInt(input.notAfterNs);
+  }
+  return { bootId: input.bootId, boot32, fromCursor: input.fromCursor, fromSeq, seqnumId: match[1], controllers, records,
+    notAfterNs };
 }
 
 function cursor(value, expectedDomain, expectedBoot) {
@@ -178,6 +183,13 @@ function selectedRow(row, input, allowedUnits) {
     UINT.test(selected.__SEQNUM));
   check(selected.__SEQNUM_ID === input.seqnumId);
   return selected;
+}
+
+// Journal timestamps are whole microseconds, so allow the truncated remainder.
+function loggedAfter(row, notAfterNs) {
+  const logged = stringValue(row, '__MONOTONIC_TIMESTAMP', true);
+  check(UINT.test(logged));
+  return BigInt(logged) * 1000n > notAfterNs + 999n;
 }
 
 function project(input, records) {
@@ -302,8 +314,14 @@ export function collectLinuxSuccessorJournalRange(value) {
     check(distance >= 0n && distance < BigInt(LINUX_SUCCESSOR_JOURNAL_RANGE_LIMITS.records));
     const rows = readRange(input, `--cursor=${input.fromCursor}`, deadline);
     check(rows.length > Number(distance) && sequenceOf(rows[0], input).cursor === input.fromCursor);
-    const projected = project(input, rows.slice(1, Number(distance) + 1));
-    check(projected.toCursor === end.cursor && performance.now() <= deadline);
+    const complete = rows.slice(1, Number(distance) + 1);
+    const whole = project(input, complete);
+    check(whole.toCursor === end.cursor);
+    // This read starts after the sample's clock. Leave the first later row and
+    // everything behind it to the next excerpt, which resumes at this cursor.
+    const late = complete.findIndex(row => loggedAfter(row, input.notAfterNs));
+    const projected = late < 0 ? whole : project(input, complete.slice(0, late));
+    check(performance.now() <= deadline);
     return projected;
   } catch {
     refuse();

@@ -96,7 +96,8 @@ export function floorHistory(roles, base = 700) {
 
 export async function firstInstallReportFixture(t, { networkProfile = 'systemd-private', daemonPid = 42001, mutatePeer, mutateStartup,
   legacyJournal = false, legacyApplication = false, intentOverrides, applicationOverrides, spliceHistory = false, pinnedRelease,
-  reserveTransaction = 0, commitTransaction = 1, illegalPhase, createEnablementDirectory = false } = {}) {
+  reserveTransaction = 0, commitTransaction = 1, illegalPhase, createEnablementDirectory = false,
+  dropins = { trial: 'b'.repeat(64), final: '8'.repeat(64) }, compatibilityFingerprint = 'a'.repeat(64) } = {}) {
   const privateNetwork = networkProfile === 'systemd-private';
   const root = await realpath(await mkdtemp(join(tmpdir(), 'gjc-first-install-reports-'))); await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -139,7 +140,7 @@ export async function firstInstallReportFixture(t, { networkProfile = 'systemd-p
     inventoryWrapperSha256: candidate.inventoryWrapperSha256, loadSpecificationSha256: candidate.loadSpecificationSha256,
     subjectsSha256: jsonHash(candidate.subjects), closureSha256: jsonHash(candidate.closure), effectsSha256: jsonHash(candidate.effects),
     applicationManifestFingerprint: FIRST_INSTALL_FIXED.applicationFingerprint, archiveSha256: FIRST_INSTALL_FIXED.archiveSha256, launch, collectors, fixtureOwner: owner, files: {} };
-  const finalDropIn = '8'.repeat(64);
+  const finalDropIn = dropins.final;
   const resourceFingerprint = (enablementLink, dropinSha256 = finalDropIn) => jsonHash({ kind: 'linux-service-resource/v1', component: 'daemon', serviceKey,
     botUnitSha256: null, templateSha256: candidate.template.staged.sha256, dropinSha256, enablementLink });
   const resource = buildServiceResourceProof({ serviceKey, component: 'daemon', platform: 'linux', architecture: 'x64', operation: 'install', serviceGeneration: 1,
@@ -153,10 +154,10 @@ export async function firstInstallReportFixture(t, { networkProfile = 'systemd-p
   const old = buildServiceOldProof({ disposition: 'absent', manifestFingerprint: null, resourceProof: null, applicationManifestFingerprint: null,
     shawlManifestFingerprint: null, serviceGeneration: 0, activation: 'disabled-not-startable' }, 'linux');
   const candidateProof = buildServiceCandidateProof({ disposition: 'release', applicationManifestFingerprint: FIRST_INSTALL_FIXED.applicationFingerprint,
-    shawlManifestFingerprint: null, releaseSequence: 15, releaseTreeFingerprint: candidate.release.treeFingerprint, compatibilityFingerprint: 'a'.repeat(64) }, 'linux');
+    shawlManifestFingerprint: null, releaseSequence: 15, releaseTreeFingerprint: candidate.release.treeFingerprint, compatibilityFingerprint }, 'linux');
   const transition = buildServiceTransitionProof({ oldFingerprint: old.oldFingerprint, candidateFingerprint: candidateProof.candidateFingerprint,
     expectedBeforeResourceFingerprint: null, expectedAfterResourceFingerprint: resource.platformResourceFingerprint,
-    platformResourceFingerprint: resourceFingerprint('absent', 'b'.repeat(64)), platformState: buildServicePlatformState('linux', 'trial') }, 'linux');
+    platformResourceFingerprint: resourceFingerprint('absent', dropins.trial), platformState: buildServicePlatformState('linux', 'trial') }, 'linux');
   const final = buildServiceFinalProof({ disposition: 'stable', manifestFingerprint: manifest.manifestFingerprint, resourceProof: resource.resourceProof,
     applicationManifestFingerprint: FIRST_INSTALL_FIXED.applicationFingerprint, shawlManifestFingerprint: null, serviceGeneration: 1, activation: 'enabled' }, 'linux');
   const releaseIdentity = pinnedRelease?.directoryIdentity ?? { ...identity(400, 'service-release-directory', 'uid:0'), mode: 0o40550 };

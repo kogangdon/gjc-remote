@@ -789,6 +789,15 @@ test('a full controlled declared-load specification validates without claiming e
     wrongMode.controller.find((item) => item.path === 'native-control/src/service-entrypoint.js').mode = 0o755;
     await assert.rejects(verifyFirstInstallDeclaredLoads(f.roots, f.specification, wrongMode),
       (error) => error.missing.includes('protected-executable-mode'));
+    // A writable collector costs the installation its startup evidence. At 0444
+    // this inert entry gets past the mode check and is refused as unlisted.
+    for (const [mode, reason] of [[0o644, 'protected-package-mode'], [0o444, 'unlisted-tree-file']]) {
+      const collector = structuredClone(f.tree);
+      collector.controller.push({ ...collector.controller.find((item) => item.path === 'native-control/package.json'),
+        path: 'native-control/scripts/observe-linux-first-install-process.mjs', mode });
+      await assert.rejects(verifyFirstInstallDeclaredLoads(f.roots, f.specification, collector),
+        (error) => error.missing.includes(reason));
+    }
     const invented = structuredClone(f.specification);
     invented.elf.find((item) => item.object === 'state').runtimeLoads.push('node');
     await assert.rejects(verifyFirstInstallDeclaredLoads(f.roots, invented, f.tree),

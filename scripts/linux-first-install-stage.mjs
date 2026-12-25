@@ -1409,7 +1409,9 @@ function checkLauncher(tree) {
       fail('FIRST_INSTALL_CLOSURE_INCOMPLETE', ['protected-executable-mode']);
     }
   }
-  for (const path of ['native-control/package.json', controllerPolicy, controllerManifest, `${controllerManifest}.sig`]) {
+  // The installer drops its startup evidence if the process collector is writable.
+  for (const path of ['native-control/package.json', controllerPolicy, controllerManifest, `${controllerManifest}.sig`,
+    'native-control/scripts/observe-linux-first-install-process.mjs']) {
     if (tree.some((file) => file.path === path && (file.mode !== 0o444 || file.kind !== 'file'))) {
       fail('FIRST_INSTALL_CLOSURE_INCOMPLETE', ['protected-package-mode']);
     }

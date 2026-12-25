@@ -28,7 +28,12 @@ const OBJECT_KINDS = Object.freeze({
   enablementDirectory: 'enablement-directory',
 });
 const MANAGER_REQUIRED = Object.freeze(['LoadState', 'UnitFileState', 'ActiveState', 'SubState', 'InvocationID',
-  'MainPID', 'Restart', 'NeedDaemonReload', 'ControlGroup']);
+  'MainPID', 'Restart', 'NeedDaemonReload', 'ControlGroup', 'FragmentPath', 'DropInPaths', 'ExecStart']);
+// systemd prints these dependency lists in no fixed order.
+const MANAGER_LISTS = new Set(['After', 'Before', 'Requires', 'Wants', 'WantedBy', 'RequiredBy', 'Requisite', 'BindsTo',
+  'PartOf', 'Conflicts', 'TriggeredBy']);
+// Path, argv and ignore_errors are configuration. The rest describes the last run.
+const EXEC_START = /^\{ path=(\S+) ; argv\[\]=([^;{}]+) ; ignore_errors=(yes|no) ; start_time=\[[^\]]*\] ; stop_time=\[[^\]]*\] ; pid=[0-9]+ ; code=[^ ;]+ ; status=[^ ;]+ \}$/;
 const CONTROLLER_KEYS = Object.freeze(['enable', 'observe', 'publishDropin', 'reload', 'removeDropin',
   'removeDropinDirectory', 'start', 'stop', 'unlinkEnablement']);
 const WITNESS_KEYS = Object.freeze(['arm', 'close', 'observe', 'receipt', 'retire', 'stop']);
@@ -42,6 +47,7 @@ const INVOCATION = /^[0-9a-f]{32}$/;
 const UINT = /^(?:0|[1-9][0-9]{0,19})$/;
 const CURSOR = /^[A-Za-z0-9_.:,;+/=-]{1,2048}$/;
 const TEMPLATE_LINK_TARGET = '/etc/systemd/system/gjc-remote-daemon@.service';
+const DROPIN_PATH = `/etc/systemd/system/${linuxServiceUnitName('daemon', LINUX_SUCCESSOR_SERVICE_KEY)}.d/50-gjc-release.conf`;
 const TYPED_ARRAY = Object.getPrototypeOf(Uint8Array.prototype);
 const BUFFER_OF = Object.getOwnPropertyDescriptor(TYPED_ARRAY, 'buffer').get;
 const BYTE_LENGTH_OF = Object.getOwnPropertyDescriptor(TYPED_ARRAY, 'byteLength').get;
@@ -230,6 +236,27 @@ function sameExcept(left, right, excluded) {
   return a !== null && b !== null && same(a, b);
 }
 
+function managerView(manager) {
+  const view = {};
+  for (const key of Reflect.ownKeys(manager)) {
+    const value = descriptorValue(manager, key);
+    if (typeof key !== 'string' || typeof value !== 'string') return null;
+    if (key === 'ExecStart') view[key] = EXEC_START.exec(value)?.slice(1) ?? null;
+    else view[key] = MANAGER_LISTS.has(key) ? value.split(' ').filter(Boolean).sort() : value;
+  }
+  return view;
+}
+
+function sameManager(before, after, changed) {
+  return sameExcept(managerView(before.manager), managerView(after.manager), changed);
+}
+
+// A process moves between running and sleeping at any time; that is no change.
+function sameCgroup(before, after) {
+  if (before.cgroup === null || after.cgroup === null) return before.cgroup === after.cgroup;
+  return ['identity', 'treeFingerprint', 'processCount'].every((key) => same(before.cgroup[key], after.cgroup[key]));
+}
+
 function onlyObjectChanges(before, after, allowed) {
   return OBJECTS.every((key) => allowed.includes(key) || same(before.objects[key], after.objects[key]));
 }
@@ -259,6 +286,11 @@ function validateObservation(value, action) {
   for (const key of MANAGER_REQUIRED) {
     if (typeof descriptorValue(manager, key) !== 'string') refuse(action, 'observation');
   }
+  // A stopped unit is unloaded, so NeedDaemonReload never reveals a foreign
+  // drop-in there. The exact loaded files are therefore checked every time.
+  if (manager.FragmentPath !== TEMPLATE_LINK_TARGET ||
+      manager.DropInPaths !== (objects.dropin.state === 'file' ? DROPIN_PATH : '') ||
+      (managerView(manager)?.ExecStart ?? null) === null) refuse(action, 'loaded-files');
   if (observation.cgroup !== null) {
     const cgroup = record(observation.cgroup, ['identity', 'processes', 'treeFingerprint', 'processCount']);
     if (cgroup === null || !Array.isArray(cgroup.processes) || !Number.isSafeInteger(cgroup.processCount) ||
@@ -277,9 +309,16 @@ function running(observation) {
 }
 
 function stopped(observation) {
-  return (observation.manager.LoadState === 'loaded' || observation.manager.LoadState === 'not-found') &&
+  return observation.manager.LoadState === 'loaded' &&
     observation.manager.MainPID === '0' && ['inactive', 'failed'].includes(observation.manager.ActiveState) &&
     ['dead', 'failed'].includes(observation.manager.SubState) && observation.cgroup === null;
+}
+
+// Measured on systemd 255.4: after a clean stop nothing references the unit, so
+// every `show` loads it from disk again and no reload can be pending.
+function unloaded(observation) {
+  return stopped(observation) && observation.manager.InvocationID === '' &&
+    observation.manager.UnitFileState === 'disabled' && observation.manager.NeedDaemonReload === 'no';
 }
 
 function validateTrialAtObservation(trial, observation, action) {
@@ -356,9 +395,11 @@ function transactionFor(context, action) {
     entry.transactionId === step.transactionId && entry.transactionNonce === step.transactionNonce &&
     typeof entry.transactionFingerprint === 'string' && HEX.test(entry.transactionFingerprint) &&
     record(entry.plan, PLAN_KEYS) !== null);
-  if (rows.length === 0) refuse(action, 'journal');
+  // Every entry has its own fingerprint. The transaction is named by its one
+  // prepared entry, and every later entry must carry that entry's plan.
   const first = rows[0];
-  if (rows.some((entry) => entry.transactionFingerprint !== first.transactionFingerprint || !same(entry.plan, first.plan))) {
+  if (first?.action !== 'prepared' || first.substep !== 'none' ||
+      rows.some((entry, index) => index > 0 && (entry.action === 'prepared' || !same(entry.plan, first.plan)))) {
     refuse(action, 'journal');
   }
   return freezeTree({ operation: first.operation, serviceGeneration: first.serviceGeneration,
@@ -366,7 +407,7 @@ function transactionFor(context, action) {
     transactionFingerprint: first.transactionFingerprint, plan: first.plan });
 }
 
-function startEvidenceFor(context, transaction, action) {
+function startEvidenceFor(context, action) {
   let parsed;
   try { parsed = parseCanonicalJsonBytes(context.document, LIMITS); }
   catch { refuse(action, 'journal'); }
@@ -377,10 +418,24 @@ function startEvidenceFor(context, transaction, action) {
   if (matches.length !== 1) refuse(action, 'start-evidence');
   const evidence = record(matches[0].evidence, ['startBoundaryMs', 'processEpochFingerprint']);
   if (evidence === null || !Number.isSafeInteger(evidence.startBoundaryMs) || evidence.startBoundaryMs < 0 ||
-      !isHex64(evidence.processEpochFingerprint) || matches[0].transactionFingerprint !== transaction.transactionFingerprint) {
+      !isHex64(evidence.processEpochFingerprint)) {
     refuse(action, 'start-evidence');
   }
   return freezeTree({ startBoundaryMs: evidence.startBoundaryMs, processEpochFingerprint: evidence.processEpochFingerprint });
+}
+
+// The same digest as a startup proof's processEpochFingerprint.
+function processEpoch(pid, startTime, executable, owner) {
+  return canonicalJsonHash({ kind: 'linux-process-epoch/v1', pid, startTime, executable, owner }, LIMITS);
+}
+
+function mainProcessEpoch(observation) {
+  const mainPid = Number(observation.manager.MainPID);
+  const main = observation.cgroup.processes.find((process) => descriptorValue(process, 'pid') === mainPid);
+  const facts = record(main ?? null, ['pid', 'parentPid', 'startTime', 'executable', 'owner', 'state', 'depth']);
+  if (facts === null || !decimal(facts.startTime, true) || !safePath(facts.executable) ||
+      typeof facts.owner !== 'string') return null;
+  return processEpoch(mainPid, facts.startTime, facts.executable, facts.owner);
 }
 
 function validateRelease(value, expectedFingerprint, action) {
@@ -407,21 +462,17 @@ function validateCommandResult(value, action) {
 }
 
 function absentManagerValid(observation) {
-  const m = observation.manager;
-  if (!stopped(observation) || !['loaded', 'not-found'].includes(m.LoadState) ||
-      m.NeedDaemonReload !== 'no' || !absent(observation.objects.dropin) ||
-      !absent(observation.objects.dropinDirectory) || !absent(observation.objects.enablementLink)) return false;
-  if (m.LoadState === 'not-found') {
-    return m.InvocationID === '' && m.UnitFileState === '' && m.ControlGroup === '' && m.Restart === 'no';
-  }
-  return m.Restart === 'on-failure';
+  // Only the shared template is left, with its own restart policy.
+  return unloaded(observation) && observation.manager.Restart === 'on-failure' && absent(observation.objects.dropin) &&
+    absent(observation.objects.dropinDirectory) && absent(observation.objects.enablementLink);
 }
 
 /**
  * Bind the journal host's effect callbacks to the real Linux successor
  * controller and witness. Dependencies are trusted, frozen callbacks from the
  * management copy: resolveTrial(context, transaction, observation),
- * resolveRelease(context, transaction), resolveStartEvidence(context, transaction, observation), and
+ * resolveRelease(context, transaction), captureStartBoundary(context, transaction, before),
+ * resolveStartEvidence(context, transaction), called after the start, and
  * resolveStartupEvidence(context, transaction, { trial, observation, witness, startEvidence }).
  * resolveTrial and resolveRelease are required for every operation because
  * suppress-old runs in every journal operation. The start-evidence callbacks
@@ -435,16 +486,17 @@ export function createLinuxSuccessorSystemdEffects(options) {
   const operation = descriptorValue(options, 'operation');
   const needsActivation = operation === 'update' || operation === 'rollback' || operation === 'recover';
   const keys = needsActivation
-    ? [...baseKeys, 'resolveStartEvidence', 'resolveStartupEvidence'] : baseKeys;
+    ? [...baseKeys, 'captureStartBoundary', 'resolveStartEvidence', 'resolveStartupEvidence'] : baseKeys;
   const fields = record(options, keys);
   if (fields === null || !OPERATION_SET.has(operation) ||
       !frozenDependency(fields.resolveTrial) || !frozenDependency(fields.resolveRelease) ||
-      (needsActivation && (!frozenDependency(fields.resolveStartEvidence) ||
+      (needsActivation && (!frozenDependency(fields.captureStartBoundary) || !frozenDependency(fields.resolveStartEvidence) ||
         !frozenDependency(fields.resolveStartupEvidence)))) refuse('create', 'options');
   const controller = methodSurface(fields.controller, CONTROLLER_KEYS, 'create');
   const witness = methodSurface(fields.witness, WITNESS_KEYS, 'create');
   const resolveTrial = fields.resolveTrial;
   const resolveRelease = fields.resolveRelease;
+  const captureStartBoundary = fields.captureStartBoundary;
   const resolveStartEvidence = fields.resolveStartEvidence;
   const resolveStartupEvidence = fields.resolveStartupEvidence;
   const attempts = new Map();
@@ -460,6 +512,15 @@ export function createLinuxSuccessorSystemdEffects(options) {
     try { result = await controller.observe(); }
     catch (error) { callFailure(action, error, 'observe', 0, false); }
     return validateObservation(result, action);
+  }
+
+  // The change has been made: a failure to see its result is never a clean refusal.
+  async function observeAfter(context, action, writes) {
+    try { return await observe(context, action); }
+    catch (error) {
+      refuse(action, descriptorValue(error, 'reason') ?? 'observe',
+        Math.max(writes, safeWrites(descriptorValue(error, 'writes'))), true, descriptorValue(error, 'nativeCode'));
+    }
   }
 
   async function resolveTrialFor(context, transaction, observation, action) {
@@ -489,17 +550,16 @@ export function createLinuxSuccessorSystemdEffects(options) {
     }
     if (link.state !== 'symlink' || link.target !== TEMPLATE_LINK_TARGET) refuse(action, 'activation-drift');
     if (attempts.has(key)) refuse(action, 'retry-observation-mismatch', attempts.get(key), true);
+    if (!running(before) || !settings(before, 'on-failure', 'no', 'enabled')) refuse(action, 'precondition');
     attempts.set(key, 0);
     let result;
     try { result = validateMutationResult(await controller.unlinkEnablement(link), action); }
     catch (error) { callFailure(action, error, 'unlink', attempts.get(key), true); }
-    validSnapshot(result.snapshot, 'enablementLink', action);
     attempts.set(key, result.writes);
-    const after = await observe(context, action);
+    const after = await observeAfter(context, action, result.writes);
     if (!absent(after.objects.enablementLink) || !same(result.snapshot, after.objects.enablementLink) ||
-        !onlyObjectChanges(before, after, ['enablementLink']) || !sameExcept(before.manager, after.manager, ['UnitFileState']) ||
-        before.manager.NeedDaemonReload !== after.manager.NeedDaemonReload || !same(before.cgroup, after.cgroup) ||
-        before.resourceFingerprint === after.resourceFingerprint) {
+        !onlyObjectChanges(before, after, ['enablementLink']) || !sameManager(before, after, []) ||
+        !sameCgroup(before, after) || before.resourceFingerprint === after.resourceFingerprint) {
       refuse(action, 'postcondition', result.writes, true);
     }
     return success(effectDigest(action, context, before, after, { snapshot: result.snapshot }), result.writes);
@@ -528,22 +588,27 @@ export function createLinuxSuccessorSystemdEffects(options) {
     if (beforeDropin.state !== 'file') refuse(action, 'precondition');
     const key = attemptKey(action, context);
     const beforeRestart = action === 'suppress-old' ? 'on-failure' : 'no';
+    // A running unit keeps its old settings until a reload; an unloaded one does not.
+    const reloadPending = action === 'publish-trial' ? 'no' : 'yes';
     const alreadyTarget = expectedFingerprint !== null && before.resourceFingerprint === expectedFingerprint &&
-      before.manager.Restart === beforeRestart && before.manager.NeedDaemonReload === 'yes' &&
+      before.manager.Restart === beforeRestart && before.manager.NeedDaemonReload === reloadPending &&
       beforeDropin.bytes.toString('utf8').includes(`# gjc-remote-release: ${release.applicationManifestFingerprint}\n`);
     if (alreadyTarget) {
       if (!attempts.has(key)) refuse(action, 'unexpected-target');
       return success(expectedFingerprint, 0);
     }
     const alreadyArmed = action === 'arm-restart' && before.manager.Restart === 'no' &&
-      before.manager.NeedDaemonReload === 'yes' &&
+      before.manager.NeedDaemonReload === reloadPending &&
       beforeDropin.bytes.toString('utf8').includes(`# gjc-remote-release: ${release.applicationManifestFingerprint}\n`) &&
       beforeDropin.bytes.toString('utf8').includes('Restart=on-failure\n');
     if (alreadyArmed) {
       if (!attempts.has(key)) refuse(action, 'unexpected-target');
       return success(effectDigest(action, context, before, before, { release, restart }), 0);
     }
-    if (before.manager.Restart !== beforeRestart || before.manager.NeedDaemonReload !== 'no') refuse(action, 'precondition');
+    // PID 1 still shows the unlinked unit as enabled until our own reload-old.
+    if (before.manager.Restart !== beforeRestart || before.manager.NeedDaemonReload !== 'no' ||
+        before.manager.UnitFileState !== (action === 'suppress-old' ? 'enabled' : 'disabled') ||
+        (action === 'publish-trial' ? !unloaded(before) : !running(before))) refuse(action, 'precondition');
     if (attempts.has(key)) refuse(action, 'retry-observation-mismatch', attempts.get(key), true);
     attempts.set(key, 0);
     let result;
@@ -551,12 +616,12 @@ export function createLinuxSuccessorSystemdEffects(options) {
       result = validateMutationResult(await controller.publishDropin({ restart, release, expected: beforeDropin }), action);
     } catch (error) { callFailure(action, error, 'publish', attempts.get(key), true); }
     attempts.set(key, result.writes);
-    validSnapshot(result.snapshot, 'dropin', action);
-    const after = await observe(context, action);
+    const after = await observeAfter(context, action, result.writes);
     if (after.objects.dropin.state !== 'file' || !same(result.snapshot, after.objects.dropin) ||
-        !onlyObjectChanges(before, after, ['dropin']) || !sameExcept(before.manager, after.manager, ['NeedDaemonReload']) ||
-        after.manager.Restart !== beforeRestart || after.manager.NeedDaemonReload !== 'yes' ||
-        !same(before.cgroup, after.cgroup) || same(beforeDropin, after.objects.dropin) ||
+        !onlyObjectChanges(before, after, ['dropin']) ||
+        !sameManager(before, after, [action === 'publish-trial' ? 'ExecStart' : 'NeedDaemonReload']) ||
+        after.manager.Restart !== beforeRestart || after.manager.NeedDaemonReload !== reloadPending ||
+        !sameCgroup(before, after) || same(beforeDropin, after.objects.dropin) ||
         !after.objects.dropin.bytes.toString('utf8').includes(`# gjc-remote-release: ${release.applicationManifestFingerprint}\n`) ||
         !after.objects.dropin.bytes.toString('utf8').includes(`Restart=${restart}\n`) ||
         (expectedFingerprint !== null && after.resourceFingerprint !== expectedFingerprint)) {
@@ -576,71 +641,59 @@ export function createLinuxSuccessorSystemdEffects(options) {
     const action = context.step.action;
     const before = await observe(context, action);
     const key = attemptKey(action, context);
-    if (action !== 'reload-enabled' && target.test(before)) {
-      if (!attempts.has(key)) refuse(action, 'unexpected-target');
-      return success(effectDigest(action, context, before, before), 0);
-    }
     if (attempts.has(key)) {
-      if (target.test(before)) return success(action === 'reload-enabled' ? context.step.expected :
+      if (target.observable && target.test(before)) return success(action === 'reload-enabled' ? context.step.expected :
         effectDigest(action, context, before, before), 0);
       refuse(action, 'retry-observation-mismatch', attempts.get(key), true);
     }
+    if (target.observable && target.test(before)) refuse(action, 'unexpected-target');
     if (!target.before(before)) refuse(action, 'precondition');
     attempts.set(key, 0);
     let command;
     try { command = validateCommandResult(await controller.reload(), action); }
     catch (error) { callFailure(action, error, 'reload', attempts.get(key), true); }
     attempts.set(key, command.writes);
-    const after = await observe(context, action);
-    if (!target.test(after) || !onlyObjectChanges(before, after, []) || !same(before.cgroup, after.cgroup) ||
-        (target.managerExcept && !sameExcept(before.manager, after.manager, target.managerExcept))) {
+    const after = await observeAfter(context, action, command.writes);
+    if (!target.test(after) || !onlyObjectChanges(before, after, []) || !sameCgroup(before, after) ||
+        !sameManager(before, after, target.changes)) {
       refuse(action, 'postcondition', command.writes, true);
     }
     return success(action === 'reload-enabled' ? context.step.expected :
       effectDigest(action, context, before, after, { command: { code: command.code, writes: command.writes } }), command.writes);
   }
 
+  const settings = (view, restart, reloadPending, unitFileState) => view.manager.Restart === restart &&
+    view.manager.NeedDaemonReload === reloadPending && view.manager.UnitFileState === unitFileState;
+  const trialPublished = (view, expected) => unloaded(view) && view.manager.Restart === 'no' &&
+    view.resourceFingerprint === expected;
+  const enabled = (view, expected) => view.objects.enablementLink.state === 'symlink' && view.resourceFingerprint === expected;
+  // `changes` lists what the manager may show differently afterwards. A reload
+  // of an unloaded unit changes nothing visible: its evidence is only that the
+  // command ended normally, and an unknown outcome is never taken as success.
   const reloadTargets = {
-    'reload-old': {
-      before: (view) => view.manager.Restart === 'on-failure' && view.manager.NeedDaemonReload === 'yes',
-      test: (view) => view.manager.Restart === 'no' && view.manager.NeedDaemonReload === 'no',
-      managerExcept: ['Restart', 'NeedDaemonReload'],
-    },
-    'reload-trial': {
-      before: (view) => view.manager.Restart === 'no' && view.manager.NeedDaemonReload === 'yes',
-      test: (view) => view.manager.Restart === 'no' && view.manager.NeedDaemonReload === 'no',
-      managerExcept: ['NeedDaemonReload'],
-    },
-    'reload-restart': {
-      before: (view) => view.manager.Restart === 'no' && view.manager.NeedDaemonReload === 'yes',
-      test: (view) => view.manager.Restart === 'on-failure' && view.manager.NeedDaemonReload === 'no',
-      managerExcept: ['Restart', 'NeedDaemonReload'],
-    },
-    'reload-enabled': {
-      before: (view, expected) => view.manager.Restart === 'on-failure' && view.manager.NeedDaemonReload === 'no' &&
-        view.objects.enablementLink.state === 'symlink' && view.resourceFingerprint === expected,
-      test: (view, expected) => view.manager.Restart === 'on-failure' && view.manager.NeedDaemonReload === 'no' &&
-        view.objects.enablementLink.state === 'symlink' && view.resourceFingerprint === expected,
-      managerExcept: ['UnitFileState'],
-    },
-    'reload-removed': {
-      before: (view) => view.manager.Restart === 'no' && view.manager.NeedDaemonReload === 'yes',
-      test: absentManagerValid,
-      managerExcept: ['LoadState', 'UnitFileState', 'ActiveState', 'SubState', 'InvocationID', 'MainPID',
-        'ControlGroup', 'Restart', 'NeedDaemonReload'],
-    },
+    'reload-old': { observable: true, changes: ['Restart', 'NeedDaemonReload', 'UnitFileState', 'Before', 'WantedBy'],
+      before: (view) => settings(view, 'on-failure', 'yes', 'enabled'),
+      test: (view) => settings(view, 'no', 'no', 'disabled') },
+    'reload-trial': { observable: false, changes: [], before: trialPublished, test: trialPublished },
+    'reload-restart': { observable: true, changes: ['Restart', 'NeedDaemonReload'],
+      before: (view) => settings(view, 'no', 'yes', 'disabled'),
+      test: (view) => settings(view, 'on-failure', 'no', 'disabled') },
+    'reload-enabled': { observable: true, changes: ['UnitFileState', 'Before', 'WantedBy'],
+      before: (view, expected) => settings(view, 'on-failure', 'no', 'disabled') && enabled(view, expected),
+      test: (view, expected) => settings(view, 'on-failure', 'no', 'enabled') && enabled(view, expected) },
+    'reload-removed': { observable: false, changes: [], before: absentManagerValid, test: absentManagerValid },
   };
 
   for (const action of ['reload-old', 'reload-trial', 'reload-restart', 'reload-enabled', 'reload-removed']) {
     if ((action === 'reload-trial' || action === 'reload-restart' || action === 'reload-enabled') && !needsActivation) continue;
     addEffect(action, (context) => {
       const target = reloadTargets[action];
-      const expected = action === 'reload-enabled' ? context.step.expected : null;
-      if (action === 'reload-enabled' && !isHex64(expected)) refuse(action, 'expected');
-      return reload(context, {
+      const expected = action === 'reload-enabled' ? context.step.expected
+        : action === 'reload-trial' ? transactionFor(context, action).plan.suppressedCandidate : null;
+      if (['reload-enabled', 'reload-trial'].includes(action) && !isHex64(expected)) refuse(action, 'expected');
+      return reload(context, { ...target,
         before: (view) => target.before(view, expected),
         test: (view) => target.test(view, expected),
-        managerExcept: target.managerExcept,
       });
     });
   }
@@ -675,7 +728,7 @@ export function createLinuxSuccessorSystemdEffects(options) {
         !isHex64(witnessResult.stopCommitment) || !decimal(witnessResult.dispatchAtNs, true)) {
       refuse(action, 'stop-result', safeWrites(stopCommand?.writes), true);
     }
-    const after = await observe(context, action);
+    const after = await observeAfter(context, action, stopCommand.writes);
     if (!stopped(after) || !onlyObjectChanges(before, after, []) || !same(before.resourceFingerprint, after.resourceFingerprint)) {
       refuse(action, 'postcondition', stopCommand.writes, true);
     }
@@ -707,23 +760,20 @@ export function createLinuxSuccessorSystemdEffects(options) {
     addEffect('start-trial', async (context) => {
       const action = 'start-trial';
       const transaction = transactionFor(context, action);
-      const before = await observe(context, action);
-      if (before.manager.Restart !== 'no' || before.manager.NeedDaemonReload !== 'no' ||
-          (!stopped(before) && !running(before))) refuse(action, 'precondition');
-      let startEvidenceValue;
-      try { startEvidenceValue = await resolveStartEvidence(context, transaction, before); }
-      catch (error) { callFailure(action, error, 'start-evidence-dependency', 0, false); }
-      const startFields = record(startEvidenceValue, ['startBoundaryMs', 'processEpochFingerprint']);
-      if (startFields === null || !Number.isSafeInteger(startFields.startBoundaryMs) || startFields.startBoundaryMs < 0 ||
-          !isHex64(startFields.processEpochFingerprint)) refuse(action, 'start-evidence');
-      const startEvidence = freezeTree({ startBoundaryMs: startFields.startBoundaryMs,
-        processEpochFingerprint: startFields.processEpochFingerprint });
       const key = attemptKey(action, context);
-      if (running(before)) {
-        if (!attempts.has(key)) refuse(action, 'unexpected-target');
-        return success(startEvidence, 0);
-      }
       if (attempts.has(key)) refuse(action, 'start-repeated', attempts.get(key), true);
+      const before = await observe(context, action);
+      // Exactly the published trial files, also if something changed them since.
+      if (!trialPublished(before, transaction.plan.suppressedCandidate)) refuse(action, 'precondition');
+      // The boundary must precede the start. The process it starts can only be
+      // identified afterwards.
+      let boundaryValue;
+      try { boundaryValue = await captureStartBoundary(context, transaction, before); }
+      catch (error) { callFailure(action, error, 'start-boundary-dependency', 0, false); }
+      const boundary = record(boundaryValue, ['startBoundaryMs']);
+      if (boundary === null || !Number.isSafeInteger(boundary.startBoundaryMs) || boundary.startBoundaryMs < 0) {
+        refuse(action, 'start-boundary');
+      }
       attempts.set(key, 0);
       let armed;
       try { armed = await witness.arm(); }
@@ -737,20 +787,38 @@ export function createLinuxSuccessorSystemdEffects(options) {
       try { command = validateCommandResult(await controller.start(), action); }
       catch (error) { callFailure(action, error, 'start', 0, true); }
       attempts.set(key, command.writes);
-      const after = await observe(context, action);
+      // The service has started: a failure from here on is never a clean refusal.
+      const afterStart = async (reason, call) => {
+        try { return await call(); }
+        catch (error) {
+          refuse(action, reason, Math.max(command.writes, safeWrites(descriptorValue(error, 'writes'))), true,
+            descriptorValue(error, 'code'));
+        }
+      };
+      // The dependency waits until the new process has executed the runtime.
+      // Only then is the cgroup read and compared with what it identified.
+      const evidence = record(await afterStart('start-evidence-dependency',
+        () => resolveStartEvidence(context, transaction)), ['startBoundaryMs', 'processEpochFingerprint']);
+      const after = await afterStart('start-observation', () => observe(context, action));
       if (!running(after) || after.manager.Restart !== 'no' || after.manager.NeedDaemonReload !== 'no' ||
           !onlyObjectChanges(before, after, []) || !same(before.resourceFingerprint, after.resourceFingerprint)) {
         refuse(action, 'postcondition', command.writes, true);
       }
-      return success(startEvidence, command.writes);
+      if (evidence === null || evidence.startBoundaryMs !== boundary.startBoundaryMs ||
+          !isHex64(evidence.processEpochFingerprint) ||
+          evidence.processEpochFingerprint !== mainProcessEpoch(after)) refuse(action, 'start-evidence', command.writes, true);
+      return success(freezeTree({ startBoundaryMs: evidence.startBoundaryMs,
+        processEpochFingerprint: evidence.processEpochFingerprint }), command.writes);
     });
 
     addEffect('observe-startup', async (context) => {
       const action = 'observe-startup';
       const transaction = transactionFor(context, action);
-      const startEvidence = startEvidenceFor(context, transaction, action);
+      const startEvidence = startEvidenceFor(context, action);
       const observation = await observe(context, action);
       const trial = await resolveTrialFor(context, transaction, observation, action);
+      if (trial.boundaryMs !== startEvidence.startBoundaryMs || startEvidence.processEpochFingerprint !==
+          processEpoch(trial.mainPid, trial.mainStartTime, trial.executable, trial.owner)) refuse(action, 'start-evidence');
       let witnessObservation;
       try { witnessObservation = await witness.observe(trial); }
       catch (error) { callFailure(action, error, 'witness-observe', 0, true); }
@@ -790,16 +858,16 @@ export function createLinuxSuccessorSystemdEffects(options) {
         refuse(action, 'activation-drift');
       }
       if (attempts.has(key)) refuse(action, 'retry-observation-mismatch', attempts.get(key), true);
+      if (!running(before) || !settings(before, 'on-failure', 'no', 'disabled')) refuse(action, 'precondition');
       attempts.set(key, 0);
       let result;
       try { result = validateMutationResult(await controller.enable(), action); }
       catch (error) { callFailure(action, error, 'enable', attempts.get(key), true); }
       attempts.set(key, result.writes);
-      const after = await observe(context, action);
+      const after = await observeAfter(context, action, result.writes);
       if (after.objects.enablementLink.state !== 'symlink' || after.objects.enablementLink.target !== TEMPLATE_LINK_TARGET ||
           !same(result.snapshot, after.objects.enablementLink) || !onlyObjectChanges(before, after, ['enablementLink']) ||
-          !sameExcept(before.manager, after.manager, ['UnitFileState']) ||
-          before.manager.NeedDaemonReload !== after.manager.NeedDaemonReload || !same(before.cgroup, after.cgroup) ||
+          !sameManager(before, after, []) || !sameCgroup(before, after) ||
           before.resourceFingerprint === after.resourceFingerprint) {
         refuse(action, 'postcondition', result.writes, true);
       }
@@ -815,17 +883,19 @@ export function createLinuxSuccessorSystemdEffects(options) {
       if (!attempts.has(key)) refuse(action, 'precondition');
       return success(effectDigest(action, context, before, before), 0);
     }
-    if (before.objects.dropin.state !== 'file') refuse(action, 'precondition');
     if (attempts.has(key)) refuse(action, 'retry-observation-mismatch', attempts.get(key), true);
+    if (before.objects.dropin.state !== 'file' || !unloaded(before) || before.manager.Restart !== 'no') {
+      refuse(action, 'precondition');
+    }
     attempts.set(key, 0);
     let result;
     try { result = validateMutationResult(await controller.removeDropin(before.objects.dropin), action); }
     catch (error) { callFailure(action, error, 'remove', attempts.get(key), true); }
     attempts.set(key, result.writes);
-    const after = await observe(context, action);
+    const after = await observeAfter(context, action, result.writes);
     if (!absent(after.objects.dropin) || !same(result.snapshot, after.objects.dropin) ||
-        !onlyObjectChanges(before, after, ['dropin']) || !sameExcept(before.manager, after.manager, ['NeedDaemonReload']) ||
-        after.manager.NeedDaemonReload !== 'yes' || !same(before.cgroup, after.cgroup) ||
+        !onlyObjectChanges(before, after, ['dropin']) || !unloaded(after) || after.manager.Restart !== 'on-failure' ||
+        !sameManager(before, after, ['Restart', 'ExecStart', 'WorkingDirectory', 'Environment', 'DropInPaths', 'After']) ||
         before.resourceFingerprint === after.resourceFingerprint) {
       refuse(action, 'postcondition', result.writes, true);
     }
@@ -846,15 +916,17 @@ export function createLinuxSuccessorSystemdEffects(options) {
     let result;
     try { result = validateMutationResult(await controller.removeDropinDirectory(before.objects.dropinDirectory), action); }
     catch (error) { callFailure(action, error, 'remove-directory', attempts.get(key), true); }
-    validSnapshot(result.snapshot, 'dropinDirectory', action);
     if (result.writes !== 2) refuse(action, 'write-count', result.writes, true);
     attempts.set(key, result.writes);
-    const after = await observe(context, action);
+    const after = await observeAfter(context, action, result.writes);
     if (!absent(after.objects.dropinDirectory) || result.snapshot.state !== 'absent' ||
         result.snapshot.objectKind !== OBJECT_KINDS.dropinDirectory ||
         !sameExcept(result.snapshot, after.objects.dropinDirectory, ['state']) ||
-        !onlyObjectChanges(before, after, ['dropinDirectory']) || !same(before.manager, after.manager) ||
-        !same(before.cgroup, after.cgroup)) {
+        // The absent drop-in now also lacks its container.
+        after.objects.dropin.state !== 'parent-absent' || after.objects.dropin.containerIdentity !== null ||
+        !sameExcept(before.objects.dropin, after.objects.dropin, ['state', 'containerIdentity']) ||
+        !onlyObjectChanges(before, after, ['dropinDirectory', 'dropin']) || !sameManager(before, after, []) ||
+        !sameCgroup(before, after)) {
       refuse(action, 'postcondition', result.writes, true);
     }
     return success(effectDigest(action, context, before, after, { snapshot: result.snapshot }), result.writes);

@@ -796,7 +796,9 @@ test('G002 activated entrypoint isolates the systemd observer channel and keeps 
   assert.match(fixtureSource, /LISTEN_PID.*LISTEN_FDS.*LISTEN_FDNAMES/s);
   assert.match(fixtureSource, /entry\.name !== '3' \|\| target !== activatedListener\.target/);
   assert.match(fixtureSource, /observerServer\.listen\(\{ fd: 3 \}/);
-  assert.match(fixtureSource, /listenerPath !== LINUX_SUCCESSOR_ACTIVATED_PATHS\.observer/);
+  assert.match(fixtureSource, /afterListen\.ino !== beforeListen\.ino/);
+  assert.match(fixtureSource, /process\.env\.GJC_LISTENER_ID/);
+  assert.doesNotMatch(fixtureSource, /observerServer\.address\(/);
   assert.match(fixtureSource, /route === 'observer' && \(channel !== 'observer' \|\| body\?\.operation !== 'retired'\)/);
   assert.match(fixtureSource, /O_CREAT \| constants\.O_EXCL \| constants\.O_NOFOLLOW, 0o600/);
   assert.match(fixtureSource, /requestCount > LINUX_INSTALL_WITNESS_LIMITS\.requests \* LINUX_SUCCESSOR_PEER_LIMITS\.trials/);

@@ -81,6 +81,22 @@ test('clock envelopes reject invalid brackets, ordering, offset, sample-gap uppe
   };
   assert.equal(verify(build()).consistent, true);
 
+  // PID 1 reports an announced stop as deactivating until the process exits.
+  const stopping = (records, SubState = 'stop-sigterm') => {
+    const stop = records.findIndex(record => record.kind === 'registry-stop');
+    const alive = records.slice(stop).find(record => record.kind === 'sample' && record.process !== null);
+    assert.ok(alive !== undefined && records.indexOf(alive) <
+      records.findIndex(record => record.kind === 'sample' && record.process === null));
+    Object.assign(alive.manager, { ActiveState: 'deactivating', SubState });
+  };
+  assert.equal(verify(build(records => stopping(records))).consistent, true);
+  reject(records => stopping(records, 'stop-sigkill'));
+  reject(records => {
+    const stop = records.findIndex(record => record.kind === 'registry-stop');
+    const alive = records.slice(0, stop).findLast(record => record.kind === 'sample');
+    Object.assign(alive.manager, { ActiveState: 'deactivating', SubState: 'stop-sigterm' });
+  });
+
   reject(records => { delete records.find(record => record.kind === 'excerpt').monotonicAfterNs; });
   reject(records => {
     const record = records.find(item => item.kind === 'sample');

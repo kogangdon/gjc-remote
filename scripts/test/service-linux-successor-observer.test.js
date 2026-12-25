@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  createLinuxSuccessorObserver, LINUX_SUCCESSOR_OBSERVER_LIMITS,
+  createLinuxSuccessorObserver, LINUX_SUCCESSOR_OBSERVER_LIMITS, settleLinuxSuccessorSample,
 } from '../service-linux-successor-observer.mjs';
 import { linuxSuccessorEvidenceDigest } from '../linux-successor-evidence.mjs';
 import { LINUX_SUCCESSOR_JOURNAL_RANGE_DAEMON_UNIT as UNIT } from '../linux-successor-journal-range.mjs';
@@ -39,7 +39,7 @@ function sample(overrides = {}) {
 function journalRow(sequence) {
   return {
     MESSAGE: 'Started GJC successor service.', PRIORITY: '6', UNIT, _BOOT_ID: BOOT32, _PID: '1',
-    __CURSOR: CURSOR(sequence), __MONOTONIC_TIMESTAMP: '500000', __SEQNUM: String(sequence), __SEQNUM_ID: DOMAIN,
+    __CURSOR: CURSOR(sequence), __MONOTONIC_TIMESTAMP: '1', __SEQNUM: String(sequence), __SEQNUM_ID: DOMAIN,
   };
 }
 
@@ -191,6 +191,46 @@ test('missing physical facts and manager/process disagreement fail before sample
   });
 });
 
+const terminating = { ActiveState: 'deactivating', SubState: 'stop-sigterm' };
+
+async function announcedStop(later) {
+  const store = appendStore();
+  const samples = [sample(), later];
+  const observer = createLinuxSuccessorObserver({ append: store.append,
+    source: source({ readSample: () => samples.shift(), readJournalRange: fromCursor => ({ fromCursor, toCursor: fromCursor,
+      range: { seqnumId: DOMAIN, firstSeqnum: '11', lastSeqnum: '10', count: 0, lossNotices: 0 }, records: [] }) }) });
+  await observer.sampleFence();
+  const clock = observer.observeClocks();
+  await observer.appendPreparedRecord({ schemaVersion: 1, profile: 'linux-daemon-successor-sampled-v1', index: 2,
+    previous: observer.headSha256, kind: 'registry-stop', bootId: BOOT, sampler: observer.sampler, ...clock,
+    request: {}, response: {} }, clock);
+  return observer.sampleFence();
+}
+
+test('a stopping process is alive only after its own announced stop', async () => {
+  const fence = await announcedStop(sample({ manager: manager(terminating) }));
+  assert.equal(fence.sample.manager.SubState, 'stop-sigterm');
+  // Same state for a replaced process, or for the kill phase, is refused.
+  await assert.rejects(announcedStop(sample({ manager: manager(terminating), process: { pid: 4242, startTicks: '90002' } })),
+    { code: CODE });
+  await assert.rejects(announcedStop(sample({ manager: manager({ ...terminating, InvocationID: 'b'.repeat(32) }) })), { code: CODE });
+  await assert.rejects(announcedStop(sample({ manager: manager({ ...terminating, SubState: 'stop-sigkill' }) })), { code: CODE });
+  const unannounced = createLinuxSuccessorObserver({ append: appendStore().append,
+    source: source({ readSample: () => sample({ manager: manager(terminating) }) }) });
+  await assert.rejects(unannounced.sampleFence(), { code: CODE });
+});
+
+test('the excerpt is bounded by the clock of its own sample', async () => {
+  const bounds = [];
+  const observer = createLinuxSuccessorObserver({ append: appendStore().append,
+    source: source({ readJournalRange(fromCursor, _boot, _units, notAfterNs) {
+      bounds.push(notAfterNs);
+      return journalRange(fromCursor, { records: [{ ...journalRow(11), __MONOTONIC_TIMESTAMP: '3' }] });
+    } }) });
+  await assert.rejects(observer.sampleFence(), { code: CODE });
+  assert.deepEqual(bounds, ['1010']);
+});
+
 test('cursor mismatch and a non-durable append receipt stop the chain without a retry', async t => {
   const cursorStore = appendStore();
   const cursorObserver = createLinuxSuccessorObserver({
@@ -220,8 +260,24 @@ test('refuses a boot change after pre-G1 cursor capture', async () => {
   assert.equal(observer.failed, true);
 });
 
+test('a mixed read is repeated only until the settle limit and an error is never repeated', () => {
+  const settled = sample();
+  const reads = [null, null, settled];
+  assert.equal(settleLinuxSuccessorSample(() => reads.shift(), () => 0), settled);
+  assert.equal(reads.length, 0);
+
+  let now = 0;
+  let count = 0;
+  assert.throws(() => settleLinuxSuccessorSample(() => { count += 1; now += 400; return null; }, () => now), { code: CODE });
+  assert.equal(count, 3);
+
+  count = 0;
+  assert.throws(() => settleLinuxSuccessorSample(() => { count += 1; throw new Error('read'); }, () => 0), /read/);
+  assert.equal(count, 1);
+});
+
 test('exports bounded fixed observation limits without claiming a guest was contacted', () => {
   assert.deepEqual(LINUX_SUCCESSOR_OBSERVER_LIMITS, {
-    commandTimeoutMs: 5000, managerOutputBytes: 64 * 1024, recordBytes: 1 << 20, objectBytes: 1 << 20,
+    commandTimeoutMs: 5000, settleMs: 1000, managerOutputBytes: 64 * 1024, recordBytes: 1 << 20, objectBytes: 1 << 20,
   });
 });

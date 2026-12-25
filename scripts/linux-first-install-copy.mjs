@@ -1,5 +1,5 @@
-// Nonroot Linux build evidence only. Hash a deterministic GNU tar stream,
-// without writing an archive or executing anything from the copied tree.
+// Hash a deterministic GNU tar stream, without writing an archive or executing
+// anything from the copied tree. The caller must own the whole tree.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, readdir, realpath } from 'node:fs/promises';
@@ -10,9 +10,21 @@ function mismatch() {
   throw Object.assign(new Error('Invalid first-install copy'), { code: 'FIRST_INSTALL_CANDIDATE_MISMATCH' });
 }
 
+/** Nonroot build evidence for a first-install candidate. */
 export async function firstInstallCopySha256(root) {
-  if (process.platform !== 'linux' || !process.getuid() || process.getuid() !== process.geteuid() ||
-      process.getgid() !== process.getegid() || await realpath(root) !== root) mismatch();
+  if (process.platform !== 'linux' || process.getuid() === 0) mismatch();
+  return ownedCopySha256(root);
+}
+
+/** The same digest for a management copy that root prepares and keeps. */
+export async function managementCopySha256(root) {
+  if (process.platform !== 'linux' || process.getuid() !== 0) mismatch();
+  return ownedCopySha256(root);
+}
+
+async function ownedCopySha256(root) {
+  if (process.getuid() !== process.geteuid() || process.getgid() !== process.getegid() ||
+      await realpath(root) !== root) mismatch();
   const wrapper = await lstat(root);
   if (wrapper.uid !== process.getuid() || (wrapper.mode & 0o7777) !== 0o700 || !wrapper.isDirectory()) mismatch();
   const names = [];
