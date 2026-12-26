@@ -806,7 +806,7 @@ function installSequenceMatches(record) {
     indexes[0] === `i=${BigInt(sequence).toString(16)}`;
 }
 
-function parseJournalRecords(stdout, operation, writes, firstInstall) {
+function parseJournalRecords(stdout, operation, writes, sequenced) {
   if (typeof stdout !== 'string' || Buffer.byteLength(stdout, 'utf8') > LINUX_SERVICE_CONTROLLER_LIMITS.showBytes) {
     fail('SERVICE_IO_FAILED', operation, writes);
   }
@@ -817,7 +817,7 @@ function parseJournalRecords(stdout, operation, writes, firstInstall) {
     let record;
     try { record = parseStrictJson(line, { maxBytes: LINUX_SERVICE_CONTROLLER_LIMITS.showBytes, maxDepth: 2, maxNodes: 32 }); }
     catch { fail('SERVICE_IO_FAILED', operation, writes); }
-    if (firstInstall) {
+    if (sequenced) {
       // systemd 255 includes both fields even with --output-fields. The
       // retained cursor already binds them, without a lossy Number conversion.
       if (!plain(record) || !installSequenceMatches(record)) fail('SERVICE_IO_FAILED', operation, writes);
@@ -1293,8 +1293,21 @@ export function createLinuxPackageStatusController(options, matchesRunningProjec
   return createServiceControllerWithTemplates(options, loadLinuxServiceTemplates(), null, matchesRunningProjection);
 }
 
-function createServiceControllerWithTemplates(options, canonicalTemplates, installCheckpoint = null, matchesRunningProjection = null) {
+// The bot as one systemd 255 unit, for install and uninstall. Its manager values
+// are those measured for the daemon: no bot unit has been measured on a host yet.
+export function createLinuxBotServiceController(options) {
+  if (options?.session?.component !== 'bot' || options.session.platform !== 'linux' ||
+      options.session.architecture !== 'x64' || options.session.serviceKey !== 'bot' ||
+      options.templates !== undefined) {
+    fail('SERVICE_INVALID', 'create_linux_bot_driver', 0);
+  }
+  return createServiceControllerWithTemplates(options, loadLinuxServiceTemplates(), null, null, true);
+}
+
+function createServiceControllerWithTemplates(options, canonicalTemplates, installCheckpoint = null, matchesRunningProjection = null, botRules = false) {
   const firstInstall = installCheckpoint !== null;
+  // Both read systemd 255 with typed conditions and sequenced journal records.
+  const typedManager = firstInstall || botRules;
   const operation = 'create_linux_service_driver';
   if (!exactKeys(options, ['native', 'session', 'locks', 'invoke', 'roles', 'configuration', 'clock', 'sleep', 'templates'])) {
     fail('SERVICE_INVALID', operation, 0);
@@ -1430,6 +1443,8 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
   // Initial absence is live, exact-target authority, never a durable ownership
   // receipt or a substitute for the full managed-unit observation.
   let initialInstallBaseline = null;
+  // Only this controller's own stop makes a stopped bot an expected state.
+  let stopIssued = false;
 
   function assertTemplateSourceIdentity(op) {
     const current = sha256hex(Buffer.concat([
@@ -1757,6 +1772,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
 
   function showUnit(unitName, op) {
     if (firstInstall && unitName === names.unitName) return showInstallUnit(op);
+    if (botRules && unitName === names.unitName) return showBotUnit(op);
     const result = runArgv(linuxServiceShowArgv(unitName), op);
     if (result.code !== 0 || result.writes !== 0) {
       fail('SERVICE_IO_FAILED', op, serviceControllerWrites, true);
@@ -1764,7 +1780,12 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
     return parseShowOutput(result.stdout, op, serviceControllerWrites);
   }
 
-  function showInstallUnit(op, checkTime) {
+  function managerDrift(op) {
+    fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
+  }
+
+  // Two equal manager reads around one typed read of the same loaded unit.
+  function readTypedManager(op, checkTime) {
     const read = (argv) => {
       const result = runArgv(argv, op);
       checkTime?.();
@@ -1778,37 +1799,111 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
     const before = show();
     checkInstallProperties(read(linuxFirstInstallConditionsArgv(names.unitName)), before, op, serviceControllerWrites);
     const manager = show();
-    const drift = () => fail('SERVICE_STALE', op, serviceControllerWrites, false, 'resource-drift');
     if (!sameJson(stableInstallManager(before), stableInstallManager(manager)) ||
-        manager.Id !== names.unitName || manager.LoadState !== 'loaded' ||
-        manager.NRestarts !== '0' || manager.User !== 'gjc-daemon') drift();
+        manager.Id !== names.unitName || manager.LoadState !== 'loaded') managerDrift(op);
+    return manager;
+  }
+
+  function neverStartedManager(manager) {
+    return manager.UnitFileState === 'disabled' && manager.SubState === 'dead' &&
+      manager.MainPID === '0' && manager.InvocationID === '' && manager.ExecMainStartTimestamp === '' &&
+      manager.ExecMainStartTimestampMonotonic === '0' && manager.ControlGroup === '' &&
+      manager.UID === '[not set]' && manager.ConditionResult === 'no' && manager.AssertResult === 'no' &&
+      manager.ConditionTimestampMonotonic === '0' && manager.AssertTimestampMonotonic === '0';
+  }
+
+  function runningManager(manager) {
+    return manager.ActiveState === 'active' && manager.SubState === 'running' &&
+      INVOCATION_ID.test(manager.InvocationID) && !/^0+$/.test(manager.InvocationID) &&
+      parseShowPid(manager.MainPID) > 0 && `uid:${manager.UID}` === expectedOwner &&
+      manager.ControlGroup === names.controlGroup && parseExecTimestamp(manager.ExecMainStartTimestamp) !== null &&
+      manager.ConditionResult === 'yes' && manager.AssertResult === 'yes' &&
+      canonicalUint64(manager.ExecMainStartTimestampMonotonic) &&
+      [manager.ConditionTimestampMonotonic, manager.AssertTimestampMonotonic].every((time) =>
+        time !== '0' && BigInt(time) <= BigInt(manager.ExecMainStartTimestampMonotonic));
+  }
+
+  function assertNoServiceProcess(op) {
+    const cgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
+    if (cgroup !== null && (cgroupMemberFingerprint(cgroup) === null || cgroup.processCount !== 0)) {
+      fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'tree-not-quiescent');
+    }
+  }
+
+  // The values of a unit that never ran and of one that stopped can look alike.
+  // What this controller did decides which of them is acceptable.
+  function showBotUnit(op) {
+    const manager = readTypedManager(op);
+    const { latest } = journalState();
+    const installing = latest.operation === 'install' && latest.phase !== 'committed';
+    if (manager.User !== 'gjc-bot' || (installing && manager.NRestarts !== '0')) managerDrift(op);
+    if (manager.ActiveState === 'active') {
+      if ((installing && trialJournalContext === null) || !runningManager(manager)) managerDrift(op);
+    } else if (stopIssued) {
+      // The other values of a stopped bot are not measured, so they decide
+      // nothing. stopAndQuiesce refuses `failed`.
+      if (!['inactive', 'failed'].includes(manager.ActiveState) || manager.MainPID !== '0') managerDrift(op);
+    } else {
+      if (manager.ActiveState !== 'inactive' || trialJournalContext !== null || manager.Restart !== 'no' ||
+          receiptActionBindings.get('bot-unit') !== 'transition-marker-intent:publish:bot-unit' ||
+          !neverStartedManager(manager)) managerDrift(op);
+      assertNoServiceProcess(op);
+    }
+    return manager;
+  }
+
+  // While the stop runs, the unit may be between two states. Check only the
+  // shape here; the read after the wait decides.
+  function showStoppingBot(op) {
+    const result = runArgv(linuxFirstInstallShowArgv(names.unitName), op);
+    if (result.code !== 0 || result.writes !== 0) fail('SERVICE_IO_FAILED', op, serviceControllerWrites, true);
+    return parseShowOutput(result.stdout, op, serviceControllerWrites, INSTALL_SHOW_PROPERTIES);
+  }
+
+  // systemd may leave out properties of a unit that does not exist, so the
+  // complete parser cannot read it. The bot has no template that keeps it loadable.
+  function showAbsentBot(op) {
+    const result = runArgv(linuxServiceAbsenceArgv(names.unitName), op);
+    try { return parseLinuxServiceAbsenceResult(result); }
+    catch (error) { fail(error.code, op, serviceControllerWrites, serviceControllerWrites > 0, undefined, error); }
+  }
+
+  function reloadObserved(phase, op) {
+    if (botRules && phase === 'resource-removed') return showAbsentBot(op) !== null;
+    return showUnit(names.unitName, op).NeedDaemonReload === 'no';
+  }
+
+  function observeAbsentBot(objects, op) {
+    const manager = showAbsentBot(op);
+    const bootId = nativeCall('read_boot_id');
+    if (typeof bootId !== 'string' || !BOOT_ID.test(bootId)) {
+      fail('SERVICE_IO_FAILED', 'read_boot_id', serviceControllerWrites, true);
+    }
+    const unlinked = linkAbsent(objects.enablementLink);
+    const descriptor = observedDescriptor(objects);
+    return freezeDeep({
+      bootId, objects, manager,
+      platformState: unlinked ? buildServicePlatformState('linux', 'absent') : null,
+      platformPhase: unlinked ? 'absent' : null, driftReasons: unlinked ? [] : ['activation-drift'],
+      resourceFingerprint: linuxServiceResourceFingerprint(descriptor), resourceDescriptor: descriptor,
+    });
+  }
+
+  function showInstallUnit(op, checkTime) {
+    const manager = readTypedManager(op, checkTime);
+    const drift = () => managerDrift(op);
+    if (manager.NRestarts !== '0' || manager.User !== 'gjc-daemon') drift();
     if (manager.ActiveState === 'inactive') {
       // Never a general interpretation of "no": only our initial template
       // or the exact suppressed instance, before even recording a start.
       if (initialInstallBaseline?.templateSha256 !== null || trialJournalContext !== null ||
           receiptActionBindings.get('daemon-template') !== 'transition-marker-intent:template' ||
-          manager.UnitFileState !== 'disabled' || manager.SubState !== 'dead' ||
-          manager.MainPID !== '0' || manager.InvocationID !== '' || manager.ExecMainStartTimestamp !== '' ||
-          manager.ExecMainStartTimestampMonotonic !== '0' || manager.ControlGroup !== '' ||
-          manager.UID !== '[not set]' || manager.ConditionResult !== 'no' || manager.AssertResult !== 'no' ||
-          manager.ConditionTimestampMonotonic !== '0' || manager.AssertTimestampMonotonic !== '0') drift();
+          !neverStartedManager(manager)) drift();
       if (objectIdentityReceipts.has('daemon-dropin') &&
           (receiptActionBindings.get('daemon-dropin') !== 'transition-marker-intent:publish:daemon-dropin' ||
            manager.Restart !== 'no' || manager.DropInPaths !== names.dropinPath)) drift();
-      const cgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
-      if (cgroup !== null && (cgroupMemberFingerprint(cgroup) === null || cgroup.processCount !== 0)) {
-        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'tree-not-quiescent');
-      }
-    } else {
-      if (trialJournalContext === null || manager.ActiveState !== 'active' || manager.SubState !== 'running' ||
-          !INVOCATION_ID.test(manager.InvocationID) || /^0+$/.test(manager.InvocationID) ||
-          !(parseShowPid(manager.MainPID) > 0) || `uid:${manager.UID}` !== expectedOwner ||
-          manager.ControlGroup !== names.controlGroup || parseExecTimestamp(manager.ExecMainStartTimestamp) === null ||
-          manager.ConditionResult !== 'yes' || manager.AssertResult !== 'yes' ||
-          !canonicalUint64(manager.ExecMainStartTimestampMonotonic) ||
-          [manager.ConditionTimestampMonotonic, manager.AssertTimestampMonotonic].some((time) =>
-            time === '0' || BigInt(time) > BigInt(manager.ExecMainStartTimestampMonotonic))) drift();
-    }
+      assertNoServiceProcess(op);
+    } else if (trialJournalContext === null || !runningManager(manager)) drift();
     return manager;
   }
 
@@ -1838,7 +1933,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
     if (result.code !== 0 || result.writes !== 0 || result.stderr !== '') {
       fail('SERVICE_IO_FAILED', op, serviceControllerWrites, serviceControllerWrites > 0);
     }
-    return parseJournalRecords(result.stdout, op, serviceControllerWrites, firstInstall);
+    return parseJournalRecords(result.stdout, op, serviceControllerWrites, typedManager);
   }
 
   function originalJournalRecord(bootId, cursor, op, errorCode = 'SERVICE_STALE') {
@@ -2154,7 +2249,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       case 'reload':
       case 'reload-arm':
       case 'reload-enable':
-        actionMutation(phase, op, () => {}, () => showUnit(names.unitName, op).NeedDaemonReload === 'no', discriminator);
+        actionMutation(phase, op, () => {}, () => reloadObserved(phase, op), discriminator);
         break;
       default:
         fail('SERVICE_PENDING', op, serviceControllerWrites);
@@ -2306,7 +2401,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
 
   function systemd255ProfileFor(objects, op) {
     const template = objects.template;
-    if (component !== 'daemon') return false;
+    if (component !== 'daemon') return botRules;
     const retainedReferences = serviceKey === FIRST_INSTALL_KEY ? session.readReferences() : null;
     const retainedArtifacts = retainedReferences?.value?.current?.artifacts;
     const expectsTemplate = retainedReferences?.present === true &&
@@ -2720,7 +2815,11 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       // controller's first read.  Only an explicitly trusted baseline probe
       // (the initial controller observation) may seed receipts.
       const objects = readAllObjects(scopes, op, capture);
+      if (botRules && linkAbsent(objects.botUnit)) return observeAbsentBot(objects, op);
       const manager = showUnit(names.unitName, op);
+      if (botRules && !stopIssued && manager.ActiveState === 'inactive') {
+        requireIdentityReceipt('bot-unit', objects.botUnit, op);
+      }
       if (firstInstall && manager.ActiveState === 'inactive') {
         requireIdentityReceipt('daemon-template', objects.template, op);
         requireIdentityReceipt('daemon-dropin-directory', objects.dropinDirectory, op);
@@ -2742,7 +2841,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       }
       const evaluation = evaluatePlatformState(names, objects, policyManager,
         matchesRunningProjection === null ? effectivePolicyFor(objects, op)
-          : effectiveUnitPolicy(names, objects, configuration, expectedOwner, true), firstInstall, stoppedProjection);
+          : effectiveUnitPolicy(names, objects, configuration, expectedOwner, true), typedManager, stoppedProjection);
       const descriptor = observedDescriptor(objects);
       return freezeDeep({
         bootId,
@@ -3836,7 +3935,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
         trialFailure('start', 'invocation-missing', op);
       }
       const { managerAfter, pid } = observed;
-      const policyFailure = loadedPolicyFailure(managerAfter, effectivePolicyFor(before.objects, op), firstInstall);
+      const policyFailure = loadedPolicyFailure(managerAfter, effectivePolicyFor(before.objects, op), typedManager);
       if (policyFailure !== null) trialFailure('start', policyFailure, op, false, 'resource-drift');
       if (managerAfter.SubState !== 'running') trialFailure('start', 'substate', op);
       if (managerAfter.Slice !== SLICE_NAME) trialFailure('start', 'slice', op);
@@ -4352,11 +4451,12 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
             'stopping:stop_and_quiesce',
           );
         }
+        stopIssued = true;
         const stopped = runArgv([SYSTEMCTL, 'stop', names.unitName], op);
         if (stopped.code !== 0) fail('SERVICE_IO_FAILED', op, serviceControllerWrites, true);
         const start = nowMs();
         for (;;) {
-          const manager = showUnit(names.unitName, op);
+          const manager = botRules ? showStoppingBot(op) : showUnit(names.unitName, op);
           const cgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
           if (cgroup !== null && cgroupMemberFingerprint(cgroup) === null) {
             fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'tree-not-quiescent');
@@ -4426,6 +4526,11 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       if ((finalManager.ActiveState !== 'inactive' && finalManager.ActiveState !== 'failed') ||
           (finalCgroup !== null && finalCgroup.processCount !== 0)) {
         fail('SERVICE_TREE_SURVIVOR', op, serviceControllerWrites, true, 'tree-not-quiescent');
+      }
+      if (botRules && (finalManager.ActiveState !== 'inactive' || finalManager.SubState !== 'dead')) {
+        // A bot that was killed or failed while stopping keeps its unit. The
+        // absence check after a removal accepts only a unit that ended cleanly.
+        fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'activation-drift');
       }
       journalAppend('stopping', 'observed');
       journalAppend('quiescent', 'intent');
@@ -4528,7 +4633,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
         if (replayTarget !== 'reload') {
           actionMutation('resource-removed', op,
             () => daemonReload(op),
-            () => showUnit(names.unitName, op).NeedDaemonReload === 'no',
+            () => reloadObserved('resource-removed', op),
             'resource-removed:daemon-reload');
         }
       });

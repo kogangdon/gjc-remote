@@ -69,7 +69,12 @@ export async function createPinnedDeploymentInstallation({
   includeNativeProvenance = false,
   includeAcquisition = false,
   includeReleaseBuilder = false,
+  includeBotHost = false,
 }) {
+  if (includeBotHost) {
+    includeStore = true;
+    includeNativeProvenance = true;
+  }
   if (includeAcquisition) {
     includeTransport = true;
     includeOffline = true;
@@ -167,6 +172,22 @@ export async function createPinnedDeploymentInstallation({
     ]) {
       copyFileSync(fileURLToPath(new URL(`../src/${name}`, import.meta.url)), join(source, name));
     }
+    if (includeBotHost) {
+      // The complete package, so that its real entrypoint can run with these keys.
+      fs.cpSync(fileURLToPath(new URL('../src/', import.meta.url)), source, { recursive: true });
+      writeFileSync(join(root, 'native-control', 'package.json'), nativePackageBytes);
+      const sharedSource = fileURLToPath(new URL('../../shared/', import.meta.url));
+      for (const name of fs.readdirSync(sharedSource).filter((entry) => entry.endsWith('.js'))) {
+        copyFileSync(join(sharedSource, name), join(shared, name));
+      }
+      for (const dependency of ['dotenv', 'jsonc-parser', 'semver']) {
+        symlinkSync(
+          dirname(require.resolve(`${dependency}/package.json`)),
+          join(root, 'node_modules', dependency),
+          process.platform === 'win32' ? 'junction' : 'dir',
+        );
+      }
+    }
     const applicationKeys = new Map(keyIds.map((keyId) => [keyId, generateKeyPairSync('ed25519')]));
     const shawlKeys = new Map(keyIds.map((keyId) => [keyId, generateKeyPairSync('ed25519')]));
     const entry = (keyId, key) => ({
@@ -202,6 +223,9 @@ export async function createPinnedDeploymentInstallation({
       : null;
     const acquisition = includeAcquisition
       ? await import(pathToFileURL(join(source, 'service-acquisition.js')).href)
+      : null;
+    const botHost = includeBotHost
+      ? await import(pathToFileURL(join(source, 'service-linux-bot-host.js')).href)
       : null;
     const releaseBuilderUrl = includeReleaseBuilder
       ? pathToFileURL(join(root, 'native-control', 'scripts', 'build-service-release.mjs')).href
@@ -258,6 +282,8 @@ export async function createPinnedDeploymentInstallation({
       offline,
       nativeProvenance,
       acquisition,
+      botHost,
+      packageRoot: includeBotHost ? join(root, 'native-control') : null,
       releaseBuilder,
       releaseBuilderUrl,
       get bundledApplicationTrustBytes() {
