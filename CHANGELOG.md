@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Linux bot install and uninstall, not available yet
+
+- The bot can be installed and uninstalled through `gjc-remote-service` in a test
+  composition on Linux x64. The default package still refuses with
+  `SERVICE_UNSUPPORTED`, and nothing has run on a real host.
+- Fixed for that path: an install that was refused after the bot was already
+  running and enabled, an uninstall that was refused before it stopped the bot,
+  and a removal that failed when systemd omits properties of the missing unit.
+- A Linux uninstall now checks the installed service before it opens its journal,
+  so a stopped or changed service is refused without a write instead of blocking
+  later operations.
+
 ### Less repeated work in the Linux release inspection
 
 - While reading a release, the native reader no longer looks up account groups

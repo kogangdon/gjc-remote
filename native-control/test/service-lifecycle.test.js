@@ -2371,7 +2371,7 @@ test('a compatibility refusal precedes the transaction, journal head, provisiona
   assert.deepEqual(calls, ['acquisition-close', 'session-close']);
 });
 
-function ownedMutationFixture(platform) {
+function ownedMutationFixture(platform, { removalSubstep = platform === 'linux' ? 'observed' : 'intent' } = {}) {
   const calls = [];
   const absent = () => ({ present: false, value: null });
   const present = (value) => ({ present: true, value });
@@ -2499,18 +2499,24 @@ function ownedMutationFixture(platform) {
   const serviceController = {
     writes: 0,
     probe() {
-      assert.equal(entries.at(-1).phase, 'prepared');
+      // Linux also checks the installed service before it opens the journal.
+      const first = platform === 'linux' && !calls.includes('probe');
+      assert.equal(entries.at(-1).phase, first ? 'committed' : 'prepared');
       calls.push('probe');
       return { platformPhase: 'final', resourceFingerprint: resource.platformResourceFingerprint, resourceDescriptor: { botUnitSha256: rawResourceSha256 } };
     },
     stopAndQuiesce(input) {
+      // The real controllers check the substep too: Linux acts only on an observed
+      // head, Windows records that edge itself.
       assert.equal(entries.at(-1).phase, 'transition-marker-intent');
+      assert.equal(entries.at(-1).substep, platform === 'linux' ? 'observed' : 'intent');
       assert.deepEqual(input, { expectedResourceFingerprint: resource.platformResourceFingerprint });
       this.writes += 1;
       calls.push('stop');
     },
     removeResource(input) {
       assert.equal(entries.at(-1).phase, 'tombstoned');
+      assert.equal(entries.at(-1).substep, removalSubstep);
       assert.equal(tombstone.present, true);
       assert.deepEqual(input, platform === 'linux'
         ? { expectedCurrentSha256: rawResourceSha256, siblings: [] }
@@ -2560,8 +2566,13 @@ for (const platform of ['linux', 'win32']) {
     assert.equal(session.readManifest('current').present, false);
     assert.equal(session.readResourceProof('current').present, false);
     assert.deepEqual(calls, [
-      'floor-cas', 'prepared', 'probe', 'transition-marker-intent', 'stop', 'tombstoned',
-      'publish-tombstone', 'remove-resource', 'publish-references', 'references-released',
+      ...(platform === 'linux' ? [
+        'floor-cas', 'probe', 'prepared', 'probe', 'transition-marker-intent', 'transition-marker-intent', 'stop',
+        'tombstoned', 'publish-tombstone', 'tombstoned',
+      ] : [
+        'floor-cas', 'prepared', 'probe', 'transition-marker-intent', 'stop', 'tombstoned', 'publish-tombstone',
+      ]),
+      'remove-resource', 'publish-references', 'references-released',
       'remove-manifest', 'remove-resource-proof', 'committed', 'session-close',
     ]);
   });
@@ -2868,7 +2879,10 @@ for (const variant of ['durable-phase', 'missing-phase', 'mismatched-phase', 'pe
 // while explicit session/service controller doubles model durable writes and phase receipts.
 // They do not qualify native locks, filesystem CAS, startup epochs, or systemd.
 function recoverySuccessFixture(classifier, recoveryClassification = classifier === 'uninstall' ? 'continue' : classifier, options = {}) {
-  const { session, serviceController, application: oldApplication, current, resource, entries, calls } = ownedMutationFixture('linux');
+  // recover still removes at tombstoned/intent. The real Linux controller refuses
+  // that head, so these recoveries hold only for this fake controller (#240).
+  const { session, serviceController, application: oldApplication, current, resource, entries, calls } =
+    ownedMutationFixture('linux', { removalSubstep: 'intent' });
   const seed = recoveryTransaction('prepared');
   const uninstall = classifier === 'uninstall';
   const operation = uninstall ? 'uninstall' : 'update';

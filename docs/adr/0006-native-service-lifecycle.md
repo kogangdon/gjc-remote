@@ -178,8 +178,9 @@ manager and process epochs independently. Only qualified V3 read-only status
 can project matching committed ownership; reject mixed or pending evidence
 without writes. Stock status, cleanup and V1 consumers cannot adopt this proof.
 
-Only the private first-install service controller interprets systemd 255's unevaluated
-state. The exact newly published sentinel or disabled, `Restart=no` trial
+Only the private first-install service controller and the private bot
+controller described below interpret systemd 255's unevaluated state. For the
+former, the exact newly published sentinel or disabled, `Restart=no` trial
 must have no prior start or restart, no live process, and empty typed
 condition and assertion arrays. Two matching manager reads bracket the
 fixed unit's D-Bus query. Negative results are unevaluated only when both
@@ -194,6 +195,38 @@ and makes no isolation claim. Neither requires an administrator-mounted
 namespace path. Both verify the actual peer and daemon namespace identities,
 the loopback socket pair and fresh application heartbeat. A failed isolation
 check never selects a less restrictive profile.
+
+### Linux x64 bot install and uninstall (not qualified on a host)
+
+The bot uses the common lifecycle, not the private daemon successor below.
+Its composition slot is empty in the shipped package, so the command still
+refuses with `SERVICE_UNSUPPORTED`. A filled slot exists only in the tests.
+
+- The bot controller expects the systemd 255 values recorded for the daemon:
+  the implicit dependencies, typed condition lists and sequenced journal
+  records. **No bot unit has been measured on a host yet.** Update these rules
+  if a measurement differs; do not relax them to fit.
+- A unit that never ran and a stopped one can look alike. The controller accepts
+  the first only for the unit it published itself, before its own start, and the
+  second only after its own stop. A bot that ends as `failed` keeps its unit and
+  needs manual cleanup.
+- systemd can omit properties of a unit that does not exist. This was measured
+  for the bot unit on systemd 259, not on 255. After the removal the bot is
+  therefore proved absent by the missing unit file and link and the
+  four-property absence query, not by the complete property view.
+- Every Linux install protects its release in a provisional reference before the
+  trial starts. Final publication may only promote that slot.
+- A Linux uninstall checks before `prepared` that the recorded service is
+  installed and matches. The bot must also be running. A refusal there writes
+  nothing. The lifecycle then records `transition-marker-intent/observed` before
+  the stop and `tombstoned/observed` before the removal, because the Linux
+  controller acts only on observed heads. `recover` does not do this yet.
+- Only an offline release is accepted, and a host with a committed managed daemon
+  is refused.
+
+`recover` cannot finish an interrupted bot operation yet, so there is no
+supported repair for one. The tombstone also blocks a new installation, as
+described under the store rules.
 
 ### Linux x64 daemon successor evidence (isolated qualification only)
 

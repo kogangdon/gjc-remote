@@ -935,7 +935,7 @@ export class ServiceLifecycle {
       const old = oldProof(current, platform);
       if (operation === 'install' ? (old.disposition !== 'absent' || request.expected.serviceGeneration !== 0 || request.expected.resourceProof !== null) : (old.disposition !== 'stable' || request.expected.serviceGeneration !== old.serviceGeneration || request.expected.resourceProof !== old.resourceProof || (request.expected.currentManifestFingerprint && request.expected.currentManifestFingerprint !== old.manifestFingerprint))) fail('SERVICE_STALE', operation);
       let release = null; let publicationResult = null; let previousEntry = null; let plannedIntents = null;
-      let initialDaemonReferences = null;
+      let initialReferences = null;
       if (operation === 'rollback') {
         if (!request.expected.predecessorManifestFingerprint || !references.present || !references.value?.previous) fail('SERVICE_STALE', operation);
         previousEntry = references.value.previous;
@@ -1063,7 +1063,7 @@ export class ServiceLifecycle {
         platform, architecture, serviceGeneration: generation, old, candidate, transition, final, phase: 'prepared',
         substep: 'none', previousJournalFingerprint: journal.head?.present ? journal.head.value.transactionFingerprint : null,
       });
-      if (platform !== 'linux' || operation !== 'install') tx = prepared;
+      if (platform !== 'linux' || !['install', 'uninstall'].includes(operation)) tx = prepared;
       const serviceControllerRelease = release ?? (operation === 'uninstall'
         ? authenticatedOldRelease(session, current, platform, operation)
         : null);
@@ -1080,6 +1080,13 @@ export class ServiceLifecycle {
         ? required(serviceController, 'probeInitialInstall', 'probe_initial_install') : null;
       if (platform === 'linux' && operation === 'install' &&
           (!plain(initial) || initial.platformPhase !== 'absent')) fail('SERVICE_STALE', operation);
+      if (platform === 'linux' && operation === 'uninstall') {
+        // An open journal blocks every later mutation. Refuse a service that is
+        // not the recorded, running one before `prepared`, without any write.
+        const installed = required(serviceController, 'probe', 'probe_mutation');
+        if (!plain(installed) || installed.platformPhase !== 'final' ||
+            installed.resourceFingerprint !== beforeResource) fail('SERVICE_STALE', operation, writesOf(session, serviceController));
+      }
       tx = prepared;
       checkInstallWork();
       this.#append(session, tx, 'prepared', 'none');
@@ -1187,10 +1194,15 @@ export class ServiceLifecycle {
       checkInstallWork();
       this.#append(session, tx, 'transition-marker-intent', 'intent');
       if (operation === 'uninstall') {
+        // The Linux controller acts only on observed heads and records only its own
+        // steps. The probe above observed the resource, and the published receipt
+        // below the tombstone. The Windows controller records both edges itself.
+        if (platform === 'linux') this.#append(session, tx, 'transition-marker-intent', 'observed');
         await requiredAsync(serviceController, 'stopAndQuiesce', 'stop_and_quiesce', { expectedResourceFingerprint: beforeResource });
         this.#append(session, tx, 'tombstoned', 'intent');
         const tombstone = buildServiceTombstone({ component: request.target.component, serviceKey: session.serviceKey, platform, architecture, serviceGeneration: generation, transactionId: tx.transactionId, transactionFingerprint: session.readJournal().entries.at(-1).transactionFingerprint, resourceProof: old.resourceProof, currentManifestFingerprint: old.manifestFingerprint, applicationSequenceFloor: floorCas.application.floor.committedSequence, shawlSequenceFloor: platform === 'win32' ? floorCas.shawl.floor.committedSequence : null });
         required(session, 'publishTombstone', 'publish_tombstone', tombstone, required(session, 'readTombstone', 'read_tombstone'));
+        if (platform === 'linux') this.#append(session, tx, 'tombstoned', 'observed');
         await requiredAsync(serviceController, 'removeResource', 'remove_resource', platform === 'linux' ? { expectedCurrentSha256: expectedCurrentResource, siblings } : { expectedResourceFingerprint: beforeResource });
         if (startup.present) required(session, 'removeStartupProof', 'remove_startup_proof', startup);
         const empty = buildServiceReferenceRecord({ serviceKey: session.serviceKey, component: request.target.component, platform, architecture, serviceGeneration: generation, current: null, previous: null, provisional: null });
@@ -1202,17 +1214,18 @@ export class ServiceLifecycle {
         if (platform === 'linux') suppressed.siblings = siblings;
         const published = await requiredAsync(serviceController, 'publishSuppressedResource', 'publish_suppressed_resource', suppressed);
         if (!plain(published) || published.resourceFingerprint !== trialResource || !same(published.resourceDescriptor, planned.trial.resourceDescriptor)) fail('SERVICE_MANUAL_CLEANUP', operation);
-        if (platform === 'linux' && request.target.component === 'daemon' && operation === 'install') {
-          // The suppressed resource has now established the shared template.
-          // Protect the observed application/template pair before starting a
+        if (platform === 'linux' && operation === 'install') {
+          // Protect the observed application, and for a daemon the shared template
+          // that the suppressed resource has now established, before starting a
           // trial; final publication may only promote this exact slot by CAS.
-          const template = required(session, 'createSharedTemplateBinding', 'create_shared_template_binding');
+          const template = request.target.component === 'daemon'
+            ? required(session, 'createSharedTemplateBinding', 'create_shared_template_binding') : null;
           const publication = combinePublications(publicationResult?.application?.publication, template);
           const provisional = buildServiceReferenceSlot({
             serviceGeneration: generation, transactionId: tx.transactionId,
             transactionNonce: tx.transactionNonce, artifacts: receiptPublication(publication),
           }, { platform, component: request.target.component });
-          initialDaemonReferences = required(session, 'publishReferences', 'publish_references', buildServiceReferenceRecord({
+          initialReferences = required(session, 'publishReferences', 'publish_references', buildServiceReferenceRecord({
             serviceKey: session.serviceKey, component: request.target.component, platform, architecture,
             serviceGeneration: old.serviceGeneration, current: null, previous: null, provisional,
           }), references);
@@ -1271,7 +1284,7 @@ export class ServiceLifecycle {
             : fail('SERVICE_PENDING', 'create_shared_template_binding'))
           : null;
         const refs = referencesFor(tx, { value: manifest, publication: combinePublications(currentPublication, templatePublication) }, operation === 'install' ? null : { value: previousValue, publication: previousPublication });
-        required(session, 'publishReferences', 'publish_references', refs, initialDaemonReferences ?? references);
+        required(session, 'publishReferences', 'publish_references', refs, initialReferences ?? references);
       }
       this.#append(session, tx, 'committed', 'observed');
       return Object.freeze({ operation, transactionId: tx.transactionId, transactionFingerprint: tx.transactionFingerprint, serviceGeneration: generation, writes: writesOf(session, serviceController) });

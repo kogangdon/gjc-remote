@@ -84,6 +84,27 @@ The rc.15 JavaScript entrypoint, invoked directly with Node, reports
 receipt when invoked through a Linux package-bin symlink. Empty stdout is
 not a successful status observation.
 
+### Bot service
+
+`install` and `uninstall` for the bot are implemented for Linux x64 but not
+available: the default package returns `SERVICE_UNSUPPORTED`, exit 1 and
+`writes: 0`. They have run only against an in-memory model, never on a host.
+The readiness and compatibility checks that a real installation needs do not
+exist yet.
+
+Known limits of the implementation:
+
+- `uninstall` needs a running bot whose unit is unchanged. A stopped, failed or
+  edited bot is refused with `SERVICE_STALE` and nothing is written.
+- A host with a committed managed daemon is refused. A daemon whose installation
+  was interrupted before its commit is not detected.
+- `install` accepts only an offline release.
+- An interrupted operation cannot be repaired, because `recover` does not support
+  it yet. Depending on the step, the bot may still be running, or be stopped with
+  its boot link in place. Do not delete store files to get past this.
+- After an uninstall, the bot cannot be installed again on the same host
+  (`SERVICE_TOMBSTONED`).
+
 ### First test installation
 
 Start from an empty, separate systemd guest. Do not create an example unit or

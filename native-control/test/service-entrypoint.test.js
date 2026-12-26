@@ -1772,6 +1772,74 @@ test('a throwing successor acquire keeps recognised codes and known writes', () 
     ['SERVICE_IO_FAILED', 0, true]);
 });
 
+test('bot acquisition follows operation, request binding, root identity, bot target and the existing injection fences only', async (t) => {
+  const root = await deniedInstallationPackage(t);
+  // Modeled UIDs test the branch order only; the facade always refuses.
+  await writeFile(join(root, 'src/service-linux-bot-installation.js'), `
+    export const linuxBotInstallation = () => {
+      globalThis.selections += 1;
+      return Object.freeze({ binding: Object.freeze({ ...globalThis.binding }), acquire() {
+        globalThis.acquisitions += 1;
+        return Object.freeze({ [globalThis.binding.operation]() {
+          throw Object.assign(new Error('bot facade refusal only'), { code: 'SERVICE_ACCESS_DENIED', writes: 0, ambiguous: false });
+        } });
+      } });
+    };
+  `);
+  const sha = (value) => createHash('sha256').update(canonicalJsonBytes(value, REQUEST_LIMITS)).digest('hex');
+  const value = (operation, target = request.target) => ({ ...request, target,
+    ...deniedRequests.find(([name, fields]) => name === operation && fields.acceptServiceDisruption !== false)[1] });
+  const item = (name, operation, fields = {}) => {
+    const body = fields.value ?? value(operation);
+    return { name, operation, value: body, binding: { operation, requestSha256: sha(body) }, selections: 0, acquisitions: 0,
+      code: 'SERVICE_UNSUPPORTED', ...fields };
+  };
+  const cases = [
+    item('matching install', 'install', { selections: 1, acquisitions: 1, code: 'SERVICE_ACCESS_DENIED' }),
+    item('matching uninstall', 'uninstall', { selections: 1, acquisitions: 1, code: 'SERVICE_ACCESS_DENIED' }),
+    ...['update', 'rollback', 'recover'].map((operation) => item(`matching ${operation}`, operation)),
+    item('binding for another operation', 'install', { selections: 1,
+      binding: { operation: 'uninstall', requestSha256: sha(value('install')) } }),
+    item('binding for another request', 'install', { selections: 1,
+      binding: { operation: 'install', requestSha256: sha(value('uninstall')) } }),
+    item('daemon target', 'uninstall', { value: value('uninstall', FIRST_INSTALL_TARGET) }),
+    item('real nonroot', 'install', { uid: 1000, euid: 1000 }),
+    item('real UID mismatch', 'install', { uid: 1000 }),
+    item('effective UID mismatch', 'install', { euid: 1000 }),
+    item('explicit bytes', 'install', { bytes: true }),
+    item('explicit options', 'install', { options: { lifecycleOptions: {} }, code: 'SERVICE_INVALID' }),
+    item('arm64 tuple', 'install', { options: { architecture: 'arm64' } }),
+    item('malformed request', 'install', { value: {}, code: 'SERVICE_INVALID' }),
+  ];
+  installationChild(root, `
+    import assert from 'node:assert/strict';
+    import { PassThrough, Writable } from 'node:stream';
+    import { canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
+    let uid = 0, euid = 0;
+    process.getuid = () => uid;
+    process.geteuid = () => euid;
+    process.dlopen = () => { throw new Error('native fallback forbidden'); };
+    globalThis.selections = 0;
+    const { runServiceEntrypoint } = await import(${JSON.stringify(pathToFileURL(join(root, 'src/service-entrypoint-runtime.js')).href)});
+    assert.equal(globalThis.selections, 0, 'import is inert');
+    const gated = process.platform === 'linux' && process.arch === 'x64' ? 1 : 0;
+    for (const item of ${JSON.stringify(cases)}) {
+      uid = item.uid ?? 0;
+      euid = item.euid ?? 0;
+      Object.assign(globalThis, { selections: 0, acquisitions: 0, binding: item.binding });
+      const stdin = new PassThrough({ autoDestroy: false });
+      stdin.end(canonicalJsonBytes(item.value));
+      const stdout = new Writable({ write(_bytes, _encoding, callback) { callback(); } });
+      const { receipt } = await runServiceEntrypoint({ argv: [item.operation], platform: 'linux', architecture: 'x64',
+        ...item.options, ...(item.bytes ? { input: canonicalJsonBytes(item.value) } : {}), stdin, stdout });
+      assert.equal(globalThis.selections, item.selections * gated, item.name);
+      assert.equal(globalThis.acquisitions, item.acquisitions * gated, item.name);
+      assert.deepEqual([receipt.code, receipt.writes], [gated || !item.selections ? item.code : 'SERVICE_UNSUPPORTED', 0], item.name);
+      stdin.destroy();
+    }
+  `);
+});
+
 test('successor acquisition follows operation, request binding, root identity, daemon target and the existing injection fences only', async (t) => {
   const root = await deniedInstallationPackage(t);
   // Modeled UID values test branch ordering only; the facade always refuses and

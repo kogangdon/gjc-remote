@@ -78,6 +78,11 @@ and retains one immediate predecessor. Production signing keys and a human
 release/platform gate are still required; no signed production asset or live
 service deployment is claimed here.
 
+On Linux the default package refuses every bot operation with
+`SERVICE_UNSUPPORTED`. See
+[the Linux bot service limits](platforms/linux.md#bot-service) for what is
+implemented so far.
+
 The existing uninstall generation/schema defect is tracked separately in
 [repository issue #273](https://github.com/kogangdon/gjc-remote/issues/273)
 and is excluded from SDK adoption and tracked-input integration. The SDK source change does not authorize

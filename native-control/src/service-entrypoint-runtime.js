@@ -12,6 +12,7 @@ import * as statusSlot from './service-linux-status-installation.js';
 import { computeQualifiedLinuxStatusInternal } from './service-linux-status-host.js';
 import { linuxFirstInstallation } from './service-linux-first-installation.js';
 import { linuxSuccessorInstallation } from './service-linux-successor-installation.js';
+import { linuxBotInstallation } from './service-linux-bot-installation.js';
 import { createLinuxFirstInstallHost } from './service-linux-install-host.js';
 import { bindLinuxFirstInstallRequest } from './service-linux-first-install-config.js';
 import { snapshotLinuxFirstInstallAdapterBindingInternal } from './service-linux-first-install-adapter.js';
@@ -306,6 +307,7 @@ function acquireLinuxFirstInstallationInternal(request) {
 }
 
 const SUCCESSOR_OPERATIONS = Object.freeze(['update', 'rollback', 'uninstall', 'recover']);
+const BOT_OPERATIONS = Object.freeze(['install', 'uninstall']);
 
 function plainDataFields(value, names) {
   if (value === null || typeof value !== 'object' || types.isProxy(value) ||
@@ -326,14 +328,15 @@ function plainSynchronousFunction(value) {
     !types.isAsyncFunction(value) && !types.isGeneratorFunction(value);
 }
 
-// Independent successor-only composition. The slot is bound to one operation
+// Composition of the daemon successor slot and of the bot slot, which has the
+// same contract with its own operations. A slot is bound to one operation
 // and one canonical request; any other request treats it as null so its
 // one-shot authority cannot be consumed by a different command. The selector
 // runs before that comparison, so it must consume nothing. Once acquire has
 // been called, only a strict null is a clean denial: anything else that is not
 // a well-formed facade may follow a consumed authority and is ambiguous.
-function acquireLinuxSuccessorInstallationInternal(slot, operation, request) {
-  if (!SUCCESSOR_OPERATIONS.includes(operation) || !plainSynchronousFunction(slot)) return null;
+function acquireLinuxSuccessorInstallationInternal(slot, operation, request, operations = SUCCESSOR_OPERATIONS) {
+  if (!operations.includes(operation) || !plainSynchronousFunction(slot)) return null;
   let adapter;
   try { adapter = Reflect.apply(slot, undefined, []); }
   catch {
@@ -615,6 +618,12 @@ export async function runServiceEntrypoint({
                 process.getuid() === 0 && process.geteuid() === 0 && request.target.component === 'daemon') {
               const successor = acquireLinuxSuccessorInstallationInternal(linuxSuccessorInstallation, operation, request);
               if (successor !== null) return successor;
+            }
+            if (input === undefined && lifecycleOptions === undefined && BOT_OPERATIONS.includes(operation) &&
+                process.platform === 'linux' && process.arch === 'x64' && platform === 'linux' && architecture === 'x64' &&
+                process.getuid() === 0 && process.geteuid() === 0 && request.target.component === 'bot') {
+              const bot = acquireLinuxSuccessorInstallationInternal(linuxBotInstallation, operation, request, BOT_OPERATIONS);
+              if (bot !== null) return bot;
             }
             return productionLifecycle({
               options: host !== null ? host.lifecycleOptions(context) : lifecycleOptions,
