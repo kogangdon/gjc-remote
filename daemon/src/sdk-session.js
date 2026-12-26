@@ -5,6 +5,7 @@ import {
   INVOKE_OWNERSHIP_RETENTION_MS,
   isGateRequestEvent,
 } from "@gjc-remote/shared";
+import { sanitizeErrorMessage } from "./reconnect.js";
 import { SdkLiveInputRouter, scopeKey, trackedInputError } from "./sdk-live-input-router.js";
 
 const GATE_KINDS = new Set(["question", "approval", "execution"]);
@@ -573,23 +574,25 @@ function withSdkDisposalState(error, sdkDisposalState) {
 }
 
 async function disposeSdkSession(session, onSdkDisposed, profileBinding) {
+  // Profile pins always need the retained owner's own proof of completion.
+  let join = profileBinding !== undefined;
   try {
     try {
       await session.dispose();
     } catch (error) {
       if (
-        profileBinding === undefined ||
         error?.name !== "SessionDisposalIncompleteError" ||
         typeof session.awaitDisposeCompletion !== "function"
       ) {
         throw error;
       }
-    }
-    if (profileBinding !== undefined) {
       // SDK 0.20.0 bounds dispose() for its caller, not for the retained
-      // teardown owner. Pins must outlive that deadline and every owned store.
-      await session.awaitDisposeCompletion();
+      // teardown owner. Its deadline is not a failure: that owner decides. The
+      // pool bounds its own callers. Only this error names the running step.
+      console.error(`gjc-remote daemon: SDK session cleanup continues: ${sanitizeErrorMessage(error)}`);
+      join = true;
     }
+    if (join) await session.awaitDisposeCompletion();
   } catch (error) {
     throw withSdkDisposalState(error, "unconfirmed");
   }

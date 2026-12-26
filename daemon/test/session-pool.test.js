@@ -377,6 +377,31 @@ test("retireSession pending cleanup rejects after late disposal rejection", asyn
   }
 });
 
+test("a teardown that fails after retireSession reported pending is logged and never an unhandled rejection", async (t) => {
+  const logged = t.mock.method(console, "error", () => {});
+  const unhandled = [];
+  const record = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", record);
+  t.after(() => process.off("unhandledRejection", record));
+  let failDisposal;
+  const session = new FakeSession();
+  session.dispose = () => new Promise((_, reject) => { failDisposal = reject; });
+  const pool = createPool({ sessionDisposeTimeoutMs: 1, sessionFactory: async () => session });
+  try {
+    await pool.ensureSession(WORK_DIR);
+    // As in the daemon, the caller handles the error and ignores pendingCleanup.
+    await assert.rejects(pool.retireSession(session), { code: "SESSION_RETIREMENT_PENDING" });
+    failDisposal(new Error("late dispose failed"));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual(unhandled, []);
+    assert.equal(logged.mock.calls.filter(({ arguments: [text] }) =>
+      text.includes("failed to dispose timeout containment session") && text.includes("late dispose failed")).length, 1);
+    await assert.rejects(pool.ensureSession(WORK_DIR), { code: "SESSION_RETIREMENT_FAILED" });
+  } finally {
+    await pool.shutdown();
+  }
+});
+
 test("closed managed session disposal timeout fences reuse until settlement", async () => {
   let releaseDisposal;
   const disposalGate = new Promise((resolve) => {
@@ -671,6 +696,52 @@ test("receipt retirement waits for timed-out creation cleanup", async () => {
     releaseCreation();
     await pool.shutdown();
   }
+});
+
+test("receipt retirement stops waiting for an unfinished cleanup and settles when it ends", { timeout: 5_000 }, async (t) => {
+  for (const outcome of ["completed", "failed"]) await t.test(outcome, async (t) => {
+    t.mock.method(console, "error", () => {});
+    let releaseCreation;
+    const creationGate = new Promise((resolve) => { releaseCreation = resolve; });
+    const lateSession = new FakeSession();
+    if (outcome === "failed") lateSession.dispose = async () => { throw new Error("late cleanup failed"); };
+    let factoryCalls = 0;
+    const pool = createPool({
+      sessionCreateTimeoutMs: 1,
+      sessionDisposeTimeoutMs: 1,
+      sessionFactory: async () => {
+        factoryCalls += 1;
+        if (factoryCalls === 1) await creationGate;
+        return factoryCalls === 1 ? lateSession : new FakeSession();
+      },
+    });
+    const identity = receiptIdentity(1, "binding-a", "a");
+    let releases = 0;
+    try {
+      await assert.rejects(pool.ensureSession(WORK_DIR, { receiptIdentity: identity }), /creation timed out/);
+      for (let call = 0; call < 2; call += 1) {
+        await assert.rejects(
+          pool.retireManagedReceipt(WORK_DIR, identity, { holds: [() => { releases += 1; }] }),
+          { code: "SESSION_RETIREMENT_PENDING" }
+        );
+      }
+      assert.equal(releases, 0);
+      releaseCreation();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      if (outcome === "completed") {
+        assert.equal(releases, 2);
+        assert.equal(pool.receiptRetirements.size, 0);
+        assert.ok(await pool.ensureSession(WORK_DIR, { receiptIdentity: identity }));
+      } else {
+        assert.equal(releases, 0);
+        await assert.rejects(pool.retireManagedReceipt(WORK_DIR, identity), { code: "SESSION_RETIREMENT_FAILED" });
+        await assert.rejects(pool.ensureSession(WORK_DIR), { code: "SESSION_RETIREMENT_FAILED" });
+      }
+    } finally {
+      releaseCreation();
+      await pool.shutdown();
+    }
+  });
 });
 
 test("receipt retirement rejects when timed-out creation cleanup fails", async () => {

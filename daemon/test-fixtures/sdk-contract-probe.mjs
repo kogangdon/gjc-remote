@@ -17,7 +17,11 @@ const PROMOTED_GATE_OWNERSHIP_CODE = "SDK_TRACKED_INPUT_GATE_OWNERSHIP";
 const OVERLAP_GATE_WINDOW_MS = 500;
 const STEP_TIMEOUT_MS = 3_000;
 const CLEANUP_TIMEOUT_MS = 4_000;
-const HARD_TIMEOUT_MS = 45_000;
+// One harness, one limit for every wait on its session disposal. It only has to
+// catch a stuck teardown: on a fully loaded machine a healthy one took 13 s.
+const DISPOSAL_TIMEOUT_MS = 30_000;
+// A fully loaded machine needed up to 108 s for the whole probe.
+const HARD_TIMEOUT_MS = 150_000;
 
 class ProbeError extends Error {
   constructor(code, state) {
@@ -86,6 +90,43 @@ function buildHarnessFailureState(state, askDiagnostics) {
   return boundedDiagnosticState({ ...state, ...askDiagnostics });
 }
 
+// The SDK names the step that was running at its caller deadline. Report it as a
+// code; anything that does not look like a step name is not repeated.
+function disposalStepCode(error) {
+  const label = /while waiting for (.+)\.$/.exec(error?.message ?? "")?.[1];
+  if (label === undefined) return "DISPOSE_STEP_NONE";
+  if (!/^(?:\/btw turns|[A-Za-z][A-Za-z0-9 -]{0,63})$/.test(label)) return "DISPOSE_STEP_UNRECOGNIZED";
+  return `DISPOSE_STEP_${label.replace("/", "").toUpperCase().replaceAll(/[ -]/g, "_")}`;
+}
+
+// The adapter joins the retained teardown after the SDK's caller deadline, so its
+// own result no longer shows that the public dispose() was late.
+function observePublicDisposal(promise) {
+  const startedAt = performance.now();
+  const record = { status: "pending" };
+  const settle = (status, fields) =>
+    Object.assign(record, { status, elapsedMs: Math.round(performance.now() - startedAt), ...fields });
+  void Promise.resolve(promise).then(
+    () => settle("fulfilled"),
+    (error) => error?.name === "SessionDisposalIncompleteError"
+      ? settle("deadline", { stepAtDeadline: disposalStepCode(error) })
+      : settle("rejected")
+  );
+  return record;
+}
+
+function hardTimeoutReceipt(stage, completedCells, cleanupOutcomes) {
+  return {
+    schema: "sdk-contract-probe-v1",
+    ok: false,
+    code: "HARD_TIMEOUT",
+    primaryFailure: { stage, code: "HARD_TIMEOUT" },
+    cleanupFailures: [],
+    partialEvidence: { status: "diagnostic-only-not-whole-contract-PASS", completedCells },
+    harnessCleanupOutcomes: boundedDiagnosticState(cleanupOutcomes),
+  };
+}
+
 function observeAskExecution(execute, diagnostics) {
   const recordRejection = (error) => {
     diagnostics.askExecutionRejectedCount += 1;
@@ -141,6 +182,13 @@ async function withDeadline(promise, timeoutMs, code) {
   }
 }
 
+// The limit starts at the first wait. A later wait on the same disposal gets only
+// what is left, so a stuck teardown is reported before the whole-probe limit.
+function withinDisposalLimit(harness, promise, code, limitMs = DISPOSAL_TIMEOUT_MS) {
+  harness.disposalDeadline ??= performance.now() + limitMs;
+  return withDeadline(promise, Math.max(0, harness.disposalDeadline - performance.now()), code);
+}
+
 async function waitFor(predicate, code, timeoutMs = STEP_TIMEOUT_MS) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -189,6 +237,7 @@ const installedSdkRoot = join(
 );
 let networkAttempts = 0;
 let harnessSequence = 0;
+let activeStage = "probe";
 const harnessCleanupOutcomes = [];
 const completedCells = {};
 let activeCancelDiagnostic;
@@ -451,6 +500,12 @@ async function initializeHarness(
     return handle;
   };
   trackMethod(harness, session, "dispose", "sessionDispose");
+  const trackedDispose = session.dispose;
+  session.dispose = function (...args) {
+    const disposal = trackedDispose.apply(this, args);
+    harness.publicDisposal = observePublicDisposal(disposal);
+    return disposal;
+  };
   trackSubscriptions(harness, session, "subscribe", "session");
   if (withAsk) {
     const emitter = session.getWorkflowGateEmitter();
@@ -487,7 +542,6 @@ async function initializeHarness(
     });
     harness.releases.push(releasePublicationObserver);
   }
-  session.setDisposeTimeoutForTests(3_000);
   const events = [];
   const unsubscribe = session.subscribe((event) => {
     events.push(event);
@@ -537,13 +591,12 @@ async function initializeHarness(
 async function closeHarness(harness) {
   const failures = [];
   const completed = [];
-  const cleanup = async (operation, timeoutCode, run) => {
+  const cleanup = async (operation, timeoutCode, run, { disposal = false } = {}) => {
     try {
-      await withDeadline(
-        Promise.resolve().then(run),
-        CLEANUP_TIMEOUT_MS,
-        timeoutCode
-      );
+      const running = Promise.resolve().then(run);
+      await (disposal
+        ? withinDisposalLimit(harness, running, timeoutCode)
+        : withDeadline(running, CLEANUP_TIMEOUT_MS, timeoutCode));
       completed.push(operation);
     } catch (error) {
       failures.push({
@@ -566,16 +619,18 @@ async function closeHarness(harness) {
       ? harness.adapter.dispose()
       : harness.session
         ? harness.session.dispose()
-        : harness.sessionManager?.closeStrict()
-  );
+        : harness.sessionManager?.closeStrict(),
+  { disposal: true });
   if (failures.some((failure) => failure.operation === "adapter-session-dispose") && harness.session) {
     // A public disposal deadline can reject before its retained SDK teardown
     // finishes. Do not close injected dependencies while that owner is live.
     await cleanup("retained-session-dispose-join", "RETAINED_DISPOSAL_CLEANUP_TIMEOUT", () =>
-      harness.session.awaitDisposeCompletion()
-    );
+      harness.session.awaitDisposeCompletion(),
+    { disposal: true });
     if (failures.some((failure) => failure.operation === "retained-session-dispose-join")) {
       const outcome = {
+        stage: harness.stage,
+        publicDisposal: harness.publicDisposal,
         completed,
         failures,
         modelCacheState: "retained-until-child-exit",
@@ -626,6 +681,7 @@ async function closeHarness(harness) {
 
   const outcome = {
     stage: harness.stage,
+    publicDisposal: harness.publicDisposal,
     completed,
     failures,
     modelCacheState,
@@ -638,6 +694,7 @@ async function closeHarness(harness) {
 }
 
 async function withHarness(stage, ownerRoot, responseSets, options, run) {
+  activeStage = stage;
   const harness = await createHarness(ownerRoot, responseSets, options);
   harness.stage = stage;
   let value;
@@ -1006,7 +1063,7 @@ async function probeLateControl(ownerRoot, delivery, { overlapGate = false } = {
         requireCondition(![...initial.events, ...late.events].some((event) => event.type === "gate_request") &&
           resolveCalls === 0 && harness.mockModels.get("primary").calls.length === 2,
         "AMBIGUOUS_PROMOTED_GATE_PRESENTED_OR_ANSWERED");
-        await withDeadline(harness.adapter.dispose(), STEP_TIMEOUT_MS, "PROMOTED_GATE_REFUSAL_TEARDOWN_TIMEOUT");
+        await withinDisposalLimit(harness, harness.adapter.dispose(), "PROMOTED_GATE_REFUSAL_TEARDOWN_TIMEOUT");
         requireCondition(emitter.listPendingGates().length === 0 && harness.adapter.pendingGates.size === 0 &&
           harness.adapter.activeGateRuns.length === 0 && harness.adapter.ownedQueueTickets.size === 0 &&
           harness.adapter.adapterWaiterCancellations.size === 0 && !harness.adapter.isBusy() &&
@@ -1470,7 +1527,7 @@ async function probeDisposeWithoutTerminal(ownerRoot) {
         "DISPOSAL_PROVIDER_CALL_MISSING"
       );
       const disposal = observe(harness.adapter.dispose());
-      await withDeadline(disposal.settled, STEP_TIMEOUT_MS, "ADAPTER_DISPOSAL_DID_NOT_SETTLE");
+      await withinDisposalLimit(harness, disposal.settled, "ADAPTER_DISPOSAL_DID_NOT_SETTLE");
       await withDeadline(run.settled, 250, "DISPOSED_SEND_DID_NOT_SETTLE");
       requireCondition(disposal.status === "fulfilled", "ADAPTER_DISPOSAL_FAILED");
       requireCondition(run.status === "rejected", "DISPOSED_SEND_REPORTED_SUCCESS");
@@ -1553,7 +1610,7 @@ async function probePendingAskDisposal(ownerRoot) {
           harness.adapter.dispose(),
           harness.adapter.dispose(),
         ]));
-        await withDeadline(disposal.settled, STEP_TIMEOUT_MS, "PENDING_ASK_DISPOSAL_DID_NOT_SETTLE");
+        await withinDisposalLimit(harness, disposal.settled, "PENDING_ASK_DISPOSAL_DID_NOT_SETTLE");
         await withDeadline(run.settled, 250, "PENDING_ASK_OWNED_SEND_DID_NOT_SETTLE");
         requireCondition(disposal.status === "fulfilled", "PENDING_ASK_DISPOSAL_FAILED");
         requireCondition(run.status === "rejected" && ticket.phase === "terminal", "PENDING_ASK_OWNED_SEND_NOT_REJECTED");
@@ -1760,7 +1817,7 @@ async function probePendingAskActiveCancel(ownerRoot) {
         continuationProviderCalls: 0,
       };
       await checkAfterCancellation("active-cancel-adapter-teardown", () =>
-        withDeadline(harness.adapter.dispose(), STEP_TIMEOUT_MS, "ACTIVE_CANCEL_TEARDOWN_DID_NOT_SETTLE")
+        withinDisposalLimit(harness, harness.adapter.dispose(), "ACTIVE_CANCEL_TEARDOWN_DID_NOT_SETTLE")
       );
       await checkAfterCancellation("active-cancel-listener-validation", () => {
       requireCondition(
@@ -2189,6 +2246,7 @@ async function runProbe(ownerRoot) {
         mustRunAfterChildExit: true,
       },
     },
+    publicDisposal: harnessCleanupOutcomes.map(({ stage, publicDisposal }) => ({ stage, ...publicDisposal })),
     canonicalImports,
     trackedControls,
     trackedControlFailure,
@@ -2250,13 +2308,7 @@ function writeReceipt(receipt) {
 }
 
 const hardTimer = setTimeout(() => {
-  writeReceipt({
-    schema: RECEIPT_SCHEMA,
-    ok: false,
-    code: "HARD_TIMEOUT",
-    primaryFailure: { stage: "probe", code: "HARD_TIMEOUT" },
-    cleanupFailures: [],
-  });
+  writeReceipt(hardTimeoutReceipt(activeStage, completedCells, harnessCleanupOutcomes));
   process.exit(124);
 }, HARD_TIMEOUT_MS);
 hardTimer.unref?.();
