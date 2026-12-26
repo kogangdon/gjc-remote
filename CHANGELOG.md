@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Less repeated work in the Linux release inspection
+
+- While reading a release, the native reader no longer looks up account groups
+  for a parent directory without extended ACL entries that gives group members
+  and everyone else the same access. Such a directory is accepted or refused as
+  before, with two rare exceptions: a group lookup that itself fails no longer
+  refuses it, and an account deleted during one check is noticed at the next
+  check.
+- The private successor controller checks its CONTROL root once per lock gate
+  instead of three times. All three locks are still checked each time.
+- The effect on the inspection time has not been measured on a guest yet.
+
 ### Slow SDK session cleanup
 
 - A session without a managed profile no longer blocks its directory until the

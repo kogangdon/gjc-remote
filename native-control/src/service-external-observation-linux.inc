@@ -300,7 +300,8 @@ bool CaptureLinuxExternalAncestor(int object, const InventoryRoles& roles,
                                   ServiceExternalProfile profile,
                                   ServiceExternalAclPolicy policy,
                                   ServiceStoreIdentity* identity,
-                                  bool system_config = false) {
+                                  bool system_config = false,
+                                  AnchorAccounts* accounts = nullptr) {
   struct stat before{}, after{};
   if (fstat(object, &before) != 0 || !S_ISDIR(before.st_mode) ||
       before.st_nlink == 0 || (before.st_mode & 07000) != 0) {
@@ -358,7 +359,7 @@ bool CaptureLinuxExternalAncestor(int object, const InventoryRoles& roles,
   const uid_t readers[] = {roles.management, roles.recovery, workload};
   for (size_t index = private_retained ? 2 : 0; index < 3; ++index) {
     if (index == 2 && policy == ServiceExternalAclPolicy::Unresolved) continue;
-    if (!PrincipalCanAccess(object, readers[index], S_IXUSR, false)) {
+    if (!PrincipalCanAccess(object, readers[index], S_IXUSR, false, accounts)) {
       errno = EACCES;
       return false;
     }
@@ -414,17 +415,18 @@ bool RevalidateLinuxExternalRoot(ServiceStoreHandle* handle) {
   }
   const bool system_config = profile == ServiceExternalProfile::Config &&
       !handle->external_root_absent && handle->identity.owner == "uid:0";
+  AnchorAccounts accounts;
   LinuxExternalFd named_root(open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
   ServiceStoreIdentity actual;
   bool valid = named_root.value >= 0 &&
       CaptureLinuxExternalAncestor(named_root.value, handle->roles, profile,
-          handle->external_policy, &actual, system_config) &&
+          handle->external_policy, &actual, system_config, &accounts) &&
       SameServiceStoreIdentity(actual, handle->external_ancestor_identities.front());
   if (!named_root.Close()) { errno = EIO; return false; }
   std::string path = "/";
   for (size_t index = 0; valid && index < handle->external_ancestors.size(); ++index) {
     valid = CaptureLinuxExternalAncestor(handle->external_ancestors[index],
-        handle->roles, profile, handle->external_policy, &actual, system_config) &&
+        handle->roles, profile, handle->external_policy, &actual, system_config, &accounts) &&
         SameServiceStoreIdentity(actual, handle->external_ancestor_identities[index]);
     if (!valid || index == 0) continue;
     if (path.back() != '/') path.push_back('/');
@@ -435,7 +437,7 @@ bool RevalidateLinuxExternalRoot(ServiceStoreHandle* handle) {
     std::string held_path;
     valid = named.value >= 0 &&
         CaptureLinuxExternalAncestor(named.value, handle->roles, profile,
-            handle->external_policy, &actual, system_config) &&
+            handle->external_policy, &actual, system_config, &accounts) &&
         SameServiceStoreIdentity(actual, handle->external_ancestor_identities[index]) &&
         CaptureServiceStoreObjectPath(handle->external_ancestors[index], &held_path) &&
         held_path == path;
@@ -446,7 +448,7 @@ bool RevalidateLinuxExternalRoot(ServiceStoreHandle* handle) {
     struct stat missing{}, anchor{};
     valid = !handle->external_missing_segments.empty() &&
         CaptureLinuxExternalAncestor(handle->object, handle->roles, profile,
-            handle->external_policy, &actual, system_config) &&
+            handle->external_policy, &actual, system_config, &accounts) &&
         SameServiceStoreIdentity(actual, handle->binding_parent_identity) &&
         SameServiceStoreIdentity(actual, handle->external_ancestor_identities.back()) &&
         fstat(handle->object, &anchor) == 0 &&

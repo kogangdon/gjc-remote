@@ -95,7 +95,7 @@ test('Linux native artifact policy excludes non-root writers and keeps control A
   assert.ok(finish > 0 && start > finish && end > start);
   assert.match(source.slice(end, end + 300), /"SERVICE_MANUAL_CLEANUP",\s*"finish_service_artifact_write", writes, true/);
   writeFileSync(join(cwd, 'finish.inc'), source.slice(start, end));
-  assert.match(source, /empty, &identity, &writes, &file\) \|\|\s*!FlushServiceStoreDirectory\(parent->object\)\) \{[^}]*"SERVICE_MANUAL_CLEANUP",\s*"begin_service_artifact_write", writes, writes != 0/);
+  assert.match(source, /empty, &identity, &writes, &file\) \|\|\s*#ifdef GJC_SUCCESSOR_LOCKS\s*successor_retirement_uncertain \|\|\s*#endif\s*!FlushServiceStoreDirectory\(parent->object\)\) \{[^}]*"SERVICE_MANUAL_CLEANUP",\s*"begin_service_artifact_write", writes, writes != 0/);
   const fixture = buildFixture(cwd, 'opt_acl');
   assert.equal(fixture.profiles, 8);
   assert.equal(fixture.deepRootChecks, 1);

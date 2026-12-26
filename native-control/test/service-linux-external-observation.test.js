@@ -275,6 +275,48 @@ test('native Linux observes only owned temporary objects; helper results are not
     }
   });
 
+  await context.test('skipping group lookups never changes the decision on an ancestor', () => {
+    const root = mkdtempSync(join(base, 'gjc-linux-external-observation-'));
+    const uid = (role) => roles[role].value.slice(4);
+    const named = (rights, other) => ['recovery', 'bot', 'daemon'].map((role) => `u:${uid(role)}:${rights}`).join(',') +
+      `,g::---,m::r-x,o::${other}`;
+    // [ACL, does membership decide, allowed for a member, allowed for others]
+    const cases = [
+      ['u::rwx,g::r-x,o::r-x', false, true, true],
+      ['u::rwx,g::--x,o::--x', false, true, true],
+      ['u::rwx,g::r--,o::r--', false, false, false],
+      ['u::rwx,g::---,o::---', false, false, false],
+      ['u::rwx,g::r-x,o::---', true, true, false],
+      ['u::rwx,g::---,o::r-x', true, false, true],
+      ['u::rwx,g::r-x,m::r-x,o::r-x', true, true, true],
+      ['u::rwx,g::r-x,m::---,o::r-x', true, false, true],
+      [`u::rwx,g::r-x,g:${process.getegid()}:---,m::r-x,o::r-x`, true, true, true],
+      [`u::rwx,${named('r-x', '---')}`, null, true, true],
+      [`u::rwx,${named('---', 'r-x')}`, null, false, false],
+    ];
+    for (const [acl, decides, member, other] of cases) {
+      for (const policy of ['bot', 'daemon', 'unresolved']) {
+        for (const [answer, expected] of [['member', member], ['other', other]]) {
+          const result = native.compareAncestor(root, roles, acl, policy, answer);
+          const label = `${acl} ${policy} ${answer}: ${JSON.stringify(result)}`;
+          assert.equal(result.plain, expected, label);
+          assert.equal(result.sweep, expected, label);
+          assert.equal(result.sweepLookups > 0, decides === true, label);
+          assert.equal(result.plainLookups > 0, decides !== null, label);
+        }
+        // Without an answer from the group database, only a decision that does
+        // not depend on it may still be made.
+        const failed = native.compareAncestor(root, roles, acl, policy, 'fail');
+        assert.equal(failed.plain, decides === null && member, `${acl} ${policy} fail`);
+        assert.equal(failed.sweep, decides !== true && member, `${acl} ${policy} fail`);
+      }
+    }
+    for (const [acl] of cases.slice(0, 8)) {
+      const { plain, sweep } = native.compareAncestor(root, roles, acl, 'daemon', 'missing');
+      assert.deepEqual({ plain, sweep }, { plain: false, sweep: false }, `${acl} without an account`);
+    }
+  });
+
   await context.test('public optional absence retains a protected ancestor, closes explicitly, and never creates a name', () => {
     // Unlike the fixed release root, a config path need not be under /opt.
     // Exercise the positive path even when /opt is a writable tool cache.
@@ -283,7 +325,9 @@ test('native Linux observes only owned temporary objects; helper results are not
     assert.throws(() => lstatSync(`${parent}/${basename(base)}`), { code: 'ENOENT' });
     const before = facts(parent);
     const descriptors = readdirSync('/proc/self/fd').length;
+    native.takeGroupLists();
     const opened = native.open_service_external_root(absent, 'config', roles);
+    assert.ok(native.takeGroupLists() > 0, 'opening a root looks up account groups');
     try {
       assert.deepEqual(Object.keys(opened), ['handle', 'profile', 'absolutePath', 'rootIdentity', 'absence', 'writes']);
       assert.equal(opened.profile, 'config');
@@ -297,6 +341,7 @@ test('native Linux observes only owned temporary objects; helper results are not
       assert.throws(() => serviceNativeIdentityFingerprint(opened.absence.parentIdentity, 'linux', 'service-release-directory'));
       assert.deepEqual(opened.absence.missingSegments, [basename(base), 'missing-config']);
       const read = native.read_service_external_object(opened.handle, 'subdir/config.json', 'bytes', 1024);
+      assert.equal(native.takeGroupLists(), 0, 'group membership cannot change access to a plain ancestor');
       assert.deepEqual(Object.keys(read), observationKeys);
       assert.equal(read.kind, 'absent');
       assert.equal(read.identity, null);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { closeSync, constants, fstatSync, linkSync, mkdtempSync, openSync,
-  readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, fstatSync, linkSync, mkdtempSync, openSync,
+  readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -20,7 +20,7 @@ function replace(source, from, to) {
   return source.replace(from, to);
 }
 
-function build(t, { child = false, failClose = false } = {}) {
+function build(t, { child = false, failClose = false, fullRoot = false } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'gjc-lock-probe-'));
   const fd = openSync(cwd, constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_RDONLY);
   t.after(() => { closeSync(fd); rmSync(cwd, { recursive: true, force: true }); });
@@ -35,15 +35,42 @@ function build(t, { child = false, failClose = false } = {}) {
 constexpr int fixtureFd = ${child ? 3 : fd};
 constexpr auto fixtureDevice = ${st.dev}ULL, fixtureInode = ${st.ino}ULL;
 bool FixturePrivateRoot();
+void FixtureChecked(ServiceStoreHandle* handle);
 #include "service-successor-locks-linux.inc"`);
   const control = readFileSync(join(src, 'service-successor-locks-linux.inc'), 'utf8');
   writeFileSync(join(cwd, 'service-successor-locks-linux.inc'), replace(control,
     'bool SuccessorActor(const InventoryRoles& roles) {',
     'bool SuccessorActor(const InventoryRoles& roles) { return FixturePrivateRoot() && !successor_retirement_uncertain;'));
-  addon = replace(addon, 'if (!CheckSuccessorOrigin(root)) return false;', 'return CheckSuccessorOrigin(root);');
+  if (fullRoot) {
+    // Run the root check beyond the origin records. The container is a private
+    // directory instead of /var/lib/gjc-remote. The actor check, the checks of
+    // /var/lib and the container witness do not run here.
+    for (const [before, after] of [
+      [`base_state = PrepareServiceBaseContainer(
+        root->root_kind, root->roles, false,
+        &base_writes, &prepared_base);`, `FixtureChecked(root);
+    if (!CaptureServiceStoreIdentity(root->binding_parent, root->roles,
+            ServiceAclProfile::InternalContainerDirectory, &prepared_base)) return false;
+    base_state = ServiceContainerState::Ready;`],
+      [`!ServiceStoreOpenFixedParent(
+          root->fixed_parent_path, false, &named_parent)`,
+        '(named_parent = openat(fixtureFd, "base", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) < 0'],
+      [`  if (!ServiceStoreOpenRelativeFile(
+          handle->root->object, handle->witness_name,`, `  FixtureChecked(handle);
+  if (!ServiceStoreOpenRelativeFile(
+          handle->root->object, handle->witness_name,`],
+      ['const int result = ::close(fd);',
+        'int result = ::close(fd); if (fixtureLoseClose > 0 && --fixtureLoseClose == 0) result = -1;'],
+      ['int close(int fd) {', 'uint32_t fixtureLoseClose = 0;\nint close(int fd) {'],
+    ]) addon = replace(addon, before, after);
+  } else {
+    addon = replace(addon, 'if (!CheckSuccessorOrigin(root)) return false;', 'return CheckSuccessorOrigin(root);');
+  }
   addon = replace(addon, 'napi_value NativeControlContract(napi_env env, napi_callback_info) {',
     '#include "successor-lock-fixture.inc"\nnapi_value NativeControlContract(napi_env env, napi_callback_info) {');
   addon = replace(addon, '"open_successor_control", nullptr, SuccessorOpenControl,',
+    (fullRoot ? ['Trace', 'MoveLocksAfter', 'LoseClose', 'Poison', 'RetakeFlock'] : []).map((name) =>
+      `"${name[0].toLowerCase()}${name.slice(1)}", nullptr, Fixture${name}, nullptr, nullptr, nullptr, napi_default, nullptr},\n    {`).join('') +
     '"drop", nullptr, FixtureDropFlock, nullptr, nullptr, nullptr, napi_default, nullptr},\n    {"fixture", nullptr, FixtureControl,');
   if (failClose) {
     // Inject a lost acknowledgement after release, never retry a numeric fd.
@@ -57,7 +84,7 @@ bool FixturePrivateRoot();
   const headers = process.env.npm_config_nodedir ?? resolve(dirname(process.execPath), '..');
   const binary = join(cwd, 'fixture.node');
   execFileSync('/usr/bin/g++', ['-std=c++17', '-fexceptions', '-fPIC', '-shared', '-O1', '-DNAPI_VERSION=8',
-    '-DGJC_SUCCESSOR_LOCKS=1', '-I', join(headers, 'include/node'), '-I', src, '-I', fixtures, 'fixture.cc', '-lacl', '-o', binary],
+    '-DGJC_SUCCESSOR_LOCKS=1', ...(fullRoot ? ['-DFIXTURE_FULL_ROOT=1'] : []), '-I', join(headers, 'include/node'), '-I', src, '-I', fixtures, 'fixture.cc', '-lacl', '-o', binary],
   { cwd, timeout: 120000, env: { PATH: '/usr/bin:/bin', TMPDIR: cwd } });
   if (child) return { binary, cwd, fd };
   const addonUnderTest = require(binary);
@@ -68,7 +95,7 @@ bool FixturePrivateRoot();
     assert.deepEqual(result.identity, pair.lock);
     return result.handle;
   };
-  return { cwd, origin, acquire, close: addonUnderTest.close_service_handle, drop: addonUnderTest.drop };
+  return { cwd, origin, acquire, addon: addonUnderTest, close: addonUnderTest.close_service_handle, drop: addonUnderTest.drop };
 }
 
 test('successor binary has no first-install or stock authority', { skip: !linux }, () => {
@@ -144,6 +171,138 @@ test('existing-only successor locks are ordered, origin-bound and not repaired',
   assert.throws(() => acquire('shared-template'), stale);
   assert.throws(() => close(lost), stale);
   assert.throws(() => acquire('artifact'), stale);
+  close(origin.handle);
+});
+
+test('the three-lock gate checks the complete CONTROL root once and still refuses every lasting change', { skip }, t => {
+  const { cwd, origin, acquire, addon, close, drop } = build(t, { fullRoot: true });
+  const control = join(cwd, 'base', 'control');
+  const scopes = ['artifact', 'shared-template', 'service-key'];
+  // read_boot_id does nothing with CONTROL, so its checks are those of the gate.
+  const gate = () => addon.read_boot_id();
+  const roots = () => addon.trace().split(' ').filter((name) => name === 'root').length;
+  const refuses = (label, expected = invalid) => assert.throws(gate, expected, label);
+
+  const changeAndRestore = (path, replacement) => {
+    renameSync(path, `${path}.kept`);
+    if (replacement) writeFileSync(path, readFileSync(`${path}.kept`), { mode: 0o600 });
+    return () => {
+      if (replacement) unlinkSync(path);
+      renameSync(`${path}.kept`, path);
+    };
+  };
+  const append = (path) => {
+    const before = readFileSync(path);
+    writeFileSync(path, Buffer.concat([before, Buffer.from('x')]));
+    return () => writeFileSync(path, before);
+  };
+  const link = (path) => { linkSync(path, `${path}.alias`); return () => unlinkSync(`${path}.alias`); };
+  const mode = (path) => {
+    const before = statSync(path).mode & 0o777;
+    chmodSync(path, 0o700);
+    return () => chmodSync(path, before);
+  };
+  const service = readdirSync(join(control, 'locks')).filter((name) => /^service-[0-9a-f]{64}\.lock$/.test(name));
+  assert.equal(service.length, 1);
+  const files = ['artifact', 'shared-template', service[0].slice(0, -'.lock'.length)].map((name) =>
+    [join(control, 'locks', `${name}.lock`), join(control, `.gjc-service-lock-${name}.v1`)]);
+
+  addon.trace();
+  const held = [acquire(scopes[0])];
+  assert.equal(roots(), 2);
+  held.push(acquire(scopes[1]));
+  assert.equal(roots(), 4);
+  // A damaged earlier lock refuses the third one and leaves the root unusable.
+  for (const file of files.slice(0, 2).flat()) {
+    const restore = changeAndRestore(file, true);
+    assert.throws(() => acquire(scopes[2]), stale, file);
+    restore();
+    assert.throws(() => acquire(scopes[2]), stale, file);
+    addon.poison(origin.handle, false);
+  }
+  for (const handle of held) {
+    drop(handle);
+    assert.throws(() => acquire(scopes[2]), stale, 'an earlier flock was lost');
+    addon.retakeFlock(handle);
+    addon.poison(origin.handle, false);
+  }
+  addon.trace();
+  held.push(acquire(scopes[2]));
+  assert.equal(roots(), 4);
+
+  gate();
+  assert.equal(addon.trace(), 'artifact shared-template root service-key');
+
+  // Every lock on its own: its file, its witness, its flock and its handle.
+  for (const [index, pair] of files.entries()) {
+    for (const path of pair) {
+      for (const [label, change] of Object.entries({
+        missing: () => changeAndRestore(path, false), replaced: () => changeAndRestore(path, true),
+        content: () => append(path), link: () => link(path), mode: () => mode(path),
+      })) {
+        const restore = change();
+        refuses(`${scopes[index]} ${label}: ${path}`);
+        restore();
+        gate();
+      }
+    }
+    drop(held[index]);
+    refuses(`${scopes[index]} flock`);
+    assert.equal(addon.retakeFlock(held[index]), held[index]);
+    gate();
+    addon.poison(held[index], true);
+    refuses(`${scopes[index]} poisoned`);
+    addon.poison(held[index], false);
+    gate();
+  }
+
+  // The root, its container, its records and every recorded child directory.
+  const floor = join(control, 'floor');
+  const witness = join(cwd, 'base', 'root-witness');
+  for (const [label, change] of Object.entries({
+    'root name': () => changeAndRestore(control, false), 'root mode': () => mode(control),
+    'container mode': () => mode(join(cwd, 'base')),
+    'root witness replaced': () => changeAndRestore(witness, true), 'root witness content': () => append(witness),
+    'registration content': () => append(join(floor, 'store-registration.json')),
+    'registration replaced': () => changeAndRestore(join(floor, 'store-registration.json'), true),
+    'incarnation content': () => append(join(floor, 'history', 'registration-incarnation.json')),
+    'history name': () => changeAndRestore(join(floor, 'history'), false),
+    ...Object.fromEntries(['locks', 'floor', 'transaction', 'manifest', 'reference', 'tombstone', 'manual'].flatMap((name) => [
+      [`${name} name`, () => changeAndRestore(join(control, name), false)], [`${name} mode`, () => mode(join(control, name))],
+    ])),
+  })) {
+    const restore = change();
+    refuses(label);
+    restore();
+    gate();
+  }
+  addon.poison(origin.handle, true);
+  refuses('root poisoned');
+  addon.poison(origin.handle, false);
+  gate();
+
+  // The held lock directory stays valid when its name moves away. Only a root
+  // check after the first two locks can see that.
+  addon.trace();
+  addon.moveLocksAfter('shared-template');
+  refuses('locks moved between the checks');
+  assert.equal(addon.trace(), 'artifact shared-template root');
+  renameSync(join(control, 'locks.moved'), join(control, 'locks'));
+  gate();
+
+  // A lost close anywhere in the call is never a success.
+  let closes = 0;
+  for (; closes < 1000; closes += 1) {
+    addon.loseClose(closes + 1);
+    try { gate(); } catch (error) {
+      assert.deepEqual({ code: error.code, writes: error.writes, ambiguous: error.ambiguous }, stale, `close ${closes + 1}`);
+      continue;
+    }
+    break;
+  }
+  assert.ok(addon.loseClose(0) > 0 && closes > 10 && closes < 1000, `${closes} closes`);
+  gate();
+  for (const handle of [...held].reverse()) close(handle);
   close(origin.handle);
 });
 

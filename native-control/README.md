@@ -337,7 +337,9 @@ then `open_successor_artifact_root`, `open_service_directory`,
 `read_linux_service_cgroup`. The first three only acquire existing locks.
 Every later method reuses the stock implementation behind one extra
 gate: exactly the artifact, shared-template and successor service-key locks
-are held, exclusive, on one CONTROL root, with no uncertain retirement. A
+are held, exclusive, on one CONTROL root, with no uncertain retirement. The
+gate checks the CONTROL root once, after the first two locks and directly
+before the last lock's own objects; the method behind it can check it again. A
 refusal writes nothing. Allowed targets are only the one successor key's
 transaction, manifest, tombstone and manual directories, the reference,
 floor and floor history files named by the contract, existing release

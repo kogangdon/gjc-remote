@@ -7,11 +7,31 @@
 #define NAPI_VERSION 8
 #endif
 #include <node_api.h>
+#include <grp.h>
+#include <unistd.h>
+#include <string>
+
+namespace {
+// Counts the group lookups of the production code. For a decision that depends
+// on membership, a test can also replace their answer.
+unsigned fixtureGroupLists = 0;
+std::string fixtureGroupAnswer = "real";
+int FixtureGroupList(const char* user, gid_t group, gid_t* groups, int* count) {
+  ++fixtureGroupLists;
+  if (fixtureGroupAnswer == "real") return getgrouplist(user, group, groups, count);
+  if (fixtureGroupAnswer == "fail") return -1;
+  groups[0] = fixtureGroupAnswer == "member" ? getegid() : getegid() + 1;
+  return *count = 1;
+}
+}  // namespace
+
+#define getgrouplist FixtureGroupList
 #pragma push_macro("NAPI_MODULE")
 #undef NAPI_MODULE
 #define NAPI_MODULE(module, initializer)
 #include "../src/addon.cc"
 #pragma pop_macro("NAPI_MODULE")
+#undef getgrouplist
 
 namespace {
 
@@ -238,6 +258,55 @@ napi_value CheckPrivateDaemonAncestor(napi_env env, napi_callback_info info) {
   return result;
 }
 
+// The decision on one owned ancestor, without and with the account sweep, and
+// the group lookups of each. "missing" gives the recovery role no account.
+napi_value CompareLinuxExternalAncestor(napi_env env, napi_callback_info info) {
+  napi_value args[5];
+  std::string path, text, policy_text, answer;
+  InventoryRoles roles{};
+  LinuxExternalFd directory;
+  if (!InventoryArgs(env, info, 5, args) ||
+      !InventoryString(env, args[0], &path) || !InventoryRolesArg(env, args[1], &roles) ||
+      !InventoryString(env, args[2], &text) || !InventoryString(env, args[3], &policy_text) ||
+      !InventoryString(env, args[4], &answer) ||
+      (policy_text != "bot" && policy_text != "daemon" && policy_text != "unresolved") ||
+      !LinuxExternalFixtureParent(path, roles, &directory)) {
+    Throw(env, "ERR_EXTERNAL_FIXTURE", "invalid owned temporary ancestor comparison");
+    return nullptr;
+  }
+  acl_t acl = acl_from_text(text.c_str());
+  const bool changed = acl && acl_valid(acl) == 0 && acl_set_fd(directory.value, acl) == 0;
+  if (acl) acl_free(acl);
+  if (!changed) {
+    Throw(env, "ERR_EXTERNAL_FIXTURE", "temporary ancestor ACL setup failed");
+    return nullptr;
+  }
+  const auto policy = policy_text == "bot" ? ServiceExternalAclPolicy::Bot
+      : policy_text == "daemon" ? ServiceExternalAclPolicy::Daemon : ServiceExternalAclPolicy::Unresolved;
+  if (answer == "missing") roles.recovery = 4000000000U;
+  napi_value result;
+  napi_create_object(env, &result);
+  fixtureGroupAnswer = answer == "missing" ? "member" : answer;
+  AnchorAccounts accounts;
+  for (AnchorAccounts* sweep : {static_cast<AnchorAccounts*>(nullptr), &accounts}) {
+    ServiceStoreIdentity identity;
+    fixtureGroupLists = 0;
+    const bool allowed = CaptureLinuxExternalAncestor(directory.value, roles,
+        ServiceExternalProfile::Config, policy, &identity, false, sweep);
+    ServiceSetBoolean(env, result, sweep ? "sweep" : "plain", allowed);
+    ServiceSetUint32(env, result, sweep ? "sweepLookups" : "plainLookups", fixtureGroupLists);
+  }
+  fixtureGroupAnswer = "real";
+  fixtureGroupLists = 0;
+  return result;
+}
+
+napi_value TakeLinuxExternalGroupLists(napi_env env, napi_callback_info) {
+  napi_value result;
+  napi_create_uint32(env, std::exchange(fixtureGroupLists, 0u), &result);
+  return result;
+}
+
 napi_value InitLinuxExternalObservationFixture(napi_env env, napi_value exports) {
   // Exercise the real descriptor-safe role parser, including its captured
   // intrinsics. Keep all production exports private to this initialization;
@@ -251,6 +320,8 @@ napi_value InitLinuxExternalObservationFixture(napi_env env, napi_value exports)
     {"inspectOwnedFixture", nullptr, InspectLinuxExternalFixture, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"classifyRootConfigAcl", nullptr, ClassifyLinuxExternalRootConfig, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"checkPrivateDaemonAncestor", nullptr, CheckPrivateDaemonAncestor, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"compareAncestor", nullptr, CompareLinuxExternalAncestor, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"takeGroupLists", nullptr, TakeLinuxExternalGroupLists, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"open_service_external_root", nullptr, OpenServiceExternalRoot, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"read_service_external_object", nullptr, ReadServiceExternalObject, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"close_service_handle", nullptr, CloseServiceHandle, nullptr, nullptr, nullptr, napi_default, nullptr},
