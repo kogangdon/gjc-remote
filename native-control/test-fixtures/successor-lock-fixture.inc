@@ -100,8 +100,20 @@ bool FixtureFile(int parent, const std::string& name, const InventoryRoles& role
   return close(fd) == 0 && ok;
 }
 
+// The directory that holds CONTROL. The complete root check also reads this
+// directory's own ACL, which the private fixture directory cannot have.
+int FixtureContainer() {
+#ifdef FIXTURE_FULL_ROOT
+  if (mkdirat(fixtureFd, "base", 0700) != 0) return -1;
+  return openat(fixtureFd, "base", kFixtureDir);
+#else
+  return dup(fixtureFd);
+#endif
+}
+
 napi_value FixtureControl(napi_env env, napi_callback_info) {
-  if (!FixturePrivateRoot() || mkdirat(fixtureFd, "control", 0700) != 0) return nullptr;
+  const int container = FixturePrivateRoot() ? FixtureContainer() : -1;
+  if (container < 0 || mkdirat(container, "control", 0700) != 0) return nullptr;
   auto* root = new ServiceStoreHandle();
   root->env = env;
   root->root = root;
@@ -121,8 +133,8 @@ napi_value FixtureControl(napi_env env, napi_callback_info) {
   root->root_nonce = std::string(32, '1');
   root->origin.binding = root->binding_fingerprint = std::string(64, '2');
   root->name = "control";
-  root->binding_parent = dup(fixtureFd);
-  root->object = openat(fixtureFd, "control", kFixtureDir);
+  root->binding_parent = container;
+  root->object = openat(container, "control", kFixtureDir);
   const auto& roles = root->roles;
   const auto dir = ServiceAclProfile::ControlDirectory;
   if (!ServiceStoreRolesFingerprint(roles, &root->roles_fingerprint) ||
@@ -181,6 +193,15 @@ napi_value FixtureControl(napi_env env, napi_callback_info) {
     napi_set_named_property(env, result, scope.c_str(), pair);
   }
   if (close(locks) || close(floor) || close(history)) return nullptr;
+#ifdef FIXTURE_FULL_ROOT
+  root->fixed_parent_path = "base";
+  root->witness_name = "root-witness";
+  root->witness_bytes = "root witness";
+  if (!FixtureObject(container, roles, ServiceAclProfile::InternalContainerDirectory, &root->binding_parent_identity) ||
+      !FixtureFile(container, root->witness_name, roles, root->witness_bytes, &root->witness_identity) ||
+      !CaptureServiceStoreRootPath(root, &root->root_path)) return nullptr;
+  root->origin.witness = root->witness_identity;
+#endif
   napi_set_named_property(env, result, "handle", WrapServiceStoreHandle(env, root));
   ServiceSetString(env, result, "key", kSuccessorKey);
   napi_set_named_property(env, result, "identities", identities);
@@ -195,6 +216,58 @@ napi_value FixtureDropFlock(napi_env env, napi_callback_info info) {
       flock(held->object, LOCK_UN) != 0) return nullptr;
   return args[0];
 }
+#ifdef FIXTURE_FULL_ROOT
+std::string fixtureTrace, fixtureMoveAfter;
+
+// Called in the real code where it checks the CONTROL root and a lock's witness.
+void FixtureChecked(ServiceStoreHandle* handle) {
+  const std::string name = handle->kind == ServiceStoreHandleKind::Root ? "root" : handle->scope;
+  fixtureTrace += (fixtureTrace.empty() ? "" : " ") + name;
+  if (name != fixtureMoveAfter) return;
+  fixtureMoveAfter.clear();
+  if (renameat(handle->root->object, "locks", handle->root->object, "locks.moved") != 0) fixtureTrace += " failed";
+}
+
+napi_value FixtureTrace(napi_env env, napi_callback_info) {
+  napi_value result;
+  napi_create_string_utf8(env, fixtureTrace.c_str(), NAPI_AUTO_LENGTH, &result);
+  fixtureTrace.clear();
+  return result;
+}
+
+napi_value FixtureMoveLocksAfter(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  if (!InventoryArgs(env, info, 1, args) || !InventoryString(env, args[0], &fixtureMoveAfter)) return nullptr;
+  return args[0];
+}
+
+// Report the n-th close from now as failed after it released the descriptor.
+// Returns how many of the closes asked for before did not happen.
+napi_value FixtureLoseClose(napi_env env, napi_callback_info info) {
+  napi_value args[1], result;
+  uint32_t next = 0;
+  if (!InventoryArgs(env, info, 1, args) || !InventoryUint32(env, args[0], &next)) return nullptr;
+  napi_create_uint32(env, std::exchange(fixtureLoseClose, next), &result);
+  successor_retirement_uncertain = false;
+  return result;
+}
+
+napi_value FixturePoison(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  ServiceStoreHandle* handle = nullptr;
+  if (!InventoryArgs(env, info, 2, args) || !ServiceStoreHandleArg(env, args[0], &handle) ||
+      napi_get_value_bool(env, args[1], &handle->poisoned) != napi_ok) return nullptr;
+  return args[0];
+}
+
+napi_value FixtureRetakeFlock(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  ServiceStoreHandle* held = nullptr;
+  if (!InventoryArgs(env, info, 1, args) || !ServiceStoreHandleArg(env, args[0], &held) ||
+      held->kind != ServiceStoreHandleKind::Lock || flock(held->object, LOCK_EX | LOCK_NB) != 0) return nullptr;
+  return args[0];
+}
+#endif
 #ifdef FIXTURE_SURFACE
 #include "successor-artifact-fixture.inc"
 #endif

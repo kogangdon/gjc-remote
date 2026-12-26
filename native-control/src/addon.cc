@@ -1261,8 +1261,9 @@ bool LookupPrincipal(uid_t principal, struct passwd* record,
   }
 }
 
-// One read-only OS-anchor sweep, at most four non-system roles. Only UID
-// presence is reusable: never retain groups, object facts or access decisions.
+// One read-only sweep over the fixed OS anchors or an external root's ancestors,
+// at most four non-system roles. Only UID presence is reusable: never retain
+// groups, object facts or access decisions.
 class AnchorAccounts {
  public:
   bool Resolved(uid_t uid) {
@@ -13970,6 +13971,7 @@ bool CaptureServiceStoreRootPath(ServiceStoreHandle* root,
 
 #ifdef GJC_SUCCESSOR_LOCKS
 bool RevalidateServiceStoreHandle(ServiceStoreHandle* handle);
+bool RevalidateServiceLockObjects(ServiceStoreHandle* handle);
 #include "service-successor-locks-linux.inc"
 #endif
 
@@ -14159,6 +14161,78 @@ bool RevalidateServiceStoreRoot(ServiceStoreHandle* root) {
   return witness_valid;
 }
 
+// The named objects of one lock: its directory, its file and its witness. The
+// caller checks the handle, its ownership and the CONTROL root.
+bool RevalidateServiceLockObjects(ServiceStoreHandle* handle) {
+  ServiceStoreIdentity parent_identity;
+  if (!CaptureServiceStoreIdentity(
+          handle->binding_parent, handle->roles,
+          ServiceAclProfile::ControlDirectory, &parent_identity) ||
+      !SameServiceStoreIdentity(
+          parent_identity, handle->binding_parent_identity)) {
+    return false;
+  }
+#ifdef _WIN32
+  HANDLE named = INVALID_HANDLE_VALUE;
+#else
+  int named = -1;
+#endif
+  if (!ServiceStoreOpenRelativeFile(
+          handle->binding_parent, handle->name, false, &named)) {
+    return false;
+  }
+  ServiceStoreIdentity named_identity;
+  std::vector<uint8_t> empty;
+  const bool named_valid =
+#ifdef GJC_SUCCESSOR_LOCKS
+      SuccessorNamedObject(handle->binding_parent, handle->name.c_str(), handle->object, false) &&
+#endif
+      CaptureServiceStoreIdentity(
+          named, handle->roles, ServiceAclProfile::ControlFile,
+          &named_identity) &&
+      SameServiceStoreIdentity(named_identity, handle->identity) &&
+      ServiceStoreReadBytes(named, 0, &empty);
+#ifdef _WIN32
+  CloseHandle(named);
+#elif defined(GJC_INSTALL_SESSION_V3) || defined(GJC_SUCCESSOR_LOCKS)
+  if (close(named) != 0) return false;
+#else
+  close(named);
+#endif
+  if (!named_valid) return false;
+
+#ifdef _WIN32
+  HANDLE witness = INVALID_HANDLE_VALUE;
+#else
+  int witness = -1;
+#endif
+  if (!ServiceStoreOpenRelativeFile(
+          handle->root->object, handle->witness_name,
+          false, &witness)) return false;
+  ServiceStoreIdentity witness_identity;
+  std::vector<uint8_t> bytes;
+  const bool witness_valid =
+#ifdef GJC_SUCCESSOR_LOCKS
+      SuccessorNamedObject(handle->root->object, handle->witness_name.c_str(), witness, false) &&
+#endif
+      CaptureServiceStoreIdentity(
+          witness, handle->roles, ServiceAclProfile::ControlFile,
+          &witness_identity) &&
+      SameServiceStoreIdentity(
+          witness_identity, handle->witness_identity) &&
+      ServiceStoreReadBytes(witness, 64 * 1024, &bytes) &&
+      std::string(bytes.begin(), bytes.end()) ==
+          handle->witness_bytes;
+#ifdef _WIN32
+  CloseHandle(witness);
+#elif defined(GJC_INSTALL_SESSION_V3) || defined(GJC_SUCCESSOR_LOCKS)
+  if (close(witness) != 0) return false;
+#else
+  close(witness);
+#endif
+  return witness_valid;
+}
+
 bool RevalidateServiceStoreHandle(ServiceStoreHandle* handle) {
   if (!ServiceStoreNativeHandleOpen(handle) || handle->poisoned) {
     return false;
@@ -14235,73 +14309,7 @@ bool RevalidateServiceStoreHandle(ServiceStoreHandle* handle) {
 #endif
     return true;
   }
-  ServiceStoreIdentity parent_identity;
-  if (!CaptureServiceStoreIdentity(
-          handle->binding_parent, handle->roles,
-          ServiceAclProfile::ControlDirectory, &parent_identity) ||
-      !SameServiceStoreIdentity(
-          parent_identity, handle->binding_parent_identity)) {
-    return false;
-  }
-#ifdef _WIN32
-  HANDLE named = INVALID_HANDLE_VALUE;
-#else
-  int named = -1;
-#endif
-  if (!ServiceStoreOpenRelativeFile(
-          handle->binding_parent, handle->name, false, &named)) {
-    return false;
-  }
-  ServiceStoreIdentity named_identity;
-  std::vector<uint8_t> empty;
-  const bool named_valid =
-#ifdef GJC_SUCCESSOR_LOCKS
-      SuccessorNamedObject(handle->binding_parent, handle->name.c_str(), handle->object, false) &&
-#endif
-      CaptureServiceStoreIdentity(
-          named, handle->roles, ServiceAclProfile::ControlFile,
-          &named_identity) &&
-      SameServiceStoreIdentity(named_identity, handle->identity) &&
-      ServiceStoreReadBytes(named, 0, &empty);
-#ifdef _WIN32
-  CloseHandle(named);
-#elif defined(GJC_INSTALL_SESSION_V3) || defined(GJC_SUCCESSOR_LOCKS)
-  if (close(named) != 0) return false;
-#else
-  close(named);
-#endif
-  if (!named_valid) return false;
-
-#ifdef _WIN32
-  HANDLE witness = INVALID_HANDLE_VALUE;
-#else
-  int witness = -1;
-#endif
-  if (!ServiceStoreOpenRelativeFile(
-          handle->root->object, handle->witness_name,
-          false, &witness)) return false;
-  ServiceStoreIdentity witness_identity;
-  std::vector<uint8_t> bytes;
-  const bool witness_valid =
-#ifdef GJC_SUCCESSOR_LOCKS
-      SuccessorNamedObject(handle->root->object, handle->witness_name.c_str(), witness, false) &&
-#endif
-      CaptureServiceStoreIdentity(
-          witness, handle->roles, ServiceAclProfile::ControlFile,
-          &witness_identity) &&
-      SameServiceStoreIdentity(
-          witness_identity, handle->witness_identity) &&
-      ServiceStoreReadBytes(witness, 64 * 1024, &bytes) &&
-      std::string(bytes.begin(), bytes.end()) ==
-          handle->witness_bytes;
-#ifdef _WIN32
-  CloseHandle(witness);
-#elif defined(GJC_INSTALL_SESSION_V3) || defined(GJC_SUCCESSOR_LOCKS)
-  if (close(witness) != 0) return false;
-#else
-  close(witness);
-#endif
-  return witness_valid;
+  return RevalidateServiceLockObjects(handle);
 }
 
 bool CaptureServiceStoreObjectPath(

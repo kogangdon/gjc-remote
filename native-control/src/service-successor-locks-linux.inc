@@ -131,6 +131,9 @@ bool SuccessorOwnsLock(const ServiceStoreHandle* handle) {
 
 // rank 1..3 is the prefix needed to acquire that rank; rank 4 means all three
 // ranks are already held (the gate for the CONTROL read/write surface).
+// All locks are on this one root. Check it once, after the earlier locks and
+// directly before the last lock's own objects, so that no change that lasts
+// until then is missed.
 bool SuccessorLockPrefix(napi_env env, ServiceStoreHandle* root, int rank) {
   if (!root || root->env != env || !SuccessorActor(root->roles) ||
       rank < 1 || rank > 4 || gServiceStoreLocks.size() != static_cast<size_t>(rank - 1)) return false;
@@ -138,7 +141,10 @@ bool SuccessorLockPrefix(napi_env env, ServiceStoreHandle* root, int rank) {
     auto* prior = gServiceStoreLocks[index];
     if (!prior || prior->env != env || prior->root != root || !prior->exclusive ||
         !prior->lock_held || prior->lock_rank != index + 1 ||
-        !RevalidateServiceStoreHandle(prior)) return false;
+        prior->kind != ServiceStoreHandleKind::Lock || prior->poisoned) return false;
+    const bool last = index == rank - 2;
+    if (!(last ? RevalidateServiceStoreHandle(prior)
+               : SuccessorOwnsLock(prior) && RevalidateServiceLockObjects(prior))) return false;
   }
   return true;
 }
@@ -157,7 +163,7 @@ bool SuccessorAllLocksHeld(napi_env env, ServiceStoreHandle** root_out) {
   static const char* const scopes[] = {"artifact", "shared-template", "service-key"};
   for (size_t index = 0; index < 3; ++index) {
     auto* held = gServiceStoreLocks[index];
-    // Kernel ownership is also refused first by RevalidateServiceStoreHandle(prior) in SuccessorLockPrefix.
+    // Kernel ownership is also refused first in SuccessorLockPrefix.
     if (!held || held->kind != ServiceStoreHandleKind::Lock || held->root != root ||
         held->scope != scopes[index] || !SuccessorOwnsLock(held)) return false;
   }

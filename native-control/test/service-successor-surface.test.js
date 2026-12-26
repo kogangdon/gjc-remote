@@ -674,7 +674,7 @@ test('a negative descriptor never latches retirement, a lost close acknowledgeme
   const { parent, keyed } = openKeyed(env, 'manifest', env.held);
   assert.equal(addon.closeNegative(), 9);
   assert.equal(addon.read_service_file(keyed, 'current.json', 1024), null);
-  // flock released behind the addon's back: the gate refuses (RevalidateServiceStoreHandle -> SuccessorOwnsLock)
+  // flock released behind the addon's back: the gate refuses (SuccessorLockPrefix -> SuccessorOwnsLock)
   addon.drop(env.held[1]);
   assert.throws(() => addon.read_service_file(keyed, 'current.json', 1024), invalid);
   assert.throws(() => addon.open_service_directory(origin.handle, 'manifest', 'read-existing', origin.identities.manifest, null), invalid);
