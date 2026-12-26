@@ -292,8 +292,15 @@ metadata-only: never export prompt or answer text, workDir/path data, provider
 or host tokens, or Discord attachment contents.
 
 `SESSION_RETIREMENT_PENDING` means late SDK cleanup is still pending. Wait for
-that cleanup to settle, then retry; do not assume disposal has succeeded.
-`SESSION_RETIREMENT_FAILED` is a permanent, process-local fence. Investigate
+that cleanup to settle, then retry; do not assume disposal has succeeded. The
+directory and its session slot are released when the cleanup completes. If the
+code remains after repeated retries, the cleanup may never end: follow the
+procedure for `SESSION_RETIREMENT_FAILED`. Do the same if `LEASE_CONFLICT`
+remains after a `SESSION_CREATE_TIMEOUT` for the same directory: the unfinished
+creation, or its cleanup, still holds it. When the SDK reports it, the daemon
+log names the step that was running when a cleanup passed its 5-second limit.
+`SESSION_RETIREMENT_FAILED` means that the cleanup itself failed or cannot be
+confirmed. It is a permanent, process-local fence. Investigate
 the old SDK work and ensure it is gone before restarting the daemon; do not
 blindly retry the operation or reuse the fenced session.
 

@@ -340,6 +340,10 @@ export class SessionPool {
     if (this.sessions.get(workDir)?.session === session) {
       this.sessions.delete(workDir);
     }
+    let reportedPending = false;
+    void disposal.bounded.then((result) => {
+      reportedPending = result.status === "timed_out";
+    });
     retirement.settlement = disposal.settlement.then((result) => {
       if (result.status === "fulfilled") {
         this.retiredSessions.add(session);
@@ -349,6 +353,14 @@ export class SessionPool {
         this.#releaseRetirementHolds(retirement);
       } else {
         retirement.state = "failed";
+        // Callers were told `pending`, so nobody else reports this cause.
+        if (reportedPending) {
+          console.error(
+            `SessionPool: failed to dispose ${context} session for ${this.#sanitize(
+              workDir
+            )}: ` + this.#sanitize(result.reason)
+          );
+        }
       }
       return result;
     });
@@ -419,6 +431,9 @@ export class SessionPool {
         }
         return settlement;
       });
+      // Most callers handle only this error. The retirement records a late
+      // failure itself, so it must not end the daemon as an unhandled rejection.
+      void error.pendingCleanup.catch(() => {});
     }
     throw error;
   }
@@ -482,6 +497,11 @@ export class SessionPool {
         }
       },
       (reason) => {
+        console.error(
+          `SessionPool: session creation failed after its time limit for ${this.#sanitize(
+            workDir
+          )}: ` + this.#sanitize(reason)
+        );
         if (profileBinding && reason?.sdkDisposalState === "unconfirmed") {
           this.#fenceUnconfirmedCreation(workDir, managedIdentity, reason);
           throw reason;
@@ -799,6 +819,9 @@ export class SessionPool {
         if (error?.pendingCleanup) {
           void error.pendingCleanup.then(
             () => {
+              if (!receiptRetirement.retirement) {
+                this.#releaseRetirementHolds(receiptRetirement);
+              }
               if (this.receiptRetirements.get(identity) === receiptRetirement) {
                 this.receiptRetirements.delete(identity);
               }
@@ -826,14 +849,21 @@ export class SessionPool {
         await transition.operation;
       } catch (error) {
         if (error?.pendingCleanup) {
-          try {
-            await error.pendingCleanup;
-          } catch (cleanupError) {
+          const cleanup = await this.#settleBounded(
+            error.pendingCleanup,
+            this.sessionDisposeTimeoutMs
+          );
+          if (cleanup.status === "timed_out") {
+            const pending = this.#retirementError({ state: "pending" });
+            pending.pendingCleanup = error.pendingCleanup;
+            throw pending;
+          }
+          if (cleanup.status === "rejected") {
             if (
-              cleanupError?.code === "SESSION_RETIREMENT_PENDING" ||
-              cleanupError?.code === "SESSION_RETIREMENT_FAILED"
+              cleanup.reason?.code === "SESSION_RETIREMENT_PENDING" ||
+              cleanup.reason?.code === "SESSION_RETIREMENT_FAILED"
             ) {
-              throw cleanupError;
+              throw cleanup.reason;
             }
             throw this.#retirementError({ state: "failed" });
           }

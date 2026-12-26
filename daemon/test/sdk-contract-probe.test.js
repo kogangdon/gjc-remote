@@ -12,7 +12,8 @@ const daemonDir = resolve(dirname(testFile), "..");
 const fixture = join(daemonDir, "test-fixtures", "sdk-contract-probe.mjs");
 const RECEIPT_SCHEMA = "sdk-contract-probe-v1";
 const SDK_VERSION = "0.20.0";
-const CHILD_TIMEOUT_MS = 50_000;
+// Longer than the probe's own 150 s limit, so that its receipt still arrives.
+const CHILD_TIMEOUT_MS = 160_000;
 const MAX_OUTPUT_BYTES = 64 * 1024;
 const SECRET_ASSIGNMENT =
   /(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|password|authorization|cookie|credential|broker[_ -]?(?:key|token)|oauth[_ -]?token)\s*[:=]\s*["']?[^\s,"'}]+/i;
@@ -233,6 +234,12 @@ function failureSummary(receipt, signal) {
       if (Number.isSafeInteger(outcome.subscriptionsRemaining) && outcome.subscriptionsRemaining >= 0 && outcome.subscriptionsRemaining <= 1_000_000) {
         fields.push(`subscriptionsRemaining=${outcome.subscriptionsRemaining}`);
       }
+      if (outcome.publicDisposal && typeof outcome.publicDisposal === "object") {
+        const { status, stepAtDeadline, elapsedMs } = outcome.publicDisposal;
+        fields.push(`stage=${safeCode(outcome.stage, "unknown")}`, `publicDisposal=${safeCode(status, "unknown")}`);
+        if (stepAtDeadline !== undefined) fields.push(`stepAtDeadline=${safeCode(stepAtDeadline, "unknown")}`);
+        if (Number.isSafeInteger(elapsedMs) && elapsedMs >= 0) fields.push(`elapsedMs=${elapsedMs}`);
+      }
       parts.push(`cleanup.${index}[${fields.join(";")}]`);
     }
   }
@@ -442,11 +449,53 @@ test("Ask failure diagnostics allow only bounded dispatch and schema observation
 
 async function loadObservationHelpers() {
   const source = await readFile(fixture, "utf8");
-  const start = source.indexOf("function boundedDiagnosticState(");
-  const end = source.indexOf("\nfunction deferred(", start);
+  const start = source.indexOf("class ProbeError ");
+  const end = source.indexOf("\nfunction terminalEvents(", start);
   assert.ok(start >= 0 && end > start, "actual observation helper boundaries exist");
-  return Function(`"use strict";\n${source.slice(start, end)}\nreturn { buildHarnessFailureState, observeAskExecution };`)();
+  return Function(`"use strict";\n${source.slice(start, end)}\nreturn { buildHarnessFailureState, observeAskExecution,
+    observePublicDisposal, hardTimeoutReceipt, withinDisposalLimit };`)();
 }
+
+test("a late public SDK disposal is reported with its running step and without free text", async () => {
+  const { observePublicDisposal, hardTimeoutReceipt } = await loadObservationHelpers();
+  const deadline = (message) => Promise.reject(Object.assign(new Error(message), { name: "SessionDisposalIncompleteError" }));
+  const prefix = "Session disposal exceeded its bounded caller deadline";
+  const records = [
+    Promise.resolve(),
+    deadline(`${prefix} while waiting for unbarriered coordinator persistence.`),
+    deadline(`${prefix} while waiting for /btw turns.`),
+    deadline(`${prefix}.`),
+    deadline(`${prefix} while waiting for D:/private/owned/root.`),
+    Promise.reject(new Error("private failure")),
+  ].map(observePublicDisposal);
+  const waiting = observePublicDisposal(new Promise(() => {}));
+  await new Promise((resolveNow) => setImmediate(resolveNow));
+  assert.deepEqual(records.map(({ status, stepAtDeadline }) => [status, stepAtDeadline]), [
+    ["fulfilled", undefined],
+    ["deadline", "DISPOSE_STEP_UNBARRIERED_COORDINATOR_PERSISTENCE"],
+    ["deadline", "DISPOSE_STEP_BTW_TURNS"],
+    ["deadline", "DISPOSE_STEP_NONE"],
+    ["deadline", "DISPOSE_STEP_UNRECOGNIZED"],
+    ["rejected", undefined],
+  ]);
+  assert.deepEqual(waiting, { status: "pending" });
+  const summary = failureSummary(hardTimeoutReceipt("late-steer-rearm", { gates: {} },
+    [...records, waiting].map((publicDisposal) => ({ stage: "workflow-gates", publicDisposal }))));
+  for (const field of ["late-steer-rearm:HARD_TIMEOUT", "completedCell=gates", "stage=workflow-gates",
+    "publicDisposal=deadline;stepAtDeadline=DISPOSE_STEP_UNBARRIERED_COORDINATOR_PERSISTENCE;elapsedMs=",
+    "publicDisposal=pending"]) assert.ok(summary.includes(field), field);
+  assert.doesNotMatch(summary, /private|owned|root/);
+});
+
+test("all waits on one stuck disposal share one limit", { timeout: 5_000 }, async () => {
+  const { withinDisposalLimit } = await loadObservationHelpers();
+  const harness = {};
+  const stuck = new Promise(() => {});
+  await assert.rejects(withinDisposalLimit(harness, stuck, "FIRST", 20), { code: "FIRST" });
+  // A fresh limit of 60 s would exceed this test's own limit.
+  await assert.rejects(withinDisposalLimit(harness, stuck, "SECOND", 60_000), { code: "SECOND" });
+  assert.equal(await withinDisposalLimit(harness, Promise.resolve("done"), "SETTLED", 60_000), "done");
+});
 
 test("Ask observer preserves receiver, arguments, promise and synchronous error identities", async () => {
   const { observeAskExecution } = await loadObservationHelpers();
@@ -556,8 +605,8 @@ function assertSubmissionEvidence(record, delivery, disposition, removed = false
 
 test(
   "SDK 0.20.0 real tracked controls qualify ownership, sequential delivery, late rearm, joined Ask, gates, failures, and disposal",
-  { timeout: 55_000 },
-  async () => {
+  { timeout: 170_000 },
+  async (t) => {
     assert.ok(existsSync(fixture), "real SDK contract fixture is missing");
     const root = await mkdtemp(join(tmpdir(), "gjc-sdk-contract-"));
     await Promise.all([
@@ -652,6 +701,20 @@ test(
         mustRunAfterChildExit: true,
       },
     });
+
+    // On a loaded machine the SDK's own 5 s limit may pass; the teardown still
+    // completed above. Every disposal must have ended in one of these two ways.
+    assert.deepEqual(receipt.publicDisposal.map(({ stage }) => stage), receipt.cleanup.harnessNames);
+    for (const { stage, status, stepAtDeadline } of receipt.publicDisposal) {
+      assert.ok(status === "fulfilled" || status === "deadline", `${stage}: ${status} ${stepAtDeadline}`);
+    }
+    const late = receipt.publicDisposal.filter(({ status }) => status === "deadline");
+    if (late.length > 0) {
+      t.diagnostic(`SDK disposals past the 5 s caller limit: ${late.map(({ stage, stepAtDeadline }) =>
+        `${stage}=${stepAtDeadline}`).join(", ")}`);
+    }
+    // Load delays some of them. If none is in time, the SDK itself became slow.
+    assert.ok(late.length < receipt.publicDisposal.length, "every public SDK disposal missed its 5 s limit");
 
     assert.deepEqual(receipt.canonicalImports, {
       canonicalSdkImported: true,

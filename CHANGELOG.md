@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Slow SDK session cleanup
+
+- A session without a managed profile no longer blocks its directory until the
+  daemon restarts when SDK cleanup takes longer than 5 seconds but completes.
+  Callers get `SESSION_RETIREMENT_PENDING` instead of
+  `SESSION_RETIREMENT_FAILED`, and the directory and its session slot are
+  released when the cleanup ends. If the cleanup of a session that was in use
+  fails, its directory stays blocked as before.
+- The daemon logs when an SDK cleanup passes its limit, with the running step if
+  the SDK reports one.
+- A cleanup that fails after a caller was told it is pending no longer ends the
+  daemon as an unhandled rejection. Its cause is logged.
+- Retiring a workspace receipt no longer waits without a limit for an
+  unfinished cleanup.
+
 ### Native service update candidate preparation
 
 - Prepare `0.4.0-rc.16` (sequence 16) with SDK 0.20.0 and native contract

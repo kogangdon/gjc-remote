@@ -487,13 +487,110 @@ test("withdrawn unpublished SDK creation joins late teardown and fences a failed
   });
 });
 
-test("ordinary sessions keep caller-deadline disposal behavior without joining managed-profile cleanup", { timeout: 5_000 }, async () => {
-  const sdk = new SyntheticSdkTransport();
-  sdk.disposeError = disposalDeadline();
+test("an ordinary session joins the retained teardown only after the SDK's caller deadline", { timeout: 5_000 }, async (t) => {
+  const other = new Error("synthetic disposal failure");
+  const late = new Error("synthetic retained teardown failure");
+  for (const [name, { disposeError, completion, joins, failure }] of Object.entries({
+    "normal disposal": { joins: 0 },
+    "deadline, then completed": { disposeError: disposalDeadline(), joins: 1 },
+    "deadline, then failed": { disposeError: disposalDeadline(), completion: () => Promise.reject(late), joins: 1, failure: late },
+    "another failure": { disposeError: other, joins: 0, failure: other },
+  })) await t.test(name, async (t) => {
+    const logged = t.mock.method(console, "error", () => {});
+    const sdk = new SyntheticSdkTransport();
+    sdk.disposeError = disposeError;
+    if (completion) sdk.awaitDisposeCompletion = () => { sdk.completionCalls += 1; return completion(); };
+    let releases = 0;
+    const session = new SdkSession(sdk, { onSdkDisposed: () => { releases += 1; } });
+    if (failure === undefined) await session.dispose();
+    else await assert.rejects(session.dispose(), (error) => error === failure && error.sdkDisposalState === "unconfirmed");
+    assert.equal(sdk.disposeCalls, 1);
+    assert.equal(sdk.completionCalls, joins);
+    assert.equal(releases, failure === undefined ? 1 : 0);
+    // The SDK's deadline error is not thrown on, so its running step is logged.
+    assert.deepEqual(logged.mock.calls.map(({ arguments: [text] }) => text.includes("synthetic SDK caller disposal deadline")),
+      Array(joins).fill(true));
+  });
+  await t.test("deadline without a retained owner", async () => {
+    const sdk = new SyntheticSdkTransport();
+    sdk.disposeError = disposalDeadline();
+    sdk.awaitDisposeCompletion = undefined;
+    await assert.rejects(new SdkSession(sdk).dispose(),
+      (error) => error === sdk.disposeError && error.sdkDisposalState === "unconfirmed");
+  });
+});
+
+function ordinaryPool(createSession, options) {
+  return new SessionPool({
+    sessionFactory: createSession,
+    statSyncFn: () => ({ isDirectory: () => true }),
+    realpathSyncFn: (workDir) => workDir,
+    maxSessions: 1,
+    ...options,
+  });
+}
+const OTHER_WORK_DIR = resolve("test-only-other-workspace");
+
+test("an ordinary directory and its session slot are usable again once a slow teardown completes", { timeout: 5_000 }, async (t) => {
+  const completion = deferred();
+  const transports = [];
+  const pool = ordinaryPool(async () => {
+    transports.push(new SyntheticSdkTransport());
+    return new SdkSession(transports.at(-1));
+  }, { sessionDisposeTimeoutMs: 5 });
+  t.after(async () => { completion.resolve(); await pool.shutdown(); });
+  const session = await pool.ensureSession(WORK_DIR);
+  transports[0].disposeError = disposalDeadline();
+  transports[0].disposeCompletion = completion.promise;
   let releases = 0;
-  const session = new SdkSession(sdk, { onSdkDisposed: () => { releases += 1; } });
-  await assert.rejects(session.dispose(), (error) => error === sdk.disposeError && error.sdkDisposalState === "unconfirmed");
-  assert.equal(sdk.disposeCalls, 1);
-  assert.equal(sdk.completionCalls, 0);
+  const result = await observe(pool.retireSession(session, { holds: [() => { releases += 1; }] })).result;
+  assert.equal(result.reason?.code, "SESSION_RETIREMENT_PENDING");
+  await assert.rejects(pool.ensureSession(WORK_DIR), { code: "SESSION_RETIREMENT_PENDING" });
+  await assert.rejects(pool.ensureSession(OTHER_WORK_DIR), { code: "SESSION_LIMIT" });
   assert.equal(releases, 0);
+  completion.resolve();
+  await result.reason.pendingCleanup;
+  assert.equal(releases, 1);
+  assert.notStrictEqual(await pool.ensureSession(WORK_DIR), session);
+  assert.equal(transports.length, 2);
+});
+
+test("a failed ordinary activation keeps its directory until the slow teardown ends", { timeout: 5_000 }, async (t) => {
+  for (const timesOut of [false, true]) await t.test(timesOut ? "after the creation limit" : "within the creation limit", async (t) => {
+    const logged = t.mock.method(console, "error", () => {});
+    const completion = deferred();
+    const failure = new Error("synthetic activation failure");
+    const transports = [];
+    const pool = ordinaryPool((workDir) => createSdkSession(workDir, async () => ({
+      SessionManager: { create: () => ({}) },
+      async createAgentSession() {
+        const sdk = new SyntheticSdkTransport();
+        transports.push(sdk);
+        if (transports.length === 1) {
+          sdk.activateModelProfileForControl = async () => { throw failure; };
+          sdk.disposeError = disposalDeadline();
+          sdk.disposeCompletion = completion.promise;
+        }
+        return { session: sdk };
+      },
+    })), timesOut ? { sessionCreateTimeoutMs: 5 } : {});
+    t.after(async () => { completion.resolve(); await pool.shutdown(); });
+    const creating = observe(pool.ensureSession(WORK_DIR));
+    while (transports.length === 0) await new Promise((resolve) => setImmediate(resolve));
+    await transports[0].completionEntered.promise;
+    if (timesOut) {
+      assert.equal((await creating.result).reason?.code, "SESSION_CREATE_TIMEOUT");
+      await assert.rejects(pool.ensureSession(WORK_DIR), { code: "LEASE_CONFLICT" });
+    } else {
+      assert.equal(creating.status, "pending");
+    }
+    assert.equal(transports.length, 1);
+    completion.resolve();
+    if (!timesOut) assert.equal((await creating.result).reason?.cause, failure);
+    await new Promise((resolve) => setImmediate(resolve));
+    // A caller that already got the time limit never sees the real cause.
+    assert.equal(logged.mock.calls.some(({ arguments: [text] }) => text.includes(failure.message)), timesOut);
+    assert.ok(await pool.ensureSession(WORK_DIR));
+    assert.equal(transports.length, 2);
+  });
 });
