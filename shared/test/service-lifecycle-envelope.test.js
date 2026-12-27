@@ -696,6 +696,14 @@ test("Linux managed artifact identities require root, safe modes and profile acc
   }
   const control = { ...base, profile: "service-control-file", owner: "uid:1000", mode: 0o100600 };
   assert.equal(validateServiceNativeIdentity(control, "linux"), control);
+  // The Linux bot install reads the channel file, but no retained state of the bot.
+  for (const [profile, mode] of [["service-bot-config-directory", 0o040750], ["service-bot-config-file", 0o100640]]) {
+    const config = { ...base, profile, mode };
+    assert.equal(validateServiceNativeIdentity(config, "linux", profile), config);
+  }
+  for (const profile of ["service-bot-retained-directory", "service-bot-retained-file"]) {
+    assert.throws(() => validateServiceNativeIdentity({ ...base, profile, mode: 0o040700 }, "linux"), /INVALID/);
+  }
 });
 
 test("Windows external-object identities use exact scoped profiles and the existing identity shape", () => {

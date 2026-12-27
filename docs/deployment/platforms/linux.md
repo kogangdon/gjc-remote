@@ -86,19 +86,67 @@ not a successful status observation.
 
 ### Bot service
 
-`install` and `uninstall` for the bot are implemented for Linux x64 but not
+`install`, `status` and `uninstall` for the bot are implemented for Linux x64 but not
 available: the default package returns `SERVICE_UNSUPPORTED`, exit 1 and
 `writes: 0`. No complete install or uninstall has run on a host, only against an
 in-memory model. One install in a disposable WSL2 guest published a release and was
-stopped on purpose before its first unit access. The readiness and compatibility
-checks that a real installation needs do not exist yet.
+stopped on purpose before its first unit access.
 
 The published unit sets `GJC_REMOTE_SYSTEMD_SERVICE=bot`. With it the bot writes one
 JSON line to its log for every change of its listener, its Discord session and its
 connected hosts. Each line is bound to the systemd invocation and the process. Do not
 set this variable yourself: a start without a valid systemd invocation is refused.
-Releases up to `v0.4.0-rc.16` ignore the variable and write no such lines. The
-installer does not read them yet.
+Releases up to `v0.4.0-rc.16` ignore the variable and write no such lines, so an
+install of such a release ends with `SERVICE_STARTUP_TIMEOUT`.
+
+**Ready means that every configured host is connected.** `install` succeeds only if the
+bot reports its listener, its Discord session and all hosts of `HOST_TOKENS` within 50
+seconds after the start. This is true for the moment of the decision, not later. One host
+that is off fails the install. Start every daemon first, and restart a daemon that the
+bot refused before: it waits 5 minutes by default until it tries again.
+
+Before the first write, `install` checks the points below. A refusal has the code
+`SERVICE_BOT_CONFIG_` with the name in brackets, `writes: 0` and no value of a file.
+The files are compared again directly before the start (`CHANGED`); the port is not.
+
+- `/etc/gjc-remote/bot.env` belongs to root with mode 0600 (`FILE`). It contains only
+  `KEY=value` lines: no comment, quote, backslash, `#` or outer space (`FORMAT`). A
+  minimal file is:
+
+  ```ini
+  DISCORD_TOKEN=<token>
+  HOST_TOKENS=<hostId>:<token>,<hostId>:<token>
+  GJC_BOT_ALLOWED_USERS=<Discord user ID>
+  GJC_REMOTE_REQUIRE_ALLOWLIST=1
+  ```
+
+  Also allowed are `HOST_WS_PORT`, `GJC_INVOKE_IDLE_TIMEOUT_MS`, `GJC_INVOKE_HARD_CAP_MS`,
+  `GJC_REMOTE_DEBUG=0` and the requested `CHANNELS_CONFIG`. Every other key is refused
+  (`KEY`), so a copy of `bot/.env.example` does not work.
+- The values start the bot (`DISCORD_TOKEN`, `HOST_TOKENS`, `ALLOWED_USERS`, `TIMEOUT`,
+  `PORT`). There are 1 to 16 hosts, and they match the request. The port is 1024 or higher
+  and free (`PORT_IN_USE`).
+- `gjc-bot` has the requested UID (`ACCOUNT`). The runtime is the approved file at its real
+  path (`RUNTIME`). Its folders and the working directory belong to root, only root can
+  write to them, and the bot can pass them. The working directory has no `.env`
+  (`WORKING_DIRECTORY`). The home directory exists (`HOME`).
+- `channels.json` is a plain channel map that names only known hosts, and its folder has no
+  trace of the managed authority (`CHANNELS`). The managed authority is not supported
+  here. An ordinary mode 0644 file is refused. A folder and a file that belong to
+  `root:root` need exactly these ACL entries, and no default ACL:
+
+  | Entry | Folder | `channels.json` |
+  |---|---|---|
+  | owner | `rwx` | `rw-` |
+  | management, recovery and bot account, one entry each | `r-x` | `r--` |
+  | owning group | `---` | `---` |
+  | mask | `r-x` | `r--` |
+  | others | `---` | `---` |
+
+The check trusts root and the bot account. A process that can control the running bot can
+also write its status lines.
+
+`status` needs root here. It reports a removed bot as absent after systemd has confirmed it.
 
 Known limits of the implementation:
 

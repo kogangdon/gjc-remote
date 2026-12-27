@@ -196,22 +196,38 @@ namespace path. Both verify the actual peer and daemon namespace identities,
 the loopback socket pair and fresh application heartbeat. A failed isolation
 check never selects a less restrictive profile.
 
-### Linux x64 bot install and uninstall (not qualified on a host)
+### Linux x64 bot install, status and uninstall (not qualified on a host)
 
 The bot uses the common lifecycle, not the private daemon successor below.
 Its composition slot is empty in the shipped package, so the command still
 refuses with `SERVICE_UNSUPPORTED`. A filled slot exists only in the tests.
 
-- The bot controller expects the systemd 255 values recorded for the daemon:
-  the implicit dependencies, typed condition lists and sequenced journal
-  records. **No bot unit has been measured on a host yet.** Update these rules
-  if a measurement differs; do not relax them to fit.
+- The bot controller expects exact systemd 255 values: the implicit dependencies,
+  typed condition lists and sequenced journal records. They were measured once in a
+  WSL2 guest with this unit and a stand-in for the bot, not with the bot itself.
+  Update these rules if a measurement differs; do not relax them to fit.
+- **Ready means listener, Discord session and every configured host.** The evidence is
+  the structured events of the bot, because a connected host can put any text into the
+  ordinary log. The host reads them from the journal for exactly the boot, unit,
+  invocation and process of the trial, after the cursor taken before the start. A
+  missing, cut or out-of-order event is not ready. The limit is 50 seconds; the rest of
+  the 60-second receipt is for the activation.
+- The host checks the configuration before the first write, because a bot that ends in
+  its trial cannot be repaired or installed again yet. It repeats the check, without
+  the port, before the journal starts and directly before the start command. The runtime is compared by
+  SHA-256 and never executed by the check.
+- After a start the main process is often in state D for a moment. Such a sample is no
+  evidence. The controller repeats it for the same process, within 3 seconds after the
+  start and within the normal limit during the trial. The checks after readiness and
+  before a stop read up to 10 times. How often a ready bot is in state D has not been measured.
+- A bot that ends by itself in its trial is a failed trial
+  (`SERVICE_TRIAL_NOT_OBSERVED`), not manual cleanup.
 - A unit that never ran and a stopped one can look alike. The controller accepts
   the first only for the unit it published itself, before its own start, and the
   second only after its own stop. A bot that ends as `failed` keeps its unit and
   needs manual cleanup.
-- systemd can omit properties of a unit that does not exist. This was measured
-  for the bot unit on systemd 259, not on 255. After the removal the bot is
+- systemd omits properties of a unit that does not exist: `ExecStart` and
+  `EnvironmentFiles` on 255. After the removal the bot is
   therefore proved absent by the missing unit file and link and the
   four-property absence query, not by the complete property view.
 - Every install, also on Windows, protects its release in a provisional reference

@@ -46,7 +46,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The bot install may take 30 minutes to publish its release instead of 10. Every
   other install keeps the 10 minutes. One measured publication took about 17 minutes.
 - Started by the published systemd unit, the bot now logs its listener, Discord and
-  host connection changes as structured events. The installer does not read them yet.
+  host connection changes as structured events. The bot install succeeds only when they
+  show the listener, the Discord session and every configured host.
+- The bot install checks `bot.env`, the channel map, the runtime, the account, the
+  folders and the port before it writes anything. It repeats all but the port check
+  before the start.
+- The bot supports `status`, also after its removal.
+- A start waits while the new process waits for the disk, and a bot that ends in its
+  trial is reported as a failed trial.
 - The Windows and Linux service events now also report a Discord connection that is
   lost and being resumed.
 - A host label can no longer start a new line in the bot log.

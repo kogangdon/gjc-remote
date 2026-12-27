@@ -1,10 +1,11 @@
 import { createLinuxBotAcquisitionInternal } from './service-acquisition.js';
 import { createServiceLifecycle } from './service-lifecycle.js';
+import { createLinuxBotReadinessObserver } from './service-linux-bot-readiness.js';
+import { observeLinuxServiceAbsence } from './service-linux-status.js';
 import { createLinuxBotServiceController } from './service-linux.js';
 import { createServiceStore, observeServiceCleanupOutcomeInternal } from './service-store.js';
 
-const OPERATIONS = Object.freeze(['install', 'uninstall']);
-const AUTHORITIES = Object.freeze(['invoke', 'compatibility', 'observeApplication']);
+const OPERATIONS = Object.freeze(['install', 'status', 'uninstall']);
 
 const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
 
@@ -13,17 +14,14 @@ function refusal(code, operation, writes = 0, ambiguous = false) {
 }
 
 /**
- * One bot install or uninstall over the common lifecycle, the protected store
- * and the systemd 255 bot controller. No authority has a default here: a
- * missing one must never fall back to the real host. `clock` and `sleep` may be
- * omitted.
+ * One bot install, status or uninstall over the common lifecycle, the protected
+ * store and the systemd 255 bot controller. No authority has a default here: a
+ * missing one must never fall back to the real host. Only an install needs
+ * `preflight`. `clock` and `sleep` may be omitted.
  */
-export function createLinuxBotHost({
-  operation, native, invoke, compatibility, observeApplication, clock, sleep,
-} = {}) {
-  const authorities = { invoke, compatibility, observeApplication };
+export function createLinuxBotHost({ operation, native, invoke, preflight, clock, sleep } = {}) {
   if (!OPERATIONS.includes(operation) || native === null || typeof native !== 'object' ||
-      AUTHORITIES.some((name) => typeof authorities[name] !== 'function')) {
+      typeof invoke !== 'function' || (operation === 'install' && typeof preflight !== 'function')) {
     throw refusal('SERVICE_UNSUPPORTED', operation);
   }
   let used = false;
@@ -33,24 +31,42 @@ export function createLinuxBotHost({
     if (operation === 'install' && request.source?.kind !== 'offline') throw refusal('SERVICE_UNSUPPORTED', operation);
     used = true;
     const { roles, target } = request;
+    // The publication takes many minutes, so the same check runs again directly
+    // before the start.
+    let recheck = null;
+    if (operation === 'install') {
+      try { recheck = await preflight({ native, request }); }
+      catch (error) { throw refusal(typeof error?.code === 'string' ? error.code : 'SERVICE_IO_FAILED', operation); }
+      if (typeof recheck !== 'function') throw refusal('SERVICE_UNSUPPORTED', operation);
+    }
+    const command = recheck === null ? invoke : (argv) => {
+      if (argv[1] === 'start') recheck();
+      return invoke(argv);
+    };
     const controllerFor = ({ session, locks, request: { configuration } }) => {
       // A committed daemon on the same host is another live unit to preserve
       // across the reload. This host has not been composed for it.
       if (session.readSiblingReferences().length !== 0) throw refusal('SERVICE_UNSUPPORTED', operation);
       return createLinuxBotServiceController({
-        native, session, locks, invoke, roles, configuration, clock, sleep, templates: undefined,
+        native, session, locks, invoke: command, roles, configuration, clock, sleep, templates: undefined,
       });
     };
     const lifecycle = createServiceLifecycle({
       platform: 'linux', architecture: 'x64', native, clock,
       store: createServiceStore({ native, roles, target, platform: 'linux', architecture: 'x64' }),
       createServiceController: controllerFor,
-      acquisition: ({ session, native: sourceNative, source }) =>
-        createLinuxBotAcquisitionInternal({ session, native: sourceNative, source }),
-      planResource: ({ session, release }) => controllerFor({
-        session, locks: session.handoffServiceControllerLocks(), request,
-      }).planFirstInstallResource(release),
-      compatibility, observeApplication,
+      ...(operation === 'status' ? {
+        observeLinuxAbsence: ({ component, serviceKey }) => observeLinuxServiceAbsence({ invoke, component, serviceKey }),
+      } : {}),
+      ...(operation === 'install' ? {
+        acquisition: ({ session, native: sourceNative, source }) =>
+          createLinuxBotAcquisitionInternal({ session, native: sourceNative, source }),
+        planResource: ({ session, release }) => controllerFor({
+          session, locks: session.handoffServiceControllerLocks(), request,
+        }).planFirstInstallResource(release),
+        compatibility: async () => recheck(),
+        observeApplication: createLinuxBotReadinessObserver({ invoke, configuration: request.configuration, clock }),
+      } : {}),
     });
     const observation = observeServiceCleanupOutcomeInternal(lifecycle, () => lifecycle[operation](request));
     let result = null;

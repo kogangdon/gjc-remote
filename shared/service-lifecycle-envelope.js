@@ -1116,8 +1116,6 @@ const SERVICE_IDENTITY_PROFILES = new Set([
   "service-preserved-container-directory",
 ]);
 const WINDOWS_ONLY_SERVICE_IDENTITY_PROFILES = new Set([
-  "service-bot-config-directory",
-  "service-bot-config-file",
   "service-bot-retained-directory",
   "service-bot-retained-file",
 ]);

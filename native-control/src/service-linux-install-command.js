@@ -3,7 +3,9 @@ import { constants } from 'node:os';
 import { TextDecoder, types } from 'node:util';
 import { serviceKeyForTarget } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { linuxServiceAbsenceArgv } from './service-linux-absence-probe.js';
-import { linuxFirstInstallConditionsArgv, linuxFirstInstallShowArgv, linuxServiceUnitName } from './service-linux.js';
+import {
+  LINUX_BOT_JOURNAL_LIMITS, linuxFirstInstallConditionsArgv, linuxFirstInstallShowArgv, linuxServiceUnitName,
+} from './service-linux.js';
 
 export const LINUX_FIRST_INSTALL_COMMAND_LIMITS = Object.freeze({
   outputBytes: 64 * 1024,
@@ -12,6 +14,8 @@ export const LINUX_FIRST_INSTALL_COMMAND_LIMITS = Object.freeze({
   reloadDeadlineMs: 5000,
   startDeadlineMs: 35_000,
 });
+// Longer than the 35 seconds after which systemd kills the unit.
+const STOP_DEADLINE_MS = 45_000;
 
 const SYSTEMCTL = '/usr/bin/systemctl';
 const JOURNALCTL = '/usr/bin/journalctl';
@@ -101,17 +105,25 @@ function positiveId(value) {
   return Number.isSafeInteger(value) && value > 0 && value <= MAX_ID;
 }
 
-function journalRead(argv, unit) {
+function journalRead(argv, unit, lines = 257) {
   if ((argv.length !== 9 && argv.length !== 12) ||
       !JOURNAL_PREFIX.every((value, index) => argv[index] === value) ||
       !/^--boot=[0-9a-f]{32}$/.test(argv[5]) || argv[6] !== `--unit=${unit}`) return false;
   if (argv.length === 9) return cursor(argv[7], '--cursor=') && argv[8] === '--lines=+1';
   if (argv[7] !== `_SYSTEMD_UNIT=${unit}` || !/^_SYSTEMD_INVOCATION_ID=[0-9a-f]{32}$/.test(argv[8]) ||
       !/^_PID=[1-9][0-9]{0,9}$/.test(argv[9]) || !positiveId(Number(argv[9].slice(5))) ||
-      argv[11] !== '--lines=+257') return false;
+      argv[11] !== `--lines=+${lines}`) return false;
   if (cursor(argv[10], '--after-cursor=')) return true;
   return /^--since=@(0|[1-9][0-9]{0,15})$/.test(argv[10]) &&
     Number.isSafeInteger(Number(argv[10].slice('--since=@'.length)));
+}
+
+// The bot has larger limits, and one more query that also returns the messages.
+function botJournalRead(argv, unit) {
+  if (argv.length === 12 && argv[4] === `${JOURNAL_PREFIX[4]},MESSAGE`) {
+    return journalRead([...argv.slice(0, 4), JOURNAL_PREFIX[4], ...argv.slice(5)], unit, LINUX_BOT_JOURNAL_LIMITS.messagePage);
+  }
+  return journalRead(argv, unit, LINUX_BOT_JOURNAL_LIMITS.records + 1);
 }
 
 function ownValue(value, key) {
@@ -146,10 +158,10 @@ function resultFields(value) {
   return fields;
 }
 
-function output(fields) {
+function output(fields, limit) {
   if (!fields.outputFieldsValid || !Buffer.isBuffer(fields.stdout) || types.isProxy(fields.stdout) ||
       !Buffer.isBuffer(fields.stderr) || types.isProxy(fields.stderr) ||
-      fields.stdout.byteLength + fields.stderr.byteLength > LINUX_FIRST_INSTALL_COMMAND_LIMITS.outputBytes) return null;
+      fields.stdout.byteLength + fields.stderr.byteLength > limit) return null;
   try { return { stdout: UTF8.decode(fields.stdout), stderr: UTF8.decode(fields.stderr) }; }
   catch { return null; }
 }
@@ -166,19 +178,23 @@ function createInvoke(fixed, spawn) {
     if (command.length === 18) {
       if (!same(command, conditions)) refuse('SERVICE_INVALID', 'invoke_linux_service_command', 'command');
       kind = 'read';
-    } else if (same(command, show) || same(command, absence) || same(command, boundary) || journalRead(command, fixed.unit)) kind = 'read';
+    } else if (same(command, show) || same(command, absence) || same(command, boundary)) kind = 'read';
+    else if (fixed.bot === true ? botJournalRead(command, fixed.unit) : journalRead(command, fixed.unit)) kind = 'journal';
     else if (same(command, [SYSTEMCTL, 'daemon-reload'])) kind = 'reload';
     else if (same(command, [SYSTEMCTL, 'start', fixed.unit])) kind = 'start';
+    else if (fixed.bot === true && same(command, [SYSTEMCTL, 'stop', fixed.unit])) kind = 'stop';
     else refuse('SERVICE_INVALID', 'invoke_linux_service_command', 'command');
-    const mutating = kind !== 'read';
-    const timeout = kind === 'read' ? LINUX_FIRST_INSTALL_COMMAND_LIMITS.readDeadlineMs
+    const mutating = kind !== 'read' && kind !== 'journal';
+    const timeout = !mutating ? LINUX_FIRST_INSTALL_COMMAND_LIMITS.readDeadlineMs
       : kind === 'reload' ? LINUX_FIRST_INSTALL_COMMAND_LIMITS.reloadDeadlineMs
-        : LINUX_FIRST_INSTALL_COMMAND_LIMITS.startDeadlineMs;
+        : kind === 'stop' ? STOP_DEADLINE_MS : LINUX_FIRST_INSTALL_COMMAND_LIMITS.startDeadlineMs;
+    const outputBytes = kind === 'journal' && fixed.bot === true ? LINUX_BOT_JOURNAL_LIMITS.bytes
+      : LINUX_FIRST_INSTALL_COMMAND_LIMITS.outputBytes;
     let raw;
     try {
       raw = spawn(command[0], Object.freeze(command.slice(1)), Object.freeze({
         cwd: '/', env: ENVIRONMENT, stdio: STDIO, shell: false,
-        timeout, killSignal: 'SIGKILL', maxBuffer: LINUX_FIRST_INSTALL_COMMAND_LIMITS.outputBytes,
+        timeout, killSignal: 'SIGKILL', maxBuffer: outputBytes,
       }));
     } catch (error) {
       refuse('SERVICE_IO_FAILED', 'invoke_linux_service_command', 'spawn', 0, mutating, nativeError(error).errno);
@@ -195,7 +211,7 @@ function createInvoke(fixed, spawn) {
       refuse('SERVICE_IO_FAILED', 'invoke_linux_service_command', 'execution', writes,
         mutating && !notExecuted, error.errno);
     }
-    const captured = output(fields);
+    const captured = output(fields, outputBytes);
     if (captured === null) refuse('SERVICE_IO_FAILED', 'invoke_linux_service_command', 'output', writes, mutating);
     if (mutating && fields.status !== 0) {
       refuse('SERVICE_IO_FAILED', 'invoke_linux_service_command', 'exit', writes, true);
@@ -243,11 +259,28 @@ function createInvoke(fixed, spawn) {
 export function createLinuxFirstInstallInvoke(options) {
   if (arguments.length !== 1) refuse('SERVICE_INVALID', 'create_linux_first_install_invoke', 'binding');
   const fixed = binding(options);
+  requireRoot('create_linux_first_install_invoke');
+  return createInvoke(fixed, spawnFixedInstallCommand);
+}
+
+function requireRoot(operation) {
   if (process.platform !== 'linux' || process.arch !== 'x64' || process.getuid() !== 0 ||
       process.geteuid() !== 0 || process.getgid() !== 0 || process.getegid() !== 0) {
-    refuse('SERVICE_ACCESS_DENIED', 'create_linux_first_install_invoke', 'caller');
+    refuse('SERVICE_ACCESS_DENIED', operation, 'caller');
   }
-  return createInvoke(fixed, spawnFixedInstallCommand);
+}
+
+const BOT = Object.freeze({ unit: linuxServiceUnitName('bot', 'bot'), bot: true });
+
+/**
+ * The same mechanism for the one bot unit. It takes no option: the unit is fixed,
+ * and only this runner can stop a unit. A stop that times out is ambiguous and is
+ * never repeated here.
+ */
+export function createLinuxBotInvoke() {
+  if (arguments.length !== 0) refuse('SERVICE_INVALID', 'create_linux_bot_invoke', 'binding');
+  requireRoot('create_linux_bot_invoke');
+  return createInvoke(BOT, spawnFixedInstallCommand);
 }
 
 // Three literal program identities. Keep the syscall binding out of the
@@ -268,4 +301,9 @@ export function createLinuxFirstInstallInvokeForTest(options, controlledSpawn) {
     refuse('SERVICE_INVALID', 'create_linux_first_install_invoke', 'test-executor');
   }
   return createInvoke(binding(options), controlledSpawn);
+}
+
+/** @internal The same controlled double for the bot runner. */
+export function createLinuxBotInvokeForTest(controlledSpawn) {
+  return createInvoke(BOT, controlledSpawn);
 }
