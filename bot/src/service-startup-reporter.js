@@ -1,5 +1,18 @@
 import { managedHostSetFingerprint } from "@gjc-remote/shared/mapping-envelope";
-import { createServiceStartupObservationEmitter } from "@gjc-remote/shared/service-startup-observation";
+import { LINUX_BOT_SERVICE_MARKER } from "@gjc-remote/shared/service-lifecycle-envelope";
+import { createServiceStartupObservationEmitter, linuxBotStartupBinding } from "@gjc-remote/shared/service-startup-observation";
+
+// The verified Windows launch context, the context of a start by the published
+// systemd unit, or null outside a service. A start that carries the unit's marker
+// but cannot name its invocation is refused: its events could never be matched.
+export function resolveBotServiceContext({ bootstrapContext, env, platform, pid }) {
+  const marker = env[LINUX_BOT_SERVICE_MARKER.name];
+  if (marker === undefined) return bootstrapContext;
+  if (bootstrapContext !== null || platform !== "linux" || marker !== LINUX_BOT_SERVICE_MARKER.value) {
+    throw new TypeError("invalid systemd service launch");
+  }
+  return linuxBotStartupBinding({ invocationId: env.INVOCATION_ID, pid });
+}
 
 // Reports real bot startup transitions (WebSocket listener, Discord session,
 // exact configured connected-host set) as service startup observation events.
@@ -7,7 +20,7 @@ import { createServiceStartupObservationEmitter } from "@gjc-remote/shared/servi
 // native startup gate, never by this process.
 export function createBotServiceStartupReporter({ context, tokensByHostId, writable, onFailure }) {
   if (context === null || typeof context !== "object" || context.component !== "bot") {
-    throw new TypeError("bot service startup reporter requires a bot bootstrap context");
+    throw new TypeError("bot service startup reporter requires a bot service context");
   }
   if (!(tokensByHostId instanceof Map) || typeof onFailure !== "function") {
     throw new TypeError("invalid bot service startup reporter options");

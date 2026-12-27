@@ -67,6 +67,7 @@ import {
   parseStrictJson,
 } from '@gjc-remote/shared/strict-json';
 import {
+  LINUX_BOT_SERVICE_MARKER,
   SERVICE_LIFECYCLE_LIMITS,
   SERVICE_STATUS_VALUES,
   SERVICE_TRANSACTION_PHASES,
@@ -1081,7 +1082,8 @@ function effectiveUnitPolicy(names, objects, configuration, expectedOwner, syste
   const account = names.component === 'bot' ? 'gjc-bot' : 'gjc-daemon';
   const uid = expectedOwner.startsWith('uid:') ? expectedOwner.slice(4) : '';
   const env = names.component === 'bot'
-    ? [`CHANNELS_CONFIG=${configuration.channelsConfig}`, `HOME=${configuration.homeDirectory}`]
+    ? [`CHANNELS_CONFIG=${configuration.channelsConfig}`, `HOME=${configuration.homeDirectory}`,
+      `${LINUX_BOT_SERVICE_MARKER.name}=${LINUX_BOT_SERVICE_MARKER.value}`].sort()
     : [`HOME=${configuration.homeDirectory}`];
   const environmentFile = names.component === 'bot'
     ? ['/etc/gjc-remote/bot.env']

@@ -1,0 +1,111 @@
+import { isFullyQualifiedRouteWorkDir } from "./work-dir.js";
+
+// The plain channel map and host token formats that the bot reads at its start.
+
+export function isPlainObject(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+export function requireTrimmedString(value, setting) {
+  if (typeof value !== "string") {
+    throw new TypeError(`${setting} must be a string`);
+  }
+
+  const normalized = value.trim();
+  if (normalized.length === 0) {
+    throw new Error(`${setting} must not be empty`);
+  }
+  return normalized;
+}
+
+export function parseChannelMap(raw) {
+  if (!isPlainObject(raw)) {
+    throw new TypeError("CHANNEL_MAP must be a plain object");
+  }
+
+  const channelMap = {};
+  for (const channelId of Reflect.ownKeys(raw)) {
+    if (typeof channelId !== "string") {
+      throw new Error("CHANNEL_MAP route keys must be decimal Discord IDs");
+    }
+    const route = raw[channelId];
+    if (channelId === "_comment") {
+      if (typeof route !== "string") {
+        throw new TypeError("CHANNEL_MAP _comment must be a string");
+      }
+      continue;
+    }
+
+    if (!/^[0-9]+$/.test(channelId)) {
+      throw new Error(`CHANNEL_MAP route key "${channelId}" must be a decimal Discord ID`);
+    }
+    if (!isPlainObject(route)) {
+      throw new TypeError(`CHANNEL_MAP route "${channelId}" must be a plain object`);
+    }
+
+    const keys = Reflect.ownKeys(route);
+    if (
+      keys.length !== 2 ||
+      !keys.includes("hostId") ||
+      !keys.includes("workDir")
+    ) {
+      throw new Error(`CHANNEL_MAP route "${channelId}" must contain exactly hostId and workDir`);
+    }
+
+    const hostId = requireTrimmedString(
+      route.hostId,
+      `CHANNEL_MAP route "${channelId}" hostId`
+    );
+    const workDir = requireTrimmedString(
+      route.workDir,
+      `CHANNEL_MAP route "${channelId}" workDir`
+    );
+    if (!isFullyQualifiedRouteWorkDir(workDir)) {
+      throw new Error(`CHANNEL_MAP route "${channelId}" workDir must be fully qualified`);
+    }
+
+    channelMap[channelId] = { hostId, workDir };
+  }
+
+  return channelMap;
+}
+
+export function parseHostTokens(raw) {
+  if (typeof raw !== "string") {
+    throw new TypeError("HOST_TOKENS must be a string");
+  }
+  if (raw.trim().length === 0) {
+    return new Map();
+  }
+
+  const hostTokens = new Map();
+  const entries = raw.split(",");
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index];
+    const colonIndex = entry.indexOf(":");
+    if (colonIndex === -1) {
+      throw new Error(`HOST_TOKENS entry ${index + 1} is malformed`);
+    }
+
+    const hostId = entry.slice(0, colonIndex).trim();
+    const token = entry.slice(colonIndex + 1).trim();
+    if (hostId.length === 0) {
+      throw new Error(`HOST_TOKENS entry ${index + 1} has an empty host ID`);
+    }
+    if (token.length === 0) {
+      throw new Error(`HOST_TOKENS entry ${index + 1} has an empty token`);
+    }
+    if (hostTokens.has(hostId)) {
+      throw new Error(`HOST_TOKENS entry ${index + 1} has a duplicate host ID`);
+    }
+
+    hostTokens.set(hostId, token);
+  }
+
+  return hostTokens;
+}

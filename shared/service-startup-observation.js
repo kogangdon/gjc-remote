@@ -74,6 +74,24 @@ export function serviceDaemonTargetFingerprint({ botWsUrl, hostId }) {
   url.hash = "";
   return canonicalJsonHash({ hostId, kind: "gjc-remote/daemon-service-target/v1", url: url.href });
 }
+
+// The event binding of one bot start under systemd. It names the invocation and the
+// process; it is not the native process epoch fingerprint of the startup proof. The bot
+// cannot know how its configuration was checked, so both configuration fields are fixed
+// values that say so and are no evidence for a check. A reader of another version must
+// compute the same values.
+export function linuxBotStartupBinding({ invocationId, pid }) {
+  if (typeof invocationId !== "string" || !/^[0-9a-f]{32}$/.test(invocationId) || /^0+$/.test(invocationId) ||
+      !Number.isSafeInteger(pid) || pid < 1) invalid();
+  const unbound = (field) => canonicalJsonHash({ field, kind: "gjc-remote/linux-systemd-unbound/v1" });
+  return Object.freeze({
+    component: "bot",
+    serviceKey: "bot",
+    processEpochFingerprint: canonicalJsonHash({ invocationId, kind: "gjc-remote/linux-systemd-process/v1", pid }),
+    effectiveConfigFingerprint: unbound("effective-config"),
+    configSourceIdentityFingerprint: unbound("config-source"),
+  });
+}
 function invalid() {
   const error = new TypeError("SERVICE_STARTUP_OBSERVATION_INVALID");
   error.code = "SERVICE_STARTUP_OBSERVATION_INVALID";

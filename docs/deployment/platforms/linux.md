@@ -88,9 +88,17 @@ not a successful status observation.
 
 `install` and `uninstall` for the bot are implemented for Linux x64 but not
 available: the default package returns `SERVICE_UNSUPPORTED`, exit 1 and
-`writes: 0`. They have run only against an in-memory model, never on a host.
-The readiness and compatibility checks that a real installation needs do not
-exist yet.
+`writes: 0`. No complete install or uninstall has run on a host, only against an
+in-memory model. One install in a disposable WSL2 guest published a release and was
+stopped on purpose before its first unit access. The readiness and compatibility
+checks that a real installation needs do not exist yet.
+
+The published unit sets `GJC_REMOTE_SYSTEMD_SERVICE=bot`. With it the bot writes one
+JSON line to its log for every change of its listener, its Discord session and its
+connected hosts. Each line is bound to the systemd invocation and the process. Do not
+set this variable yourself: a start without a valid systemd invocation is refused.
+Releases up to `v0.4.0-rc.16` ignore the variable and write no such lines. The
+installer does not read them yet.
 
 Known limits of the implementation:
 
@@ -103,8 +111,8 @@ Known limits of the implementation:
   that passes the limit after its journal has started cannot be continued: files, and
   possibly the complete release and its committed sequence, stay on the host. The
   result is `SERVICE_ACQUISITION_DEADLINE_EXCEEDED`, or usually
-  `SERVICE_MANUAL_CLEANUP` if a file was left unfinished. The real time has not been
-  measured.
+  `SERVICE_MANUAL_CLEANUP` if a file was left unfinished. One measured publication of
+  the signed `v0.4.0-rc.16` release took about 17 minutes in a WSL2 guest.
 - An interrupted operation cannot be repaired, because `recover` does not support
   it yet. Depending on the step, the bot may still be running, or be stopped with
   its boot link in place. Do not delete store files to get past this.

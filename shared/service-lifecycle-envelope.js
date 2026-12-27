@@ -534,6 +534,10 @@ export function serviceTransactionFingerprint(transaction) { return fingerprint(
 
 export const LINUX_PACKAGE_PROFILE = "linux-package-v3";
 
+// Set only by the bot unit that gjc-remote-service publishes. It tells the bot to
+// report its start as structured events.
+export const LINUX_BOT_SERVICE_MARKER = Object.freeze({ name: "GJC_REMOTE_SYSTEMD_SERVICE", value: "bot" });
+
 const packageAction = (phase) => [[phase, "intent"], [phase, "action"], [phase, "observed"]];
 const packageActivation = packageAction("activation-observed");
 const packageInstallSteps = [

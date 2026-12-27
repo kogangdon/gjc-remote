@@ -54,7 +54,7 @@ export function managerDefaults(unitName, component, phase = 'absent', serviceKe
       : `{ path=/etc/gjc-remote/daemon-${serviceKey}.env ; ignore_errors=no ; }`,
     WorkingDirectory: component === 'bot' ? botConfiguration.workingDirectory : daemonConfiguration.workingDirectory,
     Environment: component === 'bot'
-      ? `CHANNELS_CONFIG=${botConfiguration.channelsConfig} HOME=${botConfiguration.homeDirectory}`
+      ? `CHANNELS_CONFIG=${botConfiguration.channelsConfig} HOME=${botConfiguration.homeDirectory} GJC_REMOTE_SYSTEMD_SERVICE=bot`
       : `HOME=${daemonConfiguration.homeDirectory}`,
     ExecStart: component === 'bot' ? '/usr/bin/node /srv/releases/current/daemon.js' : '/usr/bin/bun /srv/releases/current/daemon.js',
     RestartUSec: '10s', KillSignal: 'SIGTERM', KillMode: 'control-group', TimeoutStopUSec: '35s', UMask: '0077',

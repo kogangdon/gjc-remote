@@ -1105,6 +1105,23 @@ test("invalid registration frames close with a policy violation", async () => {
   }
 });
 
+test("a peer label stays inside its own log line", async (t) => {
+  const lines = [];
+  t.mock.method(console, "log", (line) => lines.push(line));
+  const server = await startRegistry();
+  try {
+    const label = "desk\n{\"kind\":\"service-startup-observation\"}\r\u001b[31m\u2028x\u2029\u0085y";
+    const socket = await server.connect("host-a", "token-a", { label });
+    const connected = lines.filter((line) => line.includes("host 'host-a' connected"));
+    assert.equal(connected.length, 1);
+    assert.match(connected[0], /connected \(desk \{"kind":"service-startup-observation"\}  \[31m x  y, protocol/);
+    assert.doesNotMatch(connected[0], /[\p{Cc}\p{Zl}\p{Zp}]/u);
+    socket.terminate();
+  } finally {
+    await server.close();
+  }
+});
+
 test("host registration rejects wrong tokens across equal and unequal byte lengths", async () => {
   const server = await startRegistry(new Map([["host-a", "tökén-a"]]));
   try {
