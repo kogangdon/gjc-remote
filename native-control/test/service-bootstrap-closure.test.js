@@ -85,6 +85,8 @@ test('guard closure has no application, SDK, broad public, dotenv-config or dyna
   assert.equal((guard.match(/runServiceBootstrap\(/g) ?? []).length, 1);
   assert.equal((guard.match(/createNative:\s*createServiceBootstrapNative\b/g) ?? []).length, 1);
   assert.equal(/createServiceBootstrapNative\(/.test(guard), false);
+  // An empty CHANNELS_CONFIG in the file must never replace the launch value.
+  assert.match(guard, /if \(process\.env\[key\] === undefined\) process\.env\[key\] = value;/);
   const policy = readFileSync(join(repoRoot, 'native-control', 'src', 'service-bootstrap-policy.js'), 'utf8');
   assert.equal((policy.match(/const native = createNative\(\)/g) ?? []).length, 1);
   assert.equal((policy.match(/return evaluateServiceBootstrap\(/g) ?? []).length, 1);

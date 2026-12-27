@@ -478,7 +478,10 @@ producer never creates, copies, or relaxes them:
   settings and an empty `CHANNELS_CONFIG`, so remove these lines for such a release.
   **Set `GJC_BOT_ALLOWED_USERS` first:** without `GJC_REMOTE_REQUIRE_ALLOWLIST=1` the
   bot starts with an empty allowlist and accepts every user in a mapped channel.
-  The service also refuses to start when its environment contains a `DOTENV_` variable.
+  Later releases also refuse to start (`environment-policy`) when the service
+  environment contains any `DOTENV_` variable. Install does not check this and a failed
+  trial has no supported repair, so check the machine and service account variables
+  before the install.
 - `<workingDirectory>\service-authority.json`: the declared service-scope
   catalog (daemon: including the provisioned service SDK profile root).
 - Daemon only: `<workingDirectory>\runtime-config\.bunfig.toml`, one
