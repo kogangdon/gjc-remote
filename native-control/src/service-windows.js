@@ -787,20 +787,21 @@ export function createWindowsServiceController(options) {
       fail('SERVICE_MANUAL_CLEANUP', operation, serviceControllerWrites, true, 'resource-drift');
     }
     const observedResource = windowsServiceResourceFingerprint(descriptor(snapshot));
-    // Activation only changes start type and failure actions.  Project an
-    // AUTO/final resource back onto its suppressed trial shape so the
-    // journaled trial CAS still authenticates the full command line after
-    // armFinalRestart/enableFinal.
-    const projectedResource = snapshot.startType === 'auto'
-      ? windowsServiceResourceFingerprint({ ...descriptor(snapshot), startType: 'demand', failureResetPeriod: 0, failureActions: [], failurePolicy: 'none' })
-      : null;
     const expectedResources = applicationManifestFingerprint === candidate
       ? [transaction.transition?.platformResourceFingerprint, transaction.transition?.expectedAfterResourceFingerprint]
       : [transaction.transition?.expectedBeforeResourceFingerprint];
     const declaredResources = [...new Set(expectedResources.filter((value) => validHash(value)))];
-    let matches = declaredResources.filter((value) => value === observedResource);
-    if (matches.length === 0) matches = declaredResources.filter((value) => value === projectedResource);
-    if (matches.length !== 1) fail('SERVICE_MANUAL_CLEANUP', operation, serviceControllerWrites, true, 'resource-drift');
+    if (declaredResources.filter((value) => value === observedResource).length !== 1) {
+      // Between the two activation steps the service is AUTO without restart actions.
+      // The transaction does not declare that state, and its native configuration
+      // fingerprint differs from both declared ones. Accept only the exact planned
+      // state of a launch whose planned trial is the declared trial.
+      const activating = applicationManifestFingerprint === candidate &&
+        snapshot.startType === 'auto' && snapshot.failurePolicy === actionPolicy(false) &&
+        resourcePlan('trial', candidate, operation).resourceFingerprint === transaction.transition?.platformResourceFingerprint &&
+        resourcePlan('final-auto', candidate, operation).resourceFingerprint === observedResource;
+      if (!activating) fail('SERVICE_MANUAL_CLEANUP', operation, serviceControllerWrites, true, 'resource-drift');
+    }
     const entrypointPath = commandLineEntrypoint(snapshot.binaryPath);
     if (entrypointPath === null) fail('SERVICE_MANUAL_CLEANUP', operation, serviceControllerWrites, true, 'resource-drift');
     return Object.freeze({ entrypointPath, applicationManifestFingerprint });
@@ -905,16 +906,39 @@ export function createWindowsServiceController(options) {
     if (plain(value) && plain(value.runtime) && Number.isSafeInteger(value.runtime.processId)) return null;
     fail('SERVICE_PROCESS_AMBIGUOUS', operation, serviceControllerWrites, true, 'ambiguous-process-tree');
   }
-  function postStopTreeReceipt(captured, forced, operation) {
-    if (!captured) fail('SERVICE_PROCESS_AMBIGUOUS', operation, serviceControllerWrites, true, 'ambiguous-process-tree');
-    const pid = captured.pid > 0 ? captured.facts.pid : 0;
-    const startTime = captured.pid > 0 ? captured.facts.startTime : '';
-    const executable = captured.pid > 0 ? captured.facts.executable : shawl.path;
-    const owner = captured.pid > 0 ? captured.facts.owner : expectedOwner;
-    const tree = nativeCall('enumerate_process_tree', pid, startTime, executable, owner);
-    if (!plain(tree) || !Array.isArray(tree.processes) || !Number.isSafeInteger(tree.processCount) || tree.processCount !== tree.processes.length || !validHash(tree.treeFingerprint)) fail('SERVICE_TREE_AMBIGUOUS', operation, serviceControllerWrites, true, 'ambiguous-process-tree');
-    if (tree.processCount !== 0) fail('SERVICE_TREE_SURVIVOR', operation, serviceControllerWrites, true, 'tree-survivor');
-    return Object.freeze({ tree: 'empty', forced, terminated: captured.tree?.processCount ?? 0, writes: 1 });
+  // The native enumerator has no answer for a root that has exited, so it cannot
+  // prove an empty tree. Read every process captured before the stop instead: it
+  // ended when its PID is absent or belongs to a process with another start time.
+  // A child created after the capture is not visible here. Shawl keeps its
+  // children in a job that ends them together with the wrapper.
+  async function postStopTreeReceipt(captured, forced, operation, until) {
+    const processes = captured?.tree?.processes;
+    if (!Array.isArray(processes) || processes.length === 0 || processes.some((entry) => !plain(entry) ||
+        !Number.isSafeInteger(entry.pid) || entry.pid < 1 || typeof entry.startTime !== 'string' || entry.startTime.length === 0)) {
+      fail('SERVICE_PROCESS_AMBIGUOUS', operation, serviceControllerWrites, true, 'ambiguous-process-tree');
+    }
+    let remaining = processes;
+    for (;;) {
+      let unreadable = false;
+      remaining = remaining.filter((entry) => {
+        let facts;
+        try { facts = nativeCall('read_process_facts', entry.pid); } catch (error) {
+          // A process that is just exiting can be listed but not readable.
+          if (error?.code !== 'SERVICE_PROCESS_AMBIGUOUS') throw error;
+          unreadable = true;
+          return true;
+        }
+        if (facts === null) return false;
+        if (!plain(facts) || facts.pid !== entry.pid || typeof facts.startTime !== 'string') fail('SERVICE_PROCESS_AMBIGUOUS', operation, serviceControllerWrites, true, 'ambiguous-process-tree');
+        return facts.startTime === entry.startTime;
+      });
+      if (remaining.length === 0) return Object.freeze({ tree: 'empty', forced, terminated: processes.length, writes: 1 });
+      if (nowMs() >= until) {
+        if (unreadable) fail('SERVICE_PROCESS_AMBIGUOUS', operation, serviceControllerWrites, true, 'ambiguous-process-tree');
+        fail('SERVICE_TREE_SURVIVOR', operation, serviceControllerWrites, true, 'tree-survivor');
+      }
+      await sleepMs(WINDOWS_SERVICE_CONTROLLER_LIMITS.startPollMs);
+    }
   }
   function freshActivationReceipt(service, before, transaction, operation) {
     const after = query(service, operation);
@@ -1157,7 +1181,6 @@ export function createWindowsServiceController(options) {
           await sleepMs(WINDOWS_SERVICE_CONTROLLER_LIMITS.startPollMs);
         }
         if (!observed) fail('SERVICE_TRIAL_NOT_OBSERVED', operation, serviceControllerWrites, false, 'invocation-not-observed');
-        const process = processEvidence(observed, operation);
         const bootId = nativeCall('read_boot_id');
         if (bootId !== before.bootId) fail('SERVICE_TRIAL_NOT_OBSERVED', operation, serviceControllerWrites, true, 'reboot');
         const captured = readBoundary(operation);
@@ -1168,8 +1191,12 @@ export function createWindowsServiceController(options) {
           if (opened === null) await sleepMs(WINDOWS_SERVICE_CONTROLLER_LIMITS.startPollMs);
         }
         if (opened === null) fail('SERVICE_TRIAL_NOT_OBSERVED', operation, serviceControllerWrites, false, 'invocation-not-observed');
-        let observedBoundary;
+        let observedBoundary; let process;
         try {
+          // Shawl reports its service as running before it starts the child. Capture
+          // the tree only now that the child is known, or the later comparison sees it
+          // as a change.
+          process = processEvidence(observed, operation);
           if (journal().entries.at(-1).phase === 'trial-start-intent') append('trial-start-intent', 'observed');
           append('trial-start-observed', 'observed');
           observedBoundary = observeBoundary(captured, opened, operation).value;
@@ -1337,9 +1364,9 @@ export function createWindowsServiceController(options) {
         const stopMarkers = new Set([(pretrial ? transaction.old.applicationManifestFingerprint : transaction.candidate.applicationManifestFingerprint)].filter((value) => value !== null).map(marker));
         if (!validHash(expectedResource) || beforeFingerprint !== expectedResource || (input.expectedResourceFingerprint !== undefined && (input.expectedResourceFingerprint !== beforeFingerprint || input.expectedResourceFingerprint !== expectedResource)) || !stopMarkers.has(before.description)) fail('SERVICE_MANUAL_CLEANUP', operation, serviceControllerWrites, true, 'resource-drift');
         // Recovery from an already acknowledged STOP_PENDING edge must not
-        // perform an eager empty-tree probe.  Retain the root facts for the
-        // eventual service-scoped receipt and defer enumeration until SCM
-        // reports that the root has exited.
+        // enumerate a tree that is ending.  Without a tree from before the stop
+        // nothing can prove later that the children ended, so the receipt below
+        // refuses.
         const captured = before.runtime.state === 'stop-pending' && before.runtime.processId > 0
           ? { pid: before.runtime.processId, facts: nativeCall('read_process_facts', before.runtime.processId), tree: null }
           : processEvidence(before, operation);
@@ -1373,7 +1400,7 @@ export function createWindowsServiceController(options) {
           // process-tree enumerator for an empty result while the root is
           // still alive; an empty race would be a false quiescence proof.
           if (current.runtime.processId === 0 && current.runtime.state === 'stopped') {
-            stopReceipt = postStopTreeReceipt(captured, false, operation);
+            stopReceipt = await postStopTreeReceipt(captured, false, operation, until);
             if (!stopReceipt || stopReceipt.tree !== 'empty' || stopReceipt.forced || stopReceipt.terminated < 0) fail('SERVICE_TREE_AMBIGUOUS', operation, serviceControllerWrites, true, 'ambiguous-process-tree');
             append('quiescent', 'intent');
             append('quiescent', 'observed');
@@ -1386,7 +1413,8 @@ export function createWindowsServiceController(options) {
           const process = processEvidence(residual, operation);
           append('stopping', 'intent'); append('stopping', 'action');
           const forceReceipt = treeReceipt(mutation('terminate_win32_service_tree', [service, residual.configFingerprint, process.facts.pid, process.facts.startTime, process.facts.executable, process.facts.owner, process.tree.treeFingerprint], operation), process, true, operation);
-          const freshForceReceipt = postStopTreeReceipt(process, true, operation);
+          const freshForceReceipt = await postStopTreeReceipt(process, true, operation,
+            nowMs() + WINDOWS_SERVICE_CONTROLLER_LIMITS.startPollAttempts * WINDOWS_SERVICE_CONTROLLER_LIMITS.startPollMs);
           append('stopping', 'observed');
           const afterForce = query(service, operation);
           if (afterForce.runtime.processId > 0) {

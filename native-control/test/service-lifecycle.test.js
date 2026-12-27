@@ -231,14 +231,27 @@ function windowsLocationIntent(manifest) {
   return Object.freeze({ ...fields, intentFingerprint: canonicalJsonHash(fields) });
 }
 
+// A complete Windows identity. The native reader returns the directory that
+// contains the file, which is not the release root for a nested entrypoint.
+function windowsIdentity(profile, fileId, fields = {}) {
+  return Object.freeze({
+    profile, kind: 'win32-service-object-v1', volumeSerial: '1'.repeat(16), fileId: fileId.repeat(32),
+    attributes: profile === 'service-release-directory' ? 16 : 32, owner: 'S-1-5-21-1001', securitySha256: '3'.repeat(64),
+    ...fields,
+  });
+}
+
 function windowsApplicationPublication(manifest, {
   publishedPath = manifest.entrypoints.bot,
   absolutePath = windowsLocationPath(manifest),
   artifactFingerprint = manifest.archive.sha256,
   fileSha256 = 'e'.repeat(64),
+  directory = {},
+  file = {},
 } = {}) {
-  const directoryIdentity = Object.freeze({ profile: 'service-release-directory' });
-  const fileIdentity = Object.freeze({ profile: 'service-release-file' });
+  const directoryIdentity = windowsIdentity('service-release-directory', 'a');
+  const containingIdentity = windowsIdentity('service-release-directory', 'b', directory);
+  const fileIdentity = windowsIdentity('service-release-file', 'c', file);
   const binding = Object.freeze({
     schemaVersion: 1,
     kind: 'service-artifact-binding',
@@ -256,7 +269,7 @@ function windowsApplicationPublication(manifest, {
     schemaVersion: 1,
     publishedPath,
     absolutePath,
-    directoryIdentity,
+    directoryIdentity: containingIdentity,
     fileIdentity,
     fileSha256,
     writes: 0,
@@ -275,9 +288,9 @@ function windowsShawlManifest({
   });
 }
 
-function windowsShawlPublication(manifest) {
-  const directoryIdentity = Object.freeze({ profile: 'service-release-directory' });
-  const fileIdentity = Object.freeze({ profile: 'service-release-executable' });
+function windowsShawlPublication(manifest, { directory } = {}) {
+  const directoryIdentity = windowsIdentity('service-release-directory', 'd');
+  const fileIdentity = windowsIdentity('service-release-executable', 'e');
   const binding = Object.freeze({
     schemaVersion: 1,
     kind: 'service-artifact-binding',
@@ -295,7 +308,7 @@ function windowsShawlPublication(manifest) {
     schemaVersion: 1,
     publishedPath: manifest.executable.name,
     absolutePath: `C:\\gjc-remote\\supervisors\\shawl\\${manifest.executable.sha256}\\${manifest.executable.name}`,
-    directoryIdentity,
+    directoryIdentity: directory === undefined ? directoryIdentity : windowsIdentity('service-release-directory', 'd', directory),
     fileIdentity,
     fileSha256: manifest.executable.sha256,
     writes: 0,
@@ -2431,13 +2444,32 @@ function ownedMutationFixture(platform, { removalSubstep = platform === 'linux' 
   let resourceReceipt = present(resource);
   let references = absent();
   let tombstone = absent();
+  let startup = platform === 'win32' ? present({ startupProof: '1'.repeat(64) }) : absent();
+  let boundary = platform === 'win32' ? present({ boundaryFingerprint: '2'.repeat(64) }) : absent();
   const rawResourceSha256 = 'f'.repeat(64);
   const session = {
     ...tuple, writes: 0,
     readManifest: (slot) => slot === 'current' ? manifestReceipt : absent(),
     readResourceProof: (slot) => slot === 'current' ? resourceReceipt : absent(),
     readReferences: () => references,
-    readManualCleanup: absent, readStartupProof: absent, readSiblingReferences: () => [],
+    readManualCleanup: absent, readStartupProof: () => startup, readSiblingReferences: () => [],
+    removeStartupProof(expected) {
+      assert.equal(expected, startup);
+      startup = absent();
+      this.writes += 1;
+      calls.push('remove-startup-proof');
+    },
+    readTrialBoundary: () => platform === 'win32' ? boundary : assert.fail('only Windows has a trial boundary'),
+    removeTrialBoundary(expected) {
+      // A proof without its boundary closes the store, and the store binds the
+      // boundary to the latest transaction, which must still be the installation.
+      assert.equal(expected, boundary);
+      assert.equal(startup.present, false);
+      assert.equal(entries.at(-1).phase, 'committed');
+      boundary = absent();
+      this.writes += 1;
+      calls.push('remove-trial-boundary');
+    },
     readJournal: () => ({ entries, head: present(entries.at(-1)), pending: null }),
     assertFloorCas(input) {
       calls.push('floor-cas');
@@ -2499,11 +2531,11 @@ function ownedMutationFixture(platform, { removalSubstep = platform === 'linux' 
   const serviceController = {
     writes: 0,
     probe() {
-      // Linux also checks the installed service before it opens the journal.
-      const first = platform === 'linux' && !calls.includes('probe');
-      assert.equal(entries.at(-1).phase, first ? 'committed' : 'prepared');
+      // The first probe checks the installed service before the journal is opened.
+      assert.equal(entries.at(-1).phase, calls.includes('probe') ? 'prepared' : 'committed');
       calls.push('probe');
-      return { platformPhase: 'final', resourceFingerprint: resource.platformResourceFingerprint, resourceDescriptor: { botUnitSha256: rawResourceSha256 } };
+      return { platformPhase: 'final', resourceFingerprint: resource.platformResourceFingerprint, resourceDescriptor: { botUnitSha256: rawResourceSha256 },
+        ...(platform === 'win32' ? { service: { runtime: { state: 'running', processId: 5000 } } } : {}) };
     },
     stopAndQuiesce(input) {
       // The real controllers check the substep too: Linux acts only on an observed
@@ -2570,7 +2602,8 @@ for (const platform of ['linux', 'win32']) {
         'floor-cas', 'probe', 'prepared', 'probe', 'transition-marker-intent', 'transition-marker-intent', 'stop',
         'tombstoned', 'publish-tombstone', 'tombstoned',
       ] : [
-        'floor-cas', 'prepared', 'probe', 'transition-marker-intent', 'stop', 'tombstoned', 'publish-tombstone',
+        'floor-cas', 'probe', 'remove-startup-proof', 'remove-trial-boundary',
+        'prepared', 'probe', 'transition-marker-intent', 'stop', 'tombstoned', 'publish-tombstone',
       ]),
       'remove-resource', 'publish-references', 'references-released',
       'remove-manifest', 'remove-resource-proof', 'committed', 'session-close',
@@ -3478,6 +3511,42 @@ test('windows status authenticates the SCM resource fingerprint, never a Linux b
     (error) => error.code === 'SERVICE_PENDING',
   );
 });
+
+for (const [name, publications] of [
+  ['an entrypoint directory with another owner', { application: { directory: { owner: 'S-1-5-21-1002' } } }],
+  ['an entrypoint directory on another volume', { application: { directory: { volumeSerial: '2'.repeat(16) } } }],
+  ['an incomplete entrypoint directory identity', { application: { directory: { fileId: 'short' } } }],
+  ['an entrypoint with another owner', { application: { file: { owner: 'S-1-5-21-1002' } } }],
+  ['a Shawl directory that is not its root', { shawl: { directory: { fileId: 'f'.repeat(32) } } }],
+]) {
+  test(`win32 uninstall refuses ${name} before any write`, async () => {
+    const { lifecycle, request, session, serviceController, calls, application } = ownedMutationFixture('win32');
+    const { readPublicationReceipt } = session;
+    session.readPublicationReceipt = (input) => {
+      if (input.artifactKind === 'application') return windowsApplicationPublication(application, publications.application);
+      return publications.shawl === undefined ? readPublicationReceipt(input)
+        : windowsShawlPublication(windowsShawlManifest({ manifestFingerprint: '9'.repeat(64) }), publications.shawl);
+    };
+    await assert.rejects(lifecycle.uninstall(request), { code: 'SERVICE_PENDING', writes: 0 });
+    assert.deepEqual([session.writes, serviceController.writes, calls.includes('probe')], [0, 0, false]);
+  });
+}
+
+for (const [name, change] of [
+  ['a stopped service', (probe) => { probe.service.runtime = { state: 'stopped', processId: 0 }; }],
+  ['a service that is stopping', (probe) => { probe.service.runtime.state = 'stop-pending'; }],
+  ['an absent service', (probe) => { probe.service = null; probe.platformPhase = 'absent'; }],
+  ['another resource', (probe) => { probe.resourceFingerprint = '0'.repeat(64); }],
+]) {
+  test(`win32 uninstall refuses ${name} before any write`, async () => {
+    const { lifecycle, request, session, serviceController, entries } = ownedMutationFixture('win32');
+    const { probe } = serviceController;
+    serviceController.probe = function () { const value = probe.call(this); change(value); return value; };
+    await assert.rejects(lifecycle.uninstall(request), { code: 'SERVICE_STALE', writes: 0 });
+    assert.deepEqual([session.writes, serviceController.writes, entries.length], [0, 0, 1]);
+    assert.equal(session.readStartupProof().present, true);
+  });
+}
 
 for (const primaryFails of [false, true]) {
   test(`status preserves primary failure when close fails: ${primaryFails}`, async () => {

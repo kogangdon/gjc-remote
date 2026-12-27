@@ -526,7 +526,12 @@ function trialCursorSet({ bootFingerprint = hash('1'), configFingerprint, wrappe
   });
 }
 
+// The fingerprint of the effective .env. It is never the fingerprint of the
+// service configuration that the manifest and the resource carry.
+const effectiveConfigFingerprint = sha256(Buffer.from('modeled effective .env'));
+
 function trialBoundaryFor(transaction, resource, fields = {}) {
+  assert.notEqual(resource.configurationFingerprint, effectiveConfigFingerprint);
   const values = {
     serviceKey: transaction.serviceKey,
     transactionId: transaction.transactionId,
@@ -541,11 +546,11 @@ function trialBoundaryFor(transaction, resource, fields = {}) {
     lastTickMs: 1_000,
     applicationManifestFingerprint: transaction.candidate.applicationManifestFingerprint,
     resourceFingerprint: transaction.transition.platformResourceFingerprint,
-    effectiveConfigFingerprint: resource.configurationFingerprint,
+    effectiveConfigFingerprint,
     configSourceIdentityFingerprint: hash('5'),
     wrapperEpochFingerprint: null,
     childEpochFingerprint: null,
-    initialCursor: trialCursorSet({ configFingerprint: resource.configurationFingerprint }),
+    initialCursor: trialCursorSet({ configFingerprint: effectiveConfigFingerprint }),
     childCursor: null,
     ...fields,
   };
@@ -6922,7 +6927,7 @@ function windowsStartupStoreModel({ operation = null, prepareOnly = false, curre
     ...captured, phase: 'observed', revision: 2,
     previousBoundaryFingerprint: captured.boundaryFingerprint,
     lastTickMs: 1_500, wrapperEpochFingerprint: hash('6'), childEpochFingerprint: hash('7'),
-    childCursor: trialCursorSet({ configFingerprint: installed.resource.configurationFingerprint }),
+    childCursor: trialCursorSet({ configFingerprint: effectiveConfigFingerprint }),
   });
   session.publishTrialBoundary(boundary, session.readTrialBoundary());
   const transaction = nextJournal(started, 'starting', 'intent');
@@ -7015,7 +7020,7 @@ test('Windows boundary model: boundary cannot substitute either final hash for t
 });
 
 test('Windows boundary model: canonical provisional F cannot bypass final OS, labels, Shawl, or roles', () => {
-  for (const defect of ['final-os', 'transaction-id', 'transaction-nonce', 'shawl', 'resource-role', 'manifest-role', 'both-roles']) {
+  for (const defect of ['final-os', 'transaction-id', 'transaction-nonce', 'shawl', 'resource-role', 'manifest-role', 'both-roles', 'configuration']) {
     const { fake, session, predecessor, installed } = windowsStartupStoreModel({ operation: 'update', prepareOnly: true });
     const substitutedRoles = {
       ...windowsRoles,
@@ -7028,6 +7033,7 @@ test('Windows boundary model: canonical provisional F cannot bypass final OS, la
       ...(defect === 'transaction-id' ? { transactionId: 'tx-foreign' } : {}),
       ...(defect === 'transaction-nonce' ? { transactionNonce: '0'.repeat(32) } : {}),
       ...(defect === 'shawl' ? { shawlManifestFingerprint: hash('0') } : {}),
+      ...(defect === 'configuration' ? { configurationFingerprint: hash('0') } : {}),
       ...(['resource-role', 'both-roles'].includes(defect) ? { rolesFingerprint } : {}),
     });
     const manifest = buildServiceManifest({
@@ -7056,7 +7062,7 @@ test('Windows boundary model: canonical provisional F cannot bypass final OS, la
       const absent = session.readTrialBoundary();
       const before = session.writes;
       const nativeBefore = fake.totalWrites;
-      const code = ['transaction-id', 'transaction-nonce'].includes(defect) ? 'SERVICE_PENDING' : 'SERVICE_SCOPE_MISMATCH';
+      const code = ['transaction-id', 'transaction-nonce', 'configuration'].includes(defect) ? 'SERVICE_PENDING' : 'SERVICE_SCOPE_MISMATCH';
       expectCode(() => session.publishTrialBoundary(trialBoundaryFor(published, resource), absent), code);
       assert.equal(session.writes, before, defect);
       assert.equal(fake.totalWrites, nativeBefore, defect);

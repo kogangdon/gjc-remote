@@ -214,8 +214,8 @@ refuses with `SERVICE_UNSUPPORTED`. A filled slot exists only in the tests.
   for the bot unit on systemd 259, not on 255. After the removal the bot is
   therefore proved absent by the missing unit file and link and the
   four-property absence query, not by the complete property view.
-- Every Linux install protects its release in a provisional reference before the
-  trial starts. Final publication may only promote that slot.
+- Every install, also on Windows, protects its release in a provisional reference
+  before the trial starts. Final publication may only promote that slot.
 - A Linux uninstall checks before `prepared` that the recorded service is
   installed and matches. The bot must also be running. A refusal there writes
   nothing. The lifecycle then records `transition-marker-intent/observed` before
@@ -1149,6 +1149,36 @@ set/query the bounded three-at-10-seconds wrapper failure actions with a
 600-second reset period and then no further action. AUTO_START is
 the boot-activation linearization point. Shawl child restart, SCM wrapper
 restart, reboot activation, clean exit, and intentional stop remain distinct.
+
+The records and the native answers have these limits. **None of this has run
+against a real SCM yet.**
+
+- The native reader returns the directory that contains a published file. For the
+  nested bot and daemon entrypoints that is not the release root, so only owner
+  and volume are compared with the root. `shawl.exe` lies directly in its root and
+  must have exactly that identity.
+- The trial boundary carries the fingerprint of the effective `.env`. The manifest
+  and the resource proof carry the fingerprint of the service configuration. They
+  are different values and are never compared. The platform resource fingerprint
+  covers the effective configuration, because it contains the complete launch
+  command line.
+- The boundary is bound to the latest transaction. An uninstall therefore removes
+  the startup proof and then the boundary directly before `prepared`, after it has
+  checked that the recorded service is installed, unchanged and running. A failure
+  in between leaves the service running and the uninstall repeatable, but `status`
+  then reports no startup evidence.
+- The native process tree cannot be read for a root that has exited. Quiescence is
+  proved by reading every process captured before the stop again: each PID must be
+  absent or belong to a process with another start time. A child created after the
+  capture is not visible; Shawl's kill-on-close job is relied on for it. A stop that
+  is resumed while it is already pending has no captured tree, so a wrapper that then
+  ends by itself is not reported as quiescent.
+- The native configuration fingerprint changes with the start type and the failure
+  actions. The state between the two activation steps is therefore neither the
+  declared trial nor the declared final resource. It is accepted only when it equals
+  the planned state of a launch whose planned trial is the declared one.
+- Shawl reports its service as running before it starts the child. The trial tree is
+  captured only after the child epoch is known.
 
 ### Controller loss and reboot
 

@@ -123,7 +123,8 @@ export class FakeServiceNative {
       return {
         profile,
         kind: 'win32-service-object-v1',
-        volumeSerial: this.identityCounter.toString(16).padStart(16, '0'),
+        // All managed roots of one host are on one volume; the file ID differs.
+        volumeSerial: '1'.padStart(16, '0'),
         fileId: this.identityCounter.toString(16).padStart(32, '0'),
         attributes: profile.endsWith('directory') ? 16 : 128,
         owner: windowsRoles.management.value,

@@ -315,6 +315,21 @@ function planArtifactIntent(session, purpose, manifest, relativePath, operation)
   return intent;
 }
 
+// The native reader returns the directory that contains the file. Only a file
+// directly below the artifact root has the root's own identity.
+function windowsContainingDirectory(location, binding, relativePath) {
+  const directory = location.directoryIdentity;
+  const root = binding.directoryIdentity;
+  if (!relativePath.includes('/')) return same(directory, root);
+  try {
+    validateServiceNativeIdentity(root, 'win32', 'service-release-directory');
+    validateServiceNativeIdentity(directory, 'win32', 'service-release-directory');
+    validateServiceNativeIdentity(location.fileIdentity, 'win32');
+  } catch { return false; }
+  return [directory, location.fileIdentity].every((identity) =>
+    identity.owner === root.owner && identity.volumeSerial === root.volumeSerial);
+}
+
 function publishedArtifactLocation(
   publication,
   manifest,
@@ -364,8 +379,8 @@ function publishedArtifactLocation(
       !validHash(location.fileSha256) || location.writes !== 0 ||
       !plain(location.directoryIdentity) ||
       location.directoryIdentity.profile !== 'service-release-directory' ||
-      (platform === 'win32' && !same(location.directoryIdentity, binding.directoryIdentity)) ||
       !plain(location.fileIdentity) ||
+      (platform === 'win32' && !windowsContainingDirectory(location, binding, relativePath)) ||
       !['service-release-file', 'service-release-executable'].includes(
         location.fileIdentity.profile,
       ) || (artifactKind === 'shawl' &&
@@ -492,6 +507,7 @@ function authenticatedOldRelease(
   const release = releaseFromPublication({
     manifest: retainedManifest,
     applicationManifestFingerprint: manifest.value.applicationManifestFingerprint,
+    shawlManifestFingerprint: manifest.value.shawlManifestFingerprint,
   }, publication, component, operation);
   const shawlFingerprint = manifest.value.shawlManifestFingerprint;
   if (!validHash(shawlFingerprint) ||
@@ -1063,7 +1079,7 @@ export class ServiceLifecycle {
         platform, architecture, serviceGeneration: generation, old, candidate, transition, final, phase: 'prepared',
         substep: 'none', previousJournalFingerprint: journal.head?.present ? journal.head.value.transactionFingerprint : null,
       });
-      if (platform !== 'linux' || !['install', 'uninstall'].includes(operation)) tx = prepared;
+      if (operation !== 'uninstall' && (platform !== 'linux' || operation !== 'install')) tx = prepared;
       const serviceControllerRelease = release ?? (operation === 'uninstall'
         ? authenticatedOldRelease(session, current, platform, operation)
         : null);
@@ -1080,12 +1096,24 @@ export class ServiceLifecycle {
         ? required(serviceController, 'probeInitialInstall', 'probe_initial_install') : null;
       if (platform === 'linux' && operation === 'install' &&
           (!plain(initial) || initial.platformPhase !== 'absent')) fail('SERVICE_STALE', operation);
-      if (platform === 'linux' && operation === 'uninstall') {
+      if (operation === 'uninstall') {
         // An open journal blocks every later mutation. Refuse a service that is
         // not the recorded, running one before `prepared`, without any write.
         const installed = required(serviceController, 'probe', 'probe_mutation');
         if (!plain(installed) || installed.platformPhase !== 'final' ||
-            installed.resourceFingerprint !== beforeResource) fail('SERVICE_STALE', operation, writesOf(session, serviceController));
+            installed.resourceFingerprint !== beforeResource ||
+            (platform === 'win32' && installed.service?.runtime?.state !== 'running')) {
+          fail('SERVICE_STALE', operation, writesOf(session, serviceController));
+        }
+        if (platform === 'win32') {
+          // The store binds the trial boundary to the latest transaction, which is
+          // still the installation here. Remove the proof first: without its boundary
+          // it would close the store. A failure in between leaves the service running
+          // and this uninstall repeatable.
+          if (startup.present) required(session, 'removeStartupProof', 'remove_startup_proof', startup);
+          const boundary = required(session, 'readTrialBoundary', 'read_trial_boundary');
+          if (boundary.present) required(session, 'removeTrialBoundary', 'remove_trial_boundary', boundary);
+        }
       }
       tx = prepared;
       checkInstallWork();
@@ -1204,7 +1232,7 @@ export class ServiceLifecycle {
         required(session, 'publishTombstone', 'publish_tombstone', tombstone, required(session, 'readTombstone', 'read_tombstone'));
         if (platform === 'linux') this.#append(session, tx, 'tombstoned', 'observed');
         await requiredAsync(serviceController, 'removeResource', 'remove_resource', platform === 'linux' ? { expectedCurrentSha256: expectedCurrentResource, siblings } : { expectedResourceFingerprint: beforeResource });
-        if (startup.present) required(session, 'removeStartupProof', 'remove_startup_proof', startup);
+        if (platform === 'linux' && startup.present) required(session, 'removeStartupProof', 'remove_startup_proof', startup);
         const empty = buildServiceReferenceRecord({ serviceKey: session.serviceKey, component: request.target.component, platform, architecture, serviceGeneration: generation, current: null, previous: null, provisional: null });
         required(session, 'publishReferences', 'publish_references', empty, references);
         this.#append(session, tx, 'references-released', 'observed');
@@ -1214,13 +1242,15 @@ export class ServiceLifecycle {
         if (platform === 'linux') suppressed.siblings = siblings;
         const published = await requiredAsync(serviceController, 'publishSuppressedResource', 'publish_suppressed_resource', suppressed);
         if (!plain(published) || published.resourceFingerprint !== trialResource || !same(published.resourceDescriptor, planned.trial.resourceDescriptor)) fail('SERVICE_MANUAL_CLEANUP', operation);
-        if (platform === 'linux' && operation === 'install') {
-          // Protect the observed application, and for a daemon the shared template
+        if (operation === 'install') {
+          // Protect the observed release, and for a Linux daemon the shared template
           // that the suppressed resource has now established, before starting a
           // trial; final publication may only promote this exact slot by CAS.
-          const template = request.target.component === 'daemon'
+          const template = platform === 'linux' && request.target.component === 'daemon'
             ? required(session, 'createSharedTemplateBinding', 'create_shared_template_binding') : null;
-          const publication = combinePublications(publicationResult?.application?.publication, template);
+          const publication = combinePublications(
+            publicationResult?.application?.publication, publicationResult?.shawl?.publication, template,
+          );
           const provisional = buildServiceReferenceSlot({
             serviceGeneration: generation, transactionId: tx.transactionId,
             transactionNonce: tx.transactionNonce, artifacts: receiptPublication(publication),
@@ -1387,6 +1417,13 @@ export class ServiceLifecycle {
       if (!manifest.present && !resource.present &&
           journal.entries.length === 0 && journal.pending === null) {
         if (platform === 'linux' && (manual.present || startup.present)) fail(manual.present ? 'SERVICE_MANUAL_CLEANUP' : 'SERVICE_PENDING', 'status');
+        return await this.#absentStatus(request, platform, architecture);
+      }
+      // A committed uninstall is recorded absence. Like an empty store on Windows,
+      // it is reported from the protected records, without a query of the SCM.
+      const settled = journal.entries.at(-1);
+      if (platform === 'win32' && !manifest.present && !resource.present && !manual.present && !startup.present &&
+          journal.pending === null && settled?.phase === 'committed' && settled.final?.disposition === 'absent') {
         return await this.#absentStatus(request, platform, architecture);
       }
       const persistedConfiguration = manifest.present ? manifest.value.configuration : undefined;

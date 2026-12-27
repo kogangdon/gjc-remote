@@ -284,6 +284,7 @@ export async function createPinnedDeploymentInstallation({
       acquisition,
       botHost,
       packageRoot: includeBotHost ? join(root, 'native-control') : null,
+      importSource: includeBotHost ? (name) => import(pathToFileURL(join(source, name)).href) : null,
       releaseBuilder,
       releaseBuilderUrl,
       get bundledApplicationTrustBytes() {
