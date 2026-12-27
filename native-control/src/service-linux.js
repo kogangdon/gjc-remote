@@ -3553,6 +3553,10 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
     // membership, and journal cursor after it so a restart during the probe
     // cannot be published as activation-observed.
     assertFinalEpoch(op, startupContext, 'SERVICE_STALE');
+    // The reads of the bot may have been repeated since the expiry check above.
+    if (botRules && !(nowMs() <= proof.expiresAtMs)) {
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
+    }
     return finalObservation;
   }
 

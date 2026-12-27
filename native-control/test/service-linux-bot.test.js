@@ -602,22 +602,72 @@ test('a short disk wait of a ready bot does not end its install, a lasting one o
     assert.ok(reads > 32, `${reads} reads`);
     assert.equal(records(model).head, 'committed/observed');
   }
-  for (const change of [() => {}, (process) => { process.startTime = 'other'; }]) {
-    // From each of these reads on, so that every later check meets it once.
-    for (const from of [1, 9, 21]) {
+  // From each of these reads on, so that every later check meets it once.
+  for (const from of [1, 9, 12, 21, 24]) {
+    for (const lasting of [true, false]) {
       const model = createBotModel(release);
       let reads = 0;
       model.systemd.states = () => {
         if (model.observed === 0 || ++reads < from) return undefined;
-        change(model.systemd.process);
-        return 'D';
+        if (lasting || reads === from) return 'D';
+        // The repeated read finds a process that is awake, but not the trial process.
+        model.systemd.process.startTime = 'other';
+        return undefined;
       };
       const error = await refusal(install(model));
+      const left = records(model);
       assert.equal(error.writes, model.writes());
-      assert.notEqual(records(model).head, 'committed/observed');
+      assert.notEqual(left.head, 'committed/observed');
       assert.ok(reads < from + 40, `${reads} reads`);
+      if (lasting) assert.ok(reads >= from + 9, `${reads} reads`);
+      else {
+        // After the startup receipt, a stale epoch also leaves a manual cleanup record.
+        assert.deepEqual([error.code, error.ambiguous, left.manual.present],
+          from === 1 ? ['SERVICE_TRIAL_NOT_OBSERVED', false, false] : ['SERVICE_STALE', false, true], `read ${from}`);
+      }
     }
   }
+});
+
+test('an install does not commit when its receipt expires during the last repeated reads', async () => {
+  const attempt = (expireAt) => {
+    const model = createBotModel(release);
+    let reads = 0;
+    model.systemd.states = () => {
+      if (model.observed === 0) return undefined;
+      reads += 1;
+      if (reads === expireAt) model.now = baseClock + 60_001;
+      return undefined;
+    };
+    return { model, reads: () => reads };
+  };
+  const complete = attempt(null);
+  await install(complete.model);
+  const total = complete.reads();
+  // The last read of all belongs to the check after the final expiry comparison.
+  const late = attempt(total);
+  const error = await refusal(install(late.model));
+  assert.deepEqual([error.code, late.reads()], ['SERVICE_STALE', total]);
+  const left = records(late.model);
+  assert.equal(left.manual.present, true);
+  assert.notEqual(left.head, 'committed/observed');
+});
+
+test('a running bot with two different manager reads is refused, also when the next read is steady', async () => {
+  const model = createBotModel(release);
+  let changed = false;
+  const { invoke } = model;
+  model.invoke = (argv) => {
+    const result = invoke(argv);
+    if (argv[0] !== '/usr/bin/busctl' || model.observed === 0 || changed) return result;
+    changed = true;
+    return { ...result, stdout: result.stdout.replace('"running"', '"exited"') };
+  };
+  const error = await refusal(install(model));
+  assert.equal(changed, true);
+  const left = records(model);
+  assert.deepEqual([error.code, left.manual.present, left.head], ['SERVICE_STALE', true, 'starting/intent']);
+  assert.notEqual(model.systemd.process, null);
 });
 
 test('a short disk wait before the stop does not end an uninstall, a lasting one does', async () => {
