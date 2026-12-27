@@ -6,6 +6,7 @@ import {
   SERVICE_STARTUP_OBSERVATION_LIMITS,
   createServiceStartupObservationEmitter,
   createServiceStartupObservationReducer,
+  linuxBotStartupBinding,
   validateServiceStartupObservationEvent,
 } from "../service-startup-observation.js";
 import { canonicalJsonHash, parseStrictJson } from "../strict-json.js";
@@ -176,6 +177,16 @@ function nativeTrialObservation({ initialCursor = cursorSet(), boundaryOverrides
     boundaryReceipt: { present: true, value: boundary },
   };
 }
+
+test("the systemd binding keeps its exact values, because bot and reader can have different versions", () => {
+  assert.deepEqual(linuxBotStartupBinding({ invocationId: "33dd119304064c46a3b1f4c253c229fb", pid: 1602 }), {
+    component: "bot",
+    serviceKey: "bot",
+    processEpochFingerprint: "4a181248cbc0b6ddae3b026a7b712446a711ddbc2d19dd27ef80328bca65b22e",
+    effectiveConfigFingerprint: "a3f5a4dbe8ba5d062dcc5c311c1cbe7ffb09bd3ba622dc7d958482756c4594c3",
+    configSourceIdentityFingerprint: "4bd50f53bdebb21cc9fe2671a1e72547910dcf15432f864672da9f8ee9c58ea4",
+  });
+});
 
 test("closed startup event schema rejects extra fields and validates component-specific snapshots", () => {
   const normalized = validateServiceStartupObservationEvent(event(1));

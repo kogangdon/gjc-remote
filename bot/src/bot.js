@@ -59,11 +59,23 @@ import {
 
 import { createShutdown } from "./shutdown.js";
 import { resolveBotSecrets } from "./container-secrets.js";
-import { createBotServiceStartupReporter } from "./service-startup-reporter.js";
+import { createBotServiceStartupReporter, resolveBotServiceContext } from "./service-startup-reporter.js";
 
-// Verified Windows service launch context, or null outside a service launch.
-// The guard module has already evaluated before dotenv and application imports.
-const serviceBootstrapContext = consumeServiceBootstrapContext();
+// The Windows guard module has already evaluated before dotenv and application
+// imports. Outside a service launch the context is null.
+const bootstrapContext = consumeServiceBootstrapContext();
+let serviceContext;
+try {
+  serviceContext = resolveBotServiceContext({
+    bootstrapContext,
+    env: process.env,
+    platform: process.platform,
+    pid: process.pid,
+  });
+} catch {
+  console.error("Invalid service launch environment: GJC_REMOTE_SYSTEMD_SERVICE is only for the published systemd unit and needs its INVOCATION_ID.");
+  process.exit(1);
+}
 
 const {
   GJC_BOT_ALLOWED_USERS,
@@ -257,10 +269,10 @@ function handleFatal(event, error) {
 }
 
 let hostWsPort;
-const serviceStartupReporter = serviceBootstrapContext === null
+const serviceStartupReporter = serviceContext === null
   ? null
   : createBotServiceStartupReporter({
-      context: serviceBootstrapContext,
+      context: serviceContext,
       tokensByHostId,
       writable: process.stdout,
       onFailure: (error) => handleFatal("service_startup_observation_failed", error),
@@ -308,6 +320,8 @@ if (serviceStartupReporter !== null) {
   client.on("shardResume", () => serviceStartupReporter.setDiscord("connected"));
   client.on("shardReady", () => serviceStartupReporter.setDiscord("connected"));
   client.on("shardDisconnect", () => serviceStartupReporter.setDiscord("disconnected"));
+  // A resumable disconnect emits only this event.
+  client.on("shardReconnecting", () => serviceStartupReporter.setDiscord("disconnected"));
   client.on("invalidated", () => serviceStartupReporter.setDiscord("disconnected"));
 }
 

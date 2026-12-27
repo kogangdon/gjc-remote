@@ -6,13 +6,12 @@ import {
   loadManagedChannelMapState,
   projectManagedRoutes,
   parseAllowedUsers,
-  parseChannelMap,
-  parseHostTokens,
   readLegacyV0SourceSnapshot,
   verifyLegacyV0SourceFence,
   parseHostTokensForAuthority,
   validateChannelHosts,
 } from "../src/config.js";
+import { parseChannelMap, parseHostTokens } from "@gjc-remote/shared/bot-configuration.js";
 import { fingerprintManagedMappingRecord, fingerprintManagedRouteRecord } from "../../shared/mapping-envelope.js";
 import { canonicalJsonHash } from "../../shared/strict-json.js";
 

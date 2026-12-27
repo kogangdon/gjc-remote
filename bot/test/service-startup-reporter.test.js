@@ -3,8 +3,8 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import test from "node:test";
 import { managedHostSetFingerprint } from "@gjc-remote/shared/mapping-envelope";
-import { validateServiceStartupObservationEvent } from "@gjc-remote/shared/service-startup-observation";
-import { createBotServiceStartupReporter } from "../src/service-startup-reporter.js";
+import { linuxBotStartupBinding, validateServiceStartupObservationEvent } from "@gjc-remote/shared/service-startup-observation";
+import { createBotServiceStartupReporter, resolveBotServiceContext } from "../src/service-startup-reporter.js";
 
 const h = (label) => createHash("sha256").update(label).digest("hex");
 const context = Object.freeze({
@@ -66,6 +66,38 @@ test("bot reporter emits bound, deduplicated listener/Discord/exact-host transit
   assert.equal(events[3].state.connectedHostSetFingerprint, managedHostSetFingerprint(new Map([["prod-1", true]])));
   assert.equal(reporter.expectedState.expectedHostCount, 2);
   assert.equal(writable.lines.join("").includes("\"a\""), false);
+});
+
+test("a systemd start is bound to its invocation and process, and nothing changes without the marker", async () => {
+  const INVOCATION_ID = "0b033824cb7a4764b33c3d746c12c785";
+  const launch = (overrides = {}, env = {}) => resolveBotServiceContext({
+    bootstrapContext: null, platform: "linux", pid: 1602,
+    env: { GJC_REMOTE_SYSTEMD_SERVICE: "bot", INVOCATION_ID, ...env }, ...overrides,
+  });
+  // systemd sets INVOCATION_ID for every unit, also for one the operator wrote.
+  assert.equal(launch({ env: { INVOCATION_ID } }), null);
+  assert.equal(launch({ env: {}, bootstrapContext: context, platform: "win32" }), context);
+
+  const systemd = launch();
+  assert.deepEqual(systemd, linuxBotStartupBinding({ invocationId: INVOCATION_ID, pid: 1602 }));
+  assert.notEqual(launch({ pid: 1603 }).processEpochFingerprint, systemd.processEpochFingerprint);
+  assert.notEqual(launch({}, { INVOCATION_ID: "1".repeat(32) }).processEpochFingerprint, systemd.processEpochFingerprint);
+  assert.notEqual(systemd.effectiveConfigFingerprint, systemd.configSourceIdentityFingerprint);
+
+  const writable = sink();
+  const reporter = createBotServiceStartupReporter({ context: systemd, tokensByHostId: new Map([["a", "t"]]), writable, onFailure: assert.fail });
+  reporter.attachRegistry(fakeRegistry());
+  reporter.report();
+  await reporter.flush();
+  assert.equal(validateServiceStartupObservationEvent(JSON.parse(writable.lines[0]),
+    { binding: systemd, expectedState: reporter.expectedState }).sequence, 1);
+
+  for (const [overrides, env] of [
+    [{ platform: "win32" }], [{ bootstrapContext: context }], [{ pid: 0 }],
+    [{}, { GJC_REMOTE_SYSTEMD_SERVICE: "" }], [{}, { GJC_REMOTE_SYSTEMD_SERVICE: "daemon" }],
+    [{}, { INVOCATION_ID: undefined }], [{}, { INVOCATION_ID: "" }], [{}, { INVOCATION_ID: "0".repeat(32) }],
+    [{}, { INVOCATION_ID: INVOCATION_ID.toUpperCase() }], [{}, { INVOCATION_ID: `${INVOCATION_ID}\n` }],
+  ]) assert.throws(() => launch(overrides, env), TypeError, JSON.stringify([overrides.platform, env]));
 });
 
 test("bot reporter reports a failed writable once and stops emitting", async () => {

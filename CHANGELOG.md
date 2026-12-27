@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The bot can be installed and uninstalled through `gjc-remote-service` in a test
   composition on Linux x64. The default package still refuses with
-  `SERVICE_UNSUPPORTED`, and nothing has run on a real host.
+  `SERVICE_UNSUPPORTED`, and no complete install has run on a real host.
 - Fixed for that path: an install that was refused after the bot was already
   running and enabled, an uninstall that was refused before it stopped the bot,
   and a removal that failed when systemd omits properties of the missing unit.
@@ -44,7 +44,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a stopped or changed service is refused without a write instead of blocking
   later operations.
 - The bot install may take 30 minutes to publish its release instead of 10. Every
-  other install keeps the 10 minutes. The real time has not been measured.
+  other install keeps the 10 minutes. One measured publication took about 17 minutes.
+- Started by the published systemd unit, the bot now logs its listener, Discord and
+  host connection changes as structured events. The installer does not read them yet.
+- The Windows and Linux service events now also report a Discord connection that is
+  lost and being resumed.
+- A host label can no longer start a new line in the bot log.
 
 ### Less repeated work in the Linux release inspection
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  LINUX_BOT_SERVICE_MARKER,
   buildServiceArtifactBinding,
   buildServiceCandidateProof,
   buildServiceFinalProof,
@@ -1795,6 +1796,9 @@ test('checked-in templates and renders are byte-exact trial/final policy', () =>
   assert.doesNotMatch(trial, /^(?:Condition[A-Za-z]*|Assert[A-Za-z]*|RefuseManualStart)=/m);
   assert.match(trial, /WorkingDirectory=\/srv\/gjc-remote-bot/);
   assert.match(trial, /Environment=HOME=\/var\/lib\/gjc-bot/);
+  // The template is fixed text; the bot and the controller use the shared constant.
+  assert.deepEqual(trial.split('\n').filter((line) => line.includes('GJC_REMOTE_')),
+    [`Environment=${LINUX_BOT_SERVICE_MARKER.name}=${LINUX_BOT_SERVICE_MARKER.value}`]);
   const dropin = renderLinuxDaemonDropin({ configuration: daemonConfiguration, entrypointPath: '/srv/releases/current/daemon.js', restart: 'no', releaseFingerprint: hex('b') }).toString('utf8');
   assert.equal(dropin, [
     '# gjc-remote proof-owned instance release pin; managed only by gjc-remote-service.',

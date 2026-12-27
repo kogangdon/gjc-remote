@@ -6,6 +6,7 @@ import { copyFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { linuxBotStartupBinding } from "@gjc-remote/shared/service-startup-observation";
 import { foregroundRuntimeRefusal, nodeVersionRefusal } from "../src/runtime-policy.js";
 
 const botDir = fileURLToPath(new URL("..", import.meta.url));
@@ -198,6 +199,51 @@ test("a signal-initiated shutdown keeps exit 0 when a fatal event follows", asyn
   const fatal = JSON.parse(fatalLines[0]);
   assert.equal(fatal.event, "discord_login_failed");
   assert.doesNotMatch(stderr, /definitely-invalid-token/);
+});
+
+test("a start by the published systemd unit reports listener and Discord changes, also a resumable disconnect", () => {
+  const INVOCATION_ID = "33dd119304064c46a3b1f4c253c229fb";
+  // Only the platform name and the Discord client are replaced.
+  const script = `
+    import { Client } from "discord.js";
+    Object.defineProperty(process, "platform", { value: "linux" });
+    let client;
+    Client.prototype.login = function () { client = this; return new Promise(() => {}); };
+    await import(${JSON.stringify(botEntryUrl)});
+    for (const name of ["shardReady", "shardReconnecting", "shardResume"]) client.emit(name, 0);
+    setTimeout(() => process.exit(0), 500);
+  `;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: botDir,
+    env: startupEnv({ GJC_REMOTE_SYSTEMD_SERVICE: "bot", INVOCATION_ID }),
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const events = result.stdout.split(/\r?\n/).filter((line) => line.startsWith("{")).map((line) => JSON.parse(line));
+  assert.deepEqual(events.map((event) => event.sequence), events.map((_, index) => index + 1));
+  const { processEpochFingerprint } = linuxBotStartupBinding({ invocationId: INVOCATION_ID, pid: result.pid });
+  assert.ok(events.every((event) => event.processEpochFingerprint === processEpochFingerprint));
+  assert.deepEqual(events.map((event) => event.state.discord).filter((state, index, all) => state !== all[index - 1]),
+    ["disconnected", "connected", "disconnected", "connected"]);
+  assert.equal(events.at(-1).state.listener, "listening");
+  assert.doesNotMatch(result.stdout, /secret-a|secret-b|definitely-invalid-token/);
+});
+
+test("a start that claims the systemd unit without a valid invocation is refused before services start", () => {
+  const script = `
+    Object.defineProperty(process, "platform", { value: "linux" });
+    await import(${JSON.stringify(botEntryUrl)});
+  `;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: botDir,
+    env: startupEnv({ GJC_REMOTE_SYSTEMD_SERVICE: "bot", INVOCATION_ID: "none" }),
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Invalid service launch environment/);
+  assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /HostRegistry|Loaded channel map|secret-a|definitely-invalid-token/);
 });
 
 test("a service-claimed launch is refused by the bootstrap guard before dotenv or services start", () => {

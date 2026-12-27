@@ -586,8 +586,10 @@ export class HostRegistry {
       socket.send(JSON.stringify(registerOk));
       this.#reconcileManagedBindings(hostId);
       this.#notifyConnectionStateChange();
+      // The label comes from the peer. It must not be able to start a new log line.
+      const label = msg.label?.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ") ?? "no label";
       console.log(
-        `HostRegistry: host '${hostId}' connected (${msg.label ?? "no label"}, ` +
+        `HostRegistry: host '${hostId}' connected (${label}, ` +
           `protocol v${protocolVersion}, capabilities: ${capabilities.join(", ") || "none"})`
       );
 
