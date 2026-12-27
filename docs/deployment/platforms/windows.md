@@ -289,6 +289,42 @@ observer ABI (`open_win32_service_log_observer`/`read_win32_service_log_observer
 native contract 5 revision 1) exists in source but must be compiled and
 qualified on a real host before it counts as release evidence.
 
+### Known limits of the Windows lifecycle
+
+`install`, `status` and `uninstall` complete in a model that joins the real host
+composition, store and controller with a fake SCM. **They have not run against a
+real SCM.**
+
+- **Known blocker for a real install:** the native planner expects a preshutdown
+  timeout of 180000 ms, but nothing sets it on the created service. If Windows
+  reports another default, the install stops right after it created the service and
+  needs manual cleanup. The native addon must be changed and signed first.
+- `update` is refused. When the Shawl release is unchanged this happens before any
+  write. With another Shawl release it is refused later and needs manual cleanup, so
+  do not run it. `rollback` and `recover` are not verified.
+- Install only one component per host. A second one from the same release is refused.
+- `uninstall` needs a running, unchanged service. A stopped or missing one is refused
+  with `SERVICE_STALE`, one with a changed service configuration usually with
+  `SERVICE_MANUAL_CLEANUP` (with `SERVICE_STALE` if only its restart actions were
+  removed). Neither writes anything. A service that can no longer start cannot be
+  uninstalled with this command.
+- Let running work finish before an uninstall. The process tree is read again after
+  the journal is open; a short-lived child that ends during that read stops the
+  uninstall, which then needs manual cleanup.
+- The native stop reads the service state once, directly after the stop request. If
+  Shawl has not reported the stop yet, the uninstall may be refused at that point and
+  need manual cleanup. This was found by reading the code and has not been measured.
+- After an uninstall the component cannot be installed again on that host
+  (`SERVICE_TOMBSTONED`). `status` reports it as absent from the protected records and
+  does not query the SCM.
+- An interrupted install or uninstall has no supported repair. A trial that is not
+  ready within 60 seconds leaves a running demand-start service and a store that does
+  not open.
+- Earlier versions refused every Windows install after publishing the release and
+  before creating a service. Such a host keeps the published files and a
+  manual-cleanup record, and no version can continue from there. No service was
+  created. Do not delete store files by hand; prepare a new test host instead.
+
 ## Production host composition (source level)
 
 With no injected lifecycle, the Windows x64 direct CLI composes one
@@ -459,7 +495,9 @@ Install reads and validates these write-free before any mutation. Other
 operations reuse the configuration retained in the current service manifest
 and re-capture the same host authority (including the protected `.env` and
 runtime binary) to derive the exact Launch, so status, uninstall and recovery
-refuse rather than guess when that authority has drifted or been removed.
+refuse when that authority is missing or invalid. A `.env` that changed but is
+still valid does not stop `status` or `uninstall`; the service itself refuses its
+next start with `effective-config-drift`.
 Windows `update` re-observes the declared scope and requires the signed
 candidate to read every observed retained format and keep the target, runtime,
 native-control, wire, entrypoint and SDK external-state contracts of the

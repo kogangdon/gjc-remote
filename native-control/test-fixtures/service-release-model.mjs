@@ -8,7 +8,8 @@ import { Header } from 'tar';
 import { canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
 import {
   APPLICATION_BUNDLE_INVENTORY_PATH, SHAWL_UPSTREAM, buildApplicationDeploymentManifest, buildBundleInventory,
-  buildDeploymentCompatibility, buildShawlDeploymentManifest,
+  buildDeploymentCompatibility, buildShawlDeploymentManifest, WINDOWS_SERVICE_BOOTSTRAP_EXTERNAL_BUN_CONFIG,
+  WINDOWS_SERVICE_BOOTSTRAP_RUNTIME_POLICIES, windowsServiceBootstrapClosureFingerprint,
 } from '@gjc-remote/shared/deployment-envelope';
 import { capabilities, capabilitySignatures, contractRevision } from '../src/capabilities.js';
 
@@ -124,6 +125,23 @@ function releasePaths(platform) {
   });
 }
 
+const BOOTSTRAP_GUARD = 'node_modules/@gjc-remote/native-control/src/service-bootstrap.js';
+const BOOTSTRAP_GUARD_BYTES = Buffer.from('export const guard = true;\n');
+
+// The signed guard metadata that the Windows host needs to derive a launch.
+function windowsBootstrapMetadata() {
+  const staticClosure = [{ relativePath: BOOTSTRAP_GUARD, sha256: sha256(BOOTSTRAP_GUARD_BYTES) }];
+  return {
+    schemaVersion: 1, guardPath: BOOTSTRAP_GUARD, staticClosure,
+    staticClosureFingerprint: windowsServiceBootstrapClosureFingerprint(staticClosure),
+    runtimePolicies: {
+      bot: { ...WINDOWS_SERVICE_BOOTSTRAP_RUNTIME_POLICIES.bot },
+      daemon: { ...WINDOWS_SERVICE_BOOTSTRAP_RUNTIME_POLICIES.daemon },
+    },
+    externalBunConfig: { ...WINDOWS_SERVICE_BOOTSTRAP_EXTERNAL_BUN_CONFIG },
+  };
+}
+
 export function buildSignedRelease(installation, {
   platform = 'linux',
   architecture = 'x64',
@@ -144,6 +162,7 @@ export function buildSignedRelease(installation, {
   extraPayload = [],
   applicationSequence = 7,
   shawlSequence = 3,
+  windowsBootstrap = false,
 } = {}) {
   const releaseVersion = '1.2.3';
   const addonBytes = Buffer.from(`modeled-${platform}-${architecture}-native-addon`);
@@ -189,6 +208,12 @@ export function buildSignedRelease(installation, {
       bytes: bundledTrustBytes,
       executablePolicy: 'forbidden',
     },
+    // Every alias of the package must carry the same files.
+    ...(windowsBootstrap ? [{
+      path: 'native-control/src/service-bootstrap.js',
+      bytes: BOOTSTRAP_GUARD_BYTES,
+      executablePolicy: 'forbidden',
+    }] : []),
   ];
   const primaryPrefix = windowsFoldedPrimaryAlias
     ? 'Node_Modules/@gjc-remote/native-control'
@@ -329,6 +354,7 @@ export function buildSignedRelease(installation, {
     },
     wireCapabilities: ['gate_presentation_v1'],
     compatibility: compatibility(),
+    ...(windowsBootstrap ? { windowsServiceBootstrap: windowsBootstrapMetadata() } : {}),
   });
   const signedApplication = installation.signManifest(application);
 

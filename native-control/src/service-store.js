@@ -3548,7 +3548,6 @@ class Session {
         resource.resourceProof !== transaction.final.resourceProof ||
         resource.platformResourceFingerprint !== transaction.transition.expectedAfterResourceFingerprint ||
         resource.rolesFingerprint !== this.#rolesFingerprint ||
-        resource.configurationFingerprint !== boundary.effectiveConfigFingerprint ||
         resource.serviceKey !== boundary.serviceKey) {
       this.#trialBoundaryFailure(operation);
     } else {
@@ -3559,7 +3558,10 @@ class Session {
       if (manifest.serviceGeneration !== transaction.serviceGeneration ||
           manifest.applicationManifestFingerprint !== boundary.applicationManifestFingerprint ||
           manifest.shawlManifestFingerprint !== transaction.candidate.shawlManifestFingerprint ||
-          manifest.configurationFingerprint !== boundary.effectiveConfigFingerprint ||
+          // The boundary carries the fingerprint of the effective .env, which is not
+          // this configuration. The platform resource covers it: it contains the
+          // complete launch command line.
+          manifest.configurationFingerprint !== resource.configurationFingerprint ||
           manifest.manifestFingerprint !== transaction.final.manifestFingerprint ||
           manifest.resourceProof !== resource.resourceProof) {
         this.#trialBoundaryFailure(operation, 'SERVICE_PENDING');

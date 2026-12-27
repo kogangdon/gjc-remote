@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Windows install, status and uninstall
+
+- Every Windows service install was refused after the release was published. Fixed
+  together with the defects behind it: two unrelated configuration fingerprints were
+  compared, the release was not protected before the trial, `status` and `uninstall`
+  refused an installed service, and an uninstall left a store that could not be opened.
+- The stop check waited for a process-tree answer that the native code never gives. It
+  now checks that every process captured before the stop has ended.
+- The first activation step was refused, because its state matches neither of the two
+  recorded service configurations. It is now compared with the planned one.
+- An uninstall refuses a stopped or changed service before it writes anything, and
+  `status` reports a removed service as absent.
+- Tested only with a fake SCM. A real install is still expected to stop at the
+  preshutdown timeout, which needs a new native build. `update` is still refused.
+
 ### Linux bot install and uninstall, not available yet
 
 - The bot can be installed and uninstalled through `gjc-remote-service` in a test
