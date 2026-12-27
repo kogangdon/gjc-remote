@@ -320,19 +320,27 @@ test('bot install gives the publication 30 minutes', async (t) => {
   await install(model);
   assert.equal(records(model).head, 'committed/observed');
 
-  // Between two files the limit is a plain refusal. Inside a file it leaves an
-  // unfinished file, which the store reports for manual cleanup.
-  for (const [at, code, manual] of [
-    ['finish_service_artifact_write', 'SERVICE_ACQUISITION_DEADLINE_EXCEEDED', false],
-    ['write_service_artifact_chunk', 'SERVICE_MANUAL_CLEANUP', true],
+  // The archive and the inventory are finished first; the third file is the first one
+  // of the release. Between files and after the publication the limit is a plain
+  // refusal. Inside a file it leaves an unfinished file for manual cleanup.
+  for (const [at, finished, code, manual] of [
+    ['finish_service_artifact_write', 3, 'SERVICE_ACQUISITION_DEADLINE_EXCEEDED', false],
+    ['write_service_artifact_chunk', 2, 'SERVICE_MANUAL_CLEANUP', true],
+    ['publish_service_directory_no_replace', 3, 'SERVICE_ACQUISITION_DEADLINE_EXCEEDED', false],
   ]) {
     const slow = createBotModel(release);
     late = 0;
-    slow.refuse = (step) => { if (step === at) late = 30 * 60_000; return false; };
+    let count = 0;
+    slow.refuse = (step) => {
+      if (step === 'finish_service_artifact_write') count += 1;
+      if (step === at && count >= finished) late = 30 * 60_000;
+      return false;
+    };
     const error = await refusal(install(slow));
-    assert.equal(error.code, code);
+    assert.equal(error.code, code, at);
+    if (at !== 'publish_service_directory_no_replace') assert.equal(count, finished, at);
     const left = records(slow);
-    assert.deepEqual([left.head, left.floor, left.manual.present], ['sequence-reserved/observed', 0, manual]);
+    assert.deepEqual([left.head, left.floor, left.manual.present], ['sequence-reserved/observed', 0, manual], at);
     assert.equal(slow.systemd.phase(), 'absent');
   }
 });

@@ -100,10 +100,11 @@ Known limits of the implementation:
   was interrupted before its commit is not detected.
 - `install` accepts only an offline release and may take up to 30 minutes to publish
   it. The limit is checked between steps, so a long step can exceed it. An install
-  over the limit is refused and cannot be continued: files, and possibly the complete
-  release, stay on the host. If the limit passes while a file is being written, the
-  result is `SERVICE_MANUAL_CLEANUP`, otherwise
-  `SERVICE_ACQUISITION_DEADLINE_EXCEEDED`. The real time has not been measured.
+  that passes the limit after its journal has started cannot be continued: files, and
+  possibly the complete release and its committed sequence, stay on the host. The
+  result is `SERVICE_ACQUISITION_DEADLINE_EXCEEDED`, or usually
+  `SERVICE_MANUAL_CLEANUP` if a file was left unfinished. The real time has not been
+  measured.
 - An interrupted operation cannot be repaired, because `recover` does not support
   it yet. Depending on the step, the bot may still be running, or be stopped with
   its boot link in place. Do not delete store files to get past this.
