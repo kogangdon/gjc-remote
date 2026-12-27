@@ -24,8 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   These are now accepted. The launch still decides the channel map path, so every
   `DOTENV_` option is refused in the file and in the service environment. The start
   guard is part of the release, so this needs a new release.
-- Tested only with a fake SCM. A real install is still expected to stop at the
-  preshutdown timeout, which needs a new native build. `update` is still refused.
+- The native code now sets the preshutdown timeout that the install compares, accepts a
+  local service account that Windows reports as `.\user`, and accepts a stop that Shawl
+  reports late. Each of these could stop an install or uninstall and leave a service or
+  published files behind.
+- Tested only with a fake SCM. The native changes need a new signed build, and three
+  steps of an install are still open (see `docs/deployment/platforms/windows.md`).
+  `update` is still refused.
 
 ### Linux bot install and uninstall, not available yet
 

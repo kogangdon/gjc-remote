@@ -459,7 +459,8 @@ test('fault injection preserves closed error codes and cumulative native writes'
 test('raw native create handle contributes exactly one effect before publication setters', () => {
   const f = fixture();
   f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  assert.equal(f.native.writes, 5);
+  // Create 1, protect 3 (ACL, preshutdown timeout, marker), three setters.
+  assert.equal(f.native.writes, 7);
   assert.equal(f.serviceController.writes, f.native.writes);
   assert.equal(f.native.calls.filter(([method]) => method === 'create_win32_service_disabled').length, 1);
 });
@@ -832,6 +833,39 @@ test('STOP_PENDING is polled before the first tree-empty receipt', async () => {
   assert.ok(afterStop.filter((name) => name === 'query_win32_service').length >= 3);
   assert.ok(afterStop.indexOf('read_process_facts') > afterStop.lastIndexOf('query_win32_service'));
   assert.equal(afterStop.includes('enumerate_process_tree'), false);
+});
+
+test('a stop that the service reports late is waited for, not repeated and not refused', async () => {
+  const f = await trialWithChild({ lingers: 1 });
+  f.native.lateStop = 3;
+  const result = await f.stop();
+  assert.deepEqual([result.quiescent, result.tree, result.forced], [true, 'empty', false]);
+  assert.equal(f.native.calls.filter(([name]) => name === 'stop_win32_service').length, 1);
+  assert.equal(f.native.calls.some(([name]) => name === 'terminate_win32_service_tree'), false);
+  assert.equal(f.session.state.entries.at(-1).phase, 'quiescent');
+});
+
+test('a service that never reports the stop is terminated when the stop window ends', async () => {
+  const f = await trialWithChild({});
+  f.native.lateStop = Infinity;
+  const result = await f.stop();
+  assert.deepEqual([result.quiescent, result.tree, result.forced, result.terminated], [true, 'empty', true, 2]);
+  assert.equal(f.native.calls.filter(([name]) => name === 'terminate_win32_service_tree').length, 1);
+});
+
+test('a stop resumed after its acknowledgement reads the tree again and completes', async () => {
+  const f = await trialWithChild({});
+  for (const substep of ['intent', 'action', 'observed']) {
+    const previous = f.session.state.entries.at(-1);
+    f.session.state.entries.push(buildServiceTransaction({ ...previous, phase: 'stopping', substep, previousJournalFingerprint: previous.transactionFingerprint }));
+  }
+  f.native.lateStop = 2;
+  const before = f.native.calls.length;
+  const result = await freshServiceController(f).stopAndQuiesce({ deadlineMs: 1000 });
+  assert.deepEqual([result.quiescent, result.forced], [true, false]);
+  const calls = f.native.calls.slice(before).map(([name]) => name);
+  assert.ok(calls.indexOf('enumerate_process_tree') < calls.indexOf('stop_win32_service'));
+  assert.equal(calls.filter((name) => name === 'stop_win32_service').length, 1);
 });
 
 async function trialWithChild(child) {

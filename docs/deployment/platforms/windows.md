@@ -295,10 +295,18 @@ qualified on a real host before it counts as release evidence.
 composition, store and controller with a fake SCM. **They have not run against a
 real SCM.**
 
-- **Known blocker for a real install:** the native planner expects a preshutdown
-  timeout of 180000 ms, but nothing sets it on the created service. If Windows
-  reports another default, the install stops right after it created the service and
-  needs manual cleanup. The native addon must be changed and signed first.
+- **A new signed native build is needed.** The addon of releases up to
+  `v0.4.0-rc.16` does not set the preshutdown timeout that the plan expects, cannot
+  match a local account that the SCM reports as `.\user`, and can refuse a stop that
+  Shawl reports late. An install with it leaves a service or published files behind.
+- **Three steps of an install may still fail.** They were found by reading the code and
+  are not confirmed by a run. They must be settled before that build is signed. A
+  failure leaves the created or started service behind.
+  - The configuration check before the trial compares the exact security descriptor.
+    What a real SCM returns after the installer sets it has not been checked.
+  - Reading the owner of the service process needs `SeDebugPrivilege` when another
+    account runs it. The installer does not enable that privilege.
+  - The management account may have no read access to the log files that Shawl creates.
 - `update` is refused. When the Shawl release is unchanged this happens before any
   write. With another Shawl release it is refused later and needs manual cleanup, so
   do not run it. `rollback` and `recover` are not verified.
@@ -311,9 +319,11 @@ real SCM.**
 - Let running work finish before an uninstall. The process tree is read again after
   the journal is open; a short-lived child that ends during that read stops the
   uninstall, which then needs manual cleanup.
-- The native stop reads the service state once, directly after the stop request. If
-  Shawl has not reported the stop yet, the uninstall may be refused at that point and
-  need manual cleanup. This was found by reading the code and has not been measured.
+- A stop waits up to 35 seconds, also when Shawl reports it late. If Shawl is still
+  running then, its process tree is terminated. If Shawl has ended but one of its
+  children has not, nothing is terminated and the uninstall needs manual cleanup.
+- Do not rename the computer while a service with a local account is installed. The
+  recorded account name then no longer matches and `uninstall` is refused.
 - After an uninstall the component cannot be installed again on that host
   (`SERVICE_TOMBSTONED`). `status` reports it as absent from the protected records and
   does not query the SCM.

@@ -7771,9 +7771,20 @@ bool ValidWin32ServiceMarker(const std::string& marker) {
           "0123456789abcdef") == std::string::npos;
 }
 
+// Planned and set explicitly: the Windows default depends on the build.
+constexpr DWORD kWin32ServicePreshutdownTimeoutMs = 180000;
+
 bool Win32ServiceAccountMatches(const std::string& account,
                                 const std::string& expected_sid) {
-  const std::wstring wide = Wide(account);
+  std::wstring wide = Wide(account);
+  // The service manager can report a local account as ".\user", a form that
+  // LookupAccountNameW does not resolve.
+  if (wide.rfind(L".\\", 0) == 0) {
+    wchar_t computer[MAX_COMPUTERNAME_LENGTH + 1];
+    DWORD units = MAX_COMPUTERNAME_LENGTH + 1;
+    if (!GetComputerNameW(computer, &units)) return false;
+    wide.replace(0, 1, computer, units);
+  }
   if (wide.empty()) return false;
   DWORD sid_bytes = 0;
   DWORD domain_units = 0;
@@ -8227,6 +8238,15 @@ bool QueryWin32ServiceSnapshot(Win32ServiceHandle* handle,
       ? handle->roles.bot : handle->roles.daemon;
   snapshot->account_matches_role = Win32ServiceAccountMatches(
       snapshot->account_name, expected_account);
+  if (snapshot->account_matches_role) {
+    // One spelling per account, the one that the planner uses.
+    std::wstring account;
+    if (ResolveWin32ServiceAccountName(expected_account, &account)) {
+      snapshot->account_name = Utf8(account);
+    } else {
+      snapshot->account_matches_role = false;
+    }
+  }
   snapshot->config_fingerprint =
       Win32ServiceConfigFingerprint(*handle, *snapshot);
   snapshot->runtime_fingerprint =
@@ -8397,9 +8417,11 @@ bool ExpectedWin32ServiceSnapshot(
         ValidWin32ServiceMarker(snapshot->description)));
 }
 
+// `writes` counts what this operation may have changed, including earlier steps.
 void ReportWin32MutationFailure(napi_env env, const char* operation,
                                 Win32ServiceHandle* handle,
-                                const Win32ServiceSnapshot& before) {
+                                const Win32ServiceSnapshot& before,
+                                uint32_t writes = 1) {
   Win32ServiceSnapshot observed;
   if (QueryWin32ServiceSnapshot(handle, &observed) &&
       observed.config_fingerprint == before.config_fingerprint &&
@@ -8407,7 +8429,7 @@ void ReportWin32MutationFailure(napi_env env, const char* operation,
     ServiceError(env, "SERVICE_IO_FAILED", operation);
     return;
   }
-  ServiceError(env, "SERVICE_MANUAL_CLEANUP", operation, 1, true);
+  ServiceError(env, "SERVICE_MANUAL_CLEANUP", operation, writes, true);
 }
 
 bool Win32PasswordArg(napi_env env, napi_value value,
@@ -9251,7 +9273,7 @@ bool BuildWin32PlannedServiceSnapshot(
   snapshot->service_sid_type = SERVICE_SID_TYPE_NONE;
   snapshot->required_privileges.clear();
   snapshot->trigger_count = 0;
-  snapshot->preshutdown_timeout = 180000;
+  snapshot->preshutdown_timeout = kWin32ServicePreshutdownTimeoutMs;
   snapshot->security_sha256.clear();
   if (!ExpectedWin32ServiceObjectSecurityFingerprint(
           roles, &snapshot->security_sha256)) return false;
@@ -9539,6 +9561,14 @@ napi_value ProtectWin32Service(napi_env env, napi_callback_info info) {
         env, "protect_win32_service", handle, before);
     return nullptr;
   }
+  // Before the marker, so that a marked service always has the planned value.
+  SERVICE_PRESHUTDOWN_INFO preshutdown{kWin32ServicePreshutdownTimeoutMs};
+  if (!ChangeServiceConfig2W(handle->service,
+          SERVICE_CONFIG_PRESHUTDOWN_INFO, &preshutdown)) {
+    ReportWin32MutationFailure(
+        env, "protect_win32_service", handle, before);
+    return nullptr;
+  }
   const std::wstring wide_marker = Wide(marker);
   SERVICE_DESCRIPTIONW description{
     const_cast<LPWSTR>(wide_marker.c_str()),
@@ -9546,21 +9576,22 @@ napi_value ProtectWin32Service(napi_env env, napi_callback_info info) {
   if (!ChangeServiceConfig2W(handle->service,
           SERVICE_CONFIG_DESCRIPTION, &description)) {
     ReportWin32MutationFailure(
-        env, "protect_win32_service", handle, before);
+        env, "protect_win32_service", handle, before, 2);
     return nullptr;
   }
   Win32ServiceSnapshot after;
   if (!QueryWin32ServiceSnapshot(handle, &after) ||
       !after.acl_matches || after.description != marker ||
+      after.preshutdown_timeout != kWin32ServicePreshutdownTimeoutMs ||
       after.start_type != SERVICE_DISABLED ||
       after.state != SERVICE_STOPPED) {
     ServiceError(env, "SERVICE_MANUAL_CLEANUP",
-                 "protect_win32_service", 2, true);
+                 "protect_win32_service", 3, true);
     return nullptr;
   }
   handle->created_unmarked = false;
   napi_value result = Win32ServiceSnapshotValue(env, *handle, after);
-  ServiceSetUint32(env, result, "writes", 2);
+  ServiceSetUint32(env, result, "writes", 3);
   return result;
 #else
   ServiceError(env, "SERVICE_UNSUPPORTED", "protect_win32_service");
@@ -9936,12 +9967,19 @@ napi_value StopWin32Service(napi_env env, napi_callback_info info) {
     }
     if (stopped) writes = 1;
   }
+  // The service manager returns when the handler has taken the request. Shawl
+  // reports the stop from another thread, so the same process may still be
+  // running here. This is only the acknowledgement; the caller waits for the end.
   Win32ServiceSnapshot after;
-  if (!QueryWin32ServiceSnapshot(handle, &after) ||
-      !after.acl_matches ||
+  const bool observed = QueryWin32ServiceSnapshot(handle, &after);
+  const bool acknowledged = observed && writes == 1 &&
+      after.state == SERVICE_RUNNING && after.process_id != 0 &&
+      after.process_id == before.process_id &&
+      after.config_fingerprint == before.config_fingerprint;
+  if (!observed || !after.acl_matches ||
       !ValidWin32ServiceMarker(after.description) ||
       (after.state != SERVICE_STOP_PENDING &&
-       after.state != SERVICE_STOPPED)) {
+       after.state != SERVICE_STOPPED && !acknowledged)) {
     ServiceError(env, "SERVICE_MANUAL_CLEANUP",
                  "stop_win32_service", writes, true);
     return nullptr;
