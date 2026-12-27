@@ -310,6 +310,62 @@ for (const [operation, step, code, ambiguous, head, left] of [
   });
 }
 
+test('bot install gives the publication 30 minutes', async (t) => {
+  const model = createBotModel(release);
+  const realNow = Date.now;
+  let late = 0;
+  t.mock.method(Date, 'now', () => realNow() + late);
+  // The first file is written 29 minutes after the acquisition started.
+  model.refuse = (step) => { if (step === 'begin_service_artifact_write') late = 29 * 60_000; return false; };
+  await install(model);
+  assert.equal(records(model).head, 'committed/observed');
+
+  // The archive and the inventory are finished first; the third file is the first one
+  // of the release. Between files and after the publication the limit is a plain
+  // refusal. Inside a file it leaves an unfinished file for manual cleanup.
+  for (const [at, finished, code, manual] of [
+    ['finish_service_artifact_write', 3, 'SERVICE_ACQUISITION_DEADLINE_EXCEEDED', false],
+    ['write_service_artifact_chunk', 2, 'SERVICE_MANUAL_CLEANUP', true],
+    ['publish_service_directory_no_replace', 3, 'SERVICE_ACQUISITION_DEADLINE_EXCEEDED', false],
+  ]) {
+    const slow = createBotModel(release);
+    late = 0;
+    let count = 0;
+    slow.refuse = (step) => {
+      if (step === 'finish_service_artifact_write') count += 1;
+      if (step === at && count >= finished) late = 30 * 60_000;
+      return false;
+    };
+    const error = await refusal(install(slow));
+    assert.equal(error.code, code, at);
+    if (at !== 'publish_service_directory_no_replace') assert.equal(count, finished, at);
+    const left = records(slow);
+    assert.deepEqual([left.head, left.floor, left.manual.present], ['sequence-reserved/observed', 0, manual], at);
+    assert.equal(slow.systemd.phase(), 'absent');
+  }
+});
+
+test('bot install refused at its first unit access leaves a published release and no unit', async () => {
+  const model = createBotModel(release);
+  const { native } = model;
+  const accesses = [];
+  model.native = Object.freeze({ ...native, open_linux_service_scope(...args) {
+    accesses.push(args[1]);
+    if (args[1] === 'mutate') {
+      throw Object.assign(new Error('stopped on purpose'), { code: 'SERVICE_IO_FAILED', operation: 'open_linux_service_scope', writes: 0, ambiguous: false });
+    }
+    return native.open_linux_service_scope(...args);
+  } });
+  const error = await refusal(install(model));
+  assert.deepEqual([error.code, error.ambiguous], ['SERVICE_IO_FAILED', false]);
+  assert.equal(accesses.filter((access) => access === 'mutate').length, 1);
+  const left = records(model);
+  assert.deepEqual([left.head, left.floor, left.manual.present], ['transition-marker-intent/intent', 1, false]);
+  assert.ok(model.steps.includes('publish_service_directory_no_replace'));
+  assert.equal(model.steps.some((step) => step.startsWith('publish_linux_service_object')), false);
+  assert.deepEqual([model.systemd.commands, model.systemd.phase()], [[], 'absent']);
+});
+
 test('bot install reports an unconfirmed handle close in its receipt', async () => {
   const model = createBotModel(release);
   model.store.closeFailure = { name: 'control', remaining: 1 };

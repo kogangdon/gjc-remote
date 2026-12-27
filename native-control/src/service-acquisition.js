@@ -305,6 +305,16 @@ export function createServiceAcquisition(options) {
   return createAcquisition(options, null);
 }
 
+// Publishing one release file by file on Linux is expected to take longer than
+// the shared limit. A fixed value: no request or caller can choose it.
+const LINUX_BOT_ACQUISITION_TIMEOUT_MS = 30 * 60_000;
+
+/** Offline Linux bot releases only; everything else keeps the shared limit. */
+export function createLinuxBotAcquisitionInternal(options) {
+  if (arguments.length !== 1) throw acquisitionFailure('SERVICE_ACQUISITION_INVALID', OPERATIONS.create, 0);
+  return createAcquisition(options, null, true);
+}
+
 // Never select a proof from request data or an existing installation.
 export function createLinuxPackageAcquisitionInternal(options, candidate) {
   if (arguments.length !== 2 || types.isProxy(candidate) ||
@@ -314,7 +324,8 @@ export function createLinuxPackageAcquisitionInternal(options, candidate) {
   return createAcquisition(options, candidate);
 }
 
-function createAcquisition(options, candidate) {
+function createAcquisition(options, candidate, linuxBot = false) {
+  const timeoutMs = linuxBot ? LINUX_BOT_ACQUISITION_TIMEOUT_MS : DEPLOYMENT_ENVELOPE_LIMITS.acquisitionTimeoutMs;
   const input = exactDataValues(options, ['session', 'native', 'source']);
   if (input === null) {
     throw acquisitionFailure('SERVICE_ACQUISITION_INVALID', OPERATIONS.create, 0);
@@ -372,6 +383,9 @@ function createAcquisition(options, candidate) {
     if (candidate && (Object.hasOwn(suppliedSession, 'openArtifactAccess') ||
         platform !== 'linux' || architecture !== 'x64' || component !== 'daemon' ||
         sourceKind === 'github-release')) throw new TypeError('package target');
+    if (linuxBot && (platform !== 'linux' || component !== 'bot' || sourceKind !== 'offline')) {
+      throw new TypeError('linux bot target');
+    }
     const sourceKeys = sourceKind === 'github-release'
       ? ['kind', 'tag']
       : platform === 'win32'
@@ -489,8 +503,7 @@ function createAcquisition(options, candidate) {
       throw acquisitionFailure(terminalCode, operation, currentWrites());
     }
     const elapsed = Date.now() - createdAt;
-    if (!Number.isFinite(elapsed) || elapsed < 0 ||
-        elapsed >= DEPLOYMENT_ENVELOPE_LIMITS.acquisitionTimeoutMs) {
+    if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= timeoutMs) {
       expire();
       throw acquisitionFailure(
         'SERVICE_ACQUISITION_DEADLINE_EXCEEDED',
@@ -581,7 +594,7 @@ function createAcquisition(options, candidate) {
       .catch(rememberCleanupFailure);
   }
 
-  deadlineTimer = setTimeout(expire, DEPLOYMENT_ENVELOPE_LIMITS.acquisitionTimeoutMs);
+  deadlineTimer = setTimeout(expire, timeoutMs);
   deadlineTimer.unref?.();
 
   function invokeSession(name, argument, operation) {

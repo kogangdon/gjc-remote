@@ -534,7 +534,8 @@ evidence for both scopes is modeled, not protected-root or platform deletion
 proof.
 
 The private acquisition orchestrator composes these boundaries under one
-ten-minute lifetime. It retains signed envelopes before reserving floors and
+ten-minute lifetime. Only the private Linux bot host uses a fixed 30 minutes, for
+an offline release. It retains signed envelopes before reserving floors and
 requires the caller's authenticated `sequence-reserved` journal before requesting
 asset bodies or opening artifact access. Publication closes each borrowed access
 before committing its floor; the caller still owns journal transitions,
