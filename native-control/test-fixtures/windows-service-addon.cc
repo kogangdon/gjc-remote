@@ -1,0 +1,435 @@
+// Private adapter for the production Windows service functions over one in-memory
+// service. Every service manager call of the product is replaced below, so it never
+// reaches the real service manager. The test refuses to load a build that still
+// names one of them. It is never built into the product.
+#ifndef _WIN32
+#error Windows service fixture requires Windows
+#endif
+#ifndef NAPI_VERSION
+#define NAPI_VERSION 8
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <node_api.h>
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#include <algorithm>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+struct FakeService {
+  std::wstring binary, account, display, description;
+  DWORD start_type = SERVICE_DISABLED;
+  DWORD preshutdown = 10000;  // The default since Windows build 15063.
+  DWORD reset_period = 0;
+  std::vector<SC_ACTION> actions;
+  BOOL non_crash = FALSE;
+  DWORD state = SERVICE_STOPPED;
+  DWORD pid = 0;
+  std::vector<uint8_t> security;  // Self-relative owner and DACL.
+  // What the next stop request does, and the states that later queries then see.
+  DWORD stop_error = 0;
+  DWORD stop_pid = 0;
+  bool stop_changes_config = false;
+  std::vector<DWORD> states_after_stop;
+  // One refused or silently ignored ChangeServiceConfig2W level.
+  DWORD refuse_level = 0;
+  DWORD ignore_level = 0;
+  unsigned stops = 0;
+};
+FakeService fake;
+// The accounts that the lookups know: one local user per role and the system. As
+// reported for the real lookup, the ".\user" form is not resolved.
+const std::wstring fakeComputer = L"FIXTUREPC";
+struct FakeAccount { const wchar_t* sid; std::wstring domain; std::wstring user; };
+const FakeAccount fakeAccounts[] = {
+  {L"S-1-5-21-1-2-3-1001", fakeComputer, L"gjc-management"},
+  {L"S-1-5-21-1-2-3-1002", fakeComputer, L"gjc-bot-svc"},
+  {L"S-1-5-21-1-2-3-1003", fakeComputer, L"gjc-recovery"},
+  {L"S-1-5-21-1-2-3-1004", fakeComputer, L"gjc-daemon-svc"},
+  {L"S-1-5-18", L"NT AUTHORITY", L"SYSTEM"},
+};
+
+SC_HANDLE FakeHandle() { return reinterpret_cast<SC_HANDLE>(&fake); }
+BOOL Refuse(DWORD error) { SetLastError(error); return FALSE; }
+
+// Copies `text` behind the structure at `buffer` and returns its address there.
+LPWSTR Place(LPBYTE buffer, size_t* offset, const std::wstring& text) {
+  auto* target = reinterpret_cast<LPWSTR>(buffer + *offset);
+  std::memcpy(target, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+  *offset += (text.size() + 1) * sizeof(wchar_t);
+  return target;
+}
+size_t Units(const std::wstring& text) { return (text.size() + 1) * sizeof(wchar_t); }
+
+SC_HANDLE WINAPI FakeOpenManager(LPCWSTR, LPCWSTR, DWORD) { SetLastError(ERROR_ACCESS_DENIED); return nullptr; }
+SC_HANDLE WINAPI FakeOpenService(SC_HANDLE, LPCWSTR, DWORD) { SetLastError(ERROR_ACCESS_DENIED); return nullptr; }
+SC_HANDLE WINAPI FakeCreateService(SC_HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD, DWORD, DWORD,
+    LPCWSTR, LPCWSTR, LPDWORD, LPCWSTR, LPCWSTR, LPCWSTR) { SetLastError(ERROR_ACCESS_DENIED); return nullptr; }
+BOOL WINAPI FakeStartService(SC_HANDLE, DWORD, LPCWSTR*) { return Refuse(ERROR_ACCESS_DENIED); }
+BOOL WINAPI FakeDeleteService(SC_HANDLE) { return Refuse(ERROR_ACCESS_DENIED); }
+BOOL WINAPI FakeCloseHandle(SC_HANDLE) { return TRUE; }
+
+BOOL WINAPI FakeQueryConfig(SC_HANDLE, LPQUERY_SERVICE_CONFIGW config, DWORD size, LPDWORD needed) {
+  const std::wstring none;
+  const size_t required = sizeof(QUERY_SERVICE_CONFIGW) + Units(fake.binary) + Units(none) +
+      2 * sizeof(wchar_t) + Units(fake.account) + Units(fake.display);
+  *needed = static_cast<DWORD>(required);
+  if (size < required) return Refuse(ERROR_INSUFFICIENT_BUFFER);
+  auto* buffer = reinterpret_cast<LPBYTE>(config);
+  std::memset(buffer, 0, size);
+  size_t offset = sizeof(QUERY_SERVICE_CONFIGW);
+  config->dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+  config->dwStartType = fake.start_type;
+  config->dwErrorControl = SERVICE_ERROR_NORMAL;
+  config->lpBinaryPathName = Place(buffer, &offset, fake.binary);
+  config->lpLoadOrderGroup = Place(buffer, &offset, none);
+  config->lpDependencies = reinterpret_cast<LPWSTR>(buffer + offset);
+  offset += 2 * sizeof(wchar_t);
+  config->lpServiceStartName = Place(buffer, &offset, fake.account);
+  config->lpDisplayName = Place(buffer, &offset, fake.display);
+  return TRUE;
+}
+
+template <typename T>
+BOOL Answer(const T& value, LPBYTE buffer, DWORD size, LPDWORD needed) {
+  *needed = sizeof(T);
+  if (size < sizeof(T)) return Refuse(ERROR_INSUFFICIENT_BUFFER);
+  std::memcpy(buffer, &value, sizeof(T));
+  return TRUE;
+}
+
+BOOL WINAPI FakeQueryConfig2(SC_HANDLE, DWORD level, LPBYTE buffer, DWORD size, LPDWORD needed) {
+  if (level == SERVICE_CONFIG_DESCRIPTION) {
+    const size_t required = sizeof(SERVICE_DESCRIPTIONW) + Units(fake.description);
+    *needed = static_cast<DWORD>(required);
+    if (size < required) return Refuse(ERROR_INSUFFICIENT_BUFFER);
+    size_t offset = sizeof(SERVICE_DESCRIPTIONW);
+    reinterpret_cast<SERVICE_DESCRIPTIONW*>(buffer)->lpDescription =
+        fake.description.empty() ? nullptr : Place(buffer, &offset, fake.description);
+    return TRUE;
+  }
+  if (level == SERVICE_CONFIG_FAILURE_ACTIONS) {
+    const size_t required = sizeof(SERVICE_FAILURE_ACTIONSW) + fake.actions.size() * sizeof(SC_ACTION);
+    *needed = static_cast<DWORD>(required);
+    if (size < required) return Refuse(ERROR_INSUFFICIENT_BUFFER);
+    auto* value = reinterpret_cast<SERVICE_FAILURE_ACTIONSW*>(buffer);
+    std::memset(buffer, 0, required);
+    value->dwResetPeriod = fake.reset_period;
+    value->cActions = static_cast<DWORD>(fake.actions.size());
+    if (!fake.actions.empty()) {
+      value->lpsaActions = reinterpret_cast<SC_ACTION*>(buffer + sizeof(SERVICE_FAILURE_ACTIONSW));
+      std::memcpy(value->lpsaActions, fake.actions.data(), fake.actions.size() * sizeof(SC_ACTION));
+    }
+    return TRUE;
+  }
+  if (level == SERVICE_CONFIG_DELAYED_AUTO_START_INFO) return Answer(SERVICE_DELAYED_AUTO_START_INFO{FALSE}, buffer, size, needed);
+  if (level == SERVICE_CONFIG_FAILURE_ACTIONS_FLAG) return Answer(SERVICE_FAILURE_ACTIONS_FLAG{fake.non_crash}, buffer, size, needed);
+  if (level == SERVICE_CONFIG_SERVICE_SID_INFO) return Answer(SERVICE_SID_INFO{SERVICE_SID_TYPE_NONE}, buffer, size, needed);
+  if (level == SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO) return Answer(SERVICE_REQUIRED_PRIVILEGES_INFOW{nullptr}, buffer, size, needed);
+  if (level == SERVICE_CONFIG_TRIGGER_INFO) return Answer(SERVICE_TRIGGER_INFO{0, nullptr, nullptr}, buffer, size, needed);
+  if (level == SERVICE_CONFIG_PRESHUTDOWN_INFO) return Answer(SERVICE_PRESHUTDOWN_INFO{fake.preshutdown}, buffer, size, needed);
+  return Refuse(ERROR_INVALID_LEVEL);
+}
+
+BOOL WINAPI FakeQueryStatus(SC_HANDLE, SC_STATUS_TYPE, LPBYTE buffer, DWORD size, LPDWORD needed) {
+  if (!fake.states_after_stop.empty()) {
+    fake.state = fake.states_after_stop.front();
+    fake.states_after_stop.erase(fake.states_after_stop.begin());
+    if (fake.state == SERVICE_STOPPED) fake.pid = 0;
+  }
+  SERVICE_STATUS_PROCESS status{};
+  status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+  status.dwCurrentState = fake.state;
+  status.dwProcessId = fake.pid;
+  return Answer(status, buffer, size, needed);
+}
+
+BOOL WINAPI FakeQuerySecurity(SC_HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR target, DWORD size, LPDWORD needed) {
+  *needed = static_cast<DWORD>(fake.security.size());
+  if (size < fake.security.size()) return Refuse(ERROR_INSUFFICIENT_BUFFER);
+  std::memcpy(target, fake.security.data(), fake.security.size());
+  return TRUE;
+}
+
+DWORD WINAPI FakeGetSecurity(HANDLE handle, SE_OBJECT_TYPE type, SECURITY_INFORMATION information,
+    PSID* owner, PSID* group, PACL* dacl, PACL* sacl, PSECURITY_DESCRIPTOR* descriptor) {
+  if (type != SE_SERVICE) return GetSecurityInfo(handle, type, information, owner, group, dacl, sacl, descriptor);
+  auto* copy = LocalAlloc(LMEM_FIXED, fake.security.size());
+  if (!copy) return ERROR_NOT_ENOUGH_MEMORY;
+  std::memcpy(copy, fake.security.data(), fake.security.size());
+  BOOL present = FALSE, defaulted = FALSE;
+  if (!GetSecurityDescriptorOwner(copy, owner, &defaulted) ||
+      !GetSecurityDescriptorDacl(copy, &present, dacl, &defaulted)) {
+    LocalFree(copy);
+    return ERROR_INVALID_SECURITY_DESCR;
+  }
+  *descriptor = copy;
+  return ERROR_SUCCESS;
+}
+
+bool StoreSecurity(PSID owner, PACL dacl, bool is_protected) {
+  SECURITY_DESCRIPTOR absolute{};
+  DWORD required = 0;
+  if (!InitializeSecurityDescriptor(&absolute, SECURITY_DESCRIPTOR_REVISION) ||
+      !SetSecurityDescriptorOwner(&absolute, owner, FALSE) ||
+      !SetSecurityDescriptorDacl(&absolute, TRUE, dacl, FALSE) ||
+      (is_protected && !SetSecurityDescriptorControl(&absolute, SE_DACL_PROTECTED, SE_DACL_PROTECTED))) return false;
+  MakeSelfRelativeSD(&absolute, nullptr, &required);
+  fake.security.assign(required, 0);
+  return MakeSelfRelativeSD(&absolute, fake.security.data(), &required) != FALSE;
+}
+
+DWORD WINAPI FakeSetSecurity(HANDLE handle, SE_OBJECT_TYPE type, SECURITY_INFORMATION information,
+    PSID owner, PSID group, PACL dacl, PACL sacl) {
+  if (type != SE_SERVICE) return SetSecurityInfo(handle, type, information, owner, group, dacl, sacl);
+  return StoreSecurity(owner, dacl, (information & PROTECTED_DACL_SECURITY_INFORMATION) != 0)
+      ? ERROR_SUCCESS : ERROR_INVALID_ACL;
+}
+
+BOOL WINAPI FakeChangeConfig(SC_HANDLE, DWORD, DWORD start_type, DWORD, LPCWSTR binary, LPCWSTR, LPDWORD,
+    LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR) {
+  if (start_type != SERVICE_NO_CHANGE) fake.start_type = start_type;
+  if (binary) fake.binary = binary;
+  return TRUE;
+}
+
+BOOL WINAPI FakeChangeConfig2(SC_HANDLE, DWORD level, LPVOID information) {
+  if (level == fake.refuse_level) return Refuse(ERROR_ACCESS_DENIED);
+  if (level == fake.ignore_level) return TRUE;
+  if (level == SERVICE_CONFIG_DESCRIPTION) {
+    fake.description = static_cast<SERVICE_DESCRIPTIONW*>(information)->lpDescription;
+  } else if (level == SERVICE_CONFIG_PRESHUTDOWN_INFO) {
+    fake.preshutdown = static_cast<SERVICE_PRESHUTDOWN_INFO*>(information)->dwPreshutdownTimeout;
+  } else if (level == SERVICE_CONFIG_FAILURE_ACTIONS) {
+    // Microsoft: without an array pointer, count and reset period are ignored.
+    const auto* value = static_cast<SERVICE_FAILURE_ACTIONSW*>(information);
+    if (value->lpsaActions) {
+      fake.reset_period = value->dwResetPeriod;
+      fake.actions.assign(value->lpsaActions, value->lpsaActions + value->cActions);
+    }
+  } else if (level == SERVICE_CONFIG_FAILURE_ACTIONS_FLAG) {
+    fake.non_crash = static_cast<SERVICE_FAILURE_ACTIONS_FLAG*>(information)->fFailureActionsOnNonCrashFailures;
+  } else {
+    return Refuse(ERROR_INVALID_LEVEL);
+  }
+  return TRUE;
+}
+
+BOOL WINAPI FakeControl(SC_HANDLE, DWORD control, LPSERVICE_STATUS) {
+  if (control != SERVICE_CONTROL_STOP) return Refuse(ERROR_INVALID_SERVICE_CONTROL);
+  ++fake.stops;
+  if (fake.stop_error != 0) return Refuse(fake.stop_error);
+  if (fake.stop_pid != 0) fake.pid = fake.stop_pid;
+  if (fake.stop_changes_config) fake.start_type = SERVICE_AUTO_START;
+  return TRUE;
+}
+
+BOOL WINAPI FakeComputerName(LPWSTR buffer, LPDWORD units) {
+  if (*units <= fakeComputer.size()) { *units = static_cast<DWORD>(fakeComputer.size() + 1); return Refuse(ERROR_BUFFER_OVERFLOW); }
+  std::memcpy(buffer, fakeComputer.c_str(), Units(fakeComputer));
+  *units = static_cast<DWORD>(fakeComputer.size());
+  return TRUE;
+}
+
+BOOL WINAPI FakeLookupName(LPCWSTR, LPCWSTR account, PSID target, LPDWORD bytes, LPWSTR domain, LPDWORD domain_units, PSID_NAME_USE use) {
+  const FakeAccount* found = nullptr;
+  for (const auto& entry : fakeAccounts) {
+    if (_wcsicmp(account, (entry.domain + L"\\" + entry.user).c_str()) == 0) found = &entry;
+  }
+  PSID known = nullptr;
+  if (!found) return Refuse(ERROR_NONE_MAPPED);
+  if (!ConvertStringSidToSidW(found->sid, &known)) return FALSE;
+  const DWORD length = GetLengthSid(known);
+  const DWORD domain_length = static_cast<DWORD>(found->domain.size() + 1);
+  const bool fits = target && *bytes >= length && domain && *domain_units >= domain_length;
+  if (fits) {
+    std::memcpy(target, known, length);
+    std::memcpy(domain, found->domain.c_str(), Units(found->domain));
+  }
+  *bytes = length;
+  *domain_units = fits ? domain_length - 1 : domain_length;
+  *use = SidTypeUser;
+  LocalFree(known);
+  return fits ? TRUE : Refuse(ERROR_INSUFFICIENT_BUFFER);
+}
+
+BOOL WINAPI FakeLookupSid(LPCWSTR, PSID sid, LPWSTR name, LPDWORD name_units, LPWSTR domain, LPDWORD domain_units, PSID_NAME_USE use) {
+  const FakeAccount* found = nullptr;
+  for (const auto& entry : fakeAccounts) {
+    PSID known = nullptr;
+    if (!ConvertStringSidToSidW(entry.sid, &known)) return FALSE;
+    if (EqualSid(sid, known)) found = &entry;
+    LocalFree(known);
+  }
+  if (!found) return Refuse(ERROR_NONE_MAPPED);
+  const DWORD name_length = static_cast<DWORD>(found->user.size() + 1);
+  const DWORD domain_length = static_cast<DWORD>(found->domain.size() + 1);
+  *use = SidTypeUser;
+  if (!name || *name_units < name_length || !domain || *domain_units < domain_length) {
+    *name_units = name_length;
+    *domain_units = domain_length;
+    return Refuse(ERROR_INSUFFICIENT_BUFFER);
+  }
+  std::memcpy(name, found->user.c_str(), Units(found->user));
+  std::memcpy(domain, found->domain.c_str(), Units(found->domain));
+  *name_units = name_length - 1;
+  *domain_units = domain_length - 1;
+  return TRUE;
+}
+
+}  // namespace
+
+#define OpenSCManagerW FakeOpenManager
+#define OpenServiceW FakeOpenService
+#define CreateServiceW FakeCreateService
+#define StartServiceW FakeStartService
+#define DeleteService FakeDeleteService
+#define ControlService FakeControl
+#define QueryServiceConfigW FakeQueryConfig
+#define QueryServiceConfig2W FakeQueryConfig2
+#define QueryServiceStatusEx FakeQueryStatus
+#define QueryServiceObjectSecurity FakeQuerySecurity
+#define ChangeServiceConfigW FakeChangeConfig
+#define ChangeServiceConfig2W FakeChangeConfig2
+#define GetSecurityInfo FakeGetSecurity
+#define SetSecurityInfo FakeSetSecurity
+#define GetComputerNameW FakeComputerName
+#define LookupAccountNameW FakeLookupName
+#define LookupAccountSidW FakeLookupSid
+// The product also has a Node function with this name. Both are overloads of the
+// replacement, so its own references and the service manager calls still resolve.
+#define CloseServiceHandle FakeCloseHandle
+#pragma push_macro("NAPI_MODULE")
+#undef NAPI_MODULE
+#define NAPI_MODULE(module, initializer)
+#include "../src/addon.cc"
+#pragma pop_macro("NAPI_MODULE")
+
+namespace {
+
+bool FixtureNumber(napi_env env, napi_value object, const char* name, DWORD* result) {
+  napi_value value;
+  uint32_t number = 0;
+  bool present = false;
+  if (napi_has_named_property(env, object, name, &present) != napi_ok || !present) return true;
+  if (napi_get_named_property(env, object, name, &value) != napi_ok ||
+      napi_get_value_uint32(env, value, &number) != napi_ok) return false;
+  *result = number;
+  return true;
+}
+
+// reset(roles, accountName): a service as CreateServiceW leaves it, and its handle.
+napi_value ResetFakeService(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  InventoryRoles roles{};
+  std::string account;
+  if (!InventoryArgs(env, info, 2, args) || !InventoryRolesArg(env, args[0], &roles) ||
+      !InventoryString(env, args[1], &account)) {
+    Throw(env, "ERR_SERVICE_FIXTURE", "invalid fixture service");
+    return nullptr;
+  }
+  fake = FakeService();
+  fake.binary = L"C:\\fixture\\shawl.exe run --name GJCRemoteBot";
+  fake.account = Wide(account);
+  fake.display = L"GJCRemoteBot";
+  // Before protection the DACL is not the product's: one entry, not protected.
+  PSID owner = nullptr;
+  std::vector<uint8_t> acl(256);
+  auto* dacl = reinterpret_cast<PACL>(acl.data());
+  const bool stored = ConvertStringSidToSidW(L"S-1-5-32-544", &owner) &&
+      InitializeAcl(dacl, static_cast<DWORD>(acl.size()), ACL_REVISION) &&
+      AddAccessAllowedAce(dacl, ACL_REVISION, SERVICE_ALL_ACCESS, owner) &&
+      StoreSecurity(owner, dacl, false);
+  if (owner) LocalFree(owner);
+  if (!stored) {
+    Throw(env, "ERR_SERVICE_FIXTURE", "fixture security failed");
+    return nullptr;
+  }
+  auto* handle = new Win32ServiceHandle();
+  handle->manager = FakeHandle();
+  handle->service = FakeHandle();
+  handle->roles = roles;
+  handle->service_role = "bot";
+  handle->name = "GJCRemoteBot";
+  handle->mutable_access = true;
+  handle->created_unmarked = true;
+  return WrapWin32ServiceHandle(env, handle);
+}
+
+// configure({ state, pid, stopError, stopPid, stopChangesConfig, refuseLevel, ignoreLevel }, [states])
+napi_value ConfigureFakeService(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  size_t count = 2;
+  DWORD changes = 0;
+  uint32_t length = 0;
+  bool valid = napi_get_cb_info(env, info, &count, args, nullptr, nullptr) == napi_ok && count == 2 &&
+      FixtureNumber(env, args[0], "state", &fake.state) && FixtureNumber(env, args[0], "pid", &fake.pid) &&
+      FixtureNumber(env, args[0], "stopError", &fake.stop_error) && FixtureNumber(env, args[0], "stopPid", &fake.stop_pid) &&
+      FixtureNumber(env, args[0], "stopChangesConfig", &changes) && FixtureNumber(env, args[0], "refuseLevel", &fake.refuse_level) &&
+      FixtureNumber(env, args[0], "ignoreLevel", &fake.ignore_level) &&
+      napi_get_array_length(env, args[1], &length) == napi_ok;
+  fake.stop_changes_config = changes != 0;
+  std::vector<DWORD> states;
+  for (uint32_t index = 0; valid && index < length; ++index) {
+    napi_value value;
+    uint32_t state = 0;
+    valid = napi_get_element(env, args[1], index, &value) == napi_ok && napi_get_value_uint32(env, value, &state) == napi_ok;
+    states.push_back(state);
+  }
+  fake.states_after_stop = states;
+  if (!valid) Throw(env, "ERR_SERVICE_FIXTURE", "invalid fixture configuration");
+  return nullptr;
+}
+
+napi_value ReadFakeService(napi_env env, napi_callback_info) {
+  napi_value result;
+  napi_create_object(env, &result);
+  ServiceSetString(env, result, "description", Utf8(fake.description));
+  ServiceSetUint32(env, result, "stops", fake.stops);
+  return result;
+}
+
+// plan(roles, applicationFingerprint, phase): the production planner for the fake launch.
+napi_value PlanFakeService(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  InventoryRoles roles{};
+  std::string application, phase;
+  Win32ServiceLaunch launch;
+  Win32ServiceSnapshot snapshot;
+  launch.command_line = fake.binary;
+  if (!InventoryArgs(env, info, 3, args) || !InventoryRolesArg(env, args[0], &roles) ||
+      !InventoryString(env, args[1], &application) || !InventoryString(env, args[2], &phase) ||
+      !BuildWin32PlannedServiceSnapshot("GJCRemoteBot", "bot", roles, launch, application, phase, &snapshot)) {
+    Throw(env, "ERR_SERVICE_FIXTURE", "fixture plan failed");
+    return nullptr;
+  }
+  return Win32ServiceResourceDescriptorValue(env, "GJCRemoteBot", "bot", snapshot);
+}
+
+napi_value InitWindowsServiceFixture(napi_env env, napi_value exports) {
+  // Captures the intrinsics of the production argument parsers. Its exports stay private.
+  napi_value initialized;
+  if (napi_create_object(env, &initialized) != napi_ok || Init(env, initialized) == nullptr) return nullptr;
+  napi_property_descriptor methods[] = {
+    {"reset", nullptr, ResetFakeService, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"configure", nullptr, ConfigureFakeService, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"read", nullptr, ReadFakeService, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"plan", nullptr, PlanFakeService, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"query", nullptr, QueryWin32Service, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"protect", nullptr, ProtectWin32Service, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"setStartType", nullptr, SetWin32ServiceStartType, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"setFailureActions", nullptr, SetWin32ServiceFailureActions, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"setFailureFlag", nullptr, SetWin32ServiceFailureActionsFlag, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"stop", nullptr, StopWin32Service, nullptr, nullptr, nullptr, napi_default, nullptr},
+  };
+  napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods);
+  return exports;
+}
+NAPI_MODULE(NODE_GYP_MODULE_NAME, InitWindowsServiceFixture)
+}  // namespace

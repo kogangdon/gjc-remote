@@ -41,6 +41,8 @@ function createHost(component) {
   if (component === 'daemon') scm.targetFingerprint = serviceDaemonTargetFingerprint({ botWsUrl: 'ws://127.0.0.1:7711', hostId: 'joined-host' });
   // The application starts after the wrapper reports running and ends after it.
   scm.child = { delay: 1, lingers: 1 };
+  // The wrapper reports a stop only some queries after it has taken the request.
+  scm.lateStop = 3;
   const host = { component, target, configuration, serviceKey, store, scm, env, steps: [], refuse: null, now: 1_000_000 };
   const external = new Set();
   const identity = (fileId) => ({ profile: 'config', kind: 'win32-service-object-v1', volumeSerial: '0123456789abcdef',

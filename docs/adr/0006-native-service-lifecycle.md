@@ -1179,6 +1179,15 @@ against a real SCM yet.**
   the planned state of a launch whose planned trial is the declared one.
 - Shawl reports its service as running before it starts the child. The trial tree is
   captured only after the child epoch is known.
+- The preshutdown timeout is planned as 180000 ms and set before the ownership marker,
+  because the Windows default depends on the build. Shawl does not accept that control,
+  so the value has no runtime effect.
+- A service account has one spelling in every fingerprint, the one that the planner
+  resolves from the role SID. The SCM can report a local account as `.\user`.
+- `stopping/observed` means that the service has taken the stop request. The same
+  process may still be reported as running, because Shawl reports the stop from another
+  thread. Only the end of every captured process proves quiescence. A later `recover`
+  of an installed service in that state is refused with `SERVICE_PENDING`.
 
 ### Controller loss and reboot
 

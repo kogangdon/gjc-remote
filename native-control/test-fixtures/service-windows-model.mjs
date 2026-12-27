@@ -97,7 +97,7 @@ export function serviceResourceDescriptor(component, serviceKey, launch, applica
     failureActionsOnNonCrashFailures: false, failureActions: actions,
     failurePolicy: phase === 'final' ? policyFinal : 'none',
     serviceSidType: 1, requiredPrivileges: [], triggerCount: 0,
-    preshutdownTimeout: 0, securitySha256: hash('acl'), aclMatches: true,
+    preshutdownTimeout: 180_000, securitySha256: hash('acl'), aclMatches: true,
     accountMatchesRole: true,
     runtimeFingerprint: null,
   };
@@ -117,6 +117,9 @@ export class FakeWindowsNative {
     this.child = null; this.childProcess = null; this.childOpens = 0; this.configDrift = null;
     this.stopPendingMode = stopPending; this.stopPendingPolls = stopPendingPolls; this.stopPendingActive = false; this.stopAckWrites = stopAckWrites;
     this.mutateOnMutateOpen = mutateOnMutateOpen;
+    // Queries after a stop request that still see the service running, as with Shawl,
+    // which reports the stop from another thread. Null keeps the older direct answers.
+    this.lateStop = null; this.lateStopActive = false;
     this.boot = 'win32:1'; this.service = existing === null ? null : this.normalize(existing); this.process = null; this.nextPid = 5000;
     // Native log observer model: append-only wrapper/child logs, a boot tick
     // clock, and cursor sets built through the shared envelope.
@@ -138,7 +141,7 @@ export class FakeWindowsNative {
   }
 
   normalize(value) {
-    const normalized = { serviceType: 0x10, errorControl: 1, tagId: 0, loadOrderGroup: '', dependencies: [], accountName: value.serviceRole, displayName: value.name, delayedAutoStart: false, failureResetPeriod: 0, failureRebootMessage: '', failureCommand: '', failureActionsOnNonCrashFailures: false, serviceSidType: 1, requiredPrivileges: [], triggerCount: 0, preshutdownTimeout: 0, securitySha256: hash('acl'), aclMatches: true, accountMatchesRole: true, ...value, runtime: { controlsAccepted: 0, win32ExitCode: 0, serviceExitCode: 0, checkpoint: 0, waitHint: 0, serviceFlags: 0, ...value.runtime } };
+    const normalized = { serviceType: 0x10, errorControl: 1, tagId: 0, loadOrderGroup: '', dependencies: [], accountName: value.serviceRole, displayName: value.name, delayedAutoStart: false, failureResetPeriod: 0, failureRebootMessage: '', failureCommand: '', failureActionsOnNonCrashFailures: false, serviceSidType: 1, requiredPrivileges: [], triggerCount: 0, preshutdownTimeout: 180_000, securitySha256: hash('acl'), aclMatches: true, accountMatchesRole: true, ...value, runtime: { controlsAccepted: 0, win32ExitCode: 0, serviceExitCode: 0, checkpoint: 0, waitHint: 0, serviceFlags: 0, ...value.runtime } };
     delete normalized.runtimeFingerprint;
     return normalized;
   }
@@ -186,7 +189,14 @@ export class FakeWindowsNative {
     return this.service === null ? null : { name, access };
   }
   close_win32_service(handle) { this.call('close_win32_service', [handle]); return this.result(0); }
-  query_win32_service(handle) { this.call('query_win32_service', [handle]); return this.snapshot(); }
+  query_win32_service(handle) {
+    this.call('query_win32_service', [handle]);
+    if (this.lateStopActive && this.process !== null) {
+      if (this.lateStop > 0) this.lateStop -= 1;
+      else { this.process = null; this.service.runtime = { ...this.service.runtime, state: 'stopped', processId: 0, startTime: '', fingerprint: hash('runtime') }; }
+    }
+    return this.snapshot();
+  }
   plan_win32_service_resource(name, serviceRole, launch, applicationManifestFingerprint, phase, nativeRoles) {
     this.call('plan_win32_service_resource', [...arguments]);
     const descriptor = serviceResourceDescriptor(this.component, this.serviceKey, launch, applicationManifestFingerprint, phase, this.configuration);
@@ -195,13 +205,13 @@ export class FakeWindowsNative {
   create_win32_service_disabled(name, serviceRole, launch, servicePassword, nativeRoles) {
     this.call('create_win32_service_disabled', [...arguments]);
     this.launch = launch;
-    this.service = { ...serviceResourceDescriptor(this.component, this.serviceKey, launch, hex('0'), 'trial', this.configuration), startType: 'disabled', description: '', runtime: { state: 'stopped', controlsAccepted: 0, win32ExitCode: 0, serviceExitCode: 0, checkpoint: 0, waitHint: 0, processId: 0, serviceFlags: 0, fingerprint: hash('runtime') } };
+    this.service = { ...serviceResourceDescriptor(this.component, this.serviceKey, launch, hex('0'), 'trial', this.configuration), startType: 'disabled', description: '', preshutdownTimeout: 10_000, runtime: { state: 'stopped', controlsAccepted: 0, win32ExitCode: 0, serviceExitCode: 0, checkpoint: 0, waitHint: 0, processId: 0, serviceFlags: 0, fingerprint: hash('runtime') } };
     // The published native capability returns its opaque handle directly,
     // without a writes property. Keep physical model effects separate.
     this.writes += 1;
     return { name };
   }
-  protect_win32_service(handle, config, runtime, description) { this.call('protect_win32_service', [handle, config, runtime, description]); this.service.description = description; return this.result(1); }
+  protect_win32_service(handle, config, runtime, description) { this.call('protect_win32_service', [handle, config, runtime, description]); this.service.preshutdownTimeout = 180_000; this.service.description = description; return this.result(3); }
   set_win32_service_marker(handle, config, runtime, description) { this.call('set_win32_service_marker', [handle, config, runtime, description]); this.service.description = description; return this.result(1); }
   configure_win32_service_launch(handle, config, runtime, launch) {
     this.call('configure_win32_service_launch', [...arguments].slice(1)); this.launch = launch; this.service.binaryPath = serializeWindowsCommandLine(buildWindowsShawlArgv({ component: this.component, serviceKey: this.serviceKey, launch })); this.service.runtimeFingerprint = null; return this.result(1);
@@ -284,6 +294,7 @@ export class FakeWindowsNative {
   close_service_handle(handle) { this.call('close_service_handle', [handle]); handle.closed = true; return this.result(0); }
   stop_win32_service(handle, config, runtime) {
     this.call('stop_win32_service', [handle, config, runtime]);
+    if (this.lateStop !== null) { this.lateStopActive = true; return this.result(1, this.snapshot()); }
     if (this.stopPendingMode) { this.stopPendingActive = true; this.service.runtime = { ...this.service.runtime, state: 'stop-pending' }; return this.result(this.stopAckWrites, { tree: 'survivor', forced: false, terminated: 0 }); }
     if (!this.retainTree) { this.process = null; this.service.runtime = { ...this.service.runtime, state: 'stopped', processId: 0, startTime: '', fingerprint: hash('runtime') }; }
     return this.result(1, { tree: this.retainTree ? 'survivor' : 'empty', forced: false, terminated: this.retainTree ? 0 : 1 });
