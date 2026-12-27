@@ -43,6 +43,8 @@ const RESERVED_PREFIXES = Object.freeze(['GJC_REMOTE_', 'NODE_', 'BUN_']);
 const RESERVED_KEYS = new Set([
   'HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'GJC_CODING_AGENT_DIR', 'PI_CODING_AGENT_DIR',
 ]);
+// Settings of the bot itself that share the launch prefix. Exact names only.
+const OPERATOR_KEYS = new Set(['GJC_REMOTE_REQUIRE_ALLOWLIST', 'GJC_REMOTE_DEBUG']);
 const COMMON_HASH_KEYS = Object.freeze([
   'GJC_REMOTE_SUPERVISOR_SHA256', 'GJC_REMOTE_RUNTIME_SHA256',
   'GJC_REMOTE_ENTRYPOINT_SHA256', 'GJC_REMOTE_BOOTSTRAP_SHA256',
@@ -256,11 +258,15 @@ export function validateServiceDotenvEntries(parsed, env) {
     const value = parsed[key];
     if (!DOTENV_KEY.test(key) || typeof value !== 'string') refuse('config-invalid');
     const upper = key.toUpperCase();
-    if (RESERVED_KEYS.has(upper) || RESERVED_PREFIXES.some((prefix) => upper.startsWith(prefix))) {
+    if (!OPERATOR_KEYS.has(key) &&
+        (RESERVED_KEYS.has(upper) || RESERVED_PREFIXES.some((prefix) => upper.startsWith(prefix)))) {
       refuse('config-reserved-key');
     }
     const inherited = env[key];
-    if (inherited !== undefined && inherited !== value) refuse('inherited-env-conflict');
+    // The shipped example leaves CHANNELS_CONFIG empty, which means unset. The
+    // launch value is already in the environment and is never overwritten.
+    const unset = key === 'CHANNELS_CONFIG' && value === '';
+    if (inherited !== undefined && inherited !== value && !unset) refuse('inherited-env-conflict');
     entries.push(Object.freeze([key, value]));
   }
   return Object.freeze(entries);

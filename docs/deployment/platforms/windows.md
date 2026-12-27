@@ -471,8 +471,11 @@ producer never creates, copies, or relaxes them:
 - `<workingDirectory>\.env`: the component effective configuration. Keys
   with the `GJC_REMOTE_`, `NODE_`, or `BUN_` prefix and
   HOME/USERPROFILE/XDG_CONFIG_HOME/`GJC_CODING_AGENT_DIR`/`PI_CODING_AGENT_DIR`
-  are refused, as is a bot `CHANNELS_CONFIG` that conflicts with the
+  are refused, except the two bot settings `GJC_REMOTE_REQUIRE_ALLOWLIST` and
+  `GJC_REMOTE_DEBUG`. A bot `CHANNELS_CONFIG` must be absent, empty or equal to the
   configured value. A daemon `.env` must define `HOST_ID` and `BOT_WS_URL`.
+  Releases up to `v0.4.0-rc.16` contain an older start guard: it refuses those two
+  settings and an empty `CHANNELS_CONFIG`, so remove these lines for such a release.
 - `<workingDirectory>\service-authority.json`: the declared service-scope
   catalog (daemon: including the provisioned service SDK profile root).
 - Daemon only: `<workingDirectory>\runtime-config\.bunfig.toml`, one

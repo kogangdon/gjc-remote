@@ -514,6 +514,35 @@ test('dotenv policy refuses reserved selectors and inherited conflicts, acceptin
   assert.deepEqual(validateServiceDotenvEntries({ B: '2', A: 'x' }, { A: 'x' }), [['A', 'x'], ['B', '2']]);
 });
 
+test('dotenv policy accepts the shipped bot example and keeps every launch key reserved', () => {
+  const channels = 'C:\\GJC\\config\\channels.json';
+  const example = readFileSync(join(packageRoot, '..', 'bot', '.env.example'));
+  const parsed = dotenv.parse(example);
+  // Both lines are part of the shipped file; without them this test proves nothing.
+  assert.equal(parsed.CHANNELS_CONFIG, '');
+  assert.equal(parsed.GJC_REMOTE_REQUIRE_ALLOWLIST, '1');
+  const entries = validateServiceDotenvEntries(parsed, { CHANNELS_CONFIG: channels });
+  assert.deepEqual(Object.fromEntries(entries), parsed);
+
+  // The guard accepts the same bytes, and the launch still decides the channel map path.
+  const input = fixture('bot');
+  input.selfConfig.bytes = Buffer.from(example);
+  input.env.GJC_REMOTE_EFFECTIVE_CONFIG_FINGERPRINT = serviceEffectiveConfigFingerprint({ component: 'bot', serviceKey: 'bot', entries });
+  assert.deepEqual(evaluateServiceBootstrap(input).entries, entries);
+  assert.equal(input.env.CHANNELS_CONFIG, channels);
+
+  for (const key of Object.keys(fixture('daemon').env).filter((name) => name.startsWith('GJC_REMOTE_'))) {
+    assert.throws(() => validateServiceDotenvEntries({ [key]: 'x' }, {}), refusal('config-reserved-key'), key);
+  }
+  // Only the exact names are settings.
+  for (const key of ['gjc_remote_debug', 'GJC_REMOTE_DEBUG_X', 'GJC_REMOTE_REQUIRE_ALLOWLIST_X']) {
+    assert.throws(() => validateServiceDotenvEntries({ [key]: 'x' }, {}), refusal('config-reserved-key'), key);
+  }
+  // Empty means unset only for the channel map path, which the launch always supplies.
+  assert.throws(() => validateServiceDotenvEntries({ A: '' }, { A: 'y' }), refusal('inherited-env-conflict'));
+  assert.throws(() => validateServiceDotenvEntries({ CHANNELS_CONFIG: 'C:\\other.json' }, { CHANNELS_CONFIG: channels }), refusal('inherited-env-conflict'));
+});
+
 test('effective config fingerprint is domain-separated, order-strict and component-bound', () => {
   const entries = [['A', '1'], ['B', 'two']];
   const fingerprint = serviceEffectiveConfigFingerprint({ component: 'bot', serviceKey: 'bot', entries });
