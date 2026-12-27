@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recorded service configurations. It is now compared with the planned one.
 - An uninstall refuses a stopped or changed service before it writes anything, and
   `status` reports a removed service as absent.
+- A bot `.env` made from the shipped example was refused, because it contains
+  `GJC_REMOTE_REQUIRE_ALLOWLIST`, `GJC_REMOTE_DEBUG` and an empty `CHANNELS_CONFIG`.
+  These are now accepted. The launch still decides the channel map path, so every
+  `DOTENV_` option is refused in the file and in the service environment. The start
+  guard is part of the release, so this needs a new release.
 - Tested only with a fake SCM. A real install is still expected to stop at the
   preshutdown timeout, which needs a new native build. `update` is still refused.
 

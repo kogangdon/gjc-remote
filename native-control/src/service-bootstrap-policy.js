@@ -39,10 +39,12 @@ const HEX = /^[0-9a-f]{64}$/;
 const DAEMON_KEY = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?-[0-9a-f]{64}$/;
 const DOTENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WINDOWS_ABSOLUTE = /^[A-Za-z]:\\(?:[^\\/:*?"<>|\u0000-\u001f]+\\)*[^\\/:*?"<>|\u0000-\u001f]+$/;
-const RESERVED_PREFIXES = Object.freeze(['GJC_REMOTE_', 'NODE_', 'BUN_']);
+const RESERVED_PREFIXES = Object.freeze(['GJC_REMOTE_', 'NODE_', 'BUN_', 'DOTENV_']);
 const RESERVED_KEYS = new Set([
   'HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'GJC_CODING_AGENT_DIR', 'PI_CODING_AGENT_DIR',
 ]);
+// Settings of the bot itself that share the launch prefix. Exact names only.
+const OPERATOR_KEYS = new Set(['GJC_REMOTE_REQUIRE_ALLOWLIST', 'GJC_REMOTE_DEBUG']);
 const COMMON_HASH_KEYS = Object.freeze([
   'GJC_REMOTE_SUPERVISOR_SHA256', 'GJC_REMOTE_RUNTIME_SHA256',
   'GJC_REMOTE_ENTRYPOINT_SHA256', 'GJC_REMOTE_BOOTSTRAP_SHA256',
@@ -256,11 +258,15 @@ export function validateServiceDotenvEntries(parsed, env) {
     const value = parsed[key];
     if (!DOTENV_KEY.test(key) || typeof value !== 'string') refuse('config-invalid');
     const upper = key.toUpperCase();
-    if (RESERVED_KEYS.has(upper) || RESERVED_PREFIXES.some((prefix) => upper.startsWith(prefix))) {
+    if (!OPERATOR_KEYS.has(key) &&
+        (RESERVED_KEYS.has(upper) || RESERVED_PREFIXES.some((prefix) => upper.startsWith(prefix)))) {
       refuse('config-reserved-key');
     }
     const inherited = env[key];
-    if (inherited !== undefined && inherited !== value) refuse('inherited-env-conflict');
+    // The shipped example leaves CHANNELS_CONFIG empty, which means unset. The
+    // launch value is already in the environment and is never overwritten.
+    const unset = key === 'CHANNELS_CONFIG' && value === '';
+    if (inherited !== undefined && inherited !== value && !unset) refuse('inherited-env-conflict');
     entries.push(Object.freeze([key, value]));
   }
   return Object.freeze(entries);
@@ -321,6 +327,9 @@ function validateRuntime(component, env, runtime) {
 
 function validateEnvironment(component, env, bootstrapPath) {
   for (const key of ['NODE_OPTIONS', 'NODE_PATH']) if (envString(env, key) !== '') refuse('environment-policy');
+  // The application loads dotenv again after this guard. An inherited option could
+  // make that load read another file or overwrite the launch values.
+  if (Object.keys(env).some((key) => key.toUpperCase().startsWith('DOTENV_'))) refuse('environment-policy');
   const home = envString(env, 'HOME');
   if (!WINDOWS_ABSOLUTE.test(home) || envString(env, 'USERPROFILE') !== home) refuse('home-policy');
   for (const key of COMMON_HASH_KEYS) if (!HEX.test(envString(env, key))) refuse('environment-policy');

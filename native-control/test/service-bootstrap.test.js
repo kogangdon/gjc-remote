@@ -514,6 +514,46 @@ test('dotenv policy refuses reserved selectors and inherited conflicts, acceptin
   assert.deepEqual(validateServiceDotenvEntries({ B: '2', A: 'x' }, { A: 'x' }), [['A', 'x'], ['B', '2']]);
 });
 
+test('dotenv policy accepts the shipped bot example and keeps every launch key reserved', () => {
+  const channels = 'C:\\GJC\\config\\channels.json';
+  const example = readFileSync(join(packageRoot, '..', 'bot', '.env.example'));
+  const parsed = dotenv.parse(example);
+  // Both lines are part of the shipped file; without them this test proves nothing.
+  assert.equal(parsed.CHANNELS_CONFIG, '');
+  assert.equal(parsed.GJC_REMOTE_REQUIRE_ALLOWLIST, '1');
+  const entries = validateServiceDotenvEntries(parsed, { CHANNELS_CONFIG: channels });
+  assert.deepEqual(Object.fromEntries(entries), parsed);
+
+  // The guard accepts the same bytes.
+  const input = fixture('bot');
+  input.selfConfig.bytes = Buffer.from(example);
+  input.env.GJC_REMOTE_EFFECTIVE_CONFIG_FINGERPRINT = serviceEffectiveConfigFingerprint({ component: 'bot', serviceKey: 'bot', entries });
+  assert.deepEqual(evaluateServiceBootstrap(input).entries, entries);
+  // The later dotenv load keeps the launch path, unless an override option reaches it.
+  const loaded = { ...input.env };
+  dotenv.populate(loaded, parsed);
+  assert.equal(loaded.CHANNELS_CONFIG, channels);
+  dotenv.populate(loaded, parsed, { override: true });
+  assert.equal(loaded.CHANNELS_CONFIG, '');
+  for (const key of ['DOTENV_CONFIG_OVERRIDE', 'DOTENV_CONFIG_PATH', 'dotenv_config_override', 'DOTENV_KEY']) {
+    assert.throws(() => validateServiceDotenvEntries({ [key]: 'false' }, {}), refusal('config-reserved-key'), key);
+    const inherited = fixture('bot');
+    inherited.env[key] = '';
+    assert.throws(() => evaluateServiceBootstrap(inherited), refusal('environment-policy'), key);
+  }
+
+  for (const key of Object.keys(fixture('daemon').env).filter((name) => name.startsWith('GJC_REMOTE_'))) {
+    assert.throws(() => validateServiceDotenvEntries({ [key]: 'x' }, {}), refusal('config-reserved-key'), key);
+  }
+  // Only the exact names are settings.
+  for (const key of ['gjc_remote_debug', 'GJC_REMOTE_DEBUG_X', 'GJC_REMOTE_REQUIRE_ALLOWLIST_X']) {
+    assert.throws(() => validateServiceDotenvEntries({ [key]: 'x' }, {}), refusal('config-reserved-key'), key);
+  }
+  // Empty means unset only for the channel map path, which the launch always supplies.
+  assert.throws(() => validateServiceDotenvEntries({ A: '' }, { A: 'y' }), refusal('inherited-env-conflict'));
+  assert.throws(() => validateServiceDotenvEntries({ CHANNELS_CONFIG: 'C:\\other.json' }, { CHANNELS_CONFIG: channels }), refusal('inherited-env-conflict'));
+});
+
 test('effective config fingerprint is domain-separated, order-strict and component-bound', () => {
   const entries = [['A', '1'], ['B', 'two']];
   const fingerprint = serviceEffectiveConfigFingerprint({ component: 'bot', serviceKey: 'bot', entries });

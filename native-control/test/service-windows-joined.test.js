@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { after, test } from 'node:test';
 import { serviceDaemonTargetFingerprint } from '@gjc-remote/shared/service-startup-observation';
 import { serviceKeyForTarget } from '@gjc-remote/shared/service-lifecycle-envelope';
@@ -21,7 +22,9 @@ const [{ createWindowsHostOperationFactory }, { productionLifecycle }, { createW
 const release = buildSignedRelease(installation, { platform: 'win32', applicationSequence: 1, shawlSequence: 1, windowsBootstrap: true });
 
 const SERVICES = {
-  bot: { target: { component: 'bot' }, configuration: botConfiguration, env: 'DISCORD_TOKEN=modeled\n' },
+  // The shipped example must pass the configuration check. A real bot still needs its values.
+  bot: { target: { component: 'bot' }, configuration: botConfiguration,
+    env: readFileSync(new URL('../../bot/.env.example', import.meta.url), 'utf8') },
   daemon: { target: { component: 'daemon', hostId: 'joined-host' }, configuration: daemonConfiguration,
     env: 'BOT_WS_URL=ws://127.0.0.1:7711\nHOST_ID=joined-host\n' },
 };
