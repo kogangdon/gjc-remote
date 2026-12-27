@@ -39,7 +39,7 @@ const HEX = /^[0-9a-f]{64}$/;
 const DAEMON_KEY = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?-[0-9a-f]{64}$/;
 const DOTENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WINDOWS_ABSOLUTE = /^[A-Za-z]:\\(?:[^\\/:*?"<>|\u0000-\u001f]+\\)*[^\\/:*?"<>|\u0000-\u001f]+$/;
-const RESERVED_PREFIXES = Object.freeze(['GJC_REMOTE_', 'NODE_', 'BUN_']);
+const RESERVED_PREFIXES = Object.freeze(['GJC_REMOTE_', 'NODE_', 'BUN_', 'DOTENV_']);
 const RESERVED_KEYS = new Set([
   'HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'GJC_CODING_AGENT_DIR', 'PI_CODING_AGENT_DIR',
 ]);
@@ -327,6 +327,9 @@ function validateRuntime(component, env, runtime) {
 
 function validateEnvironment(component, env, bootstrapPath) {
   for (const key of ['NODE_OPTIONS', 'NODE_PATH']) if (envString(env, key) !== '') refuse('environment-policy');
+  // The application loads dotenv again after this guard. An inherited option could
+  // make that load read another file or overwrite the launch values.
+  if (Object.keys(env).some((key) => key.toUpperCase().startsWith('DOTENV_'))) refuse('environment-policy');
   const home = envString(env, 'HOME');
   if (!WINDOWS_ABSOLUTE.test(home) || envString(env, 'USERPROFILE') !== home) refuse('home-policy');
   for (const key of COMMON_HASH_KEYS) if (!HEX.test(envString(env, key))) refuse('environment-policy');

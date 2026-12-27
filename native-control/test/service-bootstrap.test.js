@@ -524,12 +524,23 @@ test('dotenv policy accepts the shipped bot example and keeps every launch key r
   const entries = validateServiceDotenvEntries(parsed, { CHANNELS_CONFIG: channels });
   assert.deepEqual(Object.fromEntries(entries), parsed);
 
-  // The guard accepts the same bytes, and the launch still decides the channel map path.
+  // The guard accepts the same bytes.
   const input = fixture('bot');
   input.selfConfig.bytes = Buffer.from(example);
   input.env.GJC_REMOTE_EFFECTIVE_CONFIG_FINGERPRINT = serviceEffectiveConfigFingerprint({ component: 'bot', serviceKey: 'bot', entries });
   assert.deepEqual(evaluateServiceBootstrap(input).entries, entries);
-  assert.equal(input.env.CHANNELS_CONFIG, channels);
+  // The later dotenv load keeps the launch path, unless an override option reaches it.
+  const loaded = { ...input.env };
+  dotenv.populate(loaded, parsed);
+  assert.equal(loaded.CHANNELS_CONFIG, channels);
+  dotenv.populate(loaded, parsed, { override: true });
+  assert.equal(loaded.CHANNELS_CONFIG, '');
+  for (const key of ['DOTENV_CONFIG_OVERRIDE', 'DOTENV_CONFIG_PATH', 'dotenv_config_override', 'DOTENV_KEY']) {
+    assert.throws(() => validateServiceDotenvEntries({ [key]: 'false' }, {}), refusal('config-reserved-key'), key);
+    const inherited = fixture('bot');
+    inherited.env[key] = '';
+    assert.throws(() => evaluateServiceBootstrap(inherited), refusal('environment-policy'), key);
+  }
 
   for (const key of Object.keys(fixture('daemon').env).filter((name) => name.startsWith('GJC_REMOTE_'))) {
     assert.throws(() => validateServiceDotenvEntries({ [key]: 'x' }, {}), refusal('config-reserved-key'), key);
