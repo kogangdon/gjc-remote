@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Linux uninstall now checks the installed service before it opens its journal,
   so a stopped or changed service is refused without a write instead of blocking
   later operations.
+- The bot install may take 30 minutes to publish its release instead of 10. Every
+  other install keeps the 10 minutes. The real time has not been measured.
 
 ### Less repeated work in the Linux release inspection
 

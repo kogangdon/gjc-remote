@@ -98,7 +98,12 @@ Known limits of the implementation:
   edited bot is refused with `SERVICE_STALE` and nothing is written.
 - A host with a committed managed daemon is refused. A daemon whose installation
   was interrupted before its commit is not detected.
-- `install` accepts only an offline release.
+- `install` accepts only an offline release and may take up to 30 minutes to publish
+  it. The limit is checked between steps, so a long step can exceed it. An install
+  over the limit is refused and cannot be continued: files, and possibly the complete
+  release, stay on the host. If the limit passes while a file is being written, the
+  result is `SERVICE_MANUAL_CLEANUP`, otherwise
+  `SERVICE_ACQUISITION_DEADLINE_EXCEEDED`. The real time has not been measured.
 - An interrupted operation cannot be repaired, because `recover` does not support
   it yet. Depending on the step, the bot may still be running, or be stopped with
   its boot link in place. Do not delete store files to get past this.

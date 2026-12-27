@@ -2209,6 +2209,51 @@ test('fixed acquisition deadline closes the offline source and forbids later wor
   await harness.acquisition.close();
 });
 
+test('only an offline Linux bot release gets the longer fixed acquisition limit', async (t) => {
+  const timers = [];
+  let now = 1_000_000;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'setTimeout', (callback, milliseconds) => {
+    const timer = { callback, milliseconds, unref() { return this; } };
+    timers.push(timer);
+    return timer;
+  });
+  t.mock.method(globalThis, 'clearTimeout', () => {});
+  const { createLinuxBotAcquisitionInternal, createServiceAcquisition } = installation.acquisition;
+  const parts = (release, transactionOptions) => {
+    const modeled = modeledSession(release, transactionFor(release, transactionOptions));
+    return { session: modeled.session, native: modeledOfflineNative(release).native, source: release.source };
+  };
+  const linux = buildRelease();
+  // The last allowed and the first refused millisecond of both limits.
+  for (const [create, limit] of [[createLinuxBotAcquisitionInternal, 30 * 60_000], [createServiceAcquisition, 10 * 60_000]]) {
+    for (const [elapsed, allowed] of [[limit - 1, true], [limit, false]]) {
+      timers.length = 0;
+      const acquisition = create(parts(linux));
+      assert.deepEqual(timers.map((timer) => timer.milliseconds), [limit]);
+      now += elapsed;
+      if (allowed) await acquisition.readManifests();
+      else {
+        await assert.rejects(async () => acquisition.readManifests(),
+          acquisitionError('SERVICE_ACQUISITION_DEADLINE_EXCEEDED', 'read_service_acquisition_manifests', 2));
+      }
+      await acquisition.close();
+    }
+  }
+
+  const windows = buildRelease({ platform: 'win32' });
+  for (const invoke of [
+    () => createLinuxBotAcquisitionInternal(),
+    () => createLinuxBotAcquisitionInternal(parts(linux), 1),
+    () => createLinuxBotAcquisitionInternal({ ...parts(linux), timeoutMs: 1 }),
+    () => createLinuxBotAcquisitionInternal(parts(linux, { component: 'daemon' })),
+    () => createLinuxBotAcquisitionInternal(parts(windows)),
+    () => createLinuxBotAcquisitionInternal({ ...parts(linux), native: null, source: { kind: 'github-release', tag: 'v1.2.3' } }),
+  ]) {
+    assert.throws(invoke, (error) => error.code === 'SERVICE_ACQUISITION_INVALID' && error.operation === 'create_service_acquisition');
+  }
+});
+
 test('deadline crossing inside openArtifactAccess closes the acquired borrow before rejecting', async (t) => {
   const timers = [];
   t.mock.method(globalThis, 'setTimeout', (callback, milliseconds) => {

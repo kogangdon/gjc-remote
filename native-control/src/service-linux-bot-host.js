@@ -1,4 +1,4 @@
-import { createServiceAcquisition } from './service-acquisition.js';
+import { createLinuxBotAcquisitionInternal } from './service-acquisition.js';
 import { createServiceLifecycle } from './service-lifecycle.js';
 import { createLinuxBotServiceController } from './service-linux.js';
 import { createServiceStore, observeServiceCleanupOutcomeInternal } from './service-store.js';
@@ -46,7 +46,7 @@ export function createLinuxBotHost({
       store: createServiceStore({ native, roles, target, platform: 'linux', architecture: 'x64' }),
       createServiceController: controllerFor,
       acquisition: ({ session, native: sourceNative, source }) =>
-        createServiceAcquisition({ session, native: sourceNative, source }),
+        createLinuxBotAcquisitionInternal({ session, native: sourceNative, source }),
       planResource: ({ session, release }) => controllerFor({
         session, locks: session.handoffServiceControllerLocks(), request,
       }).planFirstInstallResource(release),
