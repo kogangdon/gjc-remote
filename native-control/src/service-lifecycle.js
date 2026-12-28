@@ -1419,12 +1419,19 @@ export class ServiceLifecycle {
         if (platform === 'linux' && (manual.present || startup.present)) fail(manual.present ? 'SERVICE_MANUAL_CLEANUP' : 'SERVICE_PENDING', 'status');
         return await this.#absentStatus(request, platform, architecture);
       }
-      // A committed uninstall is recorded absence. Like an empty store on Windows,
-      // it is reported from the protected records, without a query of the SCM.
+      // A committed uninstall is recorded absence, handled like an empty store: Windows
+      // reports it from the protected records without a query of the SCM, and Linux
+      // still asks systemd for the exact unit.
       const settled = journal.entries.at(-1);
-      if (platform === 'win32' && !manifest.present && !resource.present && !manual.present && !startup.present &&
+      if (!manifest.present && !resource.present && !manual.present && !startup.present &&
           journal.pending === null && settled?.phase === 'committed' && settled.final?.disposition === 'absent') {
         return await this.#absentStatus(request, platform, architecture);
+      }
+      // An unfinished first install has no manifest, so there is no recorded configuration
+      // to compare a Linux unit with. The request is valid; the open recovery is the answer.
+      if (platform === 'linux' && !manifest.present &&
+          (manual.present || journal.pending !== null || (settled && settled.phase !== 'committed'))) {
+        fail(manual.present ? 'SERVICE_MANUAL_CLEANUP' : 'SERVICE_PENDING', 'status');
       }
       const persistedConfiguration = manifest.present ? manifest.value.configuration : undefined;
       const statusRelease = manifest.present

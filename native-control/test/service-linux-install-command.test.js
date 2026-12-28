@@ -3,8 +3,12 @@ import { constants } from 'node:os';
 import test from 'node:test';
 import { serviceKeyForTarget } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { linuxServiceAbsenceArgv } from '../src/service-linux-absence-probe.js';
-import { linuxFirstInstallConditionsArgv, linuxFirstInstallShowArgv, linuxServiceShowArgv } from '../src/service-linux.js';
 import {
+  linuxBotMessagesArgv, linuxFirstInstallConditionsArgv, linuxFirstInstallShowArgv, linuxServiceShowArgv,
+} from '../src/service-linux.js';
+import {
+  createLinuxBotInvoke,
+  createLinuxBotInvokeForTest,
   createLinuxFirstInstallInvoke,
   createLinuxFirstInstallInvokeForTest,
   LINUX_FIRST_INSTALL_COMMAND_LIMITS as LIMITS,
@@ -323,6 +327,41 @@ test('timeouts, signals, buffer-kills and unknown delivery never turn PID alloca
     refusal(() => harness(() => raw).invoke(start()), { ambiguous: true });
     refusal(() => harness(() => raw).invoke(boundary()));
   }
+});
+
+test('the bot runner knows only the bot unit, and only it can stop a unit', () => {
+  const BOT = 'gjc-remote-bot.service';
+  const calls = [];
+  const invoke = createLinuxBotInvokeForTest((executable, argv, configuration) => {
+    calls.push({ argv: [executable, ...argv], configuration });
+    return completed();
+  });
+  const forBot = (argv, lines) => argv.map((value) => value.replaceAll(UNIT, BOT).replace('--lines=+257', `--lines=+${lines}`));
+  const trial = { bootId: 'linux:bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', unitName: BOT, invocationId: INVOCATION, mainPid: 4321, boundaryMs: 1_796_972_400_123 };
+  const messages = linuxBotMessagesArgv(trial, CURSOR);
+  for (const [argv, writes, timeout, maxBuffer] of [
+    [linuxFirstInstallShowArgv(BOT), 0, 5000, 64 * 1024], [linuxFirstInstallConditionsArgv(BOT), 0, 5000, 64 * 1024],
+    [linuxServiceAbsenceArgv(BOT), 0, 5000, 64 * 1024], [forBot(boundary()), 0, 5000, 64 * 1024],
+    [forBot(availability()), 0, 5000, 1024 * 1024], [forBot(evidence(), 2049), 0, 5000, 1024 * 1024],
+    [messages, 0, 5000, 1024 * 1024], [linuxBotMessagesArgv(trial, ''), 0, 5000, 1024 * 1024],
+    [reload(), 1, 5000, 64 * 1024], [[SYSTEMCTL, 'start', BOT], 1, 35_000, 64 * 1024], [[SYSTEMCTL, 'stop', BOT], 1, 45_000, 64 * 1024],
+  ]) {
+    assert.equal(invoke(argv).writes, writes, argv.join(' '));
+    assert.deepEqual(calls.at(-1).argv, [...argv]);
+    assert.deepEqual([calls.at(-1).configuration.timeout, calls.at(-1).configuration.maxBuffer], [timeout, maxBuffer], argv.join(' '));
+  }
+  const count = calls.length;
+  for (const argv of [
+    start(), [SYSTEMCTL, 'stop', UNIT], [SYSTEMCTL, 'restart', BOT], [SYSTEMCTL, 'kill', BOT], [SYSTEMCTL, 'stop', BOT, UNIT],
+    linuxFirstInstallShowArgv(UNIT), evidence(), forBot(evidence(), 257), messages.with(11, '--lines=+33'), messages.with(6, `--unit=${UNIT}`),
+    messages.with(4, '--output-fields=MESSAGE'), messages.with(9, '_PID=0'), [...messages.slice(0, 7), `--cursor=${CURSOR}`, '--lines=+1'],
+  ]) refusal(() => invoke(argv), { code: 'SERVICE_INVALID' });
+  assert.equal(calls.length, count);
+  refusal(() => harness().invoke(messages), { code: 'SERVICE_INVALID' });
+  const late = createLinuxBotInvokeForTest(() => launchRefused('ETIMEDOUT', { pid: 1234, signal: 'SIGKILL' }));
+  refusal(() => late([SYSTEMCTL, 'stop', BOT]), { ambiguous: true, errno: constants.errno.ETIMEDOUT });
+  refusal(() => createLinuxBotInvoke({}), { code: 'SERVICE_INVALID' });
+  if (process.platform !== 'linux' || process.getuid() !== 0) refusal(() => createLinuxBotInvoke(), { code: 'SERVICE_ACCESS_DENIED' });
 });
 
 test('throwing spawn and hostile/malformed error evidence are sanitized without guessing execution or errno', () => {

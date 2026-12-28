@@ -9,12 +9,16 @@ import { serialize } from 'node:v8';
 import {
   buildServiceArtifactBinding, buildServiceReferenceRecord, buildServiceReferenceSlot,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
+import { managedHostSetFingerprint } from '@gjc-remote/shared/mapping-envelope';
 import { canonicalJson, canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
 import { REQUEST_LIMITS } from '../src/service-cli.js';
 import { linuxBotInstallation } from '../src/service-linux-bot-installation.js';
-import { roles } from '../test-fixtures/service-linux-model.mjs';
+import { checkLinuxBotEnvironment } from '../src/service-linux-bot-preflight.js';
+import { createLinuxBotReadinessObserver } from '../src/service-linux-bot-readiness.js';
+import { baseClock, bootId, roles } from '../test-fixtures/service-linux-model.mjs';
 import {
-  botInstallationSlot, botInstallRequest, botUninstallRequest, createBotModel,
+  BOT_ENVIRONMENT, botConfiguration, botEvent, botInstallationSlot, botInstallRequest, botStatusRequest, botUninstallRequest,
+  createBotModel, environmentText, Systemd255Bot,
 } from '../test-fixtures/service-linux-bot-model.mjs';
 import { createPinnedDeploymentInstallation } from '../test-fixtures/pinned-deployment-installation.mjs';
 import { buildSignedRelease } from '../test-fixtures/service-release-model.mjs';
@@ -374,6 +378,462 @@ test('bot install reports an unconfirmed handle close in its receipt', async () 
   assert.equal(error.writes, model.writes());
 });
 
+async function status(model) {
+  const { writes, ...receipt } = await run(model, 'status', botStatusRequest());
+  assert.deepEqual([writes, model.writes(), model.systemd.commands], [0, 0, []]);
+  return Object.fromEntries(['ownership', 'service', 'activation', 'recovery', 'serviceGeneration'].map((key) => [key, receipt[key]]));
+}
+const ABSENT = { ownership: 'absent', service: 'missing', activation: 'disabled-not-startable', recovery: 'clean', serviceGeneration: 0 };
+
+test('bot status follows a host from empty over installed to removed without a write', async () => {
+  assert.deepEqual(await status(createBotModel(release)), ABSENT);
+  assert.deepEqual(await status(await installedBot()),
+    { ownership: 'owned', service: 'running', activation: 'enabled', recovery: 'clean', serviceGeneration: 1 });
+  const removing = await installedBot();
+  await uninstall(removing);
+  assert.deepEqual(await status(createBotModel(release, removing.save())), ABSENT);
+});
+
+test('bot status does not report absence while systemd still knows the unit', async () => {
+  const removing = await installedBot();
+  await uninstall(removing);
+  for (const model of [createBotModel(release), createBotModel(release, removing.save())]) {
+    model.systemd.change = (manager) => { manager.LoadState = 'loaded'; };
+    const error = await refusal(run(model, 'status', botStatusRequest()));
+    assert.deepEqual([error.writes, model.writes()], [0, 0]);
+  }
+});
+
+test('bot status after a failed install names the open recovery, not an invalid request', async () => {
+  for (const [arrange, code] of [
+    [({ systemd }) => { systemd.log = () => []; }, 'SERVICE_PENDING'],
+    [({ systemd }) => { systemd.change = (manager) => { if (systemd.process !== null) manager.UID = '1003'; }; }, 'SERVICE_PENDING'],
+    [({ systemd }) => { systemd.states = () => 'D'; }, 'SERVICE_MANUAL_CLEANUP'],
+  ]) {
+    const failed = createBotModel(release);
+    arrange(failed);
+    await refusal(install(failed));
+    assert.equal(records(failed).manual.present, code === 'SERVICE_MANUAL_CLEANUP');
+    const model = createBotModel(release, failed.save());
+    const error = await refusal(run(model, 'status', botStatusRequest()));
+    assert.deepEqual([error.code, error.writes, model.writes(), model.systemd.commands], [code, 0, 0, []]);
+  }
+});
+
+test('bot install works on a host whose journal has no record of the bot', async () => {
+  const model = createBotModel(release);
+  model.systemd.emptyJournal = true;
+  await install(model);
+  assert.equal(records(model).head, 'committed/observed');
+});
+
+test('the readiness observer reads all pages in one round and trusts no unread rest', async () => {
+  const observe = (messages, invoke = null) => {
+    const systemd = new Systemd255Bot();
+    systemd.process = { pid: 4001, invocation: '1'.repeat(32) };
+    for (const message of messages(systemd.process)) systemd.appendRuntimeJournal({ MESSAGE: message });
+    const observer = createLinuxBotReadinessObserver({ invoke: invoke ?? ((argv) => systemd.invoke(argv)),
+      configuration: botConfiguration, clock: () => baseClock });
+    const trial = { bootId, unitName: 'gjc-remote-bot.service', invocationId: systemd.process.invocation, mainPid: 4001,
+      boundaryMs: baseClock, preStartCursor: '' };
+    return { systemd, next: () => observer(trial) };
+  };
+  const several = observe((process) => [...Array(100).fill('text'), botEvent(process, 1)]);
+  assert.equal((await several.next()).connectivityObservation, 'last-observed-connected');
+  assert.equal(several.systemd.messageQueries, 4);
+
+  const full = observe((process) => [botEvent(process, 1), ...Array(2047).fill('text')]);
+  assert.equal(await full.next(), null);
+  assert.notEqual(await full.next(), null);
+
+  for (const result of [{ code: 1 }, { stderr: 'warning' }, { stdout: 'no JSON\n' }]) {
+    const failed = observe(() => [], () => ({ code: 0, stdout: '', stderr: '', writes: 0, ...result }));
+    await assert.rejects(failed.next(), { code: 'SERVICE_IO_FAILED', writes: 0, ambiguous: false });
+  }
+});
+
+test('the configuration check has the limits of the bot', () => {
+  const checked = (count, extra = {}) => {
+    const hosts = Array.from({ length: count }, (_, index) => `host-${index}`);
+    return checkLinuxBotEnvironment(
+      Buffer.from(environmentText({ ...BOT_ENVIRONMENT, HOST_TOKENS: hosts.map((host) => `${host}:token-${host}`).join(','), ...extra })),
+      { ...botConfiguration, expectedHostCount: count, expectedHostSetFingerprint: managedHostSetFingerprint(new Map(hosts.map((host) => [host, '']))) });
+  };
+  assert.equal(checked(16).hostIds.size, 16);
+  assert.throws(() => checked(17), { code: 'SERVICE_BOT_CONFIG_HOST_TOKENS' });
+  checked(1, { GJC_INVOKE_IDLE_TIMEOUT_MS: '86400000', GJC_INVOKE_HARD_CAP_MS: '86390000' });
+  for (const extra of [{ GJC_INVOKE_IDLE_TIMEOUT_MS: '86400001' }, { GJC_INVOKE_HARD_CAP_MS: '86390001' }]) {
+    assert.throws(() => checked(1, extra), { code: 'SERVICE_BOT_CONFIG_TIMEOUT' });
+  }
+});
+
+// [milliseconds after the start, message, changed journal fields]
+const CLOSED = { listener: 'closed', discord: 'disconnected', hosts: [] };
+const readyAt = (ms) => (process) => [[0, botEvent(process, 1, CLOSED)], [ms, botEvent(process, 2)]];
+const plain = (count) => Array.from({ length: count }, (_, index) => [0, `HostRegistry: refused connection ${index}`]);
+
+for (const [name, log] of [
+  ['at the last moment', readyAt(50_000)],
+  ['after a Discord reconnect', (process) => [[0, botEvent(process, 1)], [0, botEvent(process, 2, { discord: 'disconnected' })],
+    [2_000, botEvent(process, 3)]]],
+  ['between hundreds of other log lines', (process) => [...plain(300), [0, null], [0, [...Buffer.from('control \u0001')]],
+    [0, Array(4096).fill(255)], [0, 'warning:\tretry\u2028later\u2029'], [0, '{"level":"warn","event":"other"}'], [0, '{ no JSON'], [0, botEvent(process, 1)]]],
+]) {
+  test(`bot install accepts a bot that is ready ${name}`, async () => {
+    const model = createBotModel(release);
+    model.systemd.log = log;
+    await install(model);
+    assert.equal(records(model).head, 'committed/observed');
+  });
+}
+
+const forged = (process) => `HostRegistry: host 'desk' connected (${botEvent(process, 1)}, protocol 3)`;
+for (const [name, log, code] of [
+  ['is ready too late', readyAt(50_001), 'SERVICE_STARTUP_TIMEOUT'],
+  ['misses one host', (process) => [[0, botEvent(process, 1, { hosts: ['desk'] })]], 'SERVICE_STARTUP_TIMEOUT'],
+  ['has no Discord session', (process) => [[0, botEvent(process, 1, { discord: 'disconnected' })]], 'SERVICE_STARTUP_TIMEOUT'],
+  ['has no listener', (process) => [[0, botEvent(process, 1, { listener: 'closed' })]], 'SERVICE_STARTUP_TIMEOUT'],
+  ['writes no event', () => plain(3), 'SERVICE_STARTUP_TIMEOUT'],
+  ['only quotes an event in a log line', (process) => [[0, forged(process)]], 'SERVICE_STARTUP_TIMEOUT'],
+  ['lost a host again on the next journal page', (process) => [...plain(30), [0, botEvent(process, 1)],
+    [0, botEvent(process, 2, { hosts: ['desk'] })]], 'SERVICE_STARTUP_TIMEOUT'],
+  ['has its event from another process', (process) => [[0, botEvent(process, 1), { _PID: '4999' }]], 'SERVICE_STARTUP_TIMEOUT'],
+  ['has its event from another invocation', (process) => [[0, botEvent(process, 1), { _SYSTEMD_INVOCATION_ID: '9'.repeat(32) }]],
+    'SERVICE_STARTUP_TIMEOUT'],
+  ['skips an event', (process) => [[0, botEvent(process, 1, CLOSED)], [0, botEvent(process, 3)]], 'SERVICE_TRIAL_NOT_OBSERVED'],
+  ['repeats the event of another start', (process) => [[0, botEvent({ ...process, pid: 4999 }, 1)]], 'SERVICE_TRIAL_NOT_OBSERVED'],
+  ['writes a cut event', (process) => [[0, botEvent(process, 1).slice(0, 300)]], 'SERVICE_TRIAL_NOT_OBSERVED'],
+]) {
+  test(`bot install refuses a bot that ${name}`, async () => {
+    const model = createBotModel(release);
+    model.systemd.log = log;
+    const error = await refusal(install(model));
+    assert.deepEqual([error.code, error.ambiguous, error.writes], [code, false, model.writes()]);
+    const left = records(model);
+    assert.deepEqual([left.head, left.startup.present, left.manual.present], ['starting/intent', false, false]);
+    assert.deepEqual([model.systemd.commands, model.systemd.phase()], [['daemon-reload', 'start'], 'trial']);
+  });
+}
+
+for (const [name, states] of [
+  ['the process', (left) => (read) => read === 'facts' && left.count-- > 0],
+  ['the process tree', (left) => (read) => read === 'tree' && left.count-- > 0],
+  ['the control group', (left) => (read) => read === 'cgroup' && left.count-- > 0],
+]) {
+  test(`bot install repeats a first sample in which ${name} waits for the disk`, async () => {
+    const model = createBotModel(release);
+    const left = { count: 5 };
+    const waits = states(left);
+    model.systemd.states = (read) => (waits(read) ? 'D' : undefined);
+    await install(model);
+    assert.ok(left.count < 0);
+    assert.equal(records(model).head, 'committed/observed');
+  });
+}
+
+test('bot install waits until systemd has executed the runtime', async () => {
+  const model = createBotModel(release);
+  const { read_process_facts: read } = model.native;
+  let left = 3;
+  model.native = Object.freeze({ ...model.native, read_process_facts: (pid) => {
+    const facts = read(pid);
+    return facts !== null && left-- > 0 ? { ...facts, executable: '/usr/lib/systemd/systemd-executor', owner: 'uid:0' } : facts;
+  } });
+  await install(model);
+  assert.equal(records(model).head, 'committed/observed');
+});
+
+test('bot install gives up a start that stays in disk wait or becomes another process', async () => {
+  for (const arrange of [
+    ({ systemd }) => { systemd.states = () => 'D'; },
+    ({ systemd }) => {
+      let reads = 0;
+      systemd.states = () => {
+        reads += 1;
+        if (reads === 1) return 'D';
+        systemd.process.startTime = 'other';
+        return undefined;
+      };
+    },
+  ]) {
+    const model = createBotModel(release);
+    arrange(model);
+    const started = model.now;
+    const error = await refusal(install(model));
+    assert.deepEqual([error.ambiguous, error.writes, model.observed], [true, model.writes(), 0]);
+    assert.ok(model.now - started <= 3_000);
+    assert.equal(records(model).head, 'trial-start-intent/action');
+  }
+});
+
+test('a disk wait during the trial is no evidence and ends no healthy bot', async () => {
+  const model = createBotModel(release);
+  model.systemd.log = readyAt(1_000);
+  let left = 4;
+  model.systemd.states = () => (model.observed === 1 && left-- > 0 ? 'D' : undefined);
+  await install(model);
+  assert.ok(left < 0);
+  assert.equal(records(model).head, 'committed/observed');
+
+  for (const [change, code] of [
+    [() => {}, 'SERVICE_STARTUP_TIMEOUT'],
+    [(process) => { process.startTime = 'other'; }, 'SERVICE_TRIAL_NOT_OBSERVED'],
+  ]) {
+    const stuck = createBotModel(release);
+    stuck.systemd.log = readyAt(1_000);
+    stuck.systemd.states = () => {
+      if (stuck.observed === 0) return undefined;
+      change(stuck.systemd.process);
+      return 'D';
+    };
+    const error = await refusal(install(stuck));
+    assert.equal(error.code, code);
+    assert.equal(stuck.observed, 1);
+    assert.equal(records(stuck).startup.present, false);
+  }
+});
+
+test('a short disk wait of a ready bot does not end its install, a lasting one or another process does', async () => {
+  for (const every of [2, 3, 5]) {
+    const model = createBotModel(release);
+    let reads = 0;
+    model.systemd.states = () => (model.observed > 0 && ++reads % every === 0 ? 'D' : undefined);
+    await install(model);
+    assert.ok(reads > 32, `${reads} reads`);
+    assert.equal(records(model).head, 'committed/observed');
+  }
+  // From each of these reads on, so that every later check meets it once.
+  for (const from of [1, 9, 12, 21, 24]) {
+    for (const lasting of [true, false]) {
+      const model = createBotModel(release);
+      let reads = 0;
+      model.systemd.states = () => {
+        if (model.observed === 0 || ++reads < from) return undefined;
+        if (lasting || reads === from) return 'D';
+        // The repeated read finds a process that is awake, but not the trial process.
+        model.systemd.process.startTime = 'other';
+        return undefined;
+      };
+      const error = await refusal(install(model));
+      const left = records(model);
+      assert.equal(error.writes, model.writes());
+      assert.notEqual(left.head, 'committed/observed');
+      assert.ok(reads < from + 40, `${reads} reads`);
+      if (lasting) assert.ok(reads >= from + 9, `${reads} reads`);
+      else {
+        // After the startup receipt, a stale epoch also leaves a manual cleanup record.
+        assert.deepEqual([error.code, error.ambiguous, left.manual.present],
+          from === 1 ? ['SERVICE_TRIAL_NOT_OBSERVED', false, false] : ['SERVICE_STALE', false, true], `read ${from}`);
+      }
+    }
+  }
+});
+
+test('an install does not commit when its receipt expires during the last repeated reads', async () => {
+  const attempt = (expireAt) => {
+    const model = createBotModel(release);
+    let reads = 0;
+    model.systemd.states = () => {
+      if (model.observed === 0) return undefined;
+      reads += 1;
+      if (reads === expireAt) model.now = baseClock + 60_001;
+      return undefined;
+    };
+    return { model, reads: () => reads };
+  };
+  const complete = attempt(null);
+  await install(complete.model);
+  const total = complete.reads();
+  // The last read of all belongs to the check after the final expiry comparison.
+  const late = attempt(total);
+  const error = await refusal(install(late.model));
+  assert.deepEqual([error.code, late.reads()], ['SERVICE_STALE', total]);
+  const left = records(late.model);
+  assert.equal(left.manual.present, true);
+  assert.notEqual(left.head, 'committed/observed');
+});
+
+test('a running bot with two different manager reads is refused, also when the next read is steady', async () => {
+  const model = createBotModel(release);
+  let changed = false;
+  const { invoke } = model;
+  model.invoke = (argv) => {
+    const result = invoke(argv);
+    if (argv[0] !== '/usr/bin/busctl' || model.observed === 0 || changed) return result;
+    changed = true;
+    return { ...result, stdout: result.stdout.replace('"running"', '"exited"') };
+  };
+  const error = await refusal(install(model));
+  assert.equal(changed, true);
+  const left = records(model);
+  assert.deepEqual([error.code, left.manual.present, left.head], ['SERVICE_STALE', true, 'starting/intent']);
+  assert.notEqual(model.systemd.process, null);
+});
+
+test('a short disk wait before the stop does not end an uninstall, a lasting one does', async () => {
+  for (const at of [1, 2, 3]) {
+    const model = await installedBot();
+    let reads = 0;
+    model.systemd.states = () => (++reads === at ? 'D' : undefined);
+    await uninstall(model);
+    assert.ok(reads > 3, `${reads} reads`);
+    assert.equal(records(model).head, 'committed/observed');
+    assert.equal(model.systemd.phase(), 'absent');
+  }
+  const stuck = await installedBot();
+  stuck.systemd.states = () => 'D';
+  const error = await refusal(uninstall(stuck));
+  assert.deepEqual([error.ambiguous, error.writes], [true, stuck.writes()]);
+  assert.deepEqual(stuck.systemd.commands, []);
+  assert.notEqual(stuck.systemd.process, null);
+});
+
+test('a bot that ends between two reads of the manager is a failed trial', async () => {
+  const model = createBotModel(release);
+  model.systemd.log = readyAt(5_000);
+  const { invoke } = model;
+  model.invoke = (argv) => {
+    const result = invoke(argv);
+    // The typed read is the second of the three reads.
+    if (argv[0] === '/usr/bin/busctl' && model.observed > 0 && model.systemd.process !== null) {
+      Object.assign(model.systemd, { stopState: 'failed' }).endProcess();
+    }
+    return result;
+  };
+  const error = await refusal(install(model));
+  assert.deepEqual([error.code, error.ambiguous], ['SERVICE_TRIAL_NOT_OBSERVED', false]);
+  assert.deepEqual([records(model).head, records(model).manual.present], ['starting/intent', false]);
+});
+
+for (const [name, when, head] of [
+  ['directly after the start', () => true, 'trial-start-intent/action'],
+  ['during the trial', (model) => model.observed > 0, 'starting/intent'],
+]) {
+  test(`a bot that ends by itself ${name} is a failed trial without manual cleanup`, async () => {
+    const model = createBotModel(release);
+    model.systemd.log = readyAt(5_000);
+    const { invoke } = model;
+    model.invoke = (argv) => {
+      if (model.systemd.process !== null && when(model)) Object.assign(model.systemd, { stopState: 'failed' }).endProcess();
+      return invoke(argv);
+    };
+    const error = await refusal(install(model));
+    assert.deepEqual([error.code, error.ambiguous, error.writes], ['SERVICE_TRIAL_NOT_OBSERVED', false, model.writes()]);
+    const left = records(model);
+    assert.deepEqual([left.head, left.manual.present], [head, false]);
+  });
+}
+
+// A process that is just ending is missing, or the native reader cannot read it.
+for (const [read, code] of [['read_process_facts', null], ['read_process_facts', 'SERVICE_PROCESS_AMBIGUOUS'],
+  ['enumerate_process_tree', 'SERVICE_TREE_AMBIGUOUS'], ['read_linux_service_cgroup', 'SERVICE_TREE_AMBIGUOUS'],
+  ['read_linux_service_cgroup', null], ['read_linux_service_cgroup', 'empty']]) {
+  test(`a bot that ends during ${read} (${code ?? 'missing'}) is a failed trial, and a running one is not`, async () => {
+    for (const [rounds, head] of [[0, 'trial-start-intent/action'], [1, 'starting/intent']]) {
+      for (const ends of [true, false]) {
+        const model = createBotModel(release);
+        model.systemd.log = readyAt(5_000);
+        const { [read]: original } = model.native;
+        let done = false;
+        model.native = Object.freeze({ ...model.native, [read](...args) {
+          if (model.systemd.process === null || model.observed < rounds || done) return original(...args);
+          const value = original(...args);
+          if (ends) Object.assign(model.systemd, { stopState: 'failed' }).endProcess();
+          if (code === null) return null;
+          if (code === 'empty') return { ...value, processes: [], processCount: 0 };
+          done = true;
+          throw Object.assign(new Error('unreadable'), { code, operation: read, writes: 0, ambiguous: true });
+        } });
+        const error = await refusal(install(model));
+        const left = records(model);
+        assert.equal(left.head, head);
+        assert.equal(error.writes, model.writes());
+        if (ends) assert.deepEqual([error.code, error.ambiguous, left.manual.present], ['SERVICE_TRIAL_NOT_OBSERVED', false, false]);
+        else if (code === null || code === 'empty') assert.equal(error.ambiguous, rounds === 0);
+        else assert.deepEqual([error.code, error.ambiguous], [code, true]);
+      }
+    }
+  });
+}
+
+const environment = (change) => ({ files }) => {
+  files.files.get('/etc/gjc-remote/bot.env').bytes = Buffer.from(typeof change === 'string' ? change
+    : environmentText(Object.fromEntries(Object.entries({ ...BOT_ENVIRONMENT, ...change }).filter(([, value]) => value !== undefined))));
+};
+const text = environmentText(BOT_ENVIRONMENT);
+const file = (path, change) => ({ files }) => Object.assign(files.files.get(path), change);
+const directory = (path, change) => ({ files }) => Object.assign(files.directories.get(path), change);
+const channels = (value) => ({ files }) => { files.channels.bytes = Buffer.from(value); };
+for (const [code, cases] of Object.entries({
+  FILE: { 'a readable bot.env': file('/etc/gjc-remote/bot.env', { mode: 0o644 }),
+    'no bot.env': ({ files }) => files.files.delete('/etc/gjc-remote/bot.env') },
+  FORMAT: Object.fromEntries(Object.entries({ 'a comment': `# note\n${text}`, 'an export': `export ${text}`, 'a duplicate': `${text}DISCORD_TOKEN=x\n`,
+    'a quoted value': `${text}HOST_WS_PORT="7711"\n`, 'a backslash': `${text}HOST_WS_PORT=77\\\n11\n`, 'an outer space': `${text}HOST_WS_PORT= 7711\n`,
+    'a Windows line end': text.replaceAll('\n', '\r\n'), 'a line without a value': `${text}HOST_WS_PORT\n` })
+    .map(([name, value]) => [name, environment(value)])),
+  KEY: Object.fromEntries(['DISCORD_TOKEN_FILE', 'HOST_TOKENS_FILE', 'HOME', 'PATH', 'NODE_OPTIONS', 'DOTENV_CONFIG_PATH', 'INVOCATION_ID',
+    'GJC_REMOTE_SYSTEMD_SERVICE', 'GJC_MANAGEMENT_ROLE_BINDINGS', 'GJC_NATIVE_WORKSPACE_SERVING']
+    .map((key) => [key, environment({ [key]: '' })]).concat([['debug output', environment({ GJC_REMOTE_DEBUG: '1' })],
+      ['another channel file', environment({ CHANNELS_CONFIG: '/etc/other.json' })]])),
+  DISCORD_TOKEN: { 'no token': environment({ DISCORD_TOKEN: undefined }), 'an empty token': environment({ DISCORD_TOKEN: '' }) },
+  HOST_TOKENS: { 'no host': environment({ HOST_TOKENS: undefined }), 'a missing host': environment({ HOST_TOKENS: 'desk:a' }),
+    'another host': environment({ HOST_TOKENS: 'desk:a,other:b' }), 'an empty host token': environment({ HOST_TOKENS: 'desk:a,lab:' }) },
+  ALLOWED_USERS: { 'an empty required list': environment({ GJC_BOT_ALLOWED_USERS: '' }),
+    'a name instead of an ID': environment({ GJC_BOT_ALLOWED_USERS: '123,somebody' }), 'an unknown switch': environment({ GJC_REMOTE_REQUIRE_ALLOWLIST: 'yes' }) },
+  TIMEOUT: { 'a time that is no number': environment({ GJC_INVOKE_IDLE_TIMEOUT_MS: '5m' }), 'a zero time': environment({ GJC_INVOKE_HARD_CAP_MS: '0' }) },
+  PORT: { 'a reserved port': environment({ HOST_WS_PORT: '80' }), 'a large port': environment({ HOST_WS_PORT: '65536' }) },
+  ACCOUNT: { 'another UID': file('/etc/passwd', { bytes: Buffer.from('gjc-bot:x:1002:989::/:/bin/false\n') }),
+    'no account': file('/etc/passwd', { bytes: Buffer.from('root:x:0:0::/root:/bin/sh\n') }) },
+  RUNTIME: { 'another executable': file(botConfiguration.runtimePath, { bytes: Buffer.from('other') }),
+    'a writable folder above it': directory('/usr/bin', { mode: 0o775 }), 'a folder that the bot cannot pass': directory('/usr/bin', { mode: 0o750 }) },
+  WORKING_DIRECTORY: { 'a folder of the bot': directory(botConfiguration.workingDirectory, { uid: 1001 }),
+    'a folder that the bot cannot pass': directory(botConfiguration.workingDirectory, { mode: 0o700 }),
+    'a .env file': ({ files }) => files.files.set(`${botConfiguration.workingDirectory}/.env`, files.file('', 0o600)) },
+  HOME: { 'no home': ({ files }) => files.directories.delete(botConfiguration.homeDirectory) },
+  CHANNELS: { 'no channel file': ({ files }) => { files.channels = null; }, 'broken JSON': channels('{'),
+    'an unknown host': channels('{"1":{"hostId":"other","workDir":"/srv/work"}}'),
+    ...Object.fromEntries(['.gjc-remote-control', '.channels.json.managed-history.json', '.channels.json.genesis-bootstrap-blocker']
+      .map((name) => [name, ({ files }) => files.traces.add(name)])) },
+  PORT_IN_USE: { 'a used default port': ({ files }) => files.usedPorts.add(7711),
+    'a used configured port': (model) => { environment({ HOST_WS_PORT: '7800' })(model); model.files.usedPorts.add(7800); } },
+})) {
+  test(`bot install refuses with SERVICE_BOT_CONFIG_${code} before any write and without a value`, async () => {
+    for (const [name, arrange] of Object.entries(cases)) {
+      const model = createBotModel(release);
+      arrange(model);
+      const error = await refusal(install(model));
+      assert.deepEqual([error.code, error.writes, error.ambiguous], [`SERVICE_BOT_CONFIG_${code}`, 0, false], name);
+      assert.deepEqual([model.steps, model.systemd.commands], [[], []], name);
+      assert.doesNotMatch(`${error.stack}${JSON.stringify(error)}${error.cause}`, /secret-discord-token|token-of/, name);
+    }
+  });
+}
+
+test('bot install accepts every optional setting', async () => {
+  const model = createBotModel(release);
+  environment({ HOST_WS_PORT: '7800', GJC_REMOTE_DEBUG: '0', CHANNELS_CONFIG: botConfiguration.channelsConfig,
+    GJC_INVOKE_IDLE_TIMEOUT_MS: '600000', GJC_INVOKE_HARD_CAP_MS: '3600000', GJC_REMOTE_REQUIRE_ALLOWLIST: '0', GJC_BOT_ALLOWED_USERS: undefined })(model);
+  model.files.usedPorts.add(7711);
+  await install(model);
+  assert.equal(records(model).head, 'committed/observed');
+  assert.equal(model.files.closed, 3);
+});
+
+test('bot install does not start a bot whose configuration changed after the first check', async () => {
+  for (const change of [
+    ({ files }) => { files.files.get('/etc/gjc-remote/bot.env').inode += 100; },
+    environment({ GJC_BOT_ALLOWED_USERS: '987654321098765432' }),
+    ({ files }) => { files.channels.inode = '70'; },
+  ]) {
+    const model = createBotModel(release);
+    model.refuse = (step) => { if (step === 'publish_linux_service_object:bot-unit') change(model); return false; };
+    const error = await refusal(install(model));
+    assert.deepEqual([error.code, error.writes], ['SERVICE_BOT_CONFIG_CHANGED', model.writes()]);
+    assert.equal(model.systemd.commands.includes('start'), false);
+    assert.equal(model.systemd.process, null);
+  }
+});
+
 test('the bot host runs once and refuses an online release', async () => {
   const model = await installedBot();
   const host = createLinuxBotHost({ operation: 'uninstall', ...model.authorities() });
@@ -390,11 +850,12 @@ test('the bot host runs once and refuses an online release', async () => {
 
 test('the bot host needs every authority and a bot target', async () => {
   const model = createBotModel(release);
-  for (const missing of ['native', 'invoke', 'compatibility', 'observeApplication']) {
-    assert.throws(() => createLinuxBotHost({ operation: 'install', ...model.authorities(), [missing]: undefined }),
-      { code: 'SERVICE_UNSUPPORTED', writes: 0, ambiguous: false }, missing);
+  for (const [operation, missing] of [['install', 'native'], ['install', 'invoke'], ['install', 'preflight'],
+    ['status', 'native'], ['status', 'invoke'], ['uninstall', 'native'], ['uninstall', 'invoke']]) {
+    assert.throws(() => createLinuxBotHost({ operation, ...model.authorities(), [missing]: undefined }),
+      { code: 'SERVICE_UNSUPPORTED', writes: 0, ambiguous: false }, `${operation} ${missing}`);
   }
-  for (const operation of ['status', 'update', 'rollback', 'recover', undefined]) {
+  for (const operation of ['update', 'rollback', 'recover', undefined]) {
     assert.throws(() => createLinuxBotHost({ operation, ...model.authorities() }), { code: 'SERVICE_UNSUPPORTED' });
   }
   const host = createLinuxBotHost({ operation: 'install', ...model.authorities() });
@@ -433,14 +894,22 @@ test('the real service command installs and uninstalls a bot from a filled slot'
       const { status, receipt } = command('install', request, bound, boundOperation);
       assert.deepEqual([status, receipt.code, receipt.writes], [1, 'SERVICE_UNSUPPORTED', 0]);
     }
+    const observed = () => {
+      const { status: exit, receipt } = command('status', botStatusRequest());
+      assert.deepEqual([exit, receipt.status, receipt.writes], [0, 'ok', 0]);
+      return [receipt.receipt.ownership, receipt.receipt.service];
+    };
+    assert.deepEqual(observed(), ['absent', 'missing']);
     const installed = command('install', request);
     assert.deepEqual([installed.status, installed.receipt.status, installed.receipt.receipt.serviceGeneration], [0, 'ok', 1]);
     const model = createBotModel(release, readFileSync(statePath));
     assert.equal(model.systemd.phase(), 'final');
     const { manifest, floor } = records(model);
+    assert.deepEqual(observed(), ['owned', 'running']);
     const removed = command('uninstall', botUninstallRequest(manifest.value, floor));
     assert.deepEqual([removed.status, removed.receipt.status, removed.receipt.receipt.serviceGeneration], [0, 'ok', 2]);
     assert.equal(createBotModel(release, readFileSync(statePath)).systemd.phase(), 'absent');
+    assert.deepEqual(observed(), ['absent', 'missing']);
   } finally {
     writeFileSync(slot, shipped);
     rmSync(directory, { recursive: true, force: true });

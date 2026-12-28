@@ -1,19 +1,61 @@
 // One in-memory host for the joined bot tests: the protected store, the offline
 // release, the unit files, systemd 255 and the bot process. The lifecycle, store,
-// acquisition, controller and host under test are the real modules. The manager
-// values are those recorded for the daemon on systemd 255; no bot unit has been
-// measured, so nothing here is Linux host evidence.
+// acquisition, controller, preflight and host under test are the real modules. The
+// manager values were measured once on systemd 255 with this unit and a stand-in for
+// the bot. The model itself is not Linux host evidence.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { deserialize, serialize } from 'node:v8';
+import { managedHostSetFingerprint } from '@gjc-remote/shared/mapping-envelope';
+import { linuxBotStartupBinding } from '@gjc-remote/shared/service-startup-observation';
+import { createLinuxBotPreflightForTest } from '../src/service-linux-bot-preflight.js';
 import { linuxFirstInstallConditionsArgv, linuxFirstInstallShowArgv } from '../src/service-linux.js';
 import { linuxServiceAbsenceArgv } from '../src/service-linux-absence-probe.js';
-import { baseClock, botConfiguration, FakeLinuxNative, hex, installProperties, roles } from './service-linux-model.mjs';
+import { baseClock, botConfiguration as baseConfiguration, FakeLinuxNative, hex, installProperties, roles } from './service-linux-model.mjs';
 import { modeledOfflineNative } from './service-release-model.mjs';
 import { FakeServiceNative, nativeError } from './service-store-model.mjs';
 
 export const BOT_UNIT = 'gjc-remote-bot.service';
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const EXECUTED = Object.freeze({ code: 0, stdout: '', stderr: '', writes: 1 });
+
+export const BOT_HOSTS = Object.freeze({ desk: 'token-of-desk', lab: 'token-of-lab' });
+export const botConfiguration = Object.freeze({
+  ...baseConfiguration, expectedHostSetFingerprint: managedHostSetFingerprint(new Map(Object.entries(BOT_HOSTS))),
+});
+
+// systemd 255 leaves out ExecStart and EnvironmentFiles of a missing unit.
+const MISSING_UNIT = Object.freeze({
+  Type: '', Restart: 'no', RestartUSec: '100ms', TimeoutStopUSec: '1min 30s', MainPID: '0', UID: '[not set]', NRestarts: '0',
+  ExecMainStartTimestamp: '', ExecMainStartTimestampMonotonic: '0', Slice: '', ControlGroup: '', Environment: '', UMask: '0022',
+  WorkingDirectory: '', SyslogIdentifier: '', User: '', KillMode: 'control-group', KillSignal: '15', Id: BOT_UNIT,
+  Requires: '', Requisite: '', Wants: '', BindsTo: '', PartOf: '', RequiredBy: '', WantedBy: '', Conflicts: '', Before: '',
+  After: '', TriggeredBy: '', Description: BOT_UNIT, LoadState: 'not-found', ActiveState: 'inactive', SubState: 'dead',
+  FragmentPath: '', DropInPaths: '', UnitFileState: '', RefuseManualStart: 'no', NeedDaemonReload: 'no', ConditionResult: 'no',
+  AssertResult: 'no', ConditionTimestampMonotonic: '0', AssertTimestampMonotonic: '0', Conditions: '[unprintable]',
+  Asserts: '[unprintable]', StartLimitIntervalUSec: '10s', StartLimitBurst: '5', InvocationID: '',
+});
+
+/** One status line of the bot. `hosts` are the connected ones. */
+export function botEvent(process, sequence, { listener = 'listening', discord = 'connected', hosts = Object.keys(BOT_HOSTS) } = {}) {
+  return JSON.stringify({
+    schemaVersion: 1, kind: 'service-startup-observation',
+    ...linuxBotStartupBinding({ invocationId: process.invocation, pid: process.pid }), sequence,
+    state: { listener, discord, expectedHostSetFingerprint: botConfiguration.expectedHostSetFingerprint,
+      expectedHostCount: botConfiguration.expectedHostCount,
+      connectedHostSetFingerprint: managedHostSetFingerprint(new Map(hosts.map((host) => [host, '']))), connectedHostCount: hosts.length },
+  });
+}
+
+// What a healthy bot logs: [milliseconds after the start, message].
+const readyLog = (process) => [
+  [0, 'HostRegistry: WS server listening on 0.0.0.0:7711'],
+  [0, botEvent(process, 1, { listener: 'closed', discord: 'disconnected', hosts: [] })],
+  [0, botEvent(process, 2, { discord: 'disconnected', hosts: [] })],
+  [0, botEvent(process, 3, { hosts: [] })],
+  [0, botEvent(process, 4, { hosts: ['desk'] })],
+  [0, botEvent(process, 5)],
+];
 
 export class Systemd255Bot extends FakeLinuxNative {
   constructor() {
@@ -26,6 +68,34 @@ export class Systemd255Bot extends FakeLinuxNative {
     this.restarts = 0;
     this.change = null; // Test change of one manager answer.
     this.commands = [];
+    this.clock = () => baseClock;
+    this.log = readyLog;
+    this.pendingLog = [];
+    this.messageQueries = 0;
+    this.states = null; // Scheduler state for one native read: 'facts', 'tree' or 'cgroup'.
+    this.sampling = false;
+  }
+
+  sample(name, read) {
+    if (this.sampling) return read();
+    const state = this.process === null ? undefined : this.states?.(name);
+    this.sampling = true;
+    try {
+      const value = read();
+      if (state !== undefined) for (const process of value.processes ?? [value]) process.state = state;
+      return value;
+    } finally { this.sampling = false; }
+  }
+
+  read_process_facts(pid) { return this.sample('facts', () => super.read_process_facts(pid)); }
+  enumerate_process_tree(pid) { return this.sample('tree', () => super.enumerate_process_tree(pid)); }
+  read_linux_service_cgroup() { return this.sample('cgroup', () => super.read_linux_service_cgroup()); }
+
+  writeDueLog() {
+    while (this.process !== null && this.pendingLog.length > 0 && this.pendingLog[0].at <= this.clock()) {
+      const { message, fields } = this.pendingLog.shift();
+      this.appendRuntimeJournal({ __REALTIME_TIMESTAMP: String(this.clock() * 1000), MESSAGE: message, ...fields });
+    }
   }
 
   unit() {
@@ -37,16 +107,12 @@ export class Systemd255Bot extends FakeLinuxNative {
     const text = this.unit();
     const directive = (name) => text?.split('\n').filter((line) => line.startsWith(`${name}=`))
       .map((line) => line.slice(name.length + 1)).join(' ') ?? '';
-    const base = super.manager(BOT_UNIT);
     if (text === null) {
-      // systemd 259 left ExecStart out for the missing bot unit; 255 is not measured.
-      delete base.ExecStart;
-      Object.assign(base, { UnitFileState: '', FragmentPath: '', ControlGroup: '', UID: '[not set]', User: '',
-        ConditionResult: 'no', AssertResult: 'no', Id: BOT_UNIT, NRestarts: '0', ConditionTimestampMonotonic: '0',
-        AssertTimestampMonotonic: '0', ExecMainStartTimestampMonotonic: '0' });
-      this.change?.(base);
-      return base;
+      const missing = { ...MISSING_UNIT };
+      this.change?.(missing);
+      return missing;
     }
+    const base = super.manager(BOT_UNIT);
     const enabled = this.mapFor().has('enablement-link');
     const live = this.process !== null;
     const ran = live || this.stopped !== null;
@@ -94,7 +160,11 @@ export class Systemd255Bot extends FakeLinuxNative {
 
   invoke(argv) {
     const [program, action] = argv;
-    if (program === '/usr/bin/journalctl') return super.invoke(argv);
+    if (program === '/usr/bin/journalctl') {
+      this.writeDueLog();
+      if (argv.some((arg) => arg.endsWith(',MESSAGE'))) this.messageQueries += 1;
+      return super.invoke(argv);
+    }
     const print = (manager, keys) => ({ code: 0, stderr: '', writes: 0,
       stdout: `${Object.entries(manager).filter(([key]) => keys.includes(key)).map(([key, value]) => `${key}=${value}`).join('\n')}\n` });
     if (same(argv, linuxFirstInstallShowArgv(BOT_UNIT)) || same(argv, linuxServiceAbsenceArgv(BOT_UNIT))) {
@@ -115,9 +185,72 @@ export class Systemd255Bot extends FakeLinuxNative {
       else this.endProcess();
     } else {
       super.invoke(argv);
+      if (action === 'start' && this.process !== null) {
+        const started = this.clock();
+        this.pendingLog = this.log(this.process).map(([after, message, fields]) => ({ at: started + after, message, fields }));
+      }
     }
     return { ...EXECUTED };
   }
+}
+
+const RUNTIME_BYTES = Buffer.from('model of the node executable');
+export const BOT_ENVIRONMENT = Object.freeze({
+  DISCORD_TOKEN: 'secret-discord-token',
+  HOST_TOKENS: Object.entries(BOT_HOSTS).map((pair) => pair.join(':')).join(','),
+  GJC_BOT_ALLOWED_USERS: '123456789012345678',
+  GJC_REMOTE_REQUIRE_ALLOWLIST: '1',
+});
+export const environmentText = (fields) => Object.entries(fields).map(([key, value]) => `${key}=${value}\n`).join('');
+
+// The files that the preflight reads. `files` and `directories` can be changed by a test.
+function createBotFiles() {
+  let inode = 100;
+  const file = (text, mode) => ({ bytes: Buffer.from(text), mode, inode: ++inode });
+  const directory = (mode = 0o755, gid = 0) => ({ mode, gid, uid: 0 });
+  const files = new Map([
+    ['/etc/gjc-remote/bot.env', file(environmentText(BOT_ENVIRONMENT), 0o600)],
+    ['/etc/passwd', file('root:x:0:0:root:/root:/bin/bash\ngjc-bot:x:1001:989::/var/lib/gjc-bot:/usr/sbin/nologin\n', 0o644)],
+    [botConfiguration.runtimePath, file(RUNTIME_BYTES, 0o755)],
+  ]);
+  const directories = new Map(['/', '/usr', '/usr/bin', '/srv', '/var', '/var/lib'].map((path) => [path, directory()]));
+  // As on the measured guest: only the group of the bot may pass its working directory.
+  directories.set(botConfiguration.workingDirectory, directory(0o750, 989));
+  directories.set(botConfiguration.homeDirectory, { mode: 0o700, gid: 989, uid: 1001 });
+  const model = { files, directories, file, channels: null, traces: new Set(), usedPorts: new Set(), closed: 0 };
+  model.channels = { bytes: Buffer.from(JSON.stringify({ 1: { hostId: 'desk', workDir: '/srv/work' } })), inode: '7' };
+  const read = (path, modes) => {
+    const value = files.get(path);
+    if (value === undefined || !modes.includes(BigInt(value.mode))) throw new Error(`model: ${path} refused`);
+    // The content stands in for the change time, which every real write updates.
+    return { value, identity: `${value.inode}:${value.mode}:${createHash('sha256').update(value.bytes).digest('hex')}` };
+  };
+  model.host = {
+    readRootFile: (path, modes) => { const { value, identity } = read(path, modes); return { bytes: Buffer.from(value.bytes), identity }; },
+    hashRootFile: (path, modes) => {
+      const { value, identity } = read(path, modes);
+      return { sha256: createHash('sha256').update(value.bytes).digest('hex'), identity };
+    },
+    lstat(path) {
+      const value = directories.get(path);
+      if (value === undefined && !files.has(path)) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      return { isDirectory: () => value !== undefined, uid: BigInt(value?.uid ?? 0), gid: BigInt(value?.gid ?? 0), mode: BigInt(value?.mode ?? 0) };
+    },
+    portIsFree: async (port) => !model.usedPorts.has(port),
+  };
+  const identity = (profile, value, mode) => ({ profile, kind: 'linux-service-object-v1', device: '1', inode: value, mode,
+    owner: 'uid:0', securitySha256: hex('e') });
+  model.native = {
+    open_service_external_root: (path, profile) => ({ handle: { external: path }, profile, absolutePath: path, absence: null, writes: 0,
+      rootIdentity: identity('service-bot-config-directory', '6', 0o40750) }),
+    read_service_external_object(handle, name) {
+      const present = name === 'channels.json' ? model.channels !== null : model.traces.has(name);
+      return { kind: present ? 'file' : 'absent', writes: 0,
+        identity: present ? identity('service-bot-config-file', model.channels?.inode ?? '8', 0o100640) : null,
+        bytes: name === 'channels.json' && present ? model.channels.bytes : null };
+    },
+  };
+  return model;
 }
 
 const STORE_WRITES = Object.freeze([
@@ -140,7 +273,10 @@ export function createBotModel(release, state = null) {
   }
   const offline = modeledOfflineNative(release, { chunkBytes: 1 << 20 });
   // `refuse(name, args)` may refuse one mutating call before it has any effect.
-  const model = { store, systemd, release, steps: [], refuse: null, commandWrites: 0, observed: 0, now: baseClock };
+  const files = createBotFiles();
+  const model = { store, systemd, files, release, steps: [], refuse: null, commandWrites: 0, now: baseClock,
+    get observed() { return systemd.messageQueries; } };
+  systemd.clock = () => model.now;
   const step = (name, args) => {
     model.steps.push(name === 'publish_service_file_atomic' || name === 'remove_service_object_exact' ? `${name}:${args[1]}`
       : UNIT_WRITES.includes(name) ? `${name}:${args[1]}` : name);
@@ -151,13 +287,14 @@ export function createBotModel(release, state = null) {
     return owner.facade[name](...args);
   }];
   model.native = Object.freeze({
-    ...store.facade, ...systemd.facade,
+    ...store.facade, ...systemd.facade, ...files.native,
     ...Object.fromEntries(STORE_WRITES.map((name) => guarded(store, name))),
     ...Object.fromEntries(UNIT_WRITES.map((name) => guarded(systemd, name))),
     open_service_artifact_source: offline.native.open_service_artifact_source,
     read_service_artifact_chunk: (handle, ...args) => (offline.handles.has(handle) ? offline.native : store.facade)
       .read_service_artifact_chunk(handle, ...args),
     close_service_handle(handle) {
+      if (handle?.external !== undefined) { files.closed += 1; return null; }
       if (offline.handles.has(handle)) return offline.native.close_service_handle(handle);
       return (handle?.kind === undefined ? systemd : store).facade.close_service_handle(handle);
     },
@@ -168,14 +305,11 @@ export function createBotModel(release, state = null) {
     if (mutates && step(argv[1], argv)) return { code: 1, stdout: '', stderr: 'refused\n', writes: 1 };
     return systemd.invoke(argv);
   };
-  // Doubles for the two authorities that no host can supply yet.
-  model.compatibility = async () => {};
-  model.observeApplication = async () => {
-    model.observed += 1;
-    return { applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' };
-  };
-  model.authorities = () => ({ native: model.native, invoke: model.invoke, compatibility: model.compatibility,
-    observeApplication: model.observeApplication, clock: () => model.now, sleep: async (ms) => { model.now += ms; } });
+  model.preflight = createLinuxBotPreflightForTest({
+    runtimeSha256: createHash('sha256').update(RUNTIME_BYTES).digest('hex'), host: files.host,
+  });
+  model.authorities = () => ({ native: model.native, invoke: model.invoke, preflight: model.preflight,
+    clock: () => model.now, sleep: async (ms) => { model.now += ms; } });
   const before = store.totalWrites + systemd.writes;
   model.writes = () => store.totalWrites + systemd.writes - before + model.commandWrites;
   model.save = () => serialize({ store: Object.fromEntries(STORE_STATE.map((key) => [key, store[key]])),
@@ -186,6 +320,10 @@ export function createBotModel(release, state = null) {
 export function botInstallRequest(release) {
   return { schemaVersion: 1, target: { component: 'bot' }, roles, configuration: botConfiguration, source: release.source,
     expected: { serviceGeneration: 0, resourceProof: null, applicationSequenceFloor: 0 } };
+}
+
+export function botStatusRequest() {
+  return { schemaVersion: 1, target: { component: 'bot' }, roles };
 }
 
 export function botUninstallRequest(manifest, applicationSequenceFloor) {

@@ -1797,6 +1797,8 @@ test('bot acquisition follows operation, request binding, root identity, bot tar
   const cases = [
     item('matching install', 'install', { selections: 1, acquisitions: 1, code: 'SERVICE_ACCESS_DENIED' }),
     item('matching uninstall', 'uninstall', { selections: 1, acquisitions: 1, code: 'SERVICE_ACCESS_DENIED' }),
+    item('matching status', 'status', { value: request, selections: 1, acquisitions: 1, code: 'SERVICE_ACCESS_DENIED' }),
+    item('status of a daemon', 'status', { value: { ...request, target: FIRST_INSTALL_TARGET } }),
     ...['update', 'rollback', 'recover'].map((operation) => item(`matching ${operation}`, operation)),
     item('binding for another operation', 'install', { selections: 1,
       binding: { operation: 'uninstall', requestSha256: sha(value('install')) } }),

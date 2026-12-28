@@ -95,6 +95,14 @@ export const LINUX_SERVICE_CONTROLLER_LIMITS = Object.freeze({
   startPollAttempts: 30,
 });
 
+const JOURNAL_LIMITS = Object.freeze({
+  bytes: LINUX_SERVICE_CONTROLLER_LIMITS.showBytes, records: LINUX_SERVICE_CONTROLLER_LIMITS.journalRecords,
+});
+// Every connection attempt of a peer adds a line to the bot log, and the trial reads
+// all of them again. A message page stays below the byte limit even if every message
+// comes back as an array of 4096 numbers.
+export const LINUX_BOT_JOURNAL_LIMITS = Object.freeze({ bytes: 1024 * 1024, records: 2048, messagePage: 32 });
+
 // Closed service controller error code set. Native codes pass through unchanged; the two
 // trial-specific codes name a refused/invalidated trial start and a startup
 // gate deadline, neither of which is an I/O, CAS, or ambiguity failure.
@@ -270,6 +278,12 @@ const JOURNAL_FIELDS = '_SYSTEMD_UNIT,UNIT,_SYSTEMD_INVOCATION_ID,INVOCATION_ID,
 const JOURNAL_REQUIRED_KEYS = Object.freeze(['__CURSOR', '__REALTIME_TIMESTAMP', '__MONOTONIC_TIMESTAMP', '_BOOT_ID']);
 const JOURNAL_ALLOWED_KEYS = new Set([...JOURNAL_REQUIRED_KEYS, ...JOURNAL_FIELDS.split(',')]);
 const LIVE_PROCESS_STATES = new Set(['R', 'S']);
+// journald returns a message with a tab or a Unicode line separator as text, not as bytes.
+const MESSAGE_CONTROL_CODES = new Set([0x09, 0x2028, 0x2029]);
+// Reads of a ready bot that may be repeated because a process waits for the disk.
+const SETTLED_READ_ATTEMPTS = 10;
+// Internal signal of the bot's startup gate; never leaves this module.
+const DISK_WAIT = new Error('process waits for the disk');
 const FORBIDDEN_UNIT_DIRECTIVE = /^(?:Condition[A-Za-z]*|Assert[A-Za-z]*|RefuseManualStart)\s*=/m;
 const SHOW_PID = /^(0|[1-9][0-9]{0,9})$/;
 const ARGV_ELEMENT = /^[A-Za-z0-9_./:@+,=-]+$/;
@@ -807,16 +821,22 @@ function installSequenceMatches(record) {
     indexes[0] === `i=${BigInt(sequence).toString(16)}`;
 }
 
-function parseJournalRecords(stdout, operation, writes, sequenced) {
-  if (typeof stdout !== 'string' || Buffer.byteLength(stdout, 'utf8') > LINUX_SERVICE_CONTROLLER_LIMITS.showBytes) {
+// With `messages`, each record also carries MESSAGE. It is moved into that list and
+// can be null (too long) or an array (bytes that are not printable text).
+function parseJournalRecords(stdout, operation, writes, sequenced, limits = JOURNAL_LIMITS, messages = null) {
+  if (typeof stdout !== 'string' || Buffer.byteLength(stdout, 'utf8') > limits.bytes) {
     fail('SERVICE_IO_FAILED', operation, writes);
   }
   const lines = stdout === '' ? [] : (stdout.endsWith('\n') ? stdout.slice(0, -1) : stdout).split('\n');
-  if (lines.length > LINUX_SERVICE_CONTROLLER_LIMITS.journalRecords) fail('SERVICE_IO_FAILED', operation, writes);
+  if (lines.length > limits.records) fail('SERVICE_IO_FAILED', operation, writes);
   const cursors = new Set();
   return lines.map((line) => {
     let record;
-    try { record = parseStrictJson(line, { maxBytes: LINUX_SERVICE_CONTROLLER_LIMITS.showBytes, maxDepth: 2, maxNodes: 32 }); }
+    try {
+      record = parseStrictJson(line, { maxBytes: LINUX_SERVICE_CONTROLLER_LIMITS.showBytes,
+        maxDepth: messages === null ? 2 : 3, maxNodes: messages === null ? 32 : 4200 },
+      messages === null ? {} : { allowedValueControlCodes: MESSAGE_CONTROL_CODES });
+    }
     catch { fail('SERVICE_IO_FAILED', operation, writes); }
     if (sequenced) {
       // systemd 255 includes both fields even with --output-fields. The
@@ -824,6 +844,10 @@ function parseJournalRecords(stdout, operation, writes, sequenced) {
       if (!plain(record) || !installSequenceMatches(record)) fail('SERVICE_IO_FAILED', operation, writes);
       delete record.__SEQNUM;
       delete record.__SEQNUM_ID;
+    }
+    if (messages !== null && plain(record)) {
+      messages.push(record.MESSAGE ?? null);
+      delete record.MESSAGE;
     }
     if (!plain(record) || JOURNAL_REQUIRED_KEYS.some((key) => !Object.hasOwn(record, key)) ||
         Object.entries(record).some(([key, value]) => !JOURNAL_ALLOWED_KEYS.has(key) || typeof value !== 'string') ||
@@ -835,6 +859,24 @@ function parseJournalRecords(stdout, operation, writes, sequenced) {
     cursors.add(record.__CURSOR);
     return record;
   });
+}
+
+/** One page of the log of a bot trial after `cursor`, or from the start of an empty journal. */
+export function linuxBotMessagesArgv(trial, cursor) {
+  return Object.freeze([
+    JOURNALCTL, '--quiet', '--no-pager', '--output=json', `--output-fields=${JOURNAL_FIELDS},MESSAGE`,
+    `--boot=${trial.bootId.slice('linux:'.length).replaceAll('-', '')}`, `--unit=${trial.unitName}`,
+    `_SYSTEMD_UNIT=${trial.unitName}`, `_SYSTEMD_INVOCATION_ID=${trial.invocationId}`, `_PID=${trial.mainPid}`,
+    cursor === '' ? `--since=@${Math.floor(trial.boundaryMs / 1000)}` : `--after-cursor=${cursor}`,
+    `--lines=+${LINUX_BOT_JOURNAL_LIMITS.messagePage}`,
+  ]);
+}
+
+export function parseLinuxBotMessages(stdout) {
+  const messages = [];
+  const records = parseJournalRecords(stdout, 'observe_bot_readiness', 0, true,
+    { bytes: LINUX_BOT_JOURNAL_LIMITS.bytes, records: LINUX_BOT_JOURNAL_LIMITS.messagePage }, messages);
+  return records.map((record, index) => ({ record, message: messages[index] }));
 }
 
 function bootFingerprint(bootId) {
@@ -1295,8 +1337,8 @@ export function createLinuxPackageStatusController(options, matchesRunningProjec
   return createServiceControllerWithTemplates(options, loadLinuxServiceTemplates(), null, matchesRunningProjection);
 }
 
-// The bot as one systemd 255 unit, for install and uninstall. Its manager values
-// are those measured for the daemon: no bot unit has been measured on a host yet.
+// The bot as one systemd 255 unit, for install, status and uninstall. The manager
+// values were measured once with this unit text and a stand-in for the bot.
 export function createLinuxBotServiceController(options) {
   if (options?.session?.component !== 'bot' || options.session.platform !== 'linux' ||
       options.session.architecture !== 'x64' || options.session.serviceKey !== 'bot' ||
@@ -1310,6 +1352,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
   const firstInstall = installCheckpoint !== null;
   // Both read systemd 255 with typed conditions and sequenced journal records.
   const typedManager = firstInstall || botRules;
+  const journalLimits = botRules ? LINUX_BOT_JOURNAL_LIMITS : JOURNAL_LIMITS;
   const operation = 'create_linux_service_driver';
   if (!exactKeys(options, ['native', 'session', 'locks', 'invoke', 'roles', 'configuration', 'clock', 'sleep', 'templates'])) {
     fail('SERVICE_INVALID', operation, 0);
@@ -1655,7 +1698,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
     if (!replay) fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
   }
 
-  function runArgv(argv, op) {
+  function runArgv(argv, op, stdoutBytes = LINUX_SERVICE_CONTROLLER_LIMITS.showBytes) {
     if (!Array.isArray(argv) || argv.length === 0 ||
         argv.some((element) => typeof element !== 'string' || element.length === 0 ||
           Buffer.byteLength(element, 'utf8') > LINUX_SERVICE_CONTROLLER_LIMITS.argvElementBytes ||
@@ -1667,7 +1710,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
         !Number.isSafeInteger(result.code) || result.code < 0 || result.code > 255 ||
         typeof result.stdout !== 'string' || typeof result.stderr !== 'string' ||
         !validWrites(result.writes) ||
-        Buffer.byteLength(result.stdout, 'utf8') > LINUX_SERVICE_CONTROLLER_LIMITS.showBytes ||
+        Buffer.byteLength(result.stdout, 'utf8') > stdoutBytes ||
         Buffer.byteLength(result.stderr, 'utf8') > LINUX_SERVICE_CONTROLLER_LIMITS.showBytes) {
       fail('SERVICE_IO_FAILED', op, serviceControllerWrites, true);
     }
@@ -1835,7 +1878,14 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
   // The values of a unit that never ran and of one that stopped can look alike.
   // What this controller did decides which of them is acceptable.
   function showBotUnit(op) {
-    const manager = readTypedManager(op);
+    let manager;
+    try { manager = readTypedManager(op); } catch (error) {
+      // A bot that ends between the two manager reads makes them differ. One more read
+      // shows whether it has ended; for a running bot the difference stands.
+      if (error?.code !== 'SERVICE_STALE' || trialJournalContext === null || stopIssued) throw error;
+      manager = readTypedManager(op);
+      if (manager.ActiveState === 'active') throw error;
+    }
     const { latest } = journalState();
     const installing = latest.operation === 'install' && latest.phase !== 'committed';
     if (manager.User !== 'gjc-bot' || (installing && manager.NRestarts !== '0')) managerDrift(op);
@@ -1846,6 +1896,10 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       // nothing. stopAndQuiesce refuses `failed`.
       if (!['inactive', 'failed'].includes(manager.ActiveState) || manager.MainPID !== '0') managerDrift(op);
     } else {
+      // The bot ended by itself during its trial, for example because of a wrong token.
+      if (installing && trialJournalContext !== null && manager.Restart === 'no') {
+        trialFailure('startup', 'process-absent', op, false, 'epoch-lost');
+      }
       if (manager.ActiveState !== 'inactive' || trialJournalContext !== null || manager.Restart !== 'no' ||
           receiptActionBindings.get('bot-unit') !== 'transition-marker-intent:publish:bot-unit' ||
           !neverStartedManager(manager)) managerDrift(op);
@@ -1931,11 +1985,11 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       JOURNALCTL, '--quiet', '--no-pager', '--output=json', `--output-fields=${JOURNAL_FIELDS}`,
       `--boot=${bootId.slice('linux:'.length).replaceAll('-', '')}`, `--unit=${names.unitName}`,
       ...selectors,
-    ], op);
+    ], op, journalLimits.bytes);
     if (result.code !== 0 || result.writes !== 0 || result.stderr !== '') {
       fail('SERVICE_IO_FAILED', op, serviceControllerWrites, serviceControllerWrites > 0);
     }
-    return parseJournalRecords(result.stdout, op, serviceControllerWrites, typedManager);
+    return parseJournalRecords(result.stdout, op, serviceControllerWrites, typedManager, journalLimits);
   }
 
   function originalJournalRecord(bootId, cursor, op, errorCode = 'SERVICE_STALE') {
@@ -1963,7 +2017,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       `_SYSTEMD_UNIT=${names.unitName}`, `_SYSTEMD_INVOCATION_ID=${trial.invocationId}`, `_PID=${trial.mainPid}`,
       trial.preStartCursor === '' ? `--since=@${Math.floor(trial.boundaryMs / 1000)}`
         : `--after-cursor=${trial.preStartCursor}`,
-      `--lines=+${LINUX_SERVICE_CONTROLLER_LIMITS.journalRecords + 1}`,
+      `--lines=+${journalLimits.records + 1}`,
     ], op);
     const boot = trial.bootId.slice('linux:'.length).replaceAll('-', '');
     let previous = boundary === null ? null : BigInt(boundary.__MONOTONIC_TIMESTAMP);
@@ -3105,19 +3159,19 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
   // Live epoch query: returns null only for a cleanly absent process (unit
   // inactive, no invocation, or the main PID no longer exists). Ambiguous
   // native evidence propagates as an ambiguous service controller error.
-  function liveEpoch(op) {
+  function liveEpoch(op, read = nativeCall) {
     const manager = showUnit(names.unitName, op);
     const mainPid = parseShowPid(manager.MainPID);
     if (!manager.InvocationID || !INVOCATION_ID.test(manager.InvocationID) ||
         mainPid === null || mainPid === 0 || manager.ActiveState !== 'active' || manager.SubState !== 'running') {
       return null;
     }
-    const facts = nativeCall('read_process_facts', mainPid);
+    const facts = read('read_process_facts', mainPid);
     if (facts === null) return null;
     if (!exactKeys(facts, PROCESS_FACTS_KEYS) || facts.pid !== mainPid || processFactsFingerprint([facts]) === null) {
       fail('SERVICE_INVALID', op, serviceControllerWrites, true);
     }
-    const tree = nativeCall('enumerate_process_tree', mainPid, facts.startTime, facts.executable, facts.owner);
+    const tree = read('enumerate_process_tree', mainPid, facts.startTime, facts.executable, facts.owner);
     if (!exactKeys(tree, ['processes', 'treeFingerprint', 'processCount']) ||
         !Array.isArray(tree.processes) || tree.processCount !== tree.processes.length ||
         tree.processes[0]?.pid !== mainPid || !isHex64(tree.treeFingerprint) ||
@@ -3180,7 +3234,8 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
         proof.platformState?.phase !== 'trial') {
       fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
     }
-    const live = liveEpoch(op);
+    const read = settledRead(op);
+    const live = liveEpoch(op, read);
     if (live === null || !lineageMatches(live) ||
         proof.processEpochFingerprint !== processEpochFingerprint(live)) {
       fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
@@ -3193,7 +3248,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
     // a receipt merely because the process still has the same PID.
     const trialEntry = [...session.readJournal().entries].reverse()
       .find((entry) => entry.phase === 'trial-start-observed' && entry.substep === 'observed');
-    const currentCgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
+    const currentCgroup = read('read_linux_service_cgroup', names.cgroupPath);
     const currentTree = {
       processes: live.treeProcesses,
       treeFingerprint: live.treeFingerprint,
@@ -3265,11 +3320,12 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
     if (nativeCall('read_boot_id') !== trial.bootId) {
       trialFailure('final', 'boot', op, false, 'boot-mismatch', errorCode);
     }
-    const live = liveEpoch(op);
+    const read = settledRead(op);
+    const live = liveEpoch(op, read);
     checkTrialProcess(live, trial, reject);
-    const cgroup = nativeCall('read_linux_service_cgroup', trial.cgroupPath);
+    const cgroup = read('read_linux_service_cgroup', trial.cgroupPath);
     checkTrialGroup(cgroup, trial, reject, true);
-    const tree = nativeCall('enumerate_process_tree', trial.mainPid,
+    const tree = read('enumerate_process_tree', trial.mainPid,
       trial.mainStartTime, trial.executable, trial.owner);
     if (!exactKeys(tree, ['processes', 'treeFingerprint', 'processCount']) ||
         !Array.isArray(tree.processes) || tree.processCount !== tree.processes.length ||
@@ -3404,12 +3460,13 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
         manager.ActiveState !== 'active') {
       fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
-    const live = liveEpoch(op);
+    const read = settledRead(op);
+    const live = liveEpoch(op, read);
     if (live === null || !lineageMatches(live) || live.invocationId !== manager.InvocationID ||
         live.mainPid !== mainPid) {
       fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
-    const facts = nativeCall('read_process_facts', mainPid);
+    const facts = read('read_process_facts', mainPid);
     if (facts === null || !exactKeys(facts, PROCESS_FACTS_KEYS) || facts.pid !== mainPid ||
         processFactsFingerprint([facts]) === null) {
       fail('SERVICE_STALE', op, serviceControllerWrites, true, 'epoch-lost');
@@ -3418,7 +3475,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
         live.owner !== facts.owner) {
       fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
-    const tree = nativeCall('enumerate_process_tree', mainPid, facts.startTime, facts.executable, facts.owner);
+    const tree = read('enumerate_process_tree', mainPid, facts.startTime, facts.executable, facts.owner);
     if (!exactKeys(tree, ['processes', 'treeFingerprint', 'processCount']) ||
         !Array.isArray(tree.processes) || tree.processCount !== tree.processes.length ||
         tree.processes[0]?.pid !== mainPid || !isHex64(tree.treeFingerprint)) {
@@ -3427,7 +3484,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
     if (live.treeFingerprint !== tree.treeFingerprint) {
       fail('SERVICE_STALE', op, serviceControllerWrites, false, 'epoch-lost');
     }
-    const cgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
+    const cgroup = read('read_linux_service_cgroup', names.cgroupPath);
     if (cgroup === null || !exactKeys(cgroup, CGROUP_KEYS) ||
         !exactKeys(cgroup.identity, ['device', 'inode']) ||
         !Array.isArray(cgroup.processes) ||
@@ -3496,6 +3553,10 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
     // membership, and journal cursor after it so a restart during the probe
     // cannot be published as activation-observed.
     assertFinalEpoch(op, startupContext, 'SERVICE_STALE');
+    // The reads of the bot may have been repeated since the expiry check above.
+    if (botRules && !(nowMs() <= proof.expiresAtMs)) {
+      fail('SERVICE_STALE', op, serviceControllerWrites, false, 'startup-receipt-invalidated');
+    }
     return finalObservation;
   }
 
@@ -3719,6 +3780,80 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       return { facts, checkTime, checkHead, checkManager, checkIdentity };
     }
     exhausted();
+  }
+
+  // A process that is just ending is missing or cannot be read. The manager then says
+  // whether the bot has ended, which is a failed trial. Otherwise the result stands.
+  function readBot(op, name, ...args) {
+    let value = null;
+    let failure = null;
+    try { value = nativeCall(name, ...args); } catch (error) {
+      if (!['SERVICE_PROCESS_AMBIGUOUS', 'SERVICE_TREE_AMBIGUOUS'].includes(error?.code)) throw error;
+      failure = error;
+    }
+    if (value === null || value.processCount === 0) showUnit(names.unitName, op);
+    if (failure !== null) throw failure;
+    return value;
+  }
+
+  // Native reads for the checks after the bot is ready and before its stop. One sample in
+  // state D must not end a healthy operation, so it is read again a few times. The callers
+  // compare the identity, refuse a value that is still in state D and check the expiry.
+  function settledRead(op) {
+    if (!botRules) return nativeCall;
+    return (name, ...args) => {
+      for (let attempt = 1; ; attempt += 1) {
+        const value = readBot(op, name, ...args);
+        if (!hasDiskWait(value) || attempt >= SETTLED_READ_ATTEMPTS) return value;
+        showUnit(names.unitName, op);
+      }
+    };
+  }
+
+  // The first sample of a new bot. Before systemd has executed the runtime, and while
+  // the process waits for the disk (state D), a sample is no evidence: repeat it for
+  // the same process within the attempts of the start.
+  async function readBotStart(op, observed, bootId) {
+    const { pid, managerAfter, polls } = observed;
+    const manager = stableInstallManager(managerAfter);
+    const drift = () => fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'epoch-lost');
+    let startTime = null;
+    for (let attempt = polls; ; attempt += 1) {
+      const facts = snapshotStartFacts(readBot(op, 'read_process_facts', pid), op);
+      startTime ??= facts.startTime;
+      if (facts.pid !== pid || facts.startTime !== startTime) drift();
+      const executed = facts.executable === configuration.runtimePath && facts.owner === expectedOwner;
+      if (executed && facts.state !== 'D') {
+        const tree = readBot(op, 'enumerate_process_tree', pid, facts.startTime, facts.executable, facts.owner);
+        const cgroup = readBot(op, 'read_linux_service_cgroup', names.cgroupPath);
+        if (![tree, cgroup].some(hasDiskWait)) return { facts, tree, cgroup };
+      }
+      if (attempt >= LINUX_SERVICE_CONTROLLER_LIMITS.startPollAttempts) {
+        if (executed) trialFailure('start', 'process-state', op, true);
+        return { facts };
+      }
+      await sleepMs(LINUX_SERVICE_CONTROLLER_LIMITS.startPollMs);
+      if (nativeCall('read_boot_id') !== bootId ||
+          !sameJson(stableInstallManager(showUnit(names.unitName, op)), manager)) drift();
+    }
+  }
+
+  function hasDiskWait(value) {
+    return (Array.isArray(value?.processes) ? value.processes : [value]).some((process) => process?.state === 'D');
+  }
+
+  // Native reads for one round of the bot's startup gate. A process in state D makes
+  // the round no evidence, but it must still be the trial process.
+  function readAwake(trial, reject, op) {
+    return (name, ...args) => {
+      const value = readBot(op, name, ...args);
+      if (!hasDiskWait(value)) return value;
+      const main = (Array.isArray(value.processes) ? value.processes : [value]).find((process) => process?.pid === trial.mainPid);
+      if (main?.startTime !== trial.mainStartTime) reject('process-start');
+      if (main.executable !== trial.executable) reject('executable');
+      if (main.owner !== trial.owner) reject('owner');
+      throw DISK_WAIT;
+    };
   }
 
   const api = {
@@ -3950,7 +4085,8 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       if (execTimestamp + 1000 < boundaryMs) trialFailure('start', 'timestamp-before', op);
       const checkedAt = nowMs();
       if (execTimestamp > checkedAt + 1000) trialFailure('start', 'timestamp-after', op);
-      let facts = nativeCall('read_process_facts', pid);
+      const botStart = botRules ? await readBotStart(op, observed, bootId) : null;
+      let facts = botStart === null ? nativeCall('read_process_facts', pid) : botStart.facts;
       let delayedStart = null;
       if (freshAction !== null) {
         facts = snapshotStartFacts(facts, op);
@@ -3968,7 +4104,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       if (facts.executable !== configuration.runtimePath || facts.owner !== expectedOwner) {
         fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
       }
-      const tree = nativeCall('enumerate_process_tree', pid, facts.startTime, facts.executable, facts.owner);
+      const tree = botStart?.tree ?? nativeCall('enumerate_process_tree', pid, facts.startTime, facts.executable, facts.owner);
       delayedStart?.checkTime();
       if (!exactKeys(tree, ['processes', 'treeFingerprint', 'processCount']) ||
           !Array.isArray(tree.processes) || tree.processCount !== tree.processes.length ||
@@ -3976,7 +4112,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
           processFactsFingerprint(tree.processes) === null) {
         fail('SERVICE_INVALID', op, serviceControllerWrites, true);
       }
-      const cgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
+      const cgroup = botStart?.cgroup ?? nativeCall('read_linux_service_cgroup', names.cgroupPath);
       delayedStart?.checkTime();
       if (cgroup === null) trialFailure('start', 'cgroup-absent', op, true);
       if (!exactKeys(cgroup, CGROUP_KEYS)) trialFailure('start', 'cgroup-shape', op, true);
@@ -4055,19 +4191,27 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       const deadline = trial.boundaryMs + LINUX_SERVICE_CONTROLLER_LIMITS.startupWindowMs;
       let evidence = null;
       const reject = (check) => trialFailure('startup', check, op, false, 'epoch-lost');
-      for (;;) {
-        const live = liveEpoch(op);
+      const read = botRules ? readAwake(trial, reject, op) : nativeCall;
+      const checkRound = () => {
+        const live = liveEpoch(op, read);
         checkTrialProcess(live, trial, reject);
         if (nativeCall('read_boot_id') !== trial.bootId) {
           trialFailure('startup', 'boot', op, false, 'boot-mismatch');
         }
-        const cgroup = nativeCall('read_linux_service_cgroup', trial.cgroupPath);
+        const cgroup = read('read_linux_service_cgroup', trial.cgroupPath);
         checkTrialGroup(cgroup, trial, reject, false);
-        const tree = nativeCall('enumerate_process_tree', trial.mainPid,
+        const tree = read('enumerate_process_tree', trial.mainPid,
           trial.mainStartTime, trial.executable, trial.owner);
         const failure = cgroupTreeFailure(cgroup, tree, trial.mainPid);
         if (failure !== null) reject(failure);
-        const observed = await observeApplication(freezeDeep({ ...trial }));
+      };
+      for (;;) {
+        let awake = true;
+        try { checkRound(); } catch (error) {
+          if (error !== DISK_WAIT) throw error;
+          awake = false;
+        }
+        const observed = awake ? await observeApplication(freezeDeep({ ...trial })) : null;
         if (observed !== null) {
           if (!exactKeys(observed, ['applicationEvidenceFingerprint', 'connectivityObservation']) ||
               !isHex64(observed.applicationEvidenceFingerprint) ||
@@ -4400,7 +4544,8 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
           ? input.expectedResourceFingerprint : undefined)) {
         fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
       }
-      const live = liveEpoch(op);
+      const read = settledRead(op);
+      const live = liveEpoch(op, read);
       // A stopping/action head means systemctl stop may already have run.
       // Never issue a second stop when the post-stop state is not provably
       // quiescent; the current root is an unresolved crash boundary.
@@ -4423,7 +4568,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       }
       const beforeCgroup = live === null
         ? pendingCgroup
-        : nativeCall('read_linux_service_cgroup', names.cgroupPath);
+        : read('read_linux_service_cgroup', names.cgroupPath);
       if (live !== null && (beforeCgroup === null || cgroupMemberFingerprint(beforeCgroup) === null ||
           !beforeCgroup.processes.some((process) => process.pid === live.mainPid) ||
           processFactsFingerprint(live.treeProcesses ?? []) !== processFactsFingerprint(beforeCgroup.processes))) {

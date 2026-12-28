@@ -319,3 +319,5 @@ export function createLinuxFirstInstallHost({ installation, context }) {
     return Object.freeze({...result,writes:total});
   } });
 }
+
+export { withFile };

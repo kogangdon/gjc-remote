@@ -339,7 +339,10 @@ export class FakeLinuxNative {
           }
           records = records.filter((record) => ['_SYSTEMD_UNIT', '_SYSTEMD_INVOCATION_ID', '_PID']
             .every((key) => `${key}=${record[key]}` === argv.find((arg) => arg.startsWith(`${key}=`))));
-          records = records.slice(0, 257);
+          records = records.slice(0, Number(argv.at(-1).slice('--lines=+'.length)));
+        }
+        if (!argv.some((arg) => arg.startsWith('--output-fields=') && arg.endsWith(',MESSAGE'))) {
+          records = records.map(({ MESSAGE, ...record }) => record);
         }
         const result = { code: 0, stdout: records.map((record) => `${JSON.stringify(record)}\n`).join(''), stderr: '', writes: 0 };
         if (this.journalResultMutator !== null) this.journalResultMutator(result, argv, records);
