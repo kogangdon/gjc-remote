@@ -345,6 +345,7 @@ test('the bot runner knows only the bot unit, and only it can stop a unit', () =
     [forBot(availability()), 0, 5000, 1024 * 1024], [forBot(evidence(), 2049), 0, 5000, 1024 * 1024],
     [messages, 0, 5000, 1024 * 1024], [linuxBotMessagesArgv(trial, ''), 0, 5000, 1024 * 1024],
     [reload(), 1, 5000, 64 * 1024], [[SYSTEMCTL, 'start', BOT], 1, 35_000, 64 * 1024], [[SYSTEMCTL, 'stop', BOT], 1, 45_000, 64 * 1024],
+    [[SYSTEMCTL, 'reset-failed', BOT], 1, 5000, 64 * 1024],
   ]) {
     assert.equal(invoke(argv).writes, writes, argv.join(' '));
     assert.deepEqual(calls.at(-1).argv, [...argv]);
@@ -352,7 +353,7 @@ test('the bot runner knows only the bot unit, and only it can stop a unit', () =
   }
   const count = calls.length;
   for (const argv of [
-    start(), [SYSTEMCTL, 'stop', UNIT], [SYSTEMCTL, 'restart', BOT], [SYSTEMCTL, 'kill', BOT], [SYSTEMCTL, 'stop', BOT, UNIT],
+    start(), [SYSTEMCTL, 'stop', UNIT], [SYSTEMCTL, 'reset-failed', UNIT], [SYSTEMCTL, 'reset-failed'], [SYSTEMCTL, 'restart', BOT], [SYSTEMCTL, 'kill', BOT], [SYSTEMCTL, 'stop', BOT, UNIT],
     linuxFirstInstallShowArgv(UNIT), evidence(), forBot(evidence(), 257), messages.with(11, '--lines=+33'), messages.with(6, `--unit=${UNIT}`),
     messages.with(4, '--output-fields=MESSAGE'), messages.with(9, '_PID=0'), [...messages.slice(0, 7), `--cursor=${CURSOR}`, '--lines=+1'],
   ]) refusal(() => invoke(argv), { code: 'SERVICE_INVALID' });

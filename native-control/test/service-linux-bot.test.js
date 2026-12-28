@@ -17,7 +17,7 @@ import { checkLinuxBotEnvironment } from '../src/service-linux-bot-preflight.js'
 import { createLinuxBotReadinessObserver } from '../src/service-linux-bot-readiness.js';
 import { baseClock, bootId, roles } from '../test-fixtures/service-linux-model.mjs';
 import {
-  BOT_ENVIRONMENT, botConfiguration, botEvent, botInstallationSlot, botInstallRequest, botStatusRequest, botUninstallRequest,
+  BOT_ENVIRONMENT, botConfiguration, botEvent, botInstallationSlot, botInstallRequest, botRecoverRequest, botStatusRequest, botUninstallRequest,
   createBotModel, environmentText, Systemd255Bot,
 } from '../test-fixtures/service-linux-bot-model.mjs';
 import { createPinnedDeploymentInstallation } from '../test-fixtures/pinned-deployment-installation.mjs';
@@ -851,11 +851,12 @@ test('the bot host runs once and refuses an online release', async () => {
 test('the bot host needs every authority and a bot target', async () => {
   const model = createBotModel(release);
   for (const [operation, missing] of [['install', 'native'], ['install', 'invoke'], ['install', 'preflight'],
-    ['status', 'native'], ['status', 'invoke'], ['uninstall', 'native'], ['uninstall', 'invoke']]) {
+    ['status', 'native'], ['status', 'invoke'], ['uninstall', 'native'], ['uninstall', 'invoke'],
+    ['recover', 'native'], ['recover', 'invoke']]) {
     assert.throws(() => createLinuxBotHost({ operation, ...model.authorities(), [missing]: undefined }),
       { code: 'SERVICE_UNSUPPORTED', writes: 0, ambiguous: false }, `${operation} ${missing}`);
   }
-  for (const operation of ['update', 'rollback', 'recover', undefined]) {
+  for (const operation of ['update', 'rollback', undefined]) {
     assert.throws(() => createLinuxBotHost({ operation, ...model.authorities() }), { code: 'SERVICE_UNSUPPORTED' });
   }
   const host = createLinuxBotHost({ operation: 'install', ...model.authorities() });
@@ -865,9 +866,14 @@ test('the bot host needs every authority and a bot target', async () => {
   assert.equal(model.steps.length, 0);
 });
 
-test('the real service command installs and uninstalls a bot from a filled slot', {
+test('the real service command installs, uninstalls and recovers a bot from a filled slot', {
   skip: process.platform !== 'linux' || process.arch !== 'x64' ? 'the entrypoint offers the slot only on Linux x64' : false,
-}, () => {
+}, async () => {
+  const lastEntry = (model) => {
+    const session = installation.store.createServiceStore({ native: model.store.facade, roles, target: { component: 'bot' },
+      platform: 'linux', architecture: 'x64' }).openReadOnly();
+    try { return session.readJournal().entries.at(-1); } finally { session.close(); }
+  };
   const slot = join(installation.packageRoot, 'src/service-linux-bot-installation.js');
   const shipped = readFileSync(slot);
   const directory = mkdtempSync(join(tmpdir(), 'gjc-bot-command-'));
@@ -906,6 +912,26 @@ test('the real service command installs and uninstalls a bot from a filled slot'
     assert.equal(model.systemd.phase(), 'final');
     const { manifest, floor } = records(model);
     assert.deepEqual(observed(), ['owned', 'running']);
+
+    // The same uninstall, ended before its stop, is finished by the recover command.
+    const complete = readFileSync(statePath);
+    const interrupted = createBotModel(release, complete);
+    const stop = (name) => name === 'stop';
+    let ended = false;
+    interrupted.refuse = (name) => { ended ||= stop(name); return ended; };
+    await assert.rejects(run(interrupted, 'uninstall', botUninstallRequest(manifest.value, floor)));
+    assert.equal(ended, true);
+    writeFileSync(statePath, interrupted.save());
+    const entry = lastEntry(createBotModel(release, readFileSync(statePath)));
+    const denied = command('recover', botRecoverRequest(entry, false));
+    assert.deepEqual([denied.status, denied.receipt.code, denied.receipt.writes], [1, 'SERVICE_PENDING', 0]);
+    const recovered = command('recover', botRecoverRequest(entry));
+    assert.deepEqual([recovered.status, recovered.receipt.status, recovered.receipt.receipt.transactionId],
+      [0, 'ok', entry.transactionId]);
+    assert.equal(createBotModel(release, readFileSync(statePath)).systemd.phase(), 'absent');
+    assert.deepEqual(observed(), ['absent', 'missing']);
+    writeFileSync(statePath, complete);
+
     const removed = command('uninstall', botUninstallRequest(manifest.value, floor));
     assert.deepEqual([removed.status, removed.receipt.status, removed.receipt.receipt.serviceGeneration], [0, 'ok', 2]);
     assert.equal(createBotModel(release, readFileSync(statePath)).systemd.phase(), 'absent');

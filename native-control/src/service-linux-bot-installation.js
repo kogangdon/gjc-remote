@@ -1,4 +1,4 @@
-// Inert package-composition slot for the Linux x64 bot install, status and uninstall.
+// Inert package-composition slot for the Linux x64 bot install, status, uninstall and recover.
 // It has the contract of service-linux-successor-installation.js: only a
 // reviewed copy replaces this null with a synchronous zero-argument function
 // that returns a frozen { binding, acquire } for one operation and one request.
