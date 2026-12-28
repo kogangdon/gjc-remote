@@ -353,6 +353,8 @@ const STOPPABLE_HEADS = Object.freeze([
   { phase: 'stopping', substep: 'action' },
   { phase: 'stopping', substep: 'observed' },
 ]);
+// An install publishes its trial unit first; an update or rollback stops the old bot before.
+const TRIAL_UNIT_PUBLICATIONS = new Set(['transition-marker-intent:publish:bot-unit', 'resource-published:publish:bot-unit']);
 const LATE_STOP_PHASES = new Set([
   'resource-published',
   'trial-start-observed',
@@ -1491,6 +1493,8 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
   let initialInstallBaseline = null;
   // Only this controller's own stop makes a stopped bot an expected state.
   let stopIssued = false;
+  // Set once systemd has loaded the trial unit that this controller published.
+  let trialUnitLoaded = false;
 
   function assertTemplateSourceIdentity(op) {
     const current = sha256hex(Buffer.concat([
@@ -1888,7 +1892,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       if (manager.ActiveState === 'active') throw error;
     }
     const { latest } = journalState();
-    const installing = latest.operation === 'install' && latest.phase !== 'committed';
+    const installing = latest.phase !== 'committed' && (latest.operation === 'install' || trialUnitLoaded);
     if (manager.User !== 'gjc-bot' || (installing && manager.NRestarts !== '0')) managerDrift(op);
     if (manager.ActiveState === 'active') {
       if ((installing && trialJournalContext === null) || !runningManager(manager)) managerDrift(op);
@@ -1902,7 +1906,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
         trialFailure('startup', 'process-absent', op, false, 'epoch-lost');
       }
       if (manager.ActiveState !== 'inactive' || trialJournalContext !== null || manager.Restart !== 'no' ||
-          receiptActionBindings.get('bot-unit') !== 'transition-marker-intent:publish:bot-unit' ||
+          !TRIAL_UNIT_PUBLICATIONS.has(receiptActionBindings.get('bot-unit')) ||
           !neverStartedManager(manager)) managerDrift(op);
       assertNoServiceProcess(op);
     }
@@ -2819,10 +2823,11 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       }
       return;
     }
-    if (phase === 'transition-marker-intent') {
+    // After a stop the resource is still the old one, exactly as before the first publication.
+    if (phase === 'transition-marker-intent' || transaction.phase === 'quiescent') {
       const observed = isAbsentResourceDescriptor(descriptor) ? null :
         linuxServiceResourceFingerprint(descriptor);
-      if (!transactionResourcePredicate(transaction, phase, observed, undefined)) {
+      if (!transactionResourcePredicate(transaction, 'transition-marker-intent', observed, undefined)) {
         fail('SERVICE_STALE', op, serviceControllerWrites, false,
           observed === null ? 'absent-expected' : 'resource-drift');
       }
@@ -3588,7 +3593,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       fail('SERVICE_PENDING', op, serviceControllerWrites);
     }
     if (phase === 'resource-published' &&
-        transaction.phase !== 'transition-marker-intent' && transaction.phase !== 'resource-published') {
+        !['transition-marker-intent', 'quiescent', 'resource-published'].includes(transaction.phase)) {
       fail('SERVICE_PENDING', op, serviceControllerWrites);
     }
     validateSiblings(siblings, op);
@@ -3663,7 +3668,11 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       }
       if (replayTarget !== 'reload') {
         actionMutation(phase, op,
-          () => daemonReload(op),
+          () => {
+            daemonReload(op);
+            // Measured: a stopped unit without its boot link looks never started after this.
+            if (restart === 'no') { stopIssued = false; trialUnitLoaded = true; }
+          },
           () => showUnit(names.unitName, op).NeedDaemonReload === 'no',
           `${phase}:daemon-reload`);
       }
@@ -4540,9 +4549,12 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       // caller-pinned exact old T fingerprint when stopping a restored
       // predecessor.
       const expectedResource = transaction.transition.platformResourceFingerprint;
+      // Before this transaction has published a unit, the old one is what has to stop.
+      const replaced = trialUnitLoaded || transaction.phase !== 'transition-marker-intent';
       if (!transactionResourcePredicate(transaction, 'stopping', before.resourceFingerprint,
         Object.hasOwn(input, 'expectedResourceFingerprint')
-          ? input.expectedResourceFingerprint : undefined)) {
+          ? input.expectedResourceFingerprint : undefined,
+        replaced ? undefined : transaction.transition.expectedBeforeResourceFingerprint ?? undefined)) {
         fail('SERVICE_MANUAL_CLEANUP', op, serviceControllerWrites, true, 'resource-drift');
       }
       const read = settledRead(op);

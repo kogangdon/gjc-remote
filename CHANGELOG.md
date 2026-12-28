@@ -55,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `recover` finishes an interrupted bot uninstall, also after a reboot, a crash or a
   failed stop. It withdraws an interrupted or failed install, so that the bot can be
   installed again on that host.
+- The bot host can update a running bot and roll it back to the previous release. The
+  command does not offer this yet, because an interrupted update cannot be settled.
+- Fixed for that path: an update replaced the unit before it stopped the old bot and was
+  then refused, a second update and every rollback failed after the new bot was active,
+  and a release could not be installed again after a rollback.
 - A start waits while the new process waits for the disk, and a bot that ends in its
   trial is reported as a failed trial.
 - The Windows and Linux service events now also report a Discord connection that is

@@ -6763,12 +6763,21 @@ class Session {
           head.serviceGeneration !== latest.serviceGeneration ||
           head.previousJournalFingerprint !== latest.previousJournalFingerprint ||
           (requireCommitted && !isServiceTransactionSettled(latest))) {
-        const settled = isServiceTransactionSettled(latest);
+        // An entry without its head was interrupted: the head still names exactly the entry
+        // before it, or is missing for the first one. The recover of that service finishes it.
+        const before = entries.at(-2);
+        const interrupted = before === undefined ? head === null
+          : head?.sequence === entries.length - 1 &&
+            head.transactionFingerprint === before.transactionFingerprint &&
+            head.transactionId === before.transactionId && head.transactionNonce === before.transactionNonce &&
+            head.serviceGeneration === before.serviceGeneration &&
+            head.previousJournalFingerprint === before.previousJournalFingerprint;
+        const unfinished = latest !== undefined && (!isServiceTransactionSettled(latest) || interrupted);
         throwStore(
-          latest && !settled ? 'SERVICE_PENDING' : 'SERVICE_MANUAL_CLEANUP',
+          unfinished ? 'SERVICE_PENDING' : 'SERVICE_MANUAL_CLEANUP',
           'validate_reference_inventory',
           this.#calls.writes,
-          settled,
+          latest !== undefined && !unfinished,
         );
       }
       return Object.freeze({ entries: Object.freeze(entries), latest });
@@ -8722,6 +8731,20 @@ class Session {
         floor.committedTransactionNonce === transaction.transactionNonce &&
         this.#sameRetainedTransactionIdentity(floor.committedTransactionFingerprint, transaction);
     };
+    if (transaction.operation === 'rollback' && this.#config.platform === 'linux') {
+      // A rollback has no sequence step of its own. Its authority is the retained previous
+      // release, opened again in this session, with a number that was admitted before.
+      const { candidate } = transaction;
+      const { floor, historyPhase } = application;
+      const retained = this.readReferences().value?.previous?.artifacts.find(({ artifactKind }) => artifactKind === 'application');
+      if (historyPhase !== 'stable' || floor.value.activeReservation !== null ||
+          candidate.releaseSequence > floor.value.highestReservedSequence ||
+          retained?.manifestFingerprint !== candidate.applicationManifestFingerprint ||
+          ![...this.#observedPublications.values()].some(({ binding }) => binding.bindingFingerprint === retained.bindingFingerprint)) {
+        throwStore('SERVICE_PENDING', 'publish_current_metadata', this.#calls.writes);
+      }
+      return;
+    }
     if (application.historyPhase !== 'stable' || !admitted(application.floor.value,
       transaction.candidate.applicationManifestFingerprint, transaction.candidate.releaseSequence)) {
       throwStore('SERVICE_PENDING', 'publish_current_metadata', this.#calls.writes);

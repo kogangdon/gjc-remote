@@ -897,6 +897,7 @@ export class ServiceLifecycle {
     }
     const session = this.#openMutation(operation, request, platform); let serviceController = null; let acquisition = null; let tx = null;
     let finalCompatibilityPending = false;
+    const replacing = platform === 'linux' && (operation === 'update' || operation === 'rollback');
     const checkInstallWork = () => {
       if (installChecks !== undefined) required(installChecks, 'checkpoint', 'check_first_install');
     };
@@ -1042,6 +1043,19 @@ export class ServiceLifecycle {
           } : {}),
         });
       }
+      // An update has to advance beyond this service's own release. The host-wide number can
+      // be higher, for example after a rollback. A wrong number is refused before `prepared`.
+      let ownSequence = null;
+      if (replacing && operation === 'update') {
+        const own = required(session, 'readRetainedDeploymentEnvelope', 'read_retained_deployment_envelope', { purpose: 'application', manifestFingerprint: old.applicationManifestFingerprint });
+        ownSequence = own?.manifest?.releaseSequence;
+        const { floor } = required(session, 'readApplicationFloor', 'read_application_floor');
+        if (!Number.isSafeInteger(ownSequence)) fail('SERVICE_PENDING', operation);
+        if (release.releaseSequence <= ownSequence) fail('RELEASE_SEQUENCE_NOT_ADVANCING', operation);
+        if (release.releaseSequence < floor.highestReservedSequence) fail('RELEASE_SEQUENCE_DOWNGRADE', operation);
+        if (release.releaseSequence === floor.highestReservedSequence &&
+            release.applicationManifestFingerprint !== floor.highestReservedManifestFingerprint) fail('RELEASE_SEQUENCE_CONFLICT', operation);
+      }
       const beforeResource = operation === 'install' ? null : oldResource.platformResourceFingerprint;
       if (operation !== 'install' && !validHash(beforeResource)) fail('SERVICE_SCOPE_MISMATCH', operation);
       const planned = operation === 'uninstall' ? null : await this.#options.planResource({ operation, request, release, old, session, platform, architecture });
@@ -1080,7 +1094,7 @@ export class ServiceLifecycle {
         platform, architecture, serviceGeneration: generation, old, candidate, transition, final, phase: 'prepared',
         substep: 'none', previousJournalFingerprint: journal.head?.present ? journal.head.value.transactionFingerprint : null,
       });
-      if (operation !== 'uninstall' && (platform !== 'linux' || operation !== 'install')) tx = prepared;
+      if (operation !== 'uninstall' && platform !== 'linux') tx = prepared;
       const serviceControllerRelease = release ?? (operation === 'uninstall'
         ? authenticatedOldRelease(session, current, platform, operation)
         : null);
@@ -1097,7 +1111,7 @@ export class ServiceLifecycle {
         ? required(serviceController, 'probeInitialInstall', 'probe_initial_install') : null;
       if (platform === 'linux' && operation === 'install' &&
           (!plain(initial) || initial.platformPhase !== 'absent')) fail('SERVICE_STALE', operation);
-      if (operation === 'uninstall') {
+      if (operation === 'uninstall' || replacing) {
         // An open journal blocks every later mutation. Refuse a service that is
         // not the recorded, running one before `prepared`, without any write.
         const installed = required(serviceController, 'probe', 'probe_mutation');
@@ -1140,7 +1154,7 @@ export class ServiceLifecycle {
       if (operation !== 'uninstall' && operation !== 'rollback') {
         const appFloor = required(session, 'readApplicationFloor', 'read_application_floor');
         const shawlFloor = platform === 'win32' ? required(session, 'readShawlFloor', 'read_shawl_floor') : null;
-        await requiredAsync(acquisition, 'reserve', 'reserve_service_acquisition', { transaction: tx, currentApplicationSequence: appFloor.floor.committedSequence, currentShawlSequence: platform === 'win32' ? shawlFloor.floor.committedSequence : null });
+        await requiredAsync(acquisition, 'reserve', 'reserve_service_acquisition', { transaction: tx, currentApplicationSequence: ownSequence ?? appFloor.floor.committedSequence, currentShawlSequence: platform === 'win32' ? shawlFloor.floor.committedSequence : null });
         checkInstallWork();
         this.#append(session, tx, 'sequence-reserved', 'observed');
         const reservedJournal = required(session, 'readJournal', 'read_service_journal');
@@ -1221,6 +1235,29 @@ export class ServiceLifecycle {
       }
       if (operation !== 'rollback' && operation !== 'uninstall' && !acquisition) fail('SERVICE_INVALID', operation);
       checkInstallWork();
+      const provisionalSlot = () => {
+        const template = platform === 'linux' && request.target.component === 'daemon'
+          ? required(session, 'createSharedTemplateBinding', 'create_shared_template_binding') : null;
+        return buildServiceReferenceSlot({
+          serviceGeneration: generation, transactionId: tx.transactionId, transactionNonce: tx.transactionNonce,
+          artifacts: receiptPublication(combinePublications(
+            publicationResult?.application?.publication, publicationResult?.shawl?.publication, template,
+          )),
+        }, { platform, component: request.target.component });
+      };
+      if (replacing && operation === 'update') {
+        // Protect the new release while the old one stays current. The release before the
+        // current one already has a slot, and a record cannot name one release twice.
+        const provisional = provisionalSlot();
+        const application = (slot) => slot?.artifacts.find(({ artifactKind }) => artifactKind === 'application')?.bindingFingerprint;
+        if (application(references.value?.previous) !== application(provisional)) {
+          initialReferences = required(session, 'publishReferences', 'publish_references', buildServiceReferenceRecord({
+            serviceKey: session.serviceKey, component: request.target.component, platform, architecture,
+            serviceGeneration: old.serviceGeneration, current: references.value?.current ?? null,
+            previous: references.value?.previous ?? null, provisional,
+          }), references);
+        }
+      }
       this.#append(session, tx, 'transition-marker-intent', 'intent');
       if (operation === 'uninstall') {
         // The Linux controller acts only on observed heads and records only its own
@@ -1234,12 +1271,19 @@ export class ServiceLifecycle {
         if (platform === 'linux') this.#append(session, tx, 'tombstoned', 'observed');
         await requiredAsync(serviceController, 'removeResource', 'remove_resource', platform === 'linux' ? { expectedCurrentSha256: expectedCurrentResource, siblings } : { expectedResourceFingerprint: beforeResource });
         if (platform === 'linux' && startup.present) required(session, 'removeStartupProof', 'remove_startup_proof', startup);
+        // Recovery may remove the older pair only while the references still name it.
+        this.#removePair(session, 'previous');
         const empty = buildServiceReferenceRecord({ serviceKey: session.serviceKey, component: request.target.component, platform, architecture, serviceGeneration: generation, current: null, previous: null, provisional: null });
         required(session, 'publishReferences', 'publish_references', empty, references);
         this.#append(session, tx, 'references-released', 'observed');
-        for (const slot of ['current', 'previous']) { const m = required(session, 'readManifest', 'read_manifest', slot); const r = required(session, 'readResourceProof', 'read_resource_proof', slot); if (m.present) required(session, 'removeManifest', 'remove_manifest', slot, m); if (r.present) required(session, 'removeResourceProof', 'remove_resource_proof', slot, r); }
+        this.#removePair(session, 'current');
       } else {
-        const suppressed = { phase: 'transition-marker-intent', release: { entrypointPath: release.entrypointPath, applicationManifestFingerprint: release.applicationManifestFingerprint }, expectedCurrentSha256: expectedCurrentResource };
+        if (replacing) {
+          // The old service stops with its own unit. Only then is the unit replaced.
+          this.#append(session, tx, 'transition-marker-intent', 'observed');
+          await requiredAsync(serviceController, 'stopAndQuiesce', 'stop_and_quiesce', { expectedResourceFingerprint: beforeResource });
+        }
+        const suppressed = { phase: replacing ? 'resource-published' : 'transition-marker-intent', release: { entrypointPath: release.entrypointPath, applicationManifestFingerprint: release.applicationManifestFingerprint }, expectedCurrentSha256: expectedCurrentResource };
         if (platform === 'linux') suppressed.siblings = siblings;
         const published = await requiredAsync(serviceController, 'publishSuppressedResource', 'publish_suppressed_resource', suppressed);
         if (!plain(published) || published.resourceFingerprint !== trialResource || !same(published.resourceDescriptor, planned.trial.resourceDescriptor)) fail('SERVICE_MANUAL_CLEANUP', operation);
@@ -1247,21 +1291,13 @@ export class ServiceLifecycle {
           // Protect the observed release, and for a Linux daemon the shared template
           // that the suppressed resource has now established, before starting a
           // trial; final publication may only promote this exact slot by CAS.
-          const template = platform === 'linux' && request.target.component === 'daemon'
-            ? required(session, 'createSharedTemplateBinding', 'create_shared_template_binding') : null;
-          const publication = combinePublications(
-            publicationResult?.application?.publication, publicationResult?.shawl?.publication, template,
-          );
-          const provisional = buildServiceReferenceSlot({
-            serviceGeneration: generation, transactionId: tx.transactionId,
-            transactionNonce: tx.transactionNonce, artifacts: receiptPublication(publication),
-          }, { platform, component: request.target.component });
+          const provisional = provisionalSlot();
           initialReferences = required(session, 'publishReferences', 'publish_references', buildServiceReferenceRecord({
             serviceKey: session.serviceKey, component: request.target.component, platform, architecture,
             serviceGeneration: old.serviceGeneration, current: null, previous: null, provisional,
           }), references);
         }
-        if (operation !== 'install') await requiredAsync(serviceController, 'stopAndQuiesce', 'stop_and_quiesce', { expectedResourceFingerprint: beforeResource });
+        if (operation !== 'install' && !replacing) await requiredAsync(serviceController, 'stopAndQuiesce', 'stop_and_quiesce', { expectedResourceFingerprint: beforeResource });
         if (installChecks !== undefined) await requiredAsync(installChecks, 'armWitness', 'arm_install_witness', { session, request, release, planned, tx });
         checkInstallWork();
         const trial = await requiredAsync(serviceController, 'startTrial', 'start_trial', { expectedResourceFingerprint: trialResource });
@@ -1297,7 +1333,9 @@ export class ServiceLifecycle {
         const manifest = buildServiceManifest({ serviceKey: session.serviceKey, component: request.target.component, platform, architecture, serviceGeneration: generation, applicationManifestFingerprint: candidate.applicationManifestFingerprint, shawlManifestFingerprint: candidate.shawlManifestFingerprint, predecessorManifestFingerprint: operation === 'install' ? null : old.manifestFingerprint, configuration, configurationFingerprint, roles: request.roles, rolesFingerprint, resourceProof: resource.resourceProof, platformState: phaseState(platform, 'final') });
         if (operation !== 'install') {
           // Rotate the predecessor pair in the same resource-then-manifest
-          // order used by the store's pair publication contract.
+          // order used by the store's pair publication contract. The store never
+          // replaces the older pair, so it is removed first.
+          this.#removePair(session, 'previous');
           required(session, 'publishResourceProof', 'publish_resource_proof', 'previous', oldResource, required(session, 'readResourceProof', 'read_resource_proof', 'previous'));
           required(session, 'publishManifest', 'publish_manifest', 'previous', oldManifest, required(session, 'readManifest', 'read_manifest', 'previous'));
         }
@@ -1960,6 +1998,12 @@ export class ServiceLifecycle {
       }
     } finally { await settleLifecycleCleanup(this, session, replayAcquisition, primary, 'recover', serviceController); }
   }
+  #removePair(session, slot) {
+    const manifest = required(session, 'readManifest', 'read_manifest', slot);
+    if (manifest.present) required(session, 'removeManifest', 'remove_manifest', slot, manifest);
+    const proof = required(session, 'readResourceProof', 'read_resource_proof', slot);
+    if (proof.present) required(session, 'removeResourceProof', 'remove_resource_proof', slot, proof);
+  }
   // Only the references and the commit are missing: both records of the installed bot exist.
   #finishInstall(session, head, append) {
     if (head.phase === 'committed') return;
@@ -1984,10 +2028,7 @@ export class ServiceLifecycle {
     if (!absent) resource.remove();
     const startup = required(session, 'readStartupProof', 'read_startup_proof');
     if (startup.present) required(session, 'removeStartupProof', 'remove_startup_proof', startup);
-    const manifest = required(session, 'readManifest', 'read_manifest', 'current');
-    if (manifest.present) required(session, 'removeManifest', 'remove_manifest', 'current', manifest);
-    const proof = required(session, 'readResourceProof', 'read_resource_proof', 'current');
-    if (proof.present) required(session, 'removeResourceProof', 'remove_resource_proof', 'current', proof);
+    this.#removePair(session, 'current');
     const references = required(session, 'readReferences', 'read_references');
     if (references.present && references.value.provisional !== null) {
       required(session, 'publishReferences', 'publish_references', buildServiceReferenceRecord({
@@ -2061,6 +2102,8 @@ export class ServiceLifecycle {
         append('resource-removed', 'observed');
         const startup = required(session, 'readStartupProof', 'read_startup_proof');
         if (startup.present) required(session, 'removeStartupProof', 'remove_startup_proof', startup);
+        // The older pair can be removed only while the references still name it.
+        this.#removePair(session, 'previous');
         const references = required(session, 'readReferences', 'read_references');
         const empty = buildServiceReferenceRecord({ serviceKey: head.serviceKey, component: head.component, platform, architecture,
           serviceGeneration: head.serviceGeneration, current: null, previous: null, provisional: null });
@@ -2068,12 +2111,9 @@ export class ServiceLifecycle {
         append('references-released', 'observed');
       }
       if (!installing && head.phase !== 'committed') {
-        for (const slot of ['current', 'previous']) {
-          const manifest = required(session, 'readManifest', 'read_manifest', slot);
-          if (manifest.present) required(session, 'removeManifest', 'remove_manifest', slot, manifest);
-          const proof = required(session, 'readResourceProof', 'read_resource_proof', slot);
-          if (proof.present) required(session, 'removeResourceProof', 'remove_resource_proof', slot, proof);
-        }
+        // Never commit an older pair that is still there: it would close the store.
+        this.#removePair(session, 'previous');
+        this.#removePair(session, 'current');
         append('committed', 'observed');
       }
       const last = required(session, 'readJournal', 'read_service_journal').entries.at(-1);

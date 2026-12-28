@@ -895,7 +895,7 @@ function publishCommittedSuccessor(
   return { ...successor, committed, publication, slot };
 }
 
-function committedUpdateModel() {
+function committedUpdateModel(installOptions = {}) {
   const fake = new FakeServiceNative();
   const store = bootstrap(fake);
   const originalDeployment = applicationManifest();
@@ -905,6 +905,7 @@ function committedUpdateModel() {
     session,
     originalDeployment,
     originalIdentity,
+    installOptions,
   );
   session.close();
   const updateDeployment = applicationManifest({
@@ -1506,6 +1507,46 @@ test('current metadata update cannot create a missing pair from authenticated ab
     assert.equal(session.readResourceProof('current').present, false);
   } finally {
     session.close();
+  }
+});
+
+test('current metadata of a Linux rollback needs the retained previous release, opened in the same session', () => {
+  // Only the first case may pass, and every other one differs from it in one point.
+  for (const [name, candidate, observed, code, reserveSequence = true] of [
+    ['the previous release', 'original', true, null],
+    ['the previous release without an observation', 'original', false, 'SERVICE_PENDING'],
+    ['another release', 'other', true, 'SERVICE_PENDING'],
+    ['a number that was never admitted', 'original', true, 'SERVICE_PENDING', false],
+  ]) {
+    const model = committedUpdateModel({ reserveSequence, retainedEnvelopes: [signedEnvelope('application', applicationManifest())] });
+    assert.equal(model.originalDeployment.releaseSequence, 1);
+    const other = applicationManifest({ sequence: 1, version: '1.0.1', archiveHash: hash('6') });
+    const [deployment, identity] = candidate === 'original' ? [model.originalDeployment, model.originalIdentity]
+      : [other, model.fake.seedApplicationPublication(other)];
+    const { transaction, manifest, resource } = successorFixture(model.updated, deployment, { operation: 'rollback' });
+    const session = model.store.openMutation();
+    try {
+      assert.equal(session.readApplicationFloor().floor.highestReservedSequence, reserveSequence ? 1 : 0, name);
+      session.appendJournal(transaction);
+      session.acceptProvisionalMetadata({ transaction, manifest, resource });
+      const active = nextJournal(transaction, 'activation-observed', 'observed');
+      session.appendJournal(active);
+      if (observed) {
+        // The retained release is open too, so only the comparison of the releases can refuse another one.
+        session.observeApplicationPublication(model.originalDeployment, model.originalIdentity);
+        session.observeApplicationPublication(deployment, identity);
+      }
+      const input = { transaction: active, manifest, resource,
+        expectedManifest: session.readManifest('current'), expectedResource: session.readResourceProof('current') };
+      const { writes } = session;
+      if (code === null) {
+        session.publishCurrentMetadata(input);
+        assert.equal(session.readManifest('current').value.manifestFingerprint, manifest.manifestFingerprint, name);
+      } else {
+        expectCode(() => session.publishCurrentMetadata(input), code);
+        assert.equal(session.writes, writes, name);
+      }
+    } finally { session.close(); }
   }
 });
 

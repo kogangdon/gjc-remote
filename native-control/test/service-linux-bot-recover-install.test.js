@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import { buildServiceTransaction } from '@gjc-remote/shared/service-lifecycle-envelope';
+import { buildServiceTransaction, serviceJournalHeadFingerprint } from '@gjc-remote/shared/service-lifecycle-envelope';
+import { canonicalJsonBytes } from '@gjc-remote/shared/strict-json';
 import {
   botInstallRequest, botRecoverRequest, botStatusRequest, botUninstallRequest, createBotModel,
 } from '../test-fixtures/service-linux-bot-model.mjs';
@@ -232,16 +233,34 @@ test('the kept release of a withdrawn bot is not given to a daemon', async () =>
 test('a withdrawn bot does not keep another service from proving that a release is unused', async () => {
   const kept = at('start');
   await recover(kept);
-  const open = (target) => installation.store.createServiceStore({ native: kept.store.facade, roles: request.roles, target,
+  const open = (target, model = kept) => installation.store.createServiceStore({ native: model.store.facade, roles: request.roles, target,
     platform: 'linux', architecture: 'x64' }).openMutation();
   const bot = open({ component: 'bot' });
   let binding;
   try { ({ binding } = bot.readApplicationPublication({ manifest: installation.verifyManifest(release.application) })); } finally { bot.close(); }
-  const observe = () => {
-    const session = open({ component: 'daemon', hostId: 'another-service' });
+  const observe = (model = kept) => {
+    const session = open({ component: 'daemon', hostId: 'another-service' }, model);
     try { return session.observeZeroReferences(binding); } finally { session.close(); }
   };
   assert.equal(observe().artifactBindingFingerprint, binding.bindingFingerprint);
+
+  // Once that release is gone, the next install of the bot publishes it again.
+  const removed = next(kept);
+  removed.store.roots.get('releases').node.entries.clear();
+  assert.equal(published(await assertInstallable(removed, 1)), 1);
+
+  // A withdrawal whose head was not written yet is unfinished, not damaged.
+  const traced = await trace(clean.states[clean.steps.indexOf('start')], 'recover', null);
+  const unfinished = createBotModel(release, traced.states.at(-1));
+  assert.deepEqual([records(unfinished).entry.phase, records(unfinished).pending], ['withdrawn', true]);
+  assert.throws(() => observe(unfinished), { code: 'SERVICE_PENDING', ambiguous: false });
+
+  // A head with the right number that names something else is damage.
+  const journal = unfinished.store.roots.get('control').node.entries.get('transaction').entries.get('bot').entries;
+  const head = { ...JSON.parse(journal.get('head.json').bytes.toString('utf8')), transactionId: 'tx-other', headFingerprint: null };
+  head.headFingerprint = serviceJournalHeadFingerprint(head);
+  journal.set('head.json', unfinished.store.file(canonicalJsonBytes(head)));
+  assert.throws(() => observe(unfinished), { code: 'SERVICE_MANUAL_CLEANUP', ambiguous: true });
 
   // A reference that is left behind is not taken for an absent service.
   const references = (from) => from.store.roots.get('control').node.entries.get('reference').entries;

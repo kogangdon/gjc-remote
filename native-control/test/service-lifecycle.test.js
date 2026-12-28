@@ -2698,9 +2698,15 @@ for (const operation of ['install', 'update', 'rollback']) test(`${operation} bi
     },
     readRetainedDeploymentEnvelope: ({ purpose, manifestFingerprint }) => {
       assert.equal(purpose, 'application');
+      if (operation === 'update') {
+        // An update compares its number with the one of the installed release.
+        assert.equal(manifestFingerprint, owned.current.applicationManifestFingerprint);
+        return { manifest: { manifestFingerprint, releaseSequence: application.releaseSequence - 1 } };
+      }
       assert.equal(manifestFingerprint, applicationManifestFingerprint);
       return { manifest: application };
     },
+    readApplicationFloor: () => ({ floor: { committedSequence: 0, highestReservedSequence: 0, highestReservedManifestFingerprint: null } }),
     readPublicationReceipt: ({ slot, artifactKind }) => {
       assert.equal(slot, 'previous');
       assert.equal(artifactKind, 'application');
@@ -2750,7 +2756,13 @@ for (const operation of ['install', 'update', 'rollback']) test(`${operation} bi
     observeApplication: () => assert.fail('probe stop precedes application observation'),
     serviceController: {
       probeInitialInstall: () => { assert.equal(entries.length, 0); return { platformPhase: 'absent' }; },
-      probe: () => { throw probeStop; },
+      probe: () => {
+        // The running service is observed before `prepared`, and once more after it.
+        if (entries.at(-1)?.phase === 'committed') {
+          return { platformPhase: 'final', resourceFingerprint: owned.session.readResourceProof('current').value.platformResourceFingerprint };
+        }
+        throw probeStop;
+      },
     },
     planResource: ({ release }) => {
       assert.equal(release.entrypointPath, applicationPublication.locations[0].absolutePath);

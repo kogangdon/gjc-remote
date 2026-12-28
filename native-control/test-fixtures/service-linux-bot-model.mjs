@@ -70,6 +70,7 @@ export class Systemd255Bot extends FakeLinuxNative {
     this.restarting = false; // Crashed, and systemd waits before it starts the bot again.
     this.startWaits = false; // A start job waits, for example for the network after a boot.
     this.loaded = null; // The unit text of the last reload.
+    this.linkLoaded = false; // Whether the boot link existed then. systemd shows it until the next reload.
     this.restarts = 0;
     this.change = null; // Test change of one manager answer.
     this.commands = [];
@@ -138,7 +139,7 @@ export class Systemd255Bot extends FakeLinuxNative {
       this.change?.(missing);
       return missing;
     }
-    const enabled = this.mapFor().has('enablement-link');
+    const enabled = this.mapFor().has('enablement-link') || this.linkLoaded;
     const live = this.process !== null;
     const base = managerDefaults(BOT_UNIT, 'bot', !/^Restart=on-failure$/m.test(text) ? 'trial'
       : enabled ? 'final' : 'final-restart-armed', 'bot');
@@ -179,6 +180,11 @@ export class Systemd255Bot extends FakeLinuxNative {
     return base;
   }
 
+  load() {
+    this.loaded = this.unit() ?? this.loaded;
+    this.linkLoaded = this.mapFor().has('enablement-link');
+  }
+
   endProcess() {
     this.stopped = this.process?.invocation ?? this.stopped;
     this.process = null;
@@ -194,7 +200,7 @@ export class Systemd255Bot extends FakeLinuxNative {
 
   reboot({ startWaits = false } = {}) {
     Object.assign(this, { process: null, stopped: null, stopState: 'inactive', stopping: false, restarting: false, loaded: this.unit(),
-      startWaits: this.unit() !== null && this.mapFor().has('enablement-link') });
+      linkLoaded: this.mapFor().has('enablement-link'), startWaits: this.unit() !== null && this.mapFor().has('enablement-link') });
     if (!startWaits) this.runWaitingStart();
   }
 
@@ -236,10 +242,15 @@ export class Systemd255Bot extends FakeLinuxNative {
       if (this.process !== null || this.stopped === null || this.stopState !== 'failed') {
         return { code: 1, stdout: '', stderr: `Unit ${BOT_UNIT} not loaded.\n`, writes: 1 };
       }
-      Object.assign(this, { stopped: null, stopState: 'inactive' });
+      this.stopState = 'inactive';
+      // Without a boot link, the reset forgets the run and loads a changed unit file.
+      if (!this.mapFor().has('enablement-link')) {
+        this.stopped = null;
+        this.load();
+      }
     } else if (action === 'stop') {
       // Without a boot link, a stop also loads a changed unit file.
-      if (!this.mapFor().has('enablement-link')) this.loaded = this.unit() ?? this.loaded;
+      if (!this.mapFor().has('enablement-link')) this.load();
       Object.assign(this, { restarting: false, startWaits: false });
       if (this.stopAnswers > 0) this.stopping = true;
       else this.endProcess();
@@ -247,8 +258,12 @@ export class Systemd255Bot extends FakeLinuxNative {
       super.invoke(argv);
       if (action === 'daemon-reload') {
         this.loaded = this.unit();
-        // systemd forgets the runs of a unit without a file, unless it still runs or has failed.
-        if (this.loaded === null && this.process === null && this.stopState !== 'failed') Object.assign(this, { stopped: null, restarts: 0 });
+        this.linkLoaded = this.mapFor().has('enablement-link');
+        // systemd forgets the runs and restarts of a unit without a file or without a boot
+        // link, unless it still runs or has failed.
+        if ((this.loaded === null || !this.mapFor().has('enablement-link')) && this.process === null && this.stopState !== 'failed') {
+          Object.assign(this, { stopped: null, restarts: 0 });
+        }
       }
       if (action === 'start' && this.process !== null) {
         const started = this.clock();
@@ -282,7 +297,9 @@ function createBotFiles() {
   // As on the measured guest: only the group of the bot may pass its working directory.
   directories.set(botConfiguration.workingDirectory, directory(0o750, 989));
   directories.set(botConfiguration.homeDirectory, { mode: 0o700, gid: 989, uid: 1001 });
-  const model = { files, directories, file, channels: null, traces: new Set(), usedPorts: new Set(), closed: 0 };
+  const model = { files, directories, file, channels: null, traces: new Set(), closed: 0,
+    usedPorts: new Set(), // Held by another account.
+    botPort: 7711, botRuns: () => false };
   model.channels = { bytes: Buffer.from(JSON.stringify({ 1: { hostId: 'desk', workDir: '/srv/work' } })), inode: '7' };
   const read = (path, modes) => {
     const value = files.get(path);
@@ -301,7 +318,8 @@ function createBotFiles() {
       if (value === undefined && !files.has(path)) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
       return { isDirectory: () => value !== undefined, uid: BigInt(value?.uid ?? 0), gid: BigInt(value?.gid ?? 0), mode: BigInt(value?.mode ?? 0) };
     },
-    portIsFree: async (port) => !model.usedPorts.has(port),
+    portIsFree: async (port) => model.host.portListeners(port).length === 0,
+    portListeners: (port) => [...(model.usedPorts.has(port) ? ['0'] : []), ...(model.botRuns() && port === model.botPort ? ['1001'] : [])],
   };
   const identity = (profile, value, mode) => ({ profile, kind: 'linux-service-object-v1', device: '1', inode: value, mode,
     owner: 'uid:0', securitySha256: hex('e') });
@@ -326,7 +344,7 @@ const STORE_WRITES = Object.freeze([
 ]);
 const UNIT_WRITES = Object.freeze(['publish_linux_service_object', 'remove_linux_service_object', 'terminate_linux_service_cgroup']);
 const STORE_STATE = Object.freeze(['roots', 'locks', 'identityCounter', 'factCounter', 'totalWrites']);
-const SYSTEMD_STATE = Object.freeze(['objects', 'process', 'stopped', 'stopState', 'restarts', 'restarting', 'startWaits', 'loaded', 'invocation',
+const SYSTEMD_STATE = Object.freeze(['objects', 'process', 'stopped', 'stopState', 'restarts', 'restarting', 'startWaits', 'loaded', 'linkLoaded', 'invocation',
   'identitySerial', 'journalEntries', 'cursor', 'writes']);
 
 export function createBotModel(release, state = null) {
@@ -343,6 +361,7 @@ export function createBotModel(release, state = null) {
   const model = { store, systemd, files, release, steps: [], refuse: null, commandWrites: 0, now: baseClock,
     get observed() { return systemd.messageQueries; } };
   systemd.clock = () => model.now;
+  files.botRuns = () => systemd.process !== null;
   const step = (name, args) => {
     model.steps.push(name === 'publish_service_file_atomic' || name === 'remove_service_object_exact' ? `${name}:${args[1]}`
       : UNIT_WRITES.includes(name) ? `${name}:${args[1]}` : name);
@@ -396,6 +415,17 @@ export function botUninstallRequest(manifest, applicationSequenceFloor) {
   return { schemaVersion: 1, target: { component: 'bot' }, roles, acceptServiceDisruption: true,
     expected: { serviceGeneration: manifest.serviceGeneration, resourceProof: manifest.resourceProof,
       currentManifestFingerprint: manifest.manifestFingerprint, applicationSequenceFloor } };
+}
+
+/** `release` is the new one. */
+export function botUpdateRequest(manifest, applicationSequenceFloor, release) {
+  return { ...botUninstallRequest(manifest, applicationSequenceFloor), source: release.source };
+}
+
+/** `predecessorManifestFingerprint` names the application manifest of the previous release. */
+export function botRollbackRequest(manifest, predecessorManifestFingerprint) {
+  const { expected: { applicationSequenceFloor, ...expected }, ...request } = botUninstallRequest(manifest, 0);
+  return { ...request, expected: { ...expected, predecessorManifestFingerprint } };
 }
 
 /** `entry` is the journal entry with the highest number, also when its head was not written. */
