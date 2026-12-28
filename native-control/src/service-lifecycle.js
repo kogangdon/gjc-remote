@@ -1380,17 +1380,20 @@ export class ServiceLifecycle {
       writes: 0,
     });
   }
-  async status(request) {
-    const platform = this.#platform(request); const architecture = this.#architecture(request);
-    try { validateServiceLifecycleRequest('status', request, { platform, architecture }); } catch (error) { fail('SERVICE_INVALID', 'status', 0, error); }
-    this.#preflight('status', request);
-    const acquisition = observeServiceCleanupOutcomeInternal(this.#options.store, () => this.#open('read-only', request));
-    let session;
-    try { session = acquisition.run(); } catch (error) {
+  // Keeps the evidence of handles that a refused opening could not close.
+  #openObserved(mode, request) {
+    const acquisition = observeServiceCleanupOutcomeInternal(this.#options.store, () => this.#open(mode, request));
+    try { return { session: acquisition.run(), acquisition }; } catch (error) {
       const evidence = acquisition.evidence();
       if (evidence !== null) recordServiceCleanupOutcomeInternal(this, true, error, [], this.#options.store, evidence.writes);
       throw error;
     }
+  }
+  async status(request) {
+    const platform = this.#platform(request); const architecture = this.#architecture(request);
+    try { validateServiceLifecycleRequest('status', request, { platform, architecture }); } catch (error) { fail('SERVICE_INVALID', 'status', 0, error); }
+    this.#preflight('status', request);
+    const { session, acquisition } = this.#openObserved('read-only', request);
     if (session === null) {
       const evidence = acquisition.evidence();
       let hasPrimary = false; let primary;
@@ -1479,6 +1482,7 @@ export class ServiceLifecycle {
   async recover(request) {
     const platform = this.#platform(request); const architecture = this.#architecture(request);
     try { validateServiceLifecycleRequest('recover', request, { platform, architecture }); } catch (error) { fail('SERVICE_INVALID', 'recover', 0, error); }
+    if (this.#options.interruptedResource !== undefined) return this.#recoverObserved(request, platform, architecture);
     const acceptServiceDisruption = request.acceptServiceDisruption;
     this.#preflight('recover', request); const session = this.#open('recovery', request); let serviceController = null; let replayAcquisition = null; let classified = false;
     const primary = { hasPrimary: false, value: undefined };
@@ -1953,6 +1957,90 @@ export class ServiceLifecycle {
         throw delivered;
       }
     } finally { await settleLifecycleCleanup(this, session, replayAcquisition, primary, 'recover', serviceController); }
+  }
+  // Finishes an interrupted uninstall from what the host shows now. The host supplies
+  // `interruptedResource`; without it, recover replays the journal head as above. Every
+  // comparison comes before the first write, so a refusal also keeps a manual record.
+  // Each step looks at what is left, so an interrupted recover can be repeated.
+  async #recoverObserved(request, platform, architecture) {
+    if (request.acceptServiceDisruption !== true) fail('SERVICE_PENDING', 'recover');
+    const { session } = this.#openObserved('recovery', request);
+    let resource = null;
+    let changing = false;
+    const primary = { hasPrimary: false, value: undefined };
+    try {
+      if (session.component !== request.target.component || session.platform !== platform || session.architecture !== architecture ||
+          session.serviceKey !== serviceKeyForTarget(request.target)) fail('SERVICE_SCOPE_MISMATCH', 'recover');
+      const journal = required(session, 'readJournal', 'read_service_journal');
+      const head = journal.entries.at(-1);
+      if (!head || head.transactionId !== request.expected.transactionId ||
+          head.transactionFingerprint !== request.expected.journalFingerprint) fail('SERVICE_STALE', 'recover');
+      if (head.operation !== 'uninstall') fail('SERVICE_PENDING', 'recover');
+      const manual = required(session, 'readManualCleanup', 'read_manual_cleanup');
+      if (head.phase === 'committed' && journal.pending === null && !manual.present) fail('SERVICE_NOT_PENDING', 'recover');
+      resource = await this.#options.interruptedResource({ session, transaction: head });
+      const { absent, present } = resource.observe();
+      // These records are written only after the unit was proved absent.
+      const released = ['references-released', 'committed'].includes(head.phase);
+      if (released && !absent) fail('SERVICE_STALE', 'recover');
+
+      changing = true;
+      if (manual.present) required(session, 'clearManualCleanup', 'clear_manual_cleanup', manual, head.old);
+      if (journal.pending !== null) required(session, 'appendJournal', 'append_service_journal', journal.pending);
+      const append = (phase, substep) => this.#append(session, head, phase, substep);
+      if (!released) {
+        if (present) {
+          append('stopping', 'intent');
+          await resource.stop();
+          append('quiescent', 'observed');
+        }
+        const tombstone = required(session, 'readTombstone', 'read_tombstone');
+        if (!tombstone.present) {
+          append('tombstoned', 'intent');
+          const { transactionFingerprint } = required(session, 'readJournal', 'read_service_journal').entries.at(-1);
+          const { floor } = required(session, 'readApplicationFloor', 'read_application_floor');
+          required(session, 'publishTombstone', 'publish_tombstone', buildServiceTombstone({
+            component: head.component, serviceKey: head.serviceKey, platform, architecture, serviceGeneration: head.serviceGeneration,
+            transactionId: head.transactionId, transactionFingerprint, resourceProof: head.old.resourceProof,
+            currentManifestFingerprint: head.old.manifestFingerprint, applicationSequenceFloor: floor.committedSequence, shawlSequenceFloor: null,
+          }), tombstone);
+          append('tombstoned', 'observed');
+        }
+        if (!absent) {
+          append('resource-removed', 'intent');
+          resource.remove();
+        }
+        append('resource-removed', 'observed');
+        const startup = required(session, 'readStartupProof', 'read_startup_proof');
+        if (startup.present) required(session, 'removeStartupProof', 'remove_startup_proof', startup);
+        const references = required(session, 'readReferences', 'read_references');
+        const empty = buildServiceReferenceRecord({ serviceKey: head.serviceKey, component: head.component, platform, architecture,
+          serviceGeneration: head.serviceGeneration, current: null, previous: null, provisional: null });
+        if (!references.present || !same(references.value, empty)) required(session, 'publishReferences', 'publish_references', empty, references);
+        append('references-released', 'observed');
+      }
+      if (head.phase !== 'committed') {
+        for (const slot of ['current', 'previous']) {
+          const manifest = required(session, 'readManifest', 'read_manifest', slot);
+          if (manifest.present) required(session, 'removeManifest', 'remove_manifest', slot, manifest);
+          const proof = required(session, 'readResourceProof', 'read_resource_proof', slot);
+          if (proof.present) required(session, 'removeResourceProof', 'remove_resource_proof', slot, proof);
+        }
+        append('committed', 'observed');
+      }
+      const last = required(session, 'readJournal', 'read_service_journal').entries.at(-1);
+      return Object.freeze({ operation: 'recover', transactionId: head.transactionId, transactionFingerprint: last.transactionFingerprint,
+        writes: writesOf(session, resource) });
+    } catch (error) {
+      // A read that failed before the first change leaves nothing in doubt. Handles that
+      // could not be closed are reported by the cleanup evidence below.
+      const wrapped = Object.assign(new Error('recover failed'), { name: 'ServiceLifecycleError',
+        code: safeErrorCode(error) ?? 'SERVICE_IO_FAILED', operation: 'recover', writes: writesOf(session, resource),
+        ambiguous: changing && safeErrorAmbiguous(error) });
+      Object.defineProperty(wrapped, 'cause', { value: error });
+      primary.hasPrimary = true; primary.value = wrapped;
+      throw wrapped;
+    } finally { await settleLifecycleCleanup(this, session, null, primary, 'recover', resource); }
   }
   async run(operation, request) { if (!SERVICE_OPERATIONS.includes(operation)) fail('SERVICE_INVALID', operation); return this[operation](request); }
 }

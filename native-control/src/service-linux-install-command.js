@@ -183,10 +183,11 @@ function createInvoke(fixed, spawn) {
     else if (same(command, [SYSTEMCTL, 'daemon-reload'])) kind = 'reload';
     else if (same(command, [SYSTEMCTL, 'start', fixed.unit])) kind = 'start';
     else if (fixed.bot === true && same(command, [SYSTEMCTL, 'stop', fixed.unit])) kind = 'stop';
+    else if (fixed.bot === true && same(command, [SYSTEMCTL, 'reset-failed', fixed.unit])) kind = 'reset';
     else refuse('SERVICE_INVALID', 'invoke_linux_service_command', 'command');
     const mutating = kind !== 'read' && kind !== 'journal';
     const timeout = !mutating ? LINUX_FIRST_INSTALL_COMMAND_LIMITS.readDeadlineMs
-      : kind === 'reload' ? LINUX_FIRST_INSTALL_COMMAND_LIMITS.reloadDeadlineMs
+      : kind === 'reload' || kind === 'reset' ? LINUX_FIRST_INSTALL_COMMAND_LIMITS.reloadDeadlineMs
         : kind === 'stop' ? STOP_DEADLINE_MS : LINUX_FIRST_INSTALL_COMMAND_LIMITS.startDeadlineMs;
     const outputBytes = kind === 'journal' && fixed.bot === true ? LINUX_BOT_JOURNAL_LIMITS.bytes
       : LINUX_FIRST_INSTALL_COMMAND_LIMITS.outputBytes;
@@ -274,8 +275,8 @@ const BOT = Object.freeze({ unit: linuxServiceUnitName('bot', 'bot'), bot: true 
 
 /**
  * The same mechanism for the one bot unit. It takes no option: the unit is fixed,
- * and only this runner can stop a unit. A stop that times out is ambiguous and is
- * never repeated here.
+ * and only this runner can stop a unit or reset its failed state. A stop that times
+ * out is ambiguous and is never repeated here.
  */
 export function createLinuxBotInvoke() {
   if (arguments.length !== 0) refuse('SERVICE_INVALID', 'create_linux_bot_invoke', 'binding');

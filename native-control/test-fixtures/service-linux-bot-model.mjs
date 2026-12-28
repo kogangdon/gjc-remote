@@ -11,7 +11,9 @@ import { linuxBotStartupBinding } from '@gjc-remote/shared/service-startup-obser
 import { createLinuxBotPreflightForTest } from '../src/service-linux-bot-preflight.js';
 import { linuxFirstInstallConditionsArgv, linuxFirstInstallShowArgv } from '../src/service-linux.js';
 import { linuxServiceAbsenceArgv } from '../src/service-linux-absence-probe.js';
-import { baseClock, botConfiguration as baseConfiguration, FakeLinuxNative, hex, installProperties, roles } from './service-linux-model.mjs';
+import {
+  baseClock, botConfiguration as baseConfiguration, FakeLinuxNative, hex, installProperties, managerDefaults, roles,
+} from './service-linux-model.mjs';
 import { modeledOfflineNative } from './service-release-model.mjs';
 import { FakeServiceNative, nativeError } from './service-store-model.mjs';
 
@@ -65,6 +67,9 @@ export class Systemd255Bot extends FakeLinuxNative {
     this.stopState = 'inactive';
     this.stopAnswers = 0; // Manager answers that still report a stop in progress.
     this.stopping = false;
+    this.restarting = false; // Crashed, and systemd waits before it starts the bot again.
+    this.startWaits = false; // A start job waits, for example for the network after a boot.
+    this.loaded = null; // The unit text of the last reload.
     this.restarts = 0;
     this.change = null; // Test change of one manager answer.
     this.commands = [];
@@ -74,6 +79,19 @@ export class Systemd255Bot extends FakeLinuxNative {
     this.messageQueries = 0;
     this.states = null; // Scheduler state for one native read: 'facts', 'tree' or 'cgroup'.
     this.sampling = false;
+  }
+
+  // The native reader refuses these objects instead of describing them.
+  read_linux_service_object(handle, objectKind) {
+    const item = this.object(handle, objectKind);
+    if (objectKind === 'bot-dropin-directory' && item !== null) throw nativeError('SERVICE_PENDING', 'read_linux_service_object');
+    const unit = this.mapFor().get('bot-unit');
+    const trusted = unit?.state === 'file' && unit.identity.mode === 0o100644;
+    if (item !== null && ((objectKind === 'bot-unit' && !trusted) ||
+        (objectKind === 'enablement-link' && (!trusted || item.target !== `/etc/systemd/system/${BOT_UNIT}`)))) {
+      throw nativeError('SERVICE_STALE', 'read_linux_service_object', 0, true);
+    }
+    return super.read_linux_service_object(handle, objectKind);
   }
 
   sample(name, read) {
@@ -104,17 +122,32 @@ export class Systemd255Bot extends FakeLinuxNative {
   }
 
   manager() {
-    const text = this.unit();
+    const file = this.unit();
+    const text = this.loaded ?? file;
     const directive = (name) => text?.split('\n').filter((line) => line.startsWith(`${name}=`))
       .map((line) => line.slice(name.length + 1)).join(' ') ?? '';
     if (text === null) {
       const missing = { ...MISSING_UNIT };
+      // Without its file, systemd still knows a running or a failed unit.
+      if (this.process !== null) {
+        Object.assign(missing, { ActiveState: 'active', SubState: 'running', MainPID: String(this.process.pid),
+          UID: roles.bot.value.slice(4), ControlGroup: `/system.slice/${BOT_UNIT}`, InvocationID: this.process.invocation });
+      } else if (this.stopped !== null && this.stopState === 'failed') {
+        Object.assign(missing, { ActiveState: 'failed', SubState: 'failed', InvocationID: this.stopped });
+      }
       this.change?.(missing);
       return missing;
     }
-    const base = super.manager(BOT_UNIT);
     const enabled = this.mapFor().has('enablement-link');
     const live = this.process !== null;
+    const base = managerDefaults(BOT_UNIT, 'bot', !/^Restart=on-failure$/m.test(text) ? 'trial'
+      : enabled ? 'final' : 'final-restart-armed', 'bot');
+    if (live) {
+      Object.assign(base, { ActiveState: 'active', SubState: 'running', InvocationID: this.process.invocation,
+        MainPID: String(this.process.pid), ExecMainStartTimestamp: 'Mon 2024-01-01 00:00:00 UTC' });
+    }
+    if (text !== file) base.NeedDaemonReload = 'yes';
+    if (file === null) base.UnitFileState = 'bad';
     const ran = live || this.stopped !== null;
     Object.assign(base, {
       Id: BOT_UNIT, Conditions: '[unprintable]', Asserts: '[unprintable]',
@@ -140,6 +173,7 @@ export class Systemd255Bot extends FakeLinuxNative {
     if (!live && this.stopped !== null) {
       Object.assign(base, { ActiveState: this.stopState, SubState: this.stopState === 'failed' ? 'failed' : 'dead',
         InvocationID: this.stopped, ExecMainStartTimestamp: 'Mon 2024-01-01 00:00:00 UTC' });
+      if (this.restarting) Object.assign(base, { ActiveState: 'activating', SubState: 'auto-restart' });
     }
     this.change?.(base);
     return base;
@@ -149,6 +183,24 @@ export class Systemd255Bot extends FakeLinuxNative {
     this.stopped = this.process?.invocation ?? this.stopped;
     this.process = null;
     this.stopping = false;
+  }
+
+  /** The process dies. An installed bot is started again after 10 seconds, a trial is not. */
+  crash() {
+    const installed = /^Restart=on-failure$/m.test(this.loaded);
+    this.endProcess();
+    Object.assign(this, { restarting: installed, stopState: installed ? 'inactive' : 'failed' });
+  }
+
+  reboot({ startWaits = false } = {}) {
+    Object.assign(this, { process: null, stopped: null, stopState: 'inactive', stopping: false, restarting: false, loaded: this.unit(),
+      startWaits: this.unit() !== null && this.mapFor().has('enablement-link') });
+    if (!startWaits) this.runWaitingStart();
+  }
+
+  runWaitingStart() {
+    if (this.startWaits && this.loaded !== null) super.invoke(['/usr/bin/systemctl', 'start', BOT_UNIT]);
+    this.startWaits = false;
   }
 
   terminate_linux_service_cgroup() {
@@ -178,13 +230,22 @@ export class Systemd255Bot extends FakeLinuxNative {
     }
     assert.equal(program, '/usr/bin/systemctl', `unexpected command: ${argv.join(' ')}`);
     assert.deepEqual(argv.slice(2), action === 'daemon-reload' ? [] : [BOT_UNIT]);
-    assert.ok(['start', 'stop', 'daemon-reload'].includes(action), `unexpected command: ${argv.join(' ')}`);
+    assert.ok(['start', 'stop', 'daemon-reload', 'reset-failed'].includes(action), `unexpected command: ${argv.join(' ')}`);
     this.commands.push(action);
-    if (action === 'stop') {
+    if (action === 'reset-failed') {
+      if (this.process !== null || this.stopped === null || this.stopState !== 'failed') {
+        return { code: 1, stdout: '', stderr: `Unit ${BOT_UNIT} not loaded.\n`, writes: 1 };
+      }
+      Object.assign(this, { stopped: null, stopState: 'inactive' });
+    } else if (action === 'stop') {
+      // Without a boot link, a stop also loads a changed unit file.
+      if (!this.mapFor().has('enablement-link')) this.loaded = this.unit() ?? this.loaded;
+      Object.assign(this, { restarting: false, startWaits: false });
       if (this.stopAnswers > 0) this.stopping = true;
       else this.endProcess();
     } else {
       super.invoke(argv);
+      if (action === 'daemon-reload') this.loaded = this.unit();
       if (action === 'start' && this.process !== null) {
         const started = this.clock();
         this.pendingLog = this.log(this.process).map(([after, message, fields]) => ({ at: started + after, message, fields }));
@@ -261,7 +322,8 @@ const STORE_WRITES = Object.freeze([
 ]);
 const UNIT_WRITES = Object.freeze(['publish_linux_service_object', 'remove_linux_service_object', 'terminate_linux_service_cgroup']);
 const STORE_STATE = Object.freeze(['roots', 'locks', 'identityCounter', 'factCounter', 'totalWrites']);
-const SYSTEMD_STATE = Object.freeze(['objects', 'process', 'stopped', 'invocation', 'identitySerial', 'journalEntries', 'cursor', 'writes']);
+const SYSTEMD_STATE = Object.freeze(['objects', 'process', 'stopped', 'stopState', 'restarts', 'restarting', 'startWaits', 'loaded', 'invocation',
+  'identitySerial', 'journalEntries', 'cursor', 'writes']);
 
 export function createBotModel(release, state = null) {
   const store = new FakeServiceNative();
@@ -330,6 +392,12 @@ export function botUninstallRequest(manifest, applicationSequenceFloor) {
   return { schemaVersion: 1, target: { component: 'bot' }, roles, acceptServiceDisruption: true,
     expected: { serviceGeneration: manifest.serviceGeneration, resourceProof: manifest.resourceProof,
       currentManifestFingerprint: manifest.manifestFingerprint, applicationSequenceFloor } };
+}
+
+/** `entry` is the journal entry with the highest number, also when its head was not written. */
+export function botRecoverRequest(entry, acceptServiceDisruption = true) {
+  return { schemaVersion: 1, target: { component: 'bot' }, roles, acceptServiceDisruption,
+    expected: { transactionId: entry.transactionId, journalFingerprint: entry.transactionFingerprint } };
 }
 
 // The text of a filled installation slot. It exists only here: a test writes it

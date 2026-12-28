@@ -1,11 +1,12 @@
 import { createLinuxBotAcquisitionInternal } from './service-acquisition.js';
 import { createServiceLifecycle } from './service-lifecycle.js';
 import { createLinuxBotReadinessObserver } from './service-linux-bot-readiness.js';
+import { createLinuxBotInterruptedResource } from './service-linux-bot-recovery.js';
 import { observeLinuxServiceAbsence } from './service-linux-status.js';
 import { createLinuxBotServiceController } from './service-linux.js';
 import { createServiceStore, observeServiceCleanupOutcomeInternal } from './service-store.js';
 
-const OPERATIONS = Object.freeze(['install', 'status', 'uninstall']);
+const OPERATIONS = Object.freeze(['install', 'status', 'uninstall', 'recover']);
 
 const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
 
@@ -14,10 +15,10 @@ function refusal(code, operation, writes = 0, ambiguous = false) {
 }
 
 /**
- * One bot install, status or uninstall over the common lifecycle, the protected
- * store and the systemd 255 bot controller. No authority has a default here: a
- * missing one must never fall back to the real host. Only an install needs
- * `preflight`. `clock` and `sleep` may be omitted.
+ * One bot install, status, uninstall or recover over the common lifecycle, the protected
+ * store and the systemd 255 bot controller. Recover finishes an interrupted uninstall.
+ * No authority has a default here: a missing one must never fall back to the real host.
+ * Only an install needs `preflight`. `clock` and `sleep` may be omitted.
  */
 export function createLinuxBotHost({ operation, native, invoke, preflight, clock, sleep } = {}) {
   if (!OPERATIONS.includes(operation) || native === null || typeof native !== 'object' ||
@@ -43,10 +44,13 @@ export function createLinuxBotHost({ operation, native, invoke, preflight, clock
       if (argv[1] === 'start') recheck();
       return invoke(argv);
     };
-    const controllerFor = ({ session, locks, request: { configuration } }) => {
-      // A committed daemon on the same host is another live unit to preserve
-      // across the reload. This host has not been composed for it.
+    // A committed daemon on the same host is another live unit to preserve
+    // across the reload. This host has not been composed for it.
+    const refuseSiblings = (session) => {
       if (session.readSiblingReferences().length !== 0) throw refusal('SERVICE_UNSUPPORTED', operation);
+    };
+    const controllerFor = ({ session, locks, request: { configuration } }) => {
+      refuseSiblings(session);
       return createLinuxBotServiceController({
         native, session, locks, invoke: command, roles, configuration, clock, sleep, templates: undefined,
       });
@@ -57,6 +61,14 @@ export function createLinuxBotHost({ operation, native, invoke, preflight, clock
       createServiceController: controllerFor,
       ...(operation === 'status' ? {
         observeLinuxAbsence: ({ component, serviceKey }) => observeLinuxServiceAbsence({ invoke, component, serviceKey }),
+      } : {}),
+      ...(operation === 'recover' ? {
+        interruptedResource({ session, transaction }) {
+          refuseSiblings(session);
+          return createLinuxBotInterruptedResource({
+            native, invoke, locks: session.handoffServiceControllerLocks(), roles, transaction, sleep,
+          });
+        },
       } : {}),
       ...(operation === 'install' ? {
         acquisition: ({ session, native: sourceNative, source }) =>

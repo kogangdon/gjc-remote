@@ -52,6 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   folders and the port before it writes anything. It repeats all but the port check
   before the start.
 - The bot supports `status`, also after its removal.
+- `recover` finishes an interrupted bot uninstall, also after a reboot, a crash or a
+  failed stop. An interrupted install cannot be repaired yet.
 - A start waits while the new process waits for the disk, and a bot that ends in its
   trial is reported as a failed trial.
 - The Windows and Linux service events now also report a Discord connection that is

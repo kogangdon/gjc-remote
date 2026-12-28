@@ -5050,3 +5050,9 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
   ]);
   return Object.freeze(subject);
 }
+
+// Shared with service-linux-bot-recovery.js, which reads the same objects without a controller.
+export {
+  CGROUP_KEYS, INSTALL_SHOW_PROPERTIES, SNAPSHOT_KEYS, exactKeys, linkAbsent, managerExecArgv, objectNames,
+  parseReleaseFingerprint, unitDirective, validLinuxFacts, validLinuxParentIdentity,
+};

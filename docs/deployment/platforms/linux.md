@@ -86,7 +86,7 @@ not a successful status observation.
 
 ### Bot service
 
-`install`, `status` and `uninstall` for the bot are implemented for Linux x64 but not
+`install`, `status`, `uninstall` and `recover` for the bot are implemented for Linux x64 but not
 available: the default package returns `SERVICE_UNSUPPORTED`, exit 1 and
 `writes: 0`. No complete install or uninstall has run on a host, only against an
 in-memory model. One install in a disposable WSL2 guest published a release and was
@@ -148,6 +148,29 @@ also write its status lines.
 
 `status` needs root here. It reports a removed bot as absent after systemd has confirmed it.
 
+`recover` finishes an `uninstall` that was interrupted. It stops the bot if it runs, also
+after a reboot, and removes it. Take both `expected` values from the file with the highest
+number in `/var/lib/gjc-remote/service-control/transaction/bot/`, not from `head.json`:
+`transactionId`, and `transactionFingerprint` as `journalFingerprint`.
+
+The request is one line with sorted keys, no spaces and no line break at the end.
+Replace `<roles>` with the same `roles` object as for `install`:
+
+```text
+{"acceptServiceDisruption":true,"expected":{"journalFingerprint":"<transactionFingerprint>","transactionId":"<transactionId>"},"roles":<roles>,"schemaVersion":1,"target":{"component":"bot"}}
+```
+
+- Nothing was changed only if the refusal has `writes: 0` and `ambiguous: false`.
+  Otherwise, or if `recover` itself was interrupted, read the values again and repeat it.
+- `SERVICE_STALE`: the values are old, or the unit, link, drop-in or process does not match
+  the installation. A bot that runs without its unit file is refused too. Stop it with
+  `systemctl stop gjc-remote-bot.service` and repeat.
+- `SERVICE_TREE_AMBIGUOUS`: a process could not be read completely, for example because it
+  ended at that moment. Repeat it. If it stays, the program file of the running bot was
+  probably replaced, for example by a package upgrade: stop the bot as above and repeat.
+- `SERVICE_NOT_PENDING`: nothing is left to finish. Check `status`. If the bot is still
+  installed, the `uninstall` had recorded nothing yet: repeat the `uninstall`.
+
 Known limits of the implementation:
 
 - `uninstall` needs a running bot whose unit is unchanged. A stopped, failed or
@@ -161,9 +184,11 @@ Known limits of the implementation:
   result is `SERVICE_ACQUISITION_DEADLINE_EXCEEDED`, or usually
   `SERVICE_MANUAL_CLEANUP` if a file was left unfinished. One measured publication of
   the signed `v0.4.0-rc.16` release took about 17 minutes in a WSL2 guest.
-- An interrupted operation cannot be repaired, because `recover` does not support
+- An interrupted `install` cannot be repaired, because `recover` does not support
   it yet. Depending on the step, the bot may still be running, or be stopped with
   its boot link in place. Do not delete store files to get past this.
+- A power loss while a store file is written can leave a temporary file that keeps the
+  store from opening. `recover` does not repair that.
 - After an uninstall, the bot cannot be installed again on the same host
   (`SERVICE_TOMBSTONED`).
 

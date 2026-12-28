@@ -196,7 +196,7 @@ namespace path. Both verify the actual peer and daemon namespace identities,
 the loopback socket pair and fresh application heartbeat. A failed isolation
 check never selects a less restrictive profile.
 
-### Linux x64 bot install, status and uninstall (not qualified on a host)
+### Linux x64 bot install, status, uninstall and recover (not qualified on a host)
 
 The bot uses the common lifecycle, not the private daemon successor below.
 Its composition slot is empty in the shipped package, so the command still
@@ -224,8 +224,8 @@ refuses with `SERVICE_UNSUPPORTED`. A filled slot exists only in the tests.
   (`SERVICE_TRIAL_NOT_OBSERVED`), not manual cleanup.
 - A unit that never ran and a stopped one can look alike. The controller accepts
   the first only for the unit it published itself, before its own start, and the
-  second only after its own stop. A bot that ends as `failed` keeps its unit and
-  needs manual cleanup.
+  second only after its own stop. A bot that ends as `failed` keeps its unit; an
+  uninstall that stopped there is finished by `recover`.
 - systemd omits properties of a unit that does not exist: `ExecStart` and
   `EnvironmentFiles` on 255. After the removal the bot is
   therefore proved absent by the missing unit file and link and the
@@ -236,13 +236,39 @@ refuses with `SERVICE_UNSUPPORTED`. A filled slot exists only in the tests.
   installed and matches. The bot must also be running. A refusal there writes
   nothing. The lifecycle then records `transition-marker-intent/observed` before
   the stop and `tombstoned/observed` before the removal, because the Linux
-  controller acts only on observed heads. `recover` does not do this yet.
+  controller acts only on observed heads.
 - Only an offline release is accepted, and a host with a committed managed daemon
   is refused.
 
-`recover` cannot finish an interrupted bot operation yet, so there is no
-supported repair for one. The tombstone also blocks a new installation, as
-described under the store rules.
+`recover` finishes an interrupted bot uninstall. It does not replay the journal head,
+and these rules replace the general ones for the bot:
+
+- What the host shows now decides the next step. A reboot can start a bot again that
+  the journal calls stopped, and a crashed bot without a process comes back by itself.
+- A unit that still has its file is always stopped first. While its start waits, for
+  example for the network after a boot, systemd shows the same values as for a stopped
+  unit. The stop cancels the waiting start.
+- A new process has no memory of the old one's files. The authority to stop and remove
+  is therefore the recorded resource fingerprint: the bytes of the root-owned unit must
+  give it, and link, drop-ins, manager and processes must agree. A unit that root
+  replaced with the same bytes cannot be told apart and is accepted. The same physical
+  identity is required again directly before the removal. This authority never
+  publishes or starts anything.
+- Every comparison comes before the first write. A refusal before that write leaves
+  everything as it was, also a manual-cleanup record; otherwise that record is cleared
+  before the first step. The comparison is repeated after the stop and before the
+  removal, so a later refusal can leave a stopped bot and an open journal.
+  A finished uninstall is `SERVICE_NOT_PENDING`.
+- `acceptServiceDisruption: true` is always required, also when only records are left.
+- systemd remembers a failed unit without its file, so `reset-failed` runs before the
+  removal, only in the state `failed` and without a process. There is no forced kill:
+  systemd does it after 35 seconds, and a process that is still left is a refusal.
+- An end inside a native file publication can leave a temporary file that closes the
+  store. Recover does not repair that.
+
+The systemd states behind these rules were measured once on 255 with a stand-in for the
+bot. An interrupted bot install cannot be repaired yet. The tombstone also blocks a new
+installation, as described under the store rules.
 
 ### Linux x64 daemon successor evidence (isolated qualification only)
 
@@ -695,6 +721,9 @@ without disruption acceptance, are decided before the classifier and the
 manual-cleanup record and write nothing. The manual-cleanup handling
 described above does not apply to that profile.
 
+The Linux bot is a second exception, stated in its own section. Its `recover` always
+needs the acknowledgement, also for the metadata tail, and compares before it writes.
+
 Permission denial and the local returned-result checks (shape, classifier
 names, original phase, not-in-trial, or missing transaction) report actual
 cumulative session plus distinct service controller writes,
@@ -790,7 +819,9 @@ A cross-transaction, unmarked, recreated, mixed, malformed, or proof-incomplete
 resource is not adopted because it resembles an expected service. It enters an
 absorbing, sanitized `manual-cleanup` state and remains untouched. Recover may
 clear that state only after the recorded operator action has already produced
-the exact expected absence or stable O proof.
+the exact expected absence or stable O proof. The bot's `recover` is the exception: it
+clears the record of its own uninstall after its comparison, and accepts a unit that was
+recreated with exactly the recorded bytes.
 
 ### Protected metadata store
 
