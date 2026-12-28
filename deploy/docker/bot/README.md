@@ -29,7 +29,7 @@ release candidate rather than a supported published image.
 
 Each CI build leg first uploads a seven-day platform-specific
 `native-control-staging-*` relay. Staging artifacts are CI-internal handoffs,
-are uploaded before the suite, container and promotion jobs finish, and must
+can exist before the suite, container and promotion jobs finish, and must
 never be signed. A second relay, `native-control-build-*`, carries the whole
 build directory to the suite jobs of the same run. It is not a signing input
 either.

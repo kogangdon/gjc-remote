@@ -251,6 +251,7 @@ test('CI promotes target-preserving signing inputs only for successful main push
     'native-control-staging-${{ matrix.target }}',
   );
   assert.equal(stage.with['if-no-files-found'], 'error');
+  assert.equal(stage.with.overwrite, true);
   assert.equal(
     stage.with['retention-days'],
     nativeArtifactRerunWindowDays,
@@ -264,6 +265,7 @@ test('CI promotes target-preserving signing inputs only for successful main push
   const relay = namedStep(build, 'Relay the native-control build to the suite jobs');
   assert.equal(pack.run, 'tar -cf native-control-build.tar native-control/build');
   assert.equal(relay.with.path, 'native-control-build.tar');
+  assert.equal(relay.with.overwrite, true);
   assert.deepEqual(
     build.steps.slice(build.steps.indexOf(buildStep)),
     [buildStep, stage, pack, relay],
@@ -334,6 +336,12 @@ test('CI promotes target-preserving signing inputs only for successful main push
     ]),
   ];
   const testSteps = suite.steps.filter((step) => step.name?.startsWith('Test '));
+  const restoreIndex = suite.steps.indexOf(restore);
+  assert.deepEqual(
+    suite.steps.slice(restoreIndex, restoreIndex + 1 + testSteps.length),
+    [restore, ...testSteps],
+    'only test steps may follow the restore, so nothing rebuilds before them',
+  );
   assert.deepEqual(
     testSteps.map((step) => [step.if, step.run]),
     expectedGroups.map(([group, run]) => [`matrix.group == '${group}'`, run]),
@@ -348,6 +356,15 @@ test('CI promotes target-preserving signing inputs only for successful main push
     // Git Bash on Windows would add backup and restore privileges.
     assert.equal(step.shell, undefined);
   }
+
+  // This file runs in part 2, so it cannot report that part 2 stopped running.
+  const contractCheck = namedStep(
+    suite,
+    'Check the CI job contract outside the native-control parts',
+  );
+  assert.equal(contractCheck.if, "matrix.os == 'ubuntu-latest' && matrix.group == 'packages'");
+  assert.equal(contractCheck.run, 'node --test native-control/test/windows-build-contract.test.js');
+  assert.equal(contractCheck['continue-on-error'], undefined);
 
   // The disposable-account lane and the history guard run once per workflow.
   const allSteps = Object.values(jobs).flatMap((job) => job.steps);

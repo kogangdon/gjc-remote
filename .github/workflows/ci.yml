@@ -49,6 +49,9 @@ jobs:
       - name: Build native-control addon
         run: npm run build --workspace @gjc-remote/native-control
 
+      # Both uploads overwrite, so a rerun of a build that failed between them
+      # does not collide with the artifact of the earlier attempt.
+      #
       # Each platform's exact addon and manifest, for the suite jobs and the
       # promotion job. This seven-day relay matches the supported
       # promotion-rerun window. It is not a signing input: the operator-facing
@@ -57,6 +60,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: native-control-staging-${{ matrix.target }}
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
           path: |
@@ -73,6 +77,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: native-control-build-${{ matrix.target }}
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
           path: native-control-build.tar
@@ -173,6 +178,13 @@ jobs:
         if: matrix.group == 'native-control-2'
         working-directory: native-control
         run: node --test "test/!(service-linux-successor-composition|service-linux-successor-floor|service-linux-successor-host|service-linux-successor-record-effects).test.js"
+
+      # The contract test of this workflow is a native-control test, so it runs
+      # in part 2. Run it here too: a mistake that stops part 2 would otherwise
+      # also stop the test that notices it.
+      - name: Check the CI job contract outside the native-control parts
+        if: matrix.os == 'ubuntu-latest' && matrix.group == 'packages'
+        run: node --test native-control/test/windows-build-contract.test.js
 
       # This is intentionally after the ordinary tests and opts in only on the
       # disposable hosted Windows lane. The fixture refuses any existing
