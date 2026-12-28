@@ -330,7 +330,7 @@ test('CI promotes target-preserving signing inputs only for successful main push
     ],
     ...partPatterns.map((pattern, index) => [
       `native-control-${index + 1}`,
-      `npm exec --workspace native-control -c 'node --test "${pattern}"'`,
+      `node --test "${pattern}"`,
     ]),
   ];
   const testSteps = suite.steps.filter((step) => step.name?.startsWith('Test '));
@@ -338,10 +338,15 @@ test('CI promotes target-preserving signing inputs only for successful main push
     testSteps.map((step) => [step.if, step.run]),
     expectedGroups.map(([group, run]) => [`matrix.group == '${group}'`, run]),
   );
-  assert.ok(testSteps.slice(1).every((step) => step.shell === 'bash'));
+  assert.deepEqual(
+    testSteps.map((step) => step['working-directory']),
+    [undefined, 'native-control', 'native-control'],
+  );
   for (const step of testSteps) {
     assert.ok(suite.steps.indexOf(restore) < suite.steps.indexOf(step));
     assert.equal(step['continue-on-error'], undefined);
+    // Git Bash on Windows would add backup and restore privileges.
+    assert.equal(step.shell, undefined);
   }
 
   // The disposable-account lane and the history guard run once per workflow.
