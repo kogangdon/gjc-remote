@@ -83,8 +83,7 @@ jobs:
   # self-skips, which is why Windows behaviour used to be unproven in CI.
   #
   # The three groups together are what `npm test` runs. native-control is the
-  # slowest part, so it runs apart from the other packages, as two shards of
-  # test files.
+  # slowest part, so it runs apart from the other packages, in two parts.
   suite:
     needs: build
     strategy:
@@ -156,15 +155,24 @@ jobs:
         if: matrix.group == 'packages'
         run: npm run test:scripts && npm run test --workspace bot --workspace daemon --workspace shared
 
-      # --test-shard has to precede the file pattern, so these call node
-      # directly instead of appending to the package's test script.
-      - name: Test native-control, shard 1 of 2
+      # Part 1 names the slow files and part 2 is every other test file, so a
+      # new file runs in part 2 without an edit. The list only balances the
+      # run time (`--test-shard` splits by file order and was far from even);
+      # keep it the same in both patterns. bash, because the quoted pattern has
+      # to reach `node` unchanged on Windows as well.
+      - name: Test native-control, part 1 of 2
         if: matrix.group == 'native-control-1'
-        run: npm exec --workspace native-control -c "node --test --test-shard=1/2 test/*.test.js"
+        shell: bash
+        run: >-
+          npm exec --workspace native-control -c
+          'node --test "test/@(service-linux-successor-composition|service-linux-successor-floor|service-linux-successor-host|service-linux-successor-record-effects).test.js"'
 
-      - name: Test native-control, shard 2 of 2
+      - name: Test native-control, part 2 of 2
         if: matrix.group == 'native-control-2'
-        run: npm exec --workspace native-control -c "node --test --test-shard=2/2 test/*.test.js"
+        shell: bash
+        run: >-
+          npm exec --workspace native-control -c
+          'node --test "test/!(service-linux-successor-composition|service-linux-successor-floor|service-linux-successor-host|service-linux-successor-record-effects).test.js"'
 
       # This is intentionally after the ordinary tests and opts in only on the
       # disposable hosted Windows lane. The fixture refuses any existing

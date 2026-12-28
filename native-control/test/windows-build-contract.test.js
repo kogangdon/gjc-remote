@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { globSync, readFileSync } from 'node:fs';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { capabilities, capabilitySignatures } from '../src/capabilities.js';
 
@@ -303,18 +304,33 @@ test('CI promotes target-preserving signing inputs only for successful main push
   // The groups must add up to the root `npm test`.
   assert.equal(rootPackage.scripts.test, 'npm run test:scripts && npm run test --workspaces --if-present');
   const otherWorkspaces = rootPackage.workspaces.filter((name) => name !== 'native-control');
-  const shardTotal = 2;
+  // Part 1 names files and part 2 negates the same names, so together they are
+  // the package's `test/*.test.js`, whatever files are added later.
+  assert.equal(nativeControlPackage.scripts.test, 'node --test test/*.test.js');
+  const partOne = namedStep(suite, 'Test native-control, part 1 of 2').run;
+  const slowFiles = partOne.match(/"test\/@\(([a-z0-9|-]+)\)\.test\.js"/)?.[1];
+  assert.ok(slowFiles, 'part 1 must name its files');
+  const partPatterns = ['@', '!'].map((operator) => `test/${operator}(${slowFiles}).test.js`);
+  const nativeRoot = fileURLToPath(new URL('..', import.meta.url));
+  const testFiles = (pattern) => globSync(pattern, { cwd: nativeRoot }).sort();
+  assert.deepEqual(
+    testFiles(partPatterns[0]).map((file) => file.replaceAll('\\', '/')),
+    slowFiles.split('|').map((name) => `test/${name}.test.js`).sort(),
+    'every file named for part 1 must exist',
+  );
+  assert.deepEqual(
+    partPatterns.flatMap(testFiles).sort(),
+    testFiles('test/*.test.js'),
+    'the two parts must run every test file exactly once',
+  );
   const expectedGroups = [
     [
       'packages',
       `npm run test:scripts && npm run test ${otherWorkspaces.map((name) => `--workspace ${name}`).join(' ')}`,
     ],
-    ...Array.from({ length: shardTotal }, (_, index) => [
+    ...partPatterns.map((pattern, index) => [
       `native-control-${index + 1}`,
-      `npm exec --workspace native-control -c "${nativeControlPackage.scripts.test.replace(
-        'node --test ',
-        `node --test --test-shard=${index + 1}/${shardTotal} `,
-      )}"`,
+      `npm exec --workspace native-control -c 'node --test "${pattern}"'`,
     ]),
   ];
   const testSteps = suite.steps.filter((step) => step.name?.startsWith('Test '));
@@ -322,6 +338,7 @@ test('CI promotes target-preserving signing inputs only for successful main push
     testSteps.map((step) => [step.if, step.run]),
     expectedGroups.map(([group, run]) => [`matrix.group == '${group}'`, run]),
   );
+  assert.ok(testSteps.slice(1).every((step) => step.shell === 'bash'));
   for (const step of testSteps) {
     assert.ok(suite.steps.indexOf(restore) < suite.steps.indexOf(step));
     assert.equal(step['continue-on-error'], undefined);
