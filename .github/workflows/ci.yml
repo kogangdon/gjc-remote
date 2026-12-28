@@ -7,17 +7,91 @@ on:
     branches: [main]
 
 jobs:
-  suite:
-    # The native-control addon is built on every supported platform so the
-    # retained-handle / ACL / no-follow / replacement / durability probes run for
-    # real instead of skipping. Without a build the whole native integration test
-    # self-skips, which is why Windows behaviour used to be unproven in CI.
+  # One build per platform. Every suite job for that platform tests this output,
+  # and the promotion job relays the same addon and manifest bytes.
+  build:
     strategy:
       fail-fast: false
       matrix:
         # ubuntu-24.04-arm is a GitHub-hosted arm64 runner. Keep it as a
         # first-class leg: native-control's manifest and runnable integration
         # tests must execute on arm64 rather than relying on cross-compilation.
+        include:
+          - os: ubuntu-latest
+            target: linux-x64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: windows-latest
+            target: win32-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.0'
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '26'
+
+      - name: Install native ACL headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libacl1-dev
+
+      # bun.lock is the committed lockfile (package-lock.json is gitignored),
+      # so install with bun rather than `npm ci`.
+      - run: bun install --frozen-lockfile
+
+      # Builds native_control.node and writes the build manifest. No signature is
+      # produced here: the release signing key is held by the operator outside
+      # this repository, so CI proves capability and behaviour, never provenance.
+      - name: Build native-control addon
+        run: npm run build --workspace @gjc-remote/native-control
+
+      # Each platform's exact addon and manifest, for the suite jobs and the
+      # promotion job. This seven-day relay matches the supported
+      # promotion-rerun window. It is not a signing input: the operator-facing
+      # artifact is published only after every suite and container job passes.
+      - name: Stage unsigned native-control build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-control-staging-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            native-control/build/Release/native_control.node
+            native-control/build/Release/native-control.manifest.json
+
+      # The tests also load the other binaries of this build. An archive keeps
+      # their executable bits, which an artifact upload would drop.
+      - name: Pack the native-control build for the suite jobs
+        shell: bash
+        run: tar -cf native-control-build.tar native-control/build
+
+      - name: Relay the native-control build to the suite jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-control-build-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 7
+          path: native-control-build.tar
+
+  # The native-control addon is built on every supported platform so the
+  # retained-handle / ACL / no-follow / replacement / durability probes run for
+  # real instead of skipping. Without a build the whole native integration test
+  # self-skips, which is why Windows behaviour used to be unproven in CI.
+  #
+  # The three groups together are what `npm test` runs. native-control is the
+  # slowest part, so it runs apart from the other packages, as two shards of
+  # test files.
+  suite:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
+        group: [packages, native-control-1, native-control-2]
         include:
           - os: ubuntu-latest
             target: linux-x64
@@ -51,13 +125,46 @@ jobs:
       # so install with bun rather than `npm ci`.
       - run: bun install --frozen-lockfile
 
-      # Builds native_control.node and writes the build manifest. No signature is
-      # produced here: the release signing key is held by the operator outside
-      # this repository, so CI proves capability and behaviour, never provenance.
-      - name: Build native-control addon
-        run: npm run build --workspace @gjc-remote/native-control
+      # Some tests compile private fixture addons with node-gyp. Fetch the Node
+      # headers once, as a build does, so parallel test files do not.
+      - name: Install Node headers
+        run: node node_modules/node-gyp/bin/node-gyp.js install
 
-      - run: npm test
+      - name: Download the native-control build
+        uses: actions/download-artifact@v4
+        with:
+          name: native-control-build-${{ matrix.target }}
+
+      - name: Download staged native-control build output
+        uses: actions/download-artifact@v4
+        with:
+          name: native-control-staging-${{ matrix.target }}
+          path: ${{ runner.temp }}/native-control-staging
+
+      # Nothing that the install step may have compiled is kept. The tested
+      # addon and manifest must be the bytes that can be promoted.
+      - name: Restore the build and require the staged bytes
+        shell: bash
+        run: |
+          rm -rf native-control/build
+          tar -xf native-control-build.tar
+          rm native-control-build.tar
+          cmp native-control/build/Release/native_control.node "$RUNNER_TEMP/native-control-staging/native_control.node"
+          cmp native-control/build/Release/native-control.manifest.json "$RUNNER_TEMP/native-control-staging/native-control.manifest.json"
+
+      - name: Test scripts, bot, daemon and shared
+        if: matrix.group == 'packages'
+        run: npm run test:scripts && npm run test --workspace bot --workspace daemon --workspace shared
+
+      # --test-shard has to precede the file pattern, so these call node
+      # directly instead of appending to the package's test script.
+      - name: Test native-control, shard 1 of 2
+        if: matrix.group == 'native-control-1'
+        run: npm exec --workspace native-control -c "node --test --test-shard=1/2 test/*.test.js"
+
+      - name: Test native-control, shard 2 of 2
+        if: matrix.group == 'native-control-2'
+        run: npm exec --workspace native-control -c "node --test --test-shard=2/2 test/*.test.js"
 
       # This is intentionally after the ordinary tests and opts in only on the
       # disposable hosted Windows lane. The fixture refuses any existing
@@ -65,35 +172,21 @@ jobs:
       # users. Owned users and root are retained for the runner to discard;
       # production account changes are never authorized by these opt-ins.
       - name: Verify canonical Windows inventory provisioning
-        if: runner.os == 'Windows' && matrix.target == 'win32-x64'
+        if: runner.os == 'Windows' && matrix.target == 'win32-x64' && matrix.group == 'packages'
         env:
           GJC_REMOTE_INVENTORY_BASES_E2E: '1'
           GJC_REMOTE_INVENTORY_CI_ACCOUNTS: '1'
         run: node --test native-control/test/windows-inventory-provisioning.e2e.test.js
 
       # Guards released CHANGELOG.md history against silent deletion. Runs
-      # once (Linux only) since it doesn't depend on the native addon build
+      # once (one Linux job) since it doesn't depend on the native addon build
       # and would otherwise duplicate work across the matrix. On a direct
       # push to main (the release commit path) origin/main already equals
       # HEAD, so a merge-base against it is a no-op; --mode push instead
       # compares against the previous commit/tag so that path stays guarded.
       - name: Guard changelog history
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && matrix.group == 'packages'
         run: node scripts/changelog-history-guard.mjs --mode ${{ github.event_name == 'push' && 'push' || 'pr' }}
-
-      # Preserve each platform's exact build output for the promotion job.
-      # This seven-day relay matches the supported promotion-rerun window. It is
-      # not a signing input: the operator-facing artifact is published only
-      # after every suite and container job passes.
-      - name: Stage unsigned native-control build output
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-control-staging-${{ matrix.target }}
-          if-no-files-found: error
-          retention-days: 7
-          path: |
-            native-control/build/Release/native_control.node
-            native-control/build/Release/native-control.manifest.json
 
   bot-container-contract:
     strategy:
@@ -329,7 +422,7 @@ jobs:
   # offline signing inputs.
   promote-native-control-signing-inputs:
     if: ${{ success() && github.repository == 'kogangdon/gjc-remote' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    needs: [suite, bot-container-contract, daemon-container-contract]
+    needs: [build, suite, bot-container-contract, daemon-container-contract]
     strategy:
       fail-fast: false
       matrix:
@@ -353,20 +446,22 @@ jobs:
             ${{ runner.temp }}/native-control-staging/${{ matrix.target }}/native-control.manifest.json
 
   # Aggregate gate. `test` is the required status check on main, so it must stay a
-  # single stable context name even though the suite now fans out across a matrix.
-  # Every test dependency must succeed. Promotion must succeed for a main push;
-  # only a pull request may intentionally skip it.
+  # single stable context name even though the build and suite fan out across
+  # matrices. Every test dependency must succeed. Promotion must succeed for a
+  # main push; only a pull request may intentionally skip it.
   test:
     if: always()
-    needs: [suite, bot-container-contract, daemon-container-contract, promote-native-control-signing-inputs]
+    needs: [build, suite, bot-container-contract, daemon-container-contract, promote-native-control-signing-inputs]
     runs-on: ubuntu-latest
     steps:
       - name: Require every matrix leg to succeed
         run: |
+          echo "build result: ${{ needs.build.result }}"
           echo "suite result: ${{ needs.suite.result }}"
           echo "bot container contract result: ${{ needs.bot-container-contract.result }}"
           echo "daemon container contract result: ${{ needs.daemon-container-contract.result }}"
           echo "native-control signing input promotion result: ${{ needs.promote-native-control-signing-inputs.result }}"
+          test "${{ needs.build.result }}" = "success"
           test "${{ needs.suite.result }}" = "success"
           test "${{ needs.bot-container-contract.result }}" = "success"
           test "${{ needs.daemon-container-contract.result }}" = "success"

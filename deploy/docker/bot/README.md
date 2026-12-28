@@ -27,14 +27,16 @@ Source-built unsigned CI addons are not release bundles. Until signed Linux
 amd64 and arm64 bundles and live container evidence exist, this deployment is a
 release candidate rather than a supported published image.
 
-Each CI suite leg first uploads a seven-day platform-specific
+Each CI build leg first uploads a seven-day platform-specific
 `native-control-staging-*` relay. Staging artifacts are CI-internal handoffs,
-can exist before the container jobs and promotion matrix finish, and must never
-be signed.
+are uploaded before the suite, container and promotion jobs finish, and must
+never be signed. A second relay, `native-control-build-*`, carries the whole
+build directory to the suite jobs of the same run. It is not a signing input
+either.
 
 Pull requests exercise these staging paths, but promotion is intentionally
 skipped. Only a `push` run whose source ref is exactly `refs/heads/main`, and
-whose every suite and container-contract matrix succeeds, promotes a seven-day
+whose every build, suite and container-contract matrix succeeds, promotes a seven-day
 signing-input artifact containing the addon and manifest:
 `native-control-unsigned-linux-x64` for amd64, or
 `native-control-unsigned-linux-arm64` for arm64. The separate Windows promotion
@@ -53,7 +55,7 @@ of an individual artifact is not sufficient.
 The supported artifact-backed rerun window is seven days from staging upload.
 Within that window, a failed promotion can reuse a retained staging artifact.
 After any required staging artifact has expired, use `Re-run all jobs` for the
-full CI workflow so every suite and container-contract matrix runs and produces
+full CI workflow so every build, suite and container-contract matrix runs and produces
 fresh staging artifacts; a promotion-only or failed-jobs rerun after expiry is
 not supported. An expired promoted signing input also requires `Re-run all
 jobs`. Retention is bounded and does not bypass the overall-workflow success

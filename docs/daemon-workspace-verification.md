@@ -111,8 +111,8 @@ implementation is released; design documents alone are not runtime evidence.
 
 ## Linux arm64 CI evidence
 
-The required `ubuntu-24.04-arm` GitHub-hosted CI leg builds `native-control` on
-the arm64 runner, writes and verifies its platform manifest, and runs the same
+The required `ubuntu-24.04-arm` GitHub-hosted CI jobs build `native-control` on
+the arm64 runner, write and verify its platform manifest, and run the same
 runnable native integration and repository suites as Linux x64 and Windows
 x64. This is native arm64 execution evidence, not cross-compilation evidence.
 The lane installs `libacl1-dev`, so it covers the addon's real Linux libacl
