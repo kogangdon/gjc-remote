@@ -21,6 +21,7 @@ import {
   buildServiceStoreRegistration,
   buildServiceStoreRegistrationIncarnation,
   buildServiceZeroReferenceObservation,
+  isServiceTransactionSettled,
   validateLinuxPackageJournalPrefix,
   validateServiceTrialBoundary,
   validateServiceTrialBoundarySuccessor,
@@ -1925,6 +1926,7 @@ class Session {
       reserveApplicationSequence: (input) => self.reserveApplicationSequence(input),
       commitApplicationSequence: (input) => self.commitApplicationSequence(input),
       abandonApplicationSequence: (input) => self.abandonApplicationSequence(input),
+      settleWithdrawnSequence: (...args) => self.settleWithdrawnSequence(...args),
       assertApplicationRollback: (input) => self.assertApplicationRollback(input),
       readShawlFloor: () => self.readShawlFloor(),
       reserveShawlSequence: (input) => self.reserveShawlSequence(input),
@@ -2706,7 +2708,7 @@ class Session {
       this.#assertWindowsStartupProofBoundary(startup.value, trialBoundary, 'validate_service_records');
     }
     const lifecyclePending = journal.pending !== null ||
-      (latestTransaction !== undefined && latestTransaction.phase !== 'committed');
+      (latestTransaction !== undefined && !isServiceTransactionSettled(latestTransaction));
     if (this.#config.packageStatus && (lifecyclePending || this.#artifactCleanup.present)) {
       throwStore('SERVICE_PENDING', 'validate_package_settlement', this.#calls.writes);
     }
@@ -2770,6 +2772,9 @@ class Session {
          startup.value.transactionId !== latestTransaction?.transactionId)) {
       throwStore('SERVICE_MANUAL_CLEANUP', 'validate_service_records', this.#calls.writes, true);
     }
+    if (!lifecyclePending && latestTransaction?.phase === 'withdrawn') {
+      this.#assertWithdrawnEmpty('validate_service_records', 'SERVICE_MANUAL_CLEANUP', true);
+    }
     if (!lifecyclePending && latestTransaction?.phase === 'committed') {
       this.#validateCommittedMetadata({
         currentManifest,
@@ -2782,6 +2787,22 @@ class Session {
       });
     }
     return journal;
+  }
+
+  // A withdrawn install leaves only its journal, and perhaps the published release with
+  // its committed sequence.
+  #assertWithdrawnEmpty(operation, code, ambiguous = false) {
+    const references = this.readReferences();
+    const { serviceKey } = this.#config;
+    if (['current', 'previous'].some((slot) => this.readManifest(slot).present || this.readResourceProof(slot).present) ||
+        this.readStartupProof().present || this.readTombstone().present || this.readManualCleanup().present ||
+        (references.present && (references.value.serviceGeneration !== 0 ||
+          ['current', 'previous', 'provisional'].some((slot) => references.value[slot] !== null))) ||
+        [...this.#floors.values()].some(({ floor, historyPhase, historyDescriptor }) =>
+          floor.value.activeReservation?.serviceKey === serviceKey ||
+          (historyPhase !== 'stable' && historyDescriptor?.serviceKey === serviceKey))) {
+      throwStore(code, operation, this.#calls.writes, ambiguous);
+    }
   }
 
   #retainedTransactionByFingerprint(transactionFingerprint) {
@@ -2920,7 +2941,7 @@ class Session {
     }
     let local = global === null ? null : { ...global };
     const latest = this.#journal.entries.at(-1);
-    if (latest && (global !== null || latest.phase !== 'committed' ||
+    if (latest && (global !== null || !isServiceTransactionSettled(latest) ||
         this.#journal.pending !== null)) {
       local = this.#mergeRecoveryBinding(local, {
         component: latest.component,
@@ -3296,7 +3317,7 @@ class Session {
     const latest = this.#journal?.entries.at(-1);
     return this.#tombstone.present || this.#manual.present ||
       (this.#journal !== undefined && this.#journal.pending !== null) ||
-      (latest !== undefined && latest.phase !== 'committed') ||
+      (latest !== undefined && !isServiceTransactionSettled(latest)) ||
       (this.#references?.present === true && this.#references.value.provisional !== null) ||
       [...this.#floors.values()].some(({ floor, historyPhase }) =>
         historyPhase !== 'stable' || floor.value.activeReservation !== null);
@@ -4056,8 +4077,13 @@ class Session {
       if (this.#transactionIdentity(previous) !== this.#transactionIdentity(value)) {
         throwStore('SERVICE_SCOPE_MISMATCH', operation, this.#calls.writes);
       }
-    } else if (previous.phase !== 'committed' || value.phase !== 'prepared' || value.substep !== 'none' ||
-        value.serviceGeneration !== previous.serviceGeneration + 1 || value.old.oldFingerprint !== previous.final.finalFingerprint) {
+      return;
+    }
+    // After a withdrawn install, the service is where that install found it.
+    const withdrawn = previous.phase === 'withdrawn';
+    if (!isServiceTransactionSettled(previous) || value.phase !== 'prepared' || value.substep !== 'none' ||
+        value.serviceGeneration !== previous.serviceGeneration + (withdrawn ? 0 : 1) ||
+        value.old.oldFingerprint !== (withdrawn ? previous.old.oldFingerprint : previous.final.finalFingerprint)) {
       throwStore('SERVICE_SCOPE_MISMATCH', operation, this.#calls.writes);
     }
   }
@@ -4139,6 +4165,10 @@ class Session {
       throwStore('SERVICE_PENDING', 'append_service_journal', this.#calls.writes);
     }
     this.#authorizeRecoveryTransaction(value, 'append_service_journal');
+    if (value.phase === 'withdrawn') {
+      if (this.#mode !== 'recovery') throwStore('SERVICE_ACCESS_DENIED', 'append_service_journal', this.#calls.writes);
+      this.#assertWithdrawnEmpty('append_service_journal', 'SERVICE_PENDING');
+    }
     if (this.#tombstone?.present &&
         (value.operation !== 'uninstall' || value.transactionId !== this.#tombstone.value.transactionId)) {
       throwStore('SERVICE_TOMBSTONED', 'append_service_journal', this.#calls.writes);
@@ -4268,7 +4298,7 @@ class Session {
     );
     const latest = this.#journal.entries.at(-1);
     const pending = latest !== undefined &&
-      (latest.phase !== 'committed' || this.#journal.pending !== null);
+      (!isServiceTransactionSettled(latest) || this.#journal.pending !== null);
     if (retained === null || !sameJson(retained, transaction) ||
         !pending ||
         this.#transactionIdentity(latest) !==
@@ -4428,7 +4458,7 @@ class Session {
   #pendingJournalDeploymentEvidence(purpose, manifestFingerprint) {
     const latest = this.#journal.entries.at(-1);
     if (latest === undefined ||
-        (latest.phase === 'committed' && this.#journal.pending === null)) {
+        (isServiceTransactionSettled(latest) && this.#journal.pending === null)) {
       return null;
     }
     const candidateFingerprint = purpose === 'application'
@@ -7847,10 +7877,52 @@ class Session {
         identity = binding.directoryIdentity;
       }
     }
-    if (identity === null) return null;
-    const publication = this.#observePublication(fields.manifest, identity, 'application');
-    this.#reusedApplicationPublications.set(manifest.manifestFingerprint, publication);
+    const publication = identity === null ? this.#withdrawnPublication(fields.manifest)
+      : this.#observePublication(fields.manifest, identity, 'application');
+    if (publication !== null) this.#reusedApplicationPublications.set(manifest.manifestFingerprint, publication);
     return publication;
+  }
+
+  // The release of a withdrawn install has no reference. Its committed sequence still
+  // names the exact directory, so the name alone never grants the reuse.
+  #withdrawnPublication(manifest) {
+    const { floor, pending } = this.readFloor(`application:${this.#config.platform}:${this.#config.architecture}`);
+    if (pending || floor.committedManifestFingerprint !== manifest.manifestFingerprint ||
+        !this.#journal.entries.some((entry) => entry.phase === 'withdrawn' &&
+          entry.transactionId === floor.committedTransactionId && entry.transactionNonce === floor.committedTransactionNonce)) {
+      return null;
+    }
+    const publication = this.#publishedRelease(manifest);
+    if (publication !== null && publication.binding.bindingFingerprint !== floor.committedPublicationFingerprint) {
+      throwStore('SERVICE_MANUAL_CLEANUP', 'read_application_publication', this.#calls.writes, true);
+    }
+    return publication;
+  }
+
+  #publishedRelease(manifest) {
+    const operation = 'observe_application_publication';
+    let root = null;
+    let entry = null;
+    const primary = { hasPrimary: false, value: undefined };
+    try {
+      const raw = this.#calls.invoke('open_service_root', 'releases', 'read-existing');
+      if (raw !== null) {
+        root = validateOwnedRootResult(this.#calls, raw, this.#config.platform, 'releases', this.#artifactOwner);
+        if (root.writes !== 0 || root.rootBinding.rolesFingerprint !== this.#root.rootBinding.rolesFingerprint ||
+            root.rootBinding.rootPath !== LINUX_RELEASE_ROOT) {
+          throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+        }
+        entry = findEntry(validateArtifactListResult(this.#calls, this.#calls.invoke(
+          'list_service_directory', root.handle, ARTIFACT_DIRECTORY_ENTRIES, this.#artifact.handle,
+        ), this.#config.platform, root.rootBinding.identity), manifest.archive.sha256);
+      }
+    } catch (error) {
+      primary.hasPrimary = true; primary.value = error;
+      throw error;
+    } finally {
+      finishCleanup(this.#calls, primary, [root?.handle]);
+    }
+    return entry === null ? null : this.#observePublication(manifest, entry.identity, 'application');
   }
 
   planArtifactLocation(input) {
@@ -9254,6 +9326,45 @@ class Session {
       throwStore('SERVICE_INVALID', 'abandon_application_sequence', this.#calls.writes);
     }
     return this.#abandon(`application:${this.#config.platform}:${this.#config.architecture}`, input.transaction, 'application');
+  }
+
+  /**
+   * Ends the sequence step of an install that is being withdrawn. A half-written step is
+   * completed as it was recorded. Then a published release keeps its number, because its
+   * directory stays, and a reservation without a release is given up.
+   */
+  settleWithdrawnSequence(...args) {
+    const operation = 'settle_withdrawn_sequence';
+    this.#ensureWritable(operation);
+    const latest = this.#journal.entries.at(-1);
+    if (args.length !== 0 || this.#mode !== 'recovery' || this.#config.platform !== 'linux' || this.#config.install ||
+        latest?.operation !== 'install' || isServiceTransactionSettled(latest)) {
+      throwStore('SERVICE_PENDING', operation, this.#calls.writes);
+    }
+    const scope = `application:${this.#config.platform}:${this.#config.architecture}`;
+    const pair = this.#floors.get(scope);
+    const { applicationManifestFingerprint: manifestFingerprint, releaseSequence } = latest.candidate;
+    let transaction = latest;
+    if (pair.historyPhase !== 'stable') {
+      const { action, transactionFingerprint } = pair.historyIntent?.value ?? pair.historyDescriptor;
+      transaction = this.#retainedTransactionByFingerprint(transactionFingerprint);
+      if (transaction === null || this.#transactionIdentity(transaction) !== this.#transactionIdentity(latest)) {
+        throwStore('SERVICE_PENDING', operation, this.#calls.writes);
+      }
+      if (pair.historyIntent !== null) {
+        this.#applyFloor(scope, floorTransitionFields(pair.historyIntent.value.intendedFloor), transaction, action);
+      } else if (action === 'reserve') {
+        this.#reserve(scope, { manifestFingerprint, releaseSequence }, transaction, pair.floor.value.committedSequence, 'application');
+      } else if (action === 'abandon') {
+        this.#abandon(scope, transaction, 'application');
+      }
+      // A commit without its intent needs the publication, which is observed below.
+    }
+    if (pair.floor.value.activeReservation === null) return this.readFloor(scope);
+    const { manifest } = this.#readVerifiedRetainedDeploymentForArtifact('application', manifestFingerprint, operation).verified;
+    const publication = this.#publishedRelease(manifest);
+    return publication === null ? this.#abandon(scope, transaction, 'application')
+      : this.#commit(scope, manifest, transaction, publication, 'application');
   }
 
   abandonShawlSequence(input) {

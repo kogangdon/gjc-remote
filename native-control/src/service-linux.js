@@ -74,6 +74,7 @@ import {
   buildServicePlatformState,
   buildServiceStartupProof,
   buildServiceTransaction,
+  isServiceTransactionSettled,
   serviceConfigurationFingerprint,
   serviceRolesFingerprint,
   validateServiceKey,
@@ -3892,7 +3893,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       const op = 'probe_linux_install_absence';
       assertNoPendingTail(op);
       const journal = session.readJournal();
-      if (journal.entries.length !== 0 && journal.entries.at(-1).phase !== 'committed') {
+      if (journal.entries.length !== 0 && !isServiceTransactionSettled(journal.entries.at(-1))) {
         fail('SERVICE_PENDING', op, serviceControllerWrites);
       }
       return withScopes('read-existing', op, (scopes) => observeInitialInstall(scopes, op));

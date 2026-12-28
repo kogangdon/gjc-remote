@@ -906,6 +906,24 @@ test('the real service command installs, uninstalls and recovers a bot from a fi
       return [receipt.receipt.ownership, receipt.receipt.service];
     };
     assert.deepEqual(observed(), ['absent', 'missing']);
+
+    // An install that ended in its trial is withdrawn by the recover command and can be repeated.
+    const failed = createBotModel(release);
+    let failing = false;
+    failed.refuse = (name) => { failing ||= name === 'publish_service_file_atomic:startup.json'; return failing; };
+    await assert.rejects(run(failed, 'install', request));
+    assert.equal(failing, true);
+    writeFileSync(statePath, failed.save());
+    const trial = lastEntry(createBotModel(release, readFileSync(statePath)));
+    const withdrawn = command('recover', botRecoverRequest(trial));
+    assert.deepEqual([withdrawn.status, withdrawn.receipt.status, withdrawn.receipt.receipt.transactionId],
+      [0, 'ok', trial.transactionId]);
+    assert.deepEqual(observed(), ['absent', 'missing']);
+    const repeated = command('install', { ...request, expected: { ...request.expected, applicationSequenceFloor: 1 } });
+    assert.deepEqual([repeated.status, repeated.receipt.status], [0, 'ok']);
+    assert.deepEqual(observed(), ['owned', 'running']);
+    rmSync(statePath);
+
     const installed = command('install', request);
     assert.deepEqual([installed.status, installed.receipt.status, installed.receipt.receipt.serviceGeneration], [0, 'ok', 1]);
     const model = createBotModel(release, readFileSync(statePath));

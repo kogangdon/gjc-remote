@@ -16,6 +16,7 @@ import {
   buildServiceTombstone,
   buildServiceTransaction,
   buildServiceTransitionProof,
+  isServiceTransactionSettled,
   serviceConfigurationFingerprint,
   serviceKeyForTarget,
   serviceRolesFingerprint,
@@ -935,7 +936,7 @@ export class ServiceLifecycle {
           typeof session.publishCurrentMetadata !== 'function') {
         fail('SERVICE_INVALID', operation);
       }
-      if (manual.present || journal.pending !== null || (journal.entries.at(-1) && journal.entries.at(-1).phase !== 'committed')) fail(manual.present ? 'SERVICE_MANUAL_CLEANUP' : 'SERVICE_PENDING', operation);
+      if (manual.present || journal.pending !== null || (journal.entries.at(-1) && !isServiceTransactionSettled(journal.entries.at(-1)))) fail(manual.present ? 'SERVICE_MANUAL_CLEANUP' : 'SERVICE_PENDING', operation);
       // The store binds roles/configuration in every durable manifest.  Check
       // that authority before constructing a service controller or appending `prepared`.
       const requestedRolesFingerprint = serviceRolesFingerprint(request.roles, platform);
@@ -1422,12 +1423,13 @@ export class ServiceLifecycle {
         if (platform === 'linux' && (manual.present || startup.present)) fail(manual.present ? 'SERVICE_MANUAL_CLEANUP' : 'SERVICE_PENDING', 'status');
         return await this.#absentStatus(request, platform, architecture);
       }
-      // A committed uninstall is recorded absence, handled like an empty store: Windows
-      // reports it from the protected records without a query of the SCM, and Linux
-      // still asks systemd for the exact unit.
+      // A committed uninstall or a withdrawn install is recorded absence, handled like an
+      // empty store: Windows reports it from the protected records without a query of the
+      // SCM, and Linux still asks systemd for the exact unit.
       const settled = journal.entries.at(-1);
       if (!manifest.present && !resource.present && !manual.present && !startup.present &&
-          journal.pending === null && settled?.phase === 'committed' && settled.final?.disposition === 'absent') {
+          journal.pending === null && (settled?.phase === 'withdrawn' ||
+            (settled?.phase === 'committed' && settled.final?.disposition === 'absent'))) {
         return await this.#absentStatus(request, platform, architecture);
       }
       // An unfinished first install has no manifest, so there is no recorded configuration
@@ -1958,10 +1960,49 @@ export class ServiceLifecycle {
       }
     } finally { await settleLifecycleCleanup(this, session, replayAcquisition, primary, 'recover', serviceController); }
   }
-  // Finishes an interrupted uninstall from what the host shows now. The host supplies
-  // `interruptedResource`; without it, recover replays the journal head as above. Every
-  // comparison comes before the first write, so a refusal also keeps a manual record.
-  // Each step looks at what is left, so an interrupted recover can be repeated.
+  // Only the references and the commit are missing: both records of the installed bot exist.
+  #finishInstall(session, head, append) {
+    if (head.phase === 'committed') return;
+    const references = required(session, 'readReferences', 'read_references');
+    if (!references.present) fail('SERVICE_STALE', 'recover');
+    if (references.value.current === null) {
+      required(session, 'publishReferences', 'publish_references', buildServiceReferenceRecord({
+        serviceKey: head.serviceKey, component: head.component, platform: head.platform, architecture: head.architecture,
+        serviceGeneration: head.serviceGeneration, current: references.value.provisional, previous: null, provisional: null,
+      }), references);
+    }
+    append('committed', 'observed');
+  }
+  // Gives an unfinished first install up. The published release and its number stay, so the
+  // same release can be installed again.
+  async #withdrawInstall(session, head, append, resource, { absent, present }) {
+    if (head.phase === 'withdrawn') return;
+    if (present) {
+      append('stopping', 'intent');
+      await resource.stop();
+    }
+    if (!absent) resource.remove();
+    const startup = required(session, 'readStartupProof', 'read_startup_proof');
+    if (startup.present) required(session, 'removeStartupProof', 'remove_startup_proof', startup);
+    const manifest = required(session, 'readManifest', 'read_manifest', 'current');
+    if (manifest.present) required(session, 'removeManifest', 'remove_manifest', 'current', manifest);
+    const proof = required(session, 'readResourceProof', 'read_resource_proof', 'current');
+    if (proof.present) required(session, 'removeResourceProof', 'remove_resource_proof', 'current', proof);
+    const references = required(session, 'readReferences', 'read_references');
+    if (references.present && references.value.provisional !== null) {
+      required(session, 'publishReferences', 'publish_references', buildServiceReferenceRecord({
+        serviceKey: head.serviceKey, component: head.component, platform: head.platform, architecture: head.architecture,
+        serviceGeneration: head.old.serviceGeneration, current: null, previous: null, provisional: null,
+      }), references);
+    }
+    required(session, 'settleWithdrawnSequence', 'settle_withdrawn_sequence');
+    append('withdrawn', 'observed');
+  }
+  // Finishes an interrupted uninstall, or gives an interrupted first install up, from what
+  // the host shows now. The host supplies `interruptedResource`; without it, recover replays
+  // the journal head as above. Every comparison comes before the first write, so a refusal
+  // also keeps a manual record. Each step looks at what is left, so an interrupted recover
+  // can be repeated.
   async #recoverObserved(request, platform, architecture) {
     if (request.acceptServiceDisruption !== true) fail('SERVICE_PENDING', 'recover');
     const { session } = this.#openObserved('recovery', request);
@@ -1975,20 +2016,27 @@ export class ServiceLifecycle {
       const head = journal.entries.at(-1);
       if (!head || head.transactionId !== request.expected.transactionId ||
           head.transactionFingerprint !== request.expected.journalFingerprint) fail('SERVICE_STALE', 'recover');
-      if (head.operation !== 'uninstall') fail('SERVICE_PENDING', 'recover');
+      const installing = head.operation === 'install';
+      if (!installing && head.operation !== 'uninstall') fail('SERVICE_PENDING', 'recover');
       const manual = required(session, 'readManualCleanup', 'read_manual_cleanup');
-      if (head.phase === 'committed' && journal.pending === null && !manual.present) fail('SERVICE_NOT_PENDING', 'recover');
+      if (isServiceTransactionSettled(head) && journal.pending === null && !manual.present) fail('SERVICE_NOT_PENDING', 'recover');
       resource = await this.#options.interruptedResource({ session, transaction: head });
-      const { absent, present } = resource.observe();
+      const { absent, present, installed } = resource.observe();
+      const finishing = installing && (head.phase === 'committed' ||
+        (required(session, 'readManifest', 'read_manifest', 'current').value?.manifestFingerprint === head.final.manifestFingerprint &&
+          required(session, 'readResourceProof', 'read_resource_proof', 'current').value?.resourceProof === head.final.resourceProof));
+      if (finishing && !installed) fail('SERVICE_STALE', 'recover');
       // These records are written only after the unit was proved absent.
-      const released = ['references-released', 'committed'].includes(head.phase);
+      const released = (installing ? ['withdrawn'] : ['references-released', 'committed']).includes(head.phase);
       if (released && !absent) fail('SERVICE_STALE', 'recover');
 
       changing = true;
       if (manual.present) required(session, 'clearManualCleanup', 'clear_manual_cleanup', manual, head.old);
       if (journal.pending !== null) required(session, 'appendJournal', 'append_service_journal', journal.pending);
       const append = (phase, substep) => this.#append(session, head, phase, substep);
-      if (!released) {
+      if (finishing) this.#finishInstall(session, head, append);
+      else if (installing) await this.#withdrawInstall(session, head, append, resource, { absent, present });
+      else if (!released) {
         if (present) {
           append('stopping', 'intent');
           await resource.stop();
@@ -2019,7 +2067,7 @@ export class ServiceLifecycle {
         if (!references.present || !same(references.value, empty)) required(session, 'publishReferences', 'publish_references', empty, references);
         append('references-released', 'observed');
       }
-      if (head.phase !== 'committed') {
+      if (!installing && head.phase !== 'committed') {
         for (const slot of ['current', 'previous']) {
           const manifest = required(session, 'readManifest', 'read_manifest', slot);
           if (manifest.present) required(session, 'removeManifest', 'remove_manifest', slot, manifest);

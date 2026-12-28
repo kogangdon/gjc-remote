@@ -148,8 +148,33 @@ also write its status lines.
 
 `status` needs root here. It reports a removed bot as absent after systemd has confirmed it.
 
-`recover` finishes an `uninstall` that was interrupted. It stops the bot if it runs, also
-after a reboot, and removes it. Take both `expected` values from the file with the highest
+`recover` finishes an `uninstall` that was interrupted, and gives up an `install` that was
+interrupted or failed. In both cases it stops the bot if it runs, also after a reboot, and
+removes it. **This includes a bot that already works but whose install did not finish.** Only
+if nothing but the last records was missing is the install finished and the bot kept.
+`bot.env`, `channels.json` and the home and log directories are not touched.
+
+After a withdrawn install, correct the cause and run `install` again. Use the
+`committedSequence` of `/var/lib/gjc-remote/service-control/floor/application-linux-x64.json`
+as `applicationSequenceFloor`: it is no longer 0 if the release was already published.
+
+- The same release can be installed again and its published directory is used again. The
+  install still unpacks the release completely, so it takes as long as before, and every
+  attempt can leave its archive and its unpacked files in `/opt/gjc-remote/.staging`. Do not
+  delete that folder itself: every later `install` would then end with
+  `SERVICE_MANUAL_CLEANUP`.
+- A release that is older than `highestReservedSequence` in that file is refused with
+  `RELEASE_SEQUENCE_DOWNGRADE`, unless the next point applies, and another release with the
+  same number with `RELEASE_SEQUENCE_CONFLICT`. This also counts a release whose install ended
+  before it was published: then even the last committed release is refused. Both refusals come after the first record: run `recover` again before the next
+  `install`.
+- A release whose archive is already published, but which is not the last committed one, is
+  refused with `SERVICE_PENDING`, `writes: 0` and `ambiguous: true`: an older release, or a
+  newer one with exactly the same archive. Nothing was recorded, so `recover` is not needed.
+  Install the last committed release if it is not older than `highestReservedSequence`, or a
+  release with a higher number than that and another archive.
+
+For `recover`, take both `expected` values from the file with the highest
 number in `/var/lib/gjc-remote/service-control/transaction/bot/`, not from `head.json`:
 `transactionId`, and `transactionFingerprint` as `journalFingerprint`.
 
@@ -164,12 +189,15 @@ Replace `<roles>` with the same `roles` object as for `install`:
   Otherwise, or if `recover` itself was interrupted, read the values again and repeat it.
 - `SERVICE_STALE`: the values are old, or the unit, link, drop-in or process does not match
   the installation. A bot that runs without its unit file is refused too. Stop it with
-  `systemctl stop gjc-remote-bot.service` and repeat.
+  `systemctl stop gjc-remote-bot.service` and repeat. If only the boot link
+  `/etc/systemd/system/multi-user.target.wants/gjc-remote-bot.service` is left without the
+  unit file, remove that link as well.
 - `SERVICE_TREE_AMBIGUOUS`: a process could not be read completely, for example because it
   ended at that moment. Repeat it. If it stays, the program file of the running bot was
   probably replaced, for example by a package upgrade: stop the bot as above and repeat.
 - `SERVICE_NOT_PENDING`: nothing is left to finish. Check `status`. If the bot is still
-  installed, the `uninstall` had recorded nothing yet: repeat the `uninstall`.
+  installed after an `uninstall`, or absent after an `install`, that command had recorded
+  nothing yet or was settled already: repeat it.
 
 Known limits of the implementation:
 
@@ -179,14 +207,19 @@ Known limits of the implementation:
   was interrupted before its commit is not detected.
 - `install` accepts only an offline release and may take up to 30 minutes to publish
   it. The limit is checked between steps, so a long step can exceed it. An install
-  that passes the limit after its journal has started cannot be continued: files, and
-  possibly the complete release and its committed sequence, stay on the host. The
+  that passes the limit after its journal has started has to be withdrawn with `recover`: files,
+  and possibly the complete release and its committed sequence, stay on the host. The
   result is `SERVICE_ACQUISITION_DEADLINE_EXCEEDED`, or usually
   `SERVICE_MANUAL_CLEANUP` if a file was left unfinished. One measured publication of
   the signed `v0.4.0-rc.16` release took about 17 minutes in a WSL2 guest.
-- An interrupted `install` cannot be repaired, because `recover` does not support
-  it yet. Depending on the step, the bot may still be running, or be stopped with
-  its boot link in place. Do not delete store files to get past this.
+- After an interrupted `install` the bot may still be running until `recover` is run. Its
+  staged files are not deleted.
+- An `install` that ended while it created the protected store leaves
+  `SERVICE_MANUAL_CLEANUP` without a journal entry. `recover` cannot settle that, and there is
+  no supported repair yet.
+- `recover` also refuses with `SERVICE_MANUAL_CLEANUP` or `SERVICE_STALE` if the published
+  release was changed before its number was committed. Repeating does not help, and there is no supported repair yet.
+- Do not delete single store files to get past a refusal.
 - A power loss while a store file is written can leave a temporary file that keeps the
   store from opening. `recover` does not repair that.
 - After an uninstall, the bot cannot be installed again on the same host
