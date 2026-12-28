@@ -730,16 +730,19 @@ the PDB filename instead of an absolute build-machine path. Do not change the
 reintroduces Node's LLVM-only `-opt:lldltojobs=2` option and causes MSVC
 `link.exe` to fail with `LNK1117`.
 
-Each CI suite leg first uploads a seven-day, platform-specific relay named
+Each CI build leg first uploads a seven-day, platform-specific relay named
 `native-control-staging-linux-x64`,
 `native-control-staging-linux-arm64`, or
-`native-control-staging-win32-x64`. These staging artifacts can exist while a
-container job or another promotion leg later fails. They are CI-internal
-handoffs, not signing inputs, and must never be signed.
+`native-control-staging-win32-x64`. These staging artifacts exist before the
+tests run, so they can exist when a suite job, a container job or a promotion
+leg later fails. They are CI-internal handoffs, not signing inputs, and must
+never be signed. A second relay, `native-control-build-*`, carries the whole
+build directory to the suite jobs of the same run. It is not a signing input
+either.
 
 Pull requests exercise these staging paths, but promotion is intentionally
 skipped. Only a `push` run whose source ref is exactly `refs/heads/main`, and
-whose every suite and container-contract matrix succeeds, retains the unsigned
+whose every build, suite and container-contract matrix succeeds, retains the unsigned
 addon and build manifest for seven days for all supported targets as
 `native-control-unsigned-linux-x64`,
 `native-control-unsigned-linux-arm64`, and
@@ -757,7 +760,7 @@ of an individual artifact is not sufficient.
 The supported artifact-backed rerun window is seven days from staging upload.
 Within that window, a failed promotion can reuse a retained staging artifact.
 After any required staging artifact has expired, use `Re-run all jobs` for the
-full CI workflow so every suite and container-contract matrix runs and produces
+full CI workflow so every build, suite and container-contract matrix runs and produces
 fresh staging artifacts; a promotion-only or failed-jobs rerun after expiry is
 not supported. An expired promoted signing input also requires `Re-run all
 jobs`. Retention is bounded and does not bypass the overall-workflow success

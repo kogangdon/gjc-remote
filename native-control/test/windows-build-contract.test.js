@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { globSync, readFileSync } from 'node:fs';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { capabilities, capabilitySignatures } from '../src/capabilities.js';
 
@@ -27,6 +28,9 @@ const workflow = readFileSync(
   'utf8',
 ).replaceAll('\r\n', '\n');
 const workflowContract = YAML.parse(workflow);
+const rootPackage = JSON.parse(
+  readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
+);
 const nativeControlReadme = readFileSync(
   new URL('../README.md', import.meta.url),
   'utf8',
@@ -139,12 +143,14 @@ function aggregateGateAccepts({
   repository,
   eventName,
   ref,
+  buildResult = 'success',
   suiteResult = 'success',
   botContainerResult = 'success',
   daemonContainerResult = 'success',
   promotionResult,
 }) {
   return [
+    buildResult,
     suiteResult,
     botContainerResult,
     daemonContainerResult,
@@ -223,22 +229,20 @@ test('Windows inventory paths share the OS-drive base and stay separate from ser
 
 test('CI promotes target-preserving signing inputs only for successful main pushes', () => {
   const { jobs } = workflowContract;
-  const suite = jobs.suite;
+  const { build, suite } = jobs;
   assert.deepEqual(workflowContract.on.push.branches, ['main']);
   assert.deepEqual(workflowContract.on.pull_request.branches, ['main']);
-  const expectedSuiteLegs = [
+  const expectedLegs = [
     { os: 'ubuntu-latest', target: 'linux-x64' },
     { os: 'ubuntu-24.04-arm', target: 'linux-arm64' },
     { os: 'windows-latest', target: 'win32-x64' },
   ];
-  assert.deepEqual(suite.strategy.matrix.include, expectedSuiteLegs);
-  assert.deepEqual(
-    suite.strategy.matrix.include.map(({ target }) => target),
-    nativeTargets,
-  );
+  assert.equal(build.strategy['fail-fast'], false);
+  assert.deepEqual(build.strategy.matrix, { include: expectedLegs });
+  assert.deepEqual(expectedLegs.map(({ target }) => target), nativeTargets);
 
   const stage = namedStep(
-    suite,
+    build,
     'Stage unsigned native-control build output',
   );
   assert.equal(stage.uses, 'actions/upload-artifact@v4');
@@ -247,6 +251,7 @@ test('CI promotes target-preserving signing inputs only for successful main push
     'native-control-staging-${{ matrix.target }}',
   );
   assert.equal(stage.with['if-no-files-found'], 'error');
+  assert.equal(stage.with.overwrite, true);
   assert.equal(
     stage.with['retention-days'],
     nativeArtifactRerunWindowDays,
@@ -255,19 +260,130 @@ test('CI promotes target-preserving signing inputs only for successful main push
     (file) => `native-control/build/Release/${file}`,
   ));
   assert.equal(stage.if, undefined);
-  const suiteTestIndex = suite.steps.findIndex(
-    (step) => step.run === 'npm test',
+  const buildStep = namedStep(build, 'Build native-control addon');
+  const pack = namedStep(build, 'Pack the native-control build for the suite jobs');
+  const relay = namedStep(build, 'Relay the native-control build to the suite jobs');
+  assert.equal(pack.run, 'tar -cf native-control-build.tar native-control/build');
+  assert.equal(relay.with.path, 'native-control-build.tar');
+  assert.equal(relay.with.overwrite, true);
+  assert.deepEqual(
+    build.steps.slice(build.steps.indexOf(buildStep)),
+    [buildStep, stage, pack, relay],
+    'nothing may change the build output between the build and its uploads',
   );
-  const changelogGateIndex = suite.steps.findIndex(
-    (step) => step.name === 'Guard changelog history',
+
+  // Each platform runs every group, on the bytes of its one build.
+  assert.equal(suite.needs, 'build');
+  assert.equal(suite.if, undefined);
+  assert.equal(suite.strategy['fail-fast'], false);
+  assert.deepEqual(suite.strategy.matrix, {
+    os: expectedLegs.map(({ os }) => os),
+    group: ['packages', 'native-control-1', 'native-control-2'],
+    include: expectedLegs,
+  });
+  assert.ok(suite.steps.every(
+    (step) => !/\brun build\b|node-gyp(\.js)? (re)?build/.test(step.run ?? ''),
+  ), 'suite jobs must not rebuild the tested addon');
+  assert.deepEqual(namedStep(suite, 'Download the native-control build').with, {
+    name: 'native-control-build-${{ matrix.target }}',
+  });
+  assert.deepEqual(namedStep(suite, 'Download staged native-control build output').with, {
+    name: 'native-control-staging-${{ matrix.target }}',
+    path: '${{ runner.temp }}/native-control-staging',
+  });
+  const restore = namedStep(suite, 'Restore the build and require the staged bytes');
+  assert.equal(restore.if, undefined);
+  assert.equal(restore.shell, 'bash');
+  assert.deepEqual(blockScalarLines(restore.run), [
+    'rm -rf native-control/build',
+    'tar -xf native-control-build.tar',
+    'rm native-control-build.tar',
+    ...nativeBuildFiles.map((file) => (
+      `cmp native-control/build/Release/${file} "$RUNNER_TEMP/native-control-staging/${file}"`
+    )),
+  ]);
+
+  // The groups must add up to the root `npm test`.
+  assert.equal(rootPackage.scripts.test, 'npm run test:scripts && npm run test --workspaces --if-present');
+  const otherWorkspaces = rootPackage.workspaces.filter((name) => name !== 'native-control');
+  // Part 1 names files and part 2 negates the same names, so together they are
+  // the package's `test/*.test.js`, whatever files are added later.
+  assert.equal(nativeControlPackage.scripts.test, 'node --test test/*.test.js');
+  const partOne = namedStep(suite, 'Test native-control, part 1 of 2').run;
+  const slowFiles = partOne.match(/"test\/@\(([a-z0-9|-]+)\)\.test\.js"/)?.[1];
+  assert.ok(slowFiles, 'part 1 must name its files');
+  const partPatterns = ['@', '!'].map((operator) => `test/${operator}(${slowFiles}).test.js`);
+  const nativeRoot = fileURLToPath(new URL('..', import.meta.url));
+  const testFiles = (pattern) => globSync(pattern, { cwd: nativeRoot }).sort();
+  assert.deepEqual(
+    testFiles(partPatterns[0]).map((file) => file.replaceAll('\\', '/')),
+    slowFiles.split('|').map((name) => `test/${name}.test.js`).sort(),
+    'every file named for part 1 must exist',
   );
-  assert.notEqual(suiteTestIndex, -1);
-  assert.notEqual(changelogGateIndex, -1);
-  assert.ok(suite.steps.indexOf(stage) > suiteTestIndex);
-  assert.ok(suite.steps.indexOf(stage) > changelogGateIndex);
+  assert.deepEqual(
+    partPatterns.flatMap(testFiles).sort(),
+    testFiles('test/*.test.js'),
+    'the two parts must run every test file exactly once',
+  );
+  const expectedGroups = [
+    [
+      'packages',
+      `npm run test:scripts && npm run test ${otherWorkspaces.map((name) => `--workspace ${name}`).join(' ')}`,
+    ],
+    ...partPatterns.map((pattern, index) => [
+      `native-control-${index + 1}`,
+      `node --test "${pattern}"`,
+    ]),
+  ];
+  const testSteps = suite.steps.filter((step) => step.name?.startsWith('Test '));
+  const restoreIndex = suite.steps.indexOf(restore);
+  assert.deepEqual(
+    suite.steps.slice(restoreIndex, restoreIndex + 1 + testSteps.length),
+    [restore, ...testSteps],
+    'only test steps may follow the restore, so nothing rebuilds before them',
+  );
+  assert.deepEqual(
+    testSteps.map((step) => [step.if, step.run]),
+    expectedGroups.map(([group, run]) => [`matrix.group == '${group}'`, run]),
+  );
+  assert.deepEqual(
+    testSteps.map((step) => step['working-directory']),
+    [undefined, 'native-control', 'native-control'],
+  );
+  for (const step of testSteps) {
+    assert.ok(suite.steps.indexOf(restore) < suite.steps.indexOf(step));
+    assert.equal(step['continue-on-error'], undefined);
+    // Git Bash on Windows would add backup and restore privileges.
+    assert.equal(step.shell, undefined);
+  }
+
+  // This file runs in part 2, so it cannot report that part 2 stopped running.
+  const contractCheck = namedStep(
+    suite,
+    'Check the CI job contract outside the native-control parts',
+  );
+  assert.equal(contractCheck.if, "matrix.os == 'ubuntu-latest' && matrix.group == 'packages'");
+  assert.equal(contractCheck.run, 'node --test native-control/test/windows-build-contract.test.js');
+  assert.equal(contractCheck['continue-on-error'], undefined);
+
+  // The disposable-account lane and the history guard run once per workflow.
+  const allSteps = Object.values(jobs).flatMap((job) => job.steps);
+  for (const [name, condition] of [
+    [
+      'Verify canonical Windows inventory provisioning',
+      "runner.os == 'Windows' && matrix.target == 'win32-x64' && matrix.group == 'packages'",
+    ],
+    ['Guard changelog history', "matrix.os == 'ubuntu-latest' && matrix.group == 'packages'"],
+  ]) {
+    const step = namedStep(suite, name);
+    assert.equal(allSteps.filter((candidate) => candidate.name === name).length, 1);
+    assert.equal(step.if, condition);
+    assert.ok(suite.steps.indexOf(step) > suite.steps.indexOf(testSteps.at(-1)));
+  }
 
   const promotion = jobs['promote-native-control-signing-inputs'];
   const requiredDependencies = [
+    'build',
     'suite',
     'bot-container-contract',
     'daemon-container-contract',
@@ -329,6 +445,7 @@ test('CI promotes target-preserving signing inputs only for successful main push
       ref,
     }), expected);
   }
+  assert.deepEqual(promotion.needs, requiredDependencies);
   assert.equal(promotion['runs-on'], 'ubuntu-latest');
   assert.equal(promotion.strategy['fail-fast'], false);
   assert.deepEqual(promotion.strategy.matrix.target, nativeTargets);
@@ -401,8 +518,13 @@ test('CI promotes target-preserving signing inputs only for successful main push
   );
   assert.deepEqual(nativeArtifactUploads, [
     {
-      jobName: 'suite',
+      jobName: 'build',
       name: 'native-control-staging-${{ matrix.target }}',
+      retentionDays: nativeArtifactRerunWindowDays,
+    },
+    {
+      jobName: 'build',
+      name: 'native-control-build-${{ matrix.target }}',
       retentionDays: nativeArtifactRerunWindowDays,
     },
     {
@@ -418,6 +540,11 @@ test('CI promotes target-preserving signing inputs only for successful main push
     ...requiredDependencies,
     'promote-native-control-signing-inputs',
   ]);
+  assert.deepEqual(
+    [...aggregateGate.needs].sort(),
+    Object.keys(jobs).filter((name) => name !== 'test').sort(),
+    'the required check must depend on every other job',
+  );
   const gateRun = namedStep(
     aggregateGate,
     'Require every matrix leg to succeed',
@@ -446,15 +573,18 @@ test('CI promotes target-preserving signing inputs only for successful main push
   };
   assert.equal(aggregateGateAccepts(pullRequestGate), true);
   for (const failedResult of [
+    'buildResult',
     'suiteResult',
     'botContainerResult',
     'daemonContainerResult',
   ]) {
-    assert.equal(
-      aggregateGateAccepts({ ...pullRequestGate, [failedResult]: 'failure' }),
-      false,
-      `pull request must reject ${failedResult}=failure`,
-    );
+    for (const result of ['failure', 'cancelled', 'skipped']) {
+      assert.equal(
+        aggregateGateAccepts({ ...pullRequestGate, [failedResult]: result }),
+        false,
+        `pull request must reject ${failedResult}=${result}`,
+      );
+    }
   }
   assert.equal(aggregateGateAccepts({
     ...pullRequestGate,
