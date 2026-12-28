@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readSync } from 'node:fs';
+import { lstatSync, readFileSync, readSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { basename, dirname, join } from 'node:path/posix';
 import { parseChannelMap, parseHostTokens } from '@gjc-remote/shared/bot-configuration.js';
@@ -111,6 +111,17 @@ const HOST = Object.freeze({
     server.once('error', () => resolve(false));
     server.listen(port, () => server.close(() => resolve(true)));
   }),
+  // The accounts that listen on the port, from the socket tables of the kernel.
+  portListeners: (port) => ['/proc/net/tcp', '/proc/net/tcp6'].flatMap((path) => {
+    let text;
+    try { text = readFileSync(path, 'latin1'); } catch (error) {
+      if (error?.code === 'ENOENT') return []; // A host without IPv6.
+      throw error;
+    }
+    return text.split('\n').slice(1).map((line) => line.trim().split(/\s+/))
+      .filter((fields) => fields[3] === '0A' && Number.parseInt(fields[1].split(':')[1], 16) === port)
+      .map((fields) => fields[7]);
+  }),
 });
 
 function readAccount(host, role) {
@@ -183,12 +194,17 @@ function createPreflight(runtimeSha256, host) {
     });
     check('HOME', () => need(host.lstat(configuration.homeDirectory).isDirectory()));
     const channels = check('CHANNELS', () => readChannels(native, roles, configuration.channelsConfig, parsed.hostIds));
-    return { port: parsed.port, snapshot: canonicalJson({ account, channels, environment: environment.identity, runtime }) };
+    return { port: parsed.port, uid: account.uid, snapshot: canonicalJson({ account, channels, environment: environment.identity, runtime }) };
   };
-  return async (input) => {
-    const { port, snapshot } = inspect(input);
+  return async ({ running = false, ...input }) => {
+    const { port, uid, snapshot } = inspect(input);
     const free = await host.portIsFree(port);
-    check('PORT_IN_USE', () => need(free));
+    check('PORT_IN_USE', () => {
+      if (free) return;
+      // The bot that is going to be replaced still holds its port. Nobody else may.
+      const listeners = running ? host.portListeners(port) : [];
+      need(listeners.length > 0 && listeners.every((listener) => listener === uid));
+    });
     // Synchronous, because it also runs directly before the start command.
     return () => {
       const current = inspect(input);

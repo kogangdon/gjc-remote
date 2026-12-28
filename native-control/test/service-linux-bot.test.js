@@ -852,11 +852,12 @@ test('the bot host needs every authority and a bot target', async () => {
   const model = createBotModel(release);
   for (const [operation, missing] of [['install', 'native'], ['install', 'invoke'], ['install', 'preflight'],
     ['status', 'native'], ['status', 'invoke'], ['uninstall', 'native'], ['uninstall', 'invoke'],
-    ['recover', 'native'], ['recover', 'invoke']]) {
+    ['recover', 'native'], ['recover', 'invoke'],
+    ...['update', 'rollback'].flatMap((operation) => ['native', 'invoke', 'preflight'].map((name) => [operation, name]))]) {
     assert.throws(() => createLinuxBotHost({ operation, ...model.authorities(), [missing]: undefined }),
       { code: 'SERVICE_UNSUPPORTED', writes: 0, ambiguous: false }, `${operation} ${missing}`);
   }
-  for (const operation of ['update', 'rollback', undefined]) {
+  for (const operation of ['restart', undefined]) {
     assert.throws(() => createLinuxBotHost({ operation, ...model.authorities() }), { code: 'SERVICE_UNSUPPORTED' });
   }
   const host = createLinuxBotHost({ operation: 'install', ...model.authorities() });

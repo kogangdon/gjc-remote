@@ -240,6 +240,28 @@ refuses with `SERVICE_UNSUPPORTED`. A filled slot exists only in the tests.
 - Only an offline release is accepted, and a host with a committed managed daemon
   is refused.
 
+`update` and `rollback` exist in the bot host only. The command does not offer them until
+`recover` can settle an interrupted one. Their rules:
+
+- The old bot runs until the new release is published. Then it is stopped with its own
+  unit, and only after that the unit is replaced. The trial and the activation are those
+  of an install.
+- Before `prepared`, the running old bot, the release number and the configuration are
+  checked. The configuration is the installed one. Its port must be free or held only by
+  the bot account. The files are checked again directly before the stop, so that a change
+  during the publication does not stop a working bot.
+- The final unit of the old release is rendered again and has to give the recorded
+  fingerprint. A bot whose unit came from another template is refused, because a failed
+  update could not bring that unit back.
+- An update advances beyond the service's own release, not beyond the host-wide number.
+  So the newer release can be installed again after a rollback.
+- The new release is protected in the provisional reference before the stop, unless it is
+  the retained previous release. A rollback has no sequence step. The store admits its
+  records only for the previous release, opened again in the same session.
+- The older predecessor is removed only after the new bot is active. Its records go before
+  the references that name it, also in an uninstall.
+- A new bot that does not become ready is not replaced by the old one automatically.
+
 `recover` finishes an interrupted bot uninstall and withdraws an interrupted first
 install. It does not replay the journal head, and these rules replace the general ones
 for the bot:

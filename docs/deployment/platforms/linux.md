@@ -90,7 +90,8 @@ not a successful status observation.
 available: the default package returns `SERVICE_UNSUPPORTED`, exit 1 and
 `writes: 0`. No complete install or uninstall has run on a host, only against an
 in-memory model. One install in a disposable WSL2 guest published a release and was
-stopped on purpose before its first unit access.
+stopped on purpose before its first unit access. `update` and `rollback` are refused for the
+bot, also with a filled slot, because `recover` cannot settle an interrupted one yet.
 
 The published unit sets `GJC_REMOTE_SYSTEMD_SERVICE=bot`. With it the bot writes one
 JSON line to its log for every change of its listener, its Discord session and its
