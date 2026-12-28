@@ -163,16 +163,16 @@ as `applicationSequenceFloor`: it is no longer 0 if the release was already publ
   attempt can leave its archive and its unpacked files in `/opt/gjc-remote/.staging`. Do not
   delete that folder itself: every later `install` would then end with
   `SERVICE_MANUAL_CLEANUP`.
-- A release that is older than `highestReservedSequence` in that file is refused with
-  `RELEASE_SEQUENCE_DOWNGRADE`, unless the next point applies, and another release with the
-  same number with `RELEASE_SEQUENCE_CONFLICT`. This also counts a release whose install ended
+- Unless the next point applies, a release that is older than `highestReservedSequence` in that
+  file is refused with `RELEASE_SEQUENCE_DOWNGRADE`, and another release with the same number
+  with `RELEASE_SEQUENCE_CONFLICT`. This also counts a release whose install ended
   before it was published: then even the last committed release is refused. Both refusals come after the first record: run `recover` again before the next
   `install`.
 - A release whose archive is already published, but which is not the last committed one, is
-  refused with `SERVICE_PENDING`, `writes: 0` and `ambiguous: true`: an older release, or a
-  newer one with exactly the same archive. Nothing was recorded, so `recover` is not needed.
-  Install the last committed release if it is not older than `highestReservedSequence`, or a
-  release with a higher number than that and another archive.
+  refused with `SERVICE_PENDING`, `writes: 0` and `ambiguous: true`, whatever its number.
+  Nothing was recorded, so `recover` is not needed.
+- Install the release that reserved `highestReservedSequence`, or a release with a higher
+  number and another archive.
 
 For `recover`, take both `expected` values from the file with the highest
 number in `/var/lib/gjc-remote/service-control/transaction/bot/`, not from `head.json`:
@@ -185,7 +185,8 @@ Replace `<roles>` with the same `roles` object as for `install`:
 {"acceptServiceDisruption":true,"expected":{"journalFingerprint":"<transactionFingerprint>","transactionId":"<transactionId>"},"roles":<roles>,"schemaVersion":1,"target":{"component":"bot"}}
 ```
 
-- Nothing was changed only if the refusal has `writes: 0` and `ambiguous: false`.
+- Apart from the `SERVICE_PENDING` case above, nothing was changed only if the refusal has
+  `writes: 0` and `ambiguous: false`.
   Otherwise, or if `recover` itself was interrupted, read the values again and repeat it.
 - `SERVICE_STALE`: the values are old, or the unit, link, drop-in or process does not match
   the installation. A bot that runs without its unit file is refused too. Stop it with
@@ -217,8 +218,8 @@ Known limits of the implementation:
 - An `install` that ended while it created the protected store leaves
   `SERVICE_MANUAL_CLEANUP` without a journal entry. `recover` cannot settle that, and there is
   no supported repair yet.
-- `recover` also refuses with `SERVICE_MANUAL_CLEANUP` or `SERVICE_STALE` if the published
-  release was changed before its number was committed. Repeating does not help, and there is no supported repair yet.
+- `recover` can also refuse, for example with `SERVICE_MANUAL_CLEANUP` or `SERVICE_STALE`, if
+  the published release was changed before its number was committed. Repeating does not help, and there is no supported repair yet.
 - Do not delete single store files to get past a refusal.
 - A power loss while a store file is written can leave a temporary file that keeps the
   store from opening. `recover` does not repair that.
