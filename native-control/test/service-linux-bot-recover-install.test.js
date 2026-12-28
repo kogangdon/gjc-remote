@@ -229,6 +229,26 @@ test('the kept release of a withdrawn bot is not given to a daemon', async () =>
   } finally { session.close(); }
 });
 
+test('a withdrawn bot does not keep another service from proving that a release is unused', async () => {
+  const kept = at('start');
+  await recover(kept);
+  const open = (target) => installation.store.createServiceStore({ native: kept.store.facade, roles: request.roles, target,
+    platform: 'linux', architecture: 'x64' }).openMutation();
+  const bot = open({ component: 'bot' });
+  let binding;
+  try { ({ binding } = bot.readApplicationPublication({ manifest: installation.verifyManifest(release.application) })); } finally { bot.close(); }
+  const observe = () => {
+    const session = open({ component: 'daemon', hostId: 'another-service' });
+    try { return session.observeZeroReferences(binding); } finally { session.close(); }
+  };
+  assert.equal(observe().artifactBindingFingerprint, binding.bindingFingerprint);
+
+  // A reference that is left behind is not taken for an absent service.
+  const references = (from) => from.store.roots.get('control').node.entries.get('reference').entries;
+  references(kept).set('bot.json', references(at(TRIAL)).get('bot.json'));
+  assert.throws(observe, { code: 'SERVICE_MANUAL_CLEANUP' });
+});
+
 test('a newer release with the same archive as a kept one is refused without a write', async () => {
   const kept = at('start');
   await recover(kept);

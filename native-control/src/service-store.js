@@ -6762,12 +6762,13 @@ class Session {
           head.transactionNonce !== latest.transactionNonce ||
           head.serviceGeneration !== latest.serviceGeneration ||
           head.previousJournalFingerprint !== latest.previousJournalFingerprint ||
-          (requireCommitted && latest.phase !== 'committed')) {
+          (requireCommitted && !isServiceTransactionSettled(latest))) {
+        const settled = isServiceTransactionSettled(latest);
         throwStore(
-          latest && latest.phase !== 'committed' ? 'SERVICE_PENDING' : 'SERVICE_MANUAL_CLEANUP',
+          latest && !settled ? 'SERVICE_PENDING' : 'SERVICE_MANUAL_CLEANUP',
           'validate_reference_inventory',
           this.#calls.writes,
-          latest?.phase === 'committed',
+          settled,
         );
       }
       return Object.freeze({ entries: Object.freeze(entries), latest });
@@ -6940,6 +6941,15 @@ class Session {
       previousResource,
       startup,
     } = records;
+    if (transaction.phase === 'withdrawn') {
+      // The service was never installed. Only its journal and an empty reference may be left.
+      if (currentManifest || previousManifest || currentResource || previousResource || startup || tombstone ||
+          (reference !== null && (reference.serviceGeneration !== 0 ||
+            ['current', 'previous', 'provisional'].some((slot) => reference[slot] !== null)))) {
+        throwStore('SERVICE_MANUAL_CLEANUP', 'validate_reference_inventory', this.#calls.writes, true);
+      }
+      return;
+    }
     if (transaction.final.disposition === 'absent') {
       const emptyReference = reference !== null &&
         reference.current === null && reference.previous === null &&
