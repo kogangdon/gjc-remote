@@ -8,37 +8,12 @@ import { FakeLinuxNative, roles } from '../test-fixtures/service-linux-model.mjs
 import {
   botInstallRequest, botRecoverRequest, botStatusRequest, botUninstallRequest, createBotModel,
 } from '../test-fixtures/service-linux-bot-model.mjs';
-import { createPinnedDeploymentInstallation } from '../test-fixtures/pinned-deployment-installation.mjs';
-import { buildSignedRelease } from '../test-fixtures/service-release-model.mjs';
+import {
+  installation, interrupt, leftovers, outcome, records, recover, refuseOnly, release, run, trace,
+} from '../test-fixtures/service-linux-bot-recovery-harness.mjs';
 import { nativeError } from '../test-fixtures/service-store-model.mjs';
 
-// The real host, lifecycle, store and recovery code over one in-memory host. Its systemd
-// states were measured on systemd 255 with a stand-in bot. This is not host evidence.
-const installation = await createPinnedDeploymentInstallation({ keyIds: ['deployment-test'], includeBotHost: true });
 after(() => installation.dispose());
-const { createLinuxBotHost } = installation.botHost;
-const release = buildSignedRelease(installation, { applicationSequence: 1 });
-const run = (model, operation, request) => createLinuxBotHost({ operation, ...model.authorities() })[operation](request);
-
-function records(model) {
-  const session = installation.store.createServiceStore({ native: model.store.facade, roles, target: { component: 'bot' },
-    platform: 'linux', architecture: 'x64' }).openReadOnly();
-  try {
-    const { entries, pending } = session.readJournal();
-    return { entry: entries.at(-1), pending: pending !== null, manifest: session.readManifest('current'),
-      resource: session.readResourceProof('current').present, startup: session.readStartupProof().present,
-      references: session.readReferences().value, tombstone: session.readTombstone().present,
-      manual: session.readManualCleanup().present, floor: session.readApplicationFloor().floor.committedSequence };
-  } finally { session.close(); }
-}
-const recover = (model) => run(model, 'recover', botRecoverRequest(records(model).entry));
-
-function outcome(model) {
-  const { entry, manifest, references, ...left } = records(model);
-  return { ...left, head: `${entry.phase}/${entry.substep}`, manifest: manifest.present,
-    references: [references.serviceGeneration, references.current, references.previous, references.provisional],
-    unit: model.systemd.phase(), link: model.systemd.mapFor().has('enablement-link'), running: model.systemd.process !== null };
-}
 const FINISHED = { head: 'committed/observed', pending: false, manifest: false, resource: false, startup: false, references: [2, null, null, null],
   tombstone: true, manual: false, floor: 1, unit: 'absent', link: false, running: false };
 
@@ -47,37 +22,6 @@ await run(base, 'install', botInstallRequest(release));
 const installed = base.save();
 const uninstallRequest = botUninstallRequest(records(base).manifest.value, records(base).floor);
 
-// The state that a controller leaves when `refuse` keeps its mutating calls from having an effect.
-async function interrupt(state, operation, request, refuse) {
-  const model = createBotModel(release, state);
-  model.refuse = refuse;
-  let ended = false;
-  try { await run(model, operation, request ?? botRecoverRequest(records(model).entry)); } catch { ended = true; }
-  return { ended, state: model.save() };
-}
-// One complete run with the state before each mutating call: what a process that ends there leaves.
-async function trace(state, operation, request) {
-  const model = createBotModel(release, state);
-  const states = [];
-  model.refuse = () => { states.push(model.save()); return false; };
-  await run(model, operation, request ?? botRecoverRequest(records(model).entry));
-  return { steps: model.steps, states, state: model.save() };
-}
-const refuseOnly = (index) => (_, position) => position === index;
-const HOST_CALL = /^(stop|reset-failed|daemon-reload|remove_linux_service_object:.*)$/;
-// The controller ends before any of its calls, or it lives on after one refused change of the
-// host. A state that is byte for byte the one before it is left out.
-async function leftovers(traced, state, operation, request) {
-  const all = traced.states.map((left, index) => ({ name: `before ${index} ${traced.steps[index]}`, state: left }))
-    .filter((_, index) => index === 0 || !traced.states[index].equals(traced.states[index - 1]));
-  for (const [index, step] of traced.steps.entries()) {
-    if (!HOST_CALL.test(step)) continue;
-    const refused = await interrupt(state, operation, request, refuseOnly(index));
-    assert.equal(refused.ended, true);
-    all.push({ name: `refused ${index} ${step}`, state: refused.state });
-  }
-  return all;
-}
 const clean = await trace(installed, 'uninstall', uninstallRequest);
 const at = (name, arrange = () => {}) => {
   const model = createBotModel(release, clean.states[clean.steps.indexOf(name)]);
@@ -335,12 +279,4 @@ test('recover does not record a removal that systemd does not confirm', async ()
   await assert.rejects(recover(model), { code: 'SERVICE_STALE' });
   const { entry, tombstone, manifest } = records(model);
   assert.deepEqual([entry.phase, entry.substep, tombstone, manifest.present], ['resource-removed', 'intent', true, true]);
-});
-
-test('recover does not handle an interrupted install yet and leaves it as it is', async () => {
-  const failed = await interrupt(null, 'install', botInstallRequest(release), (step) => step === 'start');
-  const model = createBotModel(release, failed.state);
-  const saved = model.save();
-  await assert.rejects(recover(model), { code: 'SERVICE_PENDING', writes: 0, ambiguous: false });
-  assert.deepEqual(model.save(), saved);
 });

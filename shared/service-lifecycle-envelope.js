@@ -39,6 +39,7 @@ export const SERVICE_TRANSACTION_PHASES = Object.freeze([
   "resource-removed",
   "references-released",
   "committed",
+  "withdrawn",
   "manual-cleanup",
 ]);
 export const SERVICE_STATUS_VALUES = Object.freeze({
@@ -649,9 +650,18 @@ export function validateServiceTransaction(transaction) {
   if (uninstalling ? transaction.transition.expectedAfterResourceFingerprint !== null : !isHex64(transaction.transition.expectedAfterResourceFingerprint)) fail("transaction after-resource relation");
   const initialRecord = transaction.phase === "prepared" && transaction.substep === "none";
   const firstInstallRecord = initialRecord && installing && transaction.serviceGeneration === 1;
-  if (firstInstallRecord ? transaction.previousJournalFingerprint !== null : !isHex64(transaction.previousJournalFingerprint)) fail("transaction journal chain");
+  // A first install starts the journal or follows a withdrawn one. The store checks which.
+  const startsJournal = firstInstallRecord && (packageInstall || transaction.previousJournalFingerprint === null);
+  if (startsJournal ? transaction.previousJournalFingerprint !== null : !isHex64(transaction.previousJournalFingerprint)) fail("transaction journal chain");
+  // Only an install without a predecessor can be given up: nothing is left to restore.
+  if (transaction.phase === "withdrawn" && (packageInstall || !installing || transaction.substep !== "observed")) fail("withdrawn transaction");
   if (serviceTransactionFingerprint(transaction) !== transaction.transactionFingerprint) fail("service transaction fingerprint");
   return transaction;
+}
+
+/** Whether a new transaction may follow this one. */
+export function isServiceTransactionSettled(transaction) {
+  return transaction?.phase === "committed" || transaction?.phase === "withdrawn";
 }
 
 export function buildServiceTransaction(fields) {

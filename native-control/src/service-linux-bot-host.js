@@ -16,7 +16,8 @@ function refusal(code, operation, writes = 0, ambiguous = false) {
 
 /**
  * One bot install, status, uninstall or recover over the common lifecycle, the protected
- * store and the systemd 255 bot controller. Recover finishes an interrupted uninstall.
+ * store and the systemd 255 bot controller. Recover finishes an interrupted uninstall
+ * and withdraws an interrupted first install.
  * No authority has a default here: a missing one must never fall back to the real host.
  * Only an install needs `preflight`. `clock` and `sleep` may be omitted.
  */

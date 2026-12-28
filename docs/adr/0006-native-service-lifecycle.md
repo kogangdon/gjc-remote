@@ -213,7 +213,7 @@ refuses with `SERVICE_UNSUPPORTED`. A filled slot exists only in the tests.
   missing, cut or out-of-order event is not ready. The limit is 50 seconds; the rest of
   the 60-second receipt is for the activation.
 - The host checks the configuration before the first write, because a bot that ends in
-  its trial cannot be repaired or installed again yet. It repeats the check, without
+  its trial has to be withdrawn before it can be installed again. It repeats the check, without
   the port, before the journal starts and directly before the start command. The runtime is compared by
   SHA-256 and never executed by the check.
 - After a start the main process is often in state D for a moment. Such a sample is no
@@ -240,8 +240,23 @@ refuses with `SERVICE_UNSUPPORTED`. A filled slot exists only in the tests.
 - Only an offline release is accepted, and a host with a committed managed daemon
   is refused.
 
-`recover` finishes an interrupted bot uninstall. It does not replay the journal head,
-and these rules replace the general ones for the bot:
+`recover` finishes an interrupted bot uninstall and withdraws an interrupted first
+install. It does not replay the journal head, and these rules replace the general ones
+for the bot:
+
+- An install is given up instead of continued. Its configuration is stored only at the
+  end, and a new trial would fail again while the cause is still there. Only when the
+  current manifest and resource record are both final is the install finished, and only
+  if the unit and its boot link are the final ones too.
+- `withdrawn` is a settled journal phase for a stock install without a predecessor. The
+  store accepts it only from recovery and only when no manifest, resource record,
+  startup proof, reference slot, reservation, manual record or tombstone is left. The
+  next install has the same generation and old proof and links to the withdrawn entry.
+- A half-written sequence step is completed as recorded. A published release then keeps
+  its number and its directory; a reservation without a release is abandoned. The next
+  install uses that directory again only if its identity gives the committed publication
+  fingerprint. A newer release with the same archive is refused without a write. Only the
+  journal of the same service is searched, so another service cannot take the directory over.
 
 - What the host shows now decides the next step. A reboot can start a bot again that
   the journal calls stopped, and a crashed bot without a process comes back by itself.
@@ -254,11 +269,13 @@ and these rules replace the general ones for the bot:
   replaced with the same bytes cannot be told apart and is accepted. The same physical
   identity is required again directly before the removal. This authority never
   publishes or starts anything.
-- Every comparison comes before the first write. A refusal before that write leaves
+- Every comparison of the host comes before the first write. Only the published release of
+  an install without a committed number is compared later, before that number is
+  committed; no unit exists at that point. A refusal before the first write leaves
   everything as it was, also a manual-cleanup record; otherwise that record is cleared
   before the first step. The comparison is repeated after the stop and before the
   removal, so a later refusal can leave a stopped bot and an open journal.
-  A finished uninstall is `SERVICE_NOT_PENDING`.
+  A finished uninstall or a withdrawn install is `SERVICE_NOT_PENDING`.
 - `acceptServiceDisruption: true` is always required, also when only records are left.
 - systemd remembers a failed unit without its file, so `reset-failed` runs before the
   removal, only in the state `failed` and without a process. There is no forced kill:
@@ -267,8 +284,9 @@ and these rules replace the general ones for the bot:
   store. Recover does not repair that.
 
 The systemd states behind these rules were measured once on 255 with a stand-in for the
-bot. An interrupted bot install cannot be repaired yet. The tombstone also blocks a new
-installation, as described under the store rules.
+bot. A store that was only half created has no transaction, so recover cannot settle it.
+The tombstone of a completed uninstall still blocks a new installation, as described
+under the store rules.
 
 ### Linux x64 daemon successor evidence (isolated qualification only)
 
@@ -820,7 +838,7 @@ resource is not adopted because it resembles an expected service. It enters an
 absorbing, sanitized `manual-cleanup` state and remains untouched. Recover may
 clear that state only after the recorded operator action has already produced
 the exact expected absence or stable O proof. The bot's `recover` is the exception: it
-clears the record of its own uninstall after its comparison, and accepts a unit that was
+clears the record of its own uninstall or first install after its comparison, and accepts a unit that was
 recreated with exactly the recorded bytes.
 
 ### Protected metadata store

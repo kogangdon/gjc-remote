@@ -19,6 +19,7 @@ import {
   buildServiceTransitionProof,
   buildServiceTrialBoundary,
   buildServicePlatformState,
+  isServiceTransactionSettled,
   serviceArtifactBindingFingerprint,
   serviceKeyForTarget,
   serviceTransactionFingerprint,
@@ -121,6 +122,41 @@ test("package transactions require exact V3 scope and publication phase evidence
       ...intent, publicationEvidence: { ...publicationEvidence, ...change },
     }), /package publication/);
   }
+});
+
+test("only a stock install without a predecessor can be withdrawn, and a new install may follow it", () => {
+  const fields = packageTransactionFields();
+  const prepared = buildServiceTransaction(fields);
+  const end = { phase: "withdrawn", substep: "observed", previousJournalFingerprint: prepared.transactionFingerprint };
+  const withdrawn = buildServiceTransaction({ ...fields, ...end });
+  assert.deepEqual([withdrawn, { ...prepared, phase: "committed" }, prepared, undefined].map(isServiceTransactionSettled),
+    [true, true, false, false]);
+  assert.equal(buildServiceTransaction({ ...fields, previousJournalFingerprint: withdrawn.transactionFingerprint })
+    .previousJournalFingerprint, withdrawn.transactionFingerprint);
+  for (const substep of ["none", "intent", "action"]) {
+    assert.throws(() => buildServiceTransaction({ ...fields, ...end, substep }), /withdrawn transaction/);
+  }
+  assert.throws(() => buildServiceTransaction({ ...fields, ...end, previousJournalFingerprint: null }), /journal chain/);
+  assert.throws(() => buildServiceTransaction({ ...fields, ...packageVersion, publicationEvidence: null, ...end }), /withdrawn transaction/);
+
+  const old = buildServiceOldProof({
+    disposition: "stable", manifestFingerprint: hash("a"), resourceProof: hash("b"),
+    applicationManifestFingerprint: hash("c"), shawlManifestFingerprint: null, serviceGeneration: 1, activation: "enabled",
+  }, "linux");
+  const update = {
+    ...fields, operation: "update", serviceGeneration: 2, old, previousJournalFingerprint: hash("d"),
+    transition: buildServiceTransitionProof({
+      oldFingerprint: old.oldFingerprint, candidateFingerprint: fields.candidate.candidateFingerprint,
+      expectedBeforeResourceFingerprint: hash("e"), expectedAfterResourceFingerprint: hash("4"),
+      platformResourceFingerprint: hash("5"), platformState: buildServicePlatformState("linux", "trial"),
+    }, "linux"),
+    final: buildServiceFinalProof({
+      disposition: "stable", manifestFingerprint: hash("6"), resourceProof: hash("7"),
+      applicationManifestFingerprint: hash("1"), shawlManifestFingerprint: null, serviceGeneration: 2, activation: "enabled",
+    }, "linux"),
+  };
+  assert.equal(buildServiceTransaction(update).operation, "update");
+  assert.throws(() => buildServiceTransaction({ ...update, phase: "withdrawn", substep: "observed" }), /withdrawn transaction/);
 });
 
 test("fresh V3 journal admits every durable prefix and only complete service controller actions before commit", () => {

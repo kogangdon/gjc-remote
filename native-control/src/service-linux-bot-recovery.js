@@ -17,7 +17,7 @@ const STOP_POLL_MS = 250;
 const STOP_POLLS = 140;
 
 /**
- * The unit of an interrupted bot uninstall, for a new process that has no memory of the
+ * The unit of an interrupted bot install or uninstall, for a new process that has no memory of the
  * old one. What the host shows now decides, not the journal head: a reboot can start a
  * bot again that the journal calls stopped.
  *
@@ -74,7 +74,7 @@ export function createLinuxBotInterruptedResource({
         need((known.get(snapshot.objectKind) ?? current) === current);
         known.set(snapshot.objectKind, current);
       }
-      return linkAbsent(unit) ? null : unit.bytes;
+      return { bytes: linkAbsent(unit) ? null : unit.bytes, linked: !linkAbsent(link) };
     });
   }
 
@@ -93,7 +93,7 @@ export function createLinuxBotInterruptedResource({
 
   /** Compares unit, link, manager and processes completely. Changes nothing. */
   function observe() {
-    const bytes = readObjects();
+    const { bytes, linked } = readObjects();
     const manager = readManager();
     const cgroup = calls.invoke('read_linux_service_cgroup', names.cgroupPath);
     if (cgroup !== null && (!exactKeys(cgroup, CGROUP_KEYS) || !Array.isArray(cgroup.processes) ||
@@ -107,14 +107,19 @@ export function createLinuxBotInterruptedResource({
     if (bytes === null) {
       // A process without its unit file cannot be compared with the record.
       need(quiet);
-      return { absent: !loaded && state === 'inactive/dead', present: false, quiet, failed: state === 'failed/failed' };
+      return { absent: !loaded && state === 'inactive/dead', present: false, installed: false, quiet, failed: state === 'failed/failed' };
     }
-    need(linuxServiceResourceFingerprint({
+    const fingerprint = (enablementLink) => linuxServiceResourceFingerprint({
       kind: 'linux-service-resource/v1', component: 'bot', serviceKey: 'bot',
-      botUnitSha256: createHash('sha256').update(bytes).digest('hex'), templateSha256: null, dropinSha256: null,
-      enablementLink: 'owned', // The record is the installed bot. Its link may be removed already.
-    }) === transaction.transition.expectedBeforeResourceFingerprint &&
-      parseReleaseFingerprint({ botUnit: { state: 'file', bytes } }, 'bot') === transaction.old.applicationManifestFingerprint);
+      botUnitSha256: createHash('sha256').update(bytes).digest('hex'), templateSha256: null, dropinSha256: null, enablementLink,
+    });
+    const { operation: recorded, transition, old, candidate } = transaction;
+    const installing = recorded === 'install';
+    // The installed bot is recorded with its link, which may be missing: not yet published
+    // or removed already. The trial of an install never has one.
+    const final = fingerprint('owned') === (installing ? transition.expectedAfterResourceFingerprint : transition.expectedBeforeResourceFingerprint);
+    need((final || (installing && !linked && fingerprint('absent') === transition.platformResourceFingerprint)) &&
+      parseReleaseFingerprint({ botUnit: { state: 'file', bytes } }, 'bot') === (installing ? candidate : old).applicationManifestFingerprint);
     const launch = managerExecArgv(unitDirective(bytes, 'ExecStart'));
     need(loaded && launch !== null && manager.User === unitDirective(bytes, 'User') &&
       canonicalJson(managerExecArgv(manager.ExecStart)) === canonicalJson(launch));
@@ -123,7 +128,7 @@ export function createLinuxBotInterruptedResource({
       if (manager.MainPID === '0') need(manager.ActiveState !== 'active');
       else need(processes.find((process) => String(process.pid) === manager.MainPID)?.executable === launch[0]);
     }
-    return { absent: false, present: true, quiet, failed: state === 'failed/failed' };
+    return { absent: false, present: true, installed: final && linked, quiet, failed: state === 'failed/failed' };
   }
 
   function command(action) {

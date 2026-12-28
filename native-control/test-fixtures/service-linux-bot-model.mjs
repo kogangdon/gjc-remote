@@ -245,7 +245,11 @@ export class Systemd255Bot extends FakeLinuxNative {
       else this.endProcess();
     } else {
       super.invoke(argv);
-      if (action === 'daemon-reload') this.loaded = this.unit();
+      if (action === 'daemon-reload') {
+        this.loaded = this.unit();
+        // systemd forgets the runs of a unit without a file, unless it still runs or has failed.
+        if (this.loaded === null && this.process === null && this.stopState !== 'failed') Object.assign(this, { stopped: null, restarts: 0 });
+      }
       if (action === 'start' && this.process !== null) {
         const started = this.clock();
         this.pendingLog = this.log(this.process).map(([after, message, fields]) => ({ at: started + after, message, fields }));
