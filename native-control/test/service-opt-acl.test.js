@@ -100,6 +100,7 @@ test('Linux native artifact policy excludes non-root writers and keeps control A
   assert.equal(fixture.profiles, 8);
   assert.equal(fixture.deepRootChecks, 1);
   assert.equal(fixture.targetAndLockChecks, 2);
+  assert.equal(fixture.stateChecks, 1);
   assert.equal(fixture.simpleLookups, 1);
   assert.equal(fixture.simpleGroupLists, 0);
   assert.equal(fixture.ioChecks, 1);
@@ -155,6 +156,15 @@ test('Linux V3 native unit: local identity, frame, close, original barrier and p
     const anchors = f.create(++index);
     const { staging, releases, artifact, 'service-key': service } = anchors;
     const base = join(cwd, String(index));
+    if (index === 1) {
+      // What the store receives for its own records: size and times of files only.
+      const control = f.control(releases);
+      const [child, record, ...others] = f.list(control, 10, artifact).entries;
+      f.close(control);
+      f.fault('');
+      assert.deepEqual([Object.keys(child), Object.keys(record), others], [['name', 'identity'], ['name', 'state', 'identity'], []]);
+      assert.deepEqual([child.name, record.name, record.state.split(':')[1]], ['child', 'record', record.identity.inode]);
+    }
     const path = join(base, 'staging', scratchName, 'candidate');
     const destination = join(base, 'releases', binding.archiveSha256);
     const open = (parent, name) => f.open(parent, name, 'create-new', null, artifact);

@@ -350,6 +350,42 @@ napi_value CheckRevalidation(napi_env env, napi_value exports) {
   rootChecks = 0;
   CHECK(lock.object >= 0 && proof >= 0 && ServiceLockAuthorizes(&leaf, &lock, true));
   ServiceSetUint32(env, exports, "targetAndLockChecks", rootChecks);
+  // The listing shows a write into a CONTROL file by its size and times, also when the size
+  // stays, and shows no change after a read. Directories have no such value.
+  leaf.root_kind = "control";  // As a directory opened below the control root.
+  ServiceStoreIdentity record_identity;
+  const int record = makeFile(leaf.object, "record", &record_identity);
+  CHECK(record >= 0 && write(record, "one", 3) == 3 && mkdirat(leaf.object, "child", 0700) == 0);
+  int child = -1;
+  CHECK(ServiceStoreOpenRelativeDirectory(leaf.object, "child", false, &child) &&
+        BuildPosixServiceAcl(child, roles, Profile::ControlDirectory, true) && close(child) == 0);
+  const auto state = [&](std::string* value) {
+    std::vector<ServiceStoreDirectoryEntry> entries;
+    bool overflow = false;
+    if (!EnumerateServiceStoreDirectory(&leaf, 10, false, &entries, &overflow) || entries.size() != 2 ||
+        entries[0].name != "child" || !entries[0].state.empty() || entries[1].name != "record") return false;
+    *value = entries[1].state;
+    return !value->empty();
+  };
+  std::string before_write, after_read, after_write, after_touch;
+  std::vector<uint8_t> content;
+  ServiceStoreFileFacts record_facts;
+  bool record_absent = false;
+  CHECK(state(&before_write));
+  CHECK(ReadServiceStoreFileRetained(&leaf, "record", 16, &content, &record_facts, &record_absent) &&
+        !record_absent && content.size() == 3 && state(&after_read) && after_read == before_write);
+  // Longer than one tick of the coarse clock that the kernel uses for file times.
+  usleep(20000);
+  CHECK(pwrite(record, "two", 3, 0) == 3 && state(&after_write) && after_write != before_write);
+  // Restored modification times still leave a changed status time.
+  struct stat written{};
+  usleep(20000);
+  CHECK(fstat(record, &written) == 0);
+  const timespec restored[2] = {written.st_atim, written.st_mtim};
+  CHECK(futimens(record, restored) == 0 && state(&after_touch) && after_touch != after_write);
+  CHECK(close(record) == 0 && unlinkat(leaf.object, "record", 0) == 0 &&
+        unlinkat(leaf.object, "child", AT_REMOVEDIR) == 0);
+  ServiceSetUint32(env, exports, "stateChecks", 1);
   CHECK(write(proof, "x", 1) == 1 && !ServiceLockAuthorizes(&leaf, &lock, true));
   CHECK(close(proof) == 0 && close(lock.object) == 0);
   chain[2].poisoned = true;

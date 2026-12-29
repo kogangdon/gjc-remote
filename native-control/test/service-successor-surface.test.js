@@ -307,6 +307,8 @@ test('allow-listed CONTROL files are read, created, compare-and-set and removed 
   const read = addon.read_service_file(keyed, 'current.json', 1024);
   assert.deepEqual(read.bytes, bytesOf('{"a":1}'));
   assert.deepEqual(read.facts, first.facts);
+  // Unlike the application addon, this one reports no size and times in a listing.
+  assert.deepEqual(addon.list_service_directory(keyed, 10, held[0]).entries.map(Object.keys), [['name', 'identity']]);
   // create-only is refused for an existing file, with the file untouched.
   assert.throws(() => addon.publish_service_file_atomic(keyed, 'current.json', bytesOf('{"a":2}'), null, held[2]),
     { code: 'SERVICE_ALREADY_EXISTS' });

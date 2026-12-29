@@ -254,6 +254,42 @@ napi_value FixtureTrace(napi_env env, napi_callback_info) {
   return result;
 }
 
+// A directory as it exists below the control root, with one record and one directory in it.
+// It has its own roles, because the management account owns such files. No service root is used.
+napi_value FixtureControl(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  ServiceStoreHandle* parent = nullptr;
+  REQUIRE(PrivateFixture() && InventoryArgs(env, info, 1, args) && ServiceStoreHandleArg(env, args[0], &parent) &&
+      parent->kind == ServiceStoreHandleKind::Root && mkdirat(parent->object, "control", 0700) == 0);
+  auto* handle = new ServiceStoreHandle;
+  handle->env = env;
+  handle->kind = ServiceStoreHandleKind::Directory;
+  handle->access = ServiceStoreAccess::Write;
+  handle->root_kind = "control";
+  handle->name = "control";
+  handle->roles = {1000, 60002, 60003, 60004, 60001};
+  handle->roles_fingerprint = parent->roles_fingerprint;
+  handle->profile = ServiceAclProfile::ControlDirectory;
+  handle->parent = parent;
+  handle->root = parent;
+  handle->object = openat(parent->object, "control", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  ++parent->children;
+  napi_value object = WrapServiceStoreHandle(env, handle);
+  REQUIRE(object && napi_create_reference(env, args[0], 1, &handle->parent_ref) == napi_ok && handle->object >= 0 &&
+      BuildPosixServiceAcl(handle->object, handle->roles, handle->profile, true) &&
+      CaptureServiceStoreIdentity(handle->object, handle->roles, handle->profile, &handle->identity) &&
+      mkdirat(handle->object, "child", 0700) == 0);
+  const int child = openat(handle->object, "child", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  const int file = openat(handle->object, "record", O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+  const bool made = child >= 0 && file >= 0 &&
+      BuildPosixServiceAcl(child, handle->roles, ServiceAclProfile::ControlDirectory, true) &&
+      BuildPosixServiceAcl(file, handle->roles, ServiceAclProfile::ControlFile, true);
+  if (child >= 0) close(child);
+  if (file >= 0) close(file);
+  REQUIRE(made);
+  return object;
+}
+
 napi_value OpenServiceDirectory(napi_env, napi_callback_info);
 napi_value CloseServiceHandle(napi_env, napi_callback_info);
 napi_value ListServiceDirectory(napi_env, napi_callback_info);
@@ -284,6 +320,7 @@ napi_value InstallFixtureInit(napi_env env, napi_value exports) {
     {"open", nullptr, OpenServiceDirectory, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"close", nullptr, CloseServiceHandle, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"list", nullptr, ListServiceDirectory, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"control", nullptr, FixtureControl, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"generic", nullptr, BeginServiceArtifactWrite, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"begin_install_v3", nullptr, BeginInstallV3, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"consume_install_v3", nullptr, ConsumeInstallV3, nullptr, nullptr, nullptr, napi_default, nullptr},
