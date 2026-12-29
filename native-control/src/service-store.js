@@ -1176,7 +1176,11 @@ function validateListResult(calls, result, platform) {
     validateServiceNativeIdentity(result.directoryIdentity, platform, 'service-control-directory');
     let previous = null;
     for (const entry of result.entries) {
-      if (!exact(entry, ['name', 'identity']) || typeof entry.name !== 'string' || entry.name.length === 0) {
+      // The Linux addon adds size and times of each CONTROL file as one opaque value.
+      const stated = platform === 'linux' && plain(entry) && Object.hasOwn(entry, 'state');
+      if (!exact(entry, stated ? ['name', 'identity', 'state'] : ['name', 'identity']) ||
+          (stated && (typeof entry.state !== 'string' || entry.state.length === 0)) ||
+          typeof entry.name !== 'string' || entry.name.length === 0) {
         throw new TypeError('list entry');
       }
       validateServiceNativeIdentity(entry.identity, platform);
@@ -1823,6 +1827,8 @@ class Session {
   #tombstone;
   #manual;
   #journal;
+  // The journal entries that this session has read and verified, in their order.
+  #verifiedEntries = [];
   #references;
   #observedPublications = new Map();
   #plannedArtifactLocations = new Map();
@@ -2489,9 +2495,16 @@ class Session {
       SERVICE_STORE_LAYOUT.historyDirectory,
       ...this.#scopes.flatMap((scope) => [floorName(scope), floorWitnessName(scope)]),
     ]);
-    const actual = this.#namespaceEntries('floor').map((entry) => entry.name);
+    const floor = this.#namespaceEntries('floor');
+    const actual = floor.map((entry) => entry.name);
     if (actual.length !== expected.size || actual.some((name) => !expected.has(name))) {
       throwStore('SERVICE_MANUAL_CLEANUP', 'validate_floor_namespace', this.#calls.writes, true);
+    }
+    // An addon of an earlier build does not report size and times. Refuse it here: the first
+    // journal entry must not be written by a session that cannot read it again.
+    if (this.#reusesJournal() && floor.some(({ identity, state }) =>
+      identity.profile === 'service-control-file' && state === undefined)) {
+      throwStore('SERVICE_UNSUPPORTED', 'validate_floor_namespace', this.#calls.writes);
     }
     for (const entry of this.#list(this.#history.handle, this.#artifact.handle).entries) {
       const revision = this.#scopes.find((scope) =>
@@ -4123,31 +4136,50 @@ class Session {
     }
   }
 
+  #reusesJournal() {
+    return this.#config.platform === 'linux' && this.#mode !== 'read-only' && !this.#config.install;
+  }
+
+  // The journal is read for almost every step and never becomes shorter. A Linux session that
+  // may write therefore reads an entry again only if its size or times have changed since it
+  // was verified. The listing comes before the read, so a change in between is seen by the
+  // next pass. Every other session reads every entry each time.
   readJournal() {
-    this.#ensureOpen('read_service_journal');
+    const operation = 'read_service_journal';
+    this.#ensureOpen(operation);
     const directory = this.#serviceDirectory('transaction', false);
     if (!directory) return Object.freeze({
       head: this.#makeReceipt('journal-head', null, null),
       entries: Object.freeze([]),
-      entryReceipts: Object.freeze([]),
       pending: null,
     });
-    const listing = this.#list(directory.handle, this.#service.handle);
-    const names = listing.entries.map((entry) => entry.name).filter((name) => JOURNAL_ENTRY.test(name)).sort(utf8Compare);
+    const damaged = (error) => throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true, error);
+    const reuse = this.#reusesJournal();
+    const listed = this.#list(directory.handle, this.#service.handle).entries.filter(({ name }) => JOURNAL_ENTRY.test(name));
     const head = this.#read(directory.handle, SERVICE_STORE_LAYOUT.journalHead, validateServiceJournalHead, 'journal-head');
-    if (head.present) this.#scope(head.value, 'read_service_journal');
+    if (head.present) this.#scope(head.value, operation);
+    if (listed.length < this.#verifiedEntries.length) damaged();
     const entries = [];
-    const entryReceipts = [];
-    for (let index = 0; index < names.length; index += 1) {
+    const verified = [];
+    for (const [index, { name, identity, state }] of listed.entries()) {
       const sequence = index + 1;
-      if (names[index] !== journalName(sequence)) throwStore('SERVICE_MANUAL_CLEANUP', 'read_service_journal', this.#calls.writes, true);
-      const receipt = this.#read(directory.handle, names[index], validateServiceTransaction, `journal-entry:${sequence}`);
-      if (!receipt.present) throwStore('SERVICE_MANUAL_CLEANUP', 'read_service_journal', this.#calls.writes, true);
-      this.#validateTransaction(receipt.value, 'read_service_journal');
-      try { this.#assertJournalLink(entries, receipt.value, 'read_service_journal'); }
-      catch (error) { throwStore('SERVICE_MANUAL_CLEANUP', 'read_service_journal', this.#calls.writes, true, error); }
+      if (name !== journalName(sequence) || (reuse && state === undefined)) damaged();
+      const known = this.#verifiedEntries[index];
+      if (known !== undefined && !artifactFactsMatchIdentity(known.facts, identity)) damaged();
+      if (known !== undefined && known.state === state) {
+        entries.push(known.value);
+        verified.push(known);
+        continue;
+      }
+      const receipt = this.#read(directory.handle, name, validateServiceTransaction, `journal-entry:${sequence}`);
+      if (!receipt.present) damaged();
+      const { facts } = receiptBindings.get(receipt).native;
+      // Only the times may differ, for example after a backup.
+      if (known !== undefined ? !sameJson(facts, known.facts) : reuse && !artifactFactsMatchIdentity(facts, identity)) damaged();
+      this.#validateTransaction(receipt.value, operation);
+      try { this.#assertJournalLink(entries, receipt.value, operation); } catch (error) { damaged(error); }
       entries.push(receipt.value);
-      entryReceipts.push(receipt);
+      verified.push(Object.freeze({ value: receipt.value, facts, state }));
     }
     let pending = null;
     if (!head.present) {
@@ -4167,7 +4199,8 @@ class Session {
       }
       pending = entries.length === sequence + 1 ? entries.at(-1) : null;
     }
-    return Object.freeze({ head, entries: Object.freeze(entries), entryReceipts: Object.freeze(entryReceipts), pending });
+    if (reuse) this.#verifiedEntries = verified;
+    return Object.freeze({ head, entries: Object.freeze(entries), pending });
   }
 
   appendJournal(value) {

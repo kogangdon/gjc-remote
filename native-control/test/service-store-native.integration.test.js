@@ -170,6 +170,16 @@ test('native store source fixes roots, witnesses, profiles, lock ordering, and n
   assert.doesNotMatch(source, /GJC_REMOTE_SERVICE_(?:ROOT|LOCK).*getenv/);
 });
 
+// The tests that call the compiled listing need UID 1000 and do not run in CI. The store
+// refuses to write without this value, so the application addon has to keep returning it.
+test('native store source reports size and times of control files in the application build only', () => {
+  const source = readFileSync(sourcePath, 'utf8').replaceAll('\r\n', '\n');
+  const list = source.slice(source.indexOf('napi_value ListServiceDirectory(napi_env env,\n'));
+  assert.match(list.slice(0, list.indexOf('\n}\n')),
+    /#if defined\(__linux__\) && !defined\(GJC_SUCCESSOR_LOCKS\)\n    if \(!entries\[index\]\.state\.empty\(\)\) ServiceSetString\(env, entry, "state", entries\[index\]\.state\);\n#endif/);
+  assert.match(source, /#ifndef GJC_SUCCESSOR_LOCKS\n    std::string state;\n    if \(valid && S_ISREG\(metadata\.st_mode\) && directory->root_kind == "control"\) \{\n      valid = ServiceArtifactStateToken\(child, &state\);\n    \}\n#endif/);
+});
+
 test('fixed intermediary bootstrap reserves durable history before exposure and keeps status zero-write', () => {
   const source = readFileSync(sourcePath, 'utf8');
   const prepareStart = source.indexOf('ServiceContainerState PrepareServiceBaseContainer');

@@ -259,9 +259,10 @@ Rules for `update` and `rollback` of the bot:
   records only for the previous release, opened again in the same session.
 - The older predecessor is removed only after the new bot is active. Its records go before
   the references that name it, also in an uninstall.
-- The journal is never shortened and is read completely many times. The time from the start
-  of a new bot to its boot link therefore grows with every operation, against a fixed limit
-  of 60 seconds. **This has to be solved before the bot slot is filled.**
+- The journal is never shortened and is read for almost every step, against a fixed limit of
+  60 seconds from the start of a new bot to the end of its activation. A session therefore
+  reads an entry again only when it has changed, as described under the store rules. **The
+  time of that part has to be measured on a host before the bot slot is filled.**
 - A new bot that does not become ready is not replaced by the old one automatically.
   `recover` does that, so a failure and an interruption are settled in the same way.
 
@@ -1091,6 +1092,23 @@ identity may advance; recovery does not freeze the transaction at the first
 phase fingerprint. This metadata rule does not certify
 that an OS action occurred: later platform service controllers must supply and validate
 their concrete observations before appending the corresponding record.
+
+The journal is read again for almost every step. A Linux mutation or recovery session
+verifies every entry once, when it is opened. After that it lists the directory each time
+and reads an entry again only if its size, modification time or status-change time differs.
+The head is read each time, and names, order, count and identity are always compared. The
+search for references of all services is separate and still reads every journal completely.
+
+- **A change of the content that leaves all three values equal is noticed only by the next
+  session.** Ordinary writes change them. Exceptions are a clock that root has changed, a
+  write to the disk below the file system, a memory mapping that was already writable, and a
+  write of the same size within one tick of the file system clock.
+- An entry that was replaced by a file with another inode number is refused, also with the
+  same content. Changed times alone, for example after a backup, are accepted if content and
+  identity are the same.
+- The management and recovery accounts can write to these files as well. The locks keep out
+  only other sessions of this program.
+- Read-only sessions, Windows and the V3 first install read every entry each time.
 
 Application and Shawl floors are independent. Each stores highest reserved
 sequence and fingerprint, committed sequence/fingerprint/publication binding,

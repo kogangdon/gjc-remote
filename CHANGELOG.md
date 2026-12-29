@@ -61,6 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed for that path: an update replaced the unit before it stopped the old bot and was
   then refused, a second update and every rollback failed after the new bot was active,
   and a release could not be installed again after a rollback.
+- Each update made the next one slower, until a bot that becomes ready late could miss the
+  60-second limit. A Linux command now reads a journal entry again only when its size or
+  times have changed. This needs a new native build.
 - A start waits while the new process waits for the disk, and a bot that ends in its
   trial is reported as a failed trial.
 - The Windows and Linux service events now also report a Discord connection that is

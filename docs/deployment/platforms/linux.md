@@ -247,13 +247,10 @@ Known limits of the implementation:
   the signed `v0.4.0-rc.16` release took about 17 minutes in a WSL2 guest.
 - After an interrupted `install` the bot may still be running until `recover` is run. Its
   staged files are not deleted.
-- The journal of the bot is never shortened, and every `update` and `rollback` reads it many
-  times, so each one is slower than the one before. The last steps have to end within 60
-  seconds after the start of the new bot, and up to 50 of them may pass until it is ready. In
-  an in-memory test these steps took 4 seconds for the third operation and 11 seconds for the
-  seventh. From about then on, a bot that becomes ready late can fail its update. Repeating
-  does not help, because a failure and `recover` also make the journal longer. This has not
-  been measured on a host.
+- The last steps of an `install`, `update` or `rollback` have to end within 60 seconds after
+  the start of the new bot, and up to 50 of them may pass until it is ready. How long these
+  steps take has not been measured on a host. The journal of the bot is never shortened, but
+  these steps read an entry again only when its size or times have changed.
 - An `install` that ended while it created the protected store leaves
   `SERVICE_MANUAL_CLEANUP` without a journal entry. `recover` cannot settle that, and there is
   no supported repair yet.

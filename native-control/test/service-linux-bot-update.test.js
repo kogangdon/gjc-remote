@@ -14,8 +14,25 @@ const two = buildSignedRelease(installation, { applicationSequence: 2, additiona
 const three = buildSignedRelease(installation, { applicationSequence: 3, additionalPayloadEntries: 2 });
 const REPLACED = ['stop', 'daemon-reload', 'start', 'daemon-reload', 'daemon-reload'];
 
+// The next operation, with the reads of journal entries between the start of the new bot and
+// the end of the operation. The limit of 60 seconds covers most of that part.
+async function applyCounted(state, operation, release) {
+  const model = createBotModel(release, state);
+  const { read_service_file: read } = model.native;
+  let started = false;
+  let reads = 0;
+  model.native = Object.freeze({ ...model.native, read_service_file: (...args) => {
+    if (started && /^entry-\d{16}\.json$/.test(args[1])) reads += 1;
+    return read(...args);
+  } });
+  model.refuse = (step) => { started ||= step === 'start'; return false; };
+  await run(model, operation, requests[operation](records(model), release));
+  return { model, reads };
+}
+
 test('a bot is updated twice, rolled back, updated again and removed', async () => {
   let model = await apply(null, 'install');
+  const reads = [];
   for (const [operation, release, expected] of [
     ['update', two, { current: two, previous: one, generation: 2, floor: 2 }],
     ['update', three, { current: three, previous: two, generation: 3, floor: 3 }],
@@ -24,10 +41,16 @@ test('a bot is updated twice, rolled back, updated again and removed', async () 
     ['rollback', two, { current: two, previous: three, generation: 6, floor: 3 }],
     ['rollback', three, { current: three, previous: two, generation: 7, floor: 3 }],
   ]) {
-    model = await apply(model.save(), operation, release);
+    const applied = await applyCounted(model.save(), operation, release);
+    model = applied.model;
+    reads.push(applied.reads);
     assert.deepEqual(model.systemd.commands, REPLACED, operation);
     await assertInstalled(model, expected);
   }
+  // The cost of the journal does not grow with the operations that the host has seen: each new
+  // entry is read once.
+  assert.ok(reads[0] > 0 && reads[0] < 30, String(reads));
+  assert.deepEqual(reads, reads.map(() => reads[0]));
   model = await apply(model.save(), 'uninstall');
   assert.deepEqual([outcome(model).unit, outcome(model).tombstone, pairs(model)], ['absent', true, [null, null]]);
 });

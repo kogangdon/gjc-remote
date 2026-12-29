@@ -469,13 +469,23 @@ export class FakeServiceNative {
     return { removed: true, writes };
   }
 
+  // Size and times. The content stands in for the times, which every ordinary write changes.
+  // A test sets `touched` for changed times alone, or `state` for times that were kept.
+  fileState(node) {
+    return node.state ?? `${node.identity.inode}:${node.facts.size}:${node.touched ?? 0}:${node.facts.sha256}`;
+  }
+
   list_service_directory(directory, maxEntries, lock) {
     if (arguments.length !== 3) throw nativeError('SERVICE_INVALID', 'list_service_directory');
     this.assertHandle(directory);
     this.assertHandle(lock);
     const entries = [...directory.node.entries]
       .sort(([left], [right]) => Buffer.compare(Buffer.from(left), Buffer.from(right)))
-      .map(([name, node]) => ({ name, identity: clone(node.identity) }));
+      .map(([name, node]) => {
+        const stated = this.platform === 'linux' && directory.node.rootKind === 'control' && node.type === 'file';
+        const state = stated ? this.fileState(node) : undefined;
+        return { name, identity: clone(node.identity), ...(state === undefined ? {} : { state }) };
+      });
     if (entries.length > maxEntries) throw nativeError('SERVICE_STALE', 'list_service_directory', 0, true);
     return { directoryIdentity: clone(directory.node.identity), entries, writes: 0 };
   }

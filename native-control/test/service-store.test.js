@@ -1263,6 +1263,206 @@ function expectCode(fn, code) {
   });
 }
 
+const ENTRY = (sequence) => `entry-${String(sequence).padStart(16, '0')}.json`;
+// One operation that is still open, with four entries.
+function journalModel(mode, platform = 'linux') {
+  const fake = new FakeServiceNative(platform);
+  const store = bootstrap(fake);
+  let session = store.openMutation();
+  let last = transactionFixture({ platform });
+  session.appendJournal(last);
+  for (const phase of ['sequence-reserved', 'release-published', 'transition-marker-intent']) {
+    last = nextJournal(last, phase, 'observed');
+    session.appendJournal(last);
+  }
+  if (mode !== 'openMutation') {
+    session.close();
+    session = store[mode]();
+  }
+  const { entries } = fake.serviceDirectory('transaction', 'bot', false);
+  const reads = () => {
+    const from = fake.calls.length;
+    const journal = session.readJournal();
+    return { journal, names: fake.calls.slice(from).filter((call) => call.startsWith('read:')).map((call) => call.split('/')[1]) };
+  };
+  return { fake, store, session, last, entries, reads };
+}
+// Writes other bytes into the same file, as a process with write access could.
+function rewrite(fake, node, bytes) {
+  node.bytes = Buffer.from(bytes);
+  node.facts = { ...node.facts, size: node.bytes.length, sha256: sha256(node.bytes) };
+}
+
+function rewriteHead(fake, entries, transaction, sequence) {
+  const { schemaVersion, kind, headFingerprint, ...fields } = JSON.parse(entries.get('head.json').bytes.toString('utf8'));
+  rewrite(fake, entries.get('head.json'), canonicalJsonBytes(buildServiceJournalHead({ ...fields, sequence,
+    transactionId: transaction.transactionId, transactionFingerprint: transaction.transactionFingerprint,
+    previousJournalFingerprint: transaction.previousJournalFingerprint })));
+}
+
+test('a Linux session that may write reads a verified journal entry again only when it has changed', () => {
+  for (const mode of ['openMutation', 'openRecovery']) {
+    const { session, last, entries, reads } = journalModel(mode);
+    try {
+      const first = session.readJournal();
+      const again = reads();
+      assert.deepEqual(again.names, ['head.json'], mode);
+      assert.deepEqual(again.journal.entries, first.entries);
+      assert.equal(again.journal.entries.length, 4);
+      assert.ok(Object.isFrozen(again.journal.entries) && Object.isFrozen(again.journal.entries[0].candidate));
+      assert.notEqual(again.journal.entries, first.entries);
+
+      // Changed times alone, for example after a backup: only that file is read again, once.
+      entries.get(ENTRY(2)).touched = 1;
+      assert.deepEqual(reads().names, ['head.json', ENTRY(2)]);
+      assert.deepEqual(reads().names, ['head.json']);
+
+      const next = nextJournal(last, 'resource-published', 'intent');
+      session.appendJournal(next);
+      const longer = reads();
+      assert.deepEqual(longer.names, ['head.json']);
+      assert.equal(longer.journal.entries.at(-1).transactionFingerprint, next.transactionFingerprint);
+    } finally { session.close(); }
+  }
+});
+
+test('sessions that only read, and Windows sessions, read every journal entry each time', () => {
+  const all = ['head.json', ...[1, 2, 3, 4].map(ENTRY)];
+  const { session, reads } = journalModel('openReadOnly');
+  try {
+    reads();
+    assert.deepEqual(reads().names, all);
+  } finally { session.close(); }
+  const windows = journalModel('openMutation', 'win32');
+  try {
+    windows.reads();
+    assert.deepEqual(windows.reads().names, all);
+  } finally { windows.session.close(); }
+});
+
+for (const mode of ['openMutation', 'openRecovery']) {
+  for (const [name, change] of [
+    ['other bytes in an entry', ({ fake, entries }) => rewrite(fake, entries.get(ENTRY(2)), '{}')],
+    ['another valid record in an entry', ({ fake, entries, last }) => rewrite(fake, entries.get(ENTRY(4)),
+      canonicalJsonBytes(buildServiceTransaction({ ...last, substep: 'intent' })))],
+    ['a replaced entry with the same inode number', ({ fake, entries }) => {
+      const { identity } = entries.get(ENTRY(1));
+      const node = fake.file(Buffer.from('{}'));
+      Object.assign(node, { identity, facts: { ...node.facts, inode: identity.inode, securitySha256: identity.securitySha256 } });
+      entries.set(ENTRY(1), node);
+    }],
+    ['a replaced entry with the same bytes', ({ fake, entries }) => entries.set(ENTRY(2), fake.file(entries.get(ENTRY(2)).bytes))],
+    ['a replaced entry whose size and times look the same', ({ fake, entries }) => {
+      const node = fake.file(entries.get(ENTRY(2)).bytes);
+      node.state = fake.fileState(entries.get(ENTRY(2)));
+      entries.set(ENTRY(2), node);
+    }],
+    // Every link and the head fit, so only the comparison with what was verified can refuse it.
+    ['a completely and consistently rewritten history', ({ fake, entries }) => {
+      let previous = null;
+      for (const sequence of [1, 2, 3, 4]) {
+        const { bytes } = entries.get(ENTRY(sequence));
+        previous = buildServiceTransaction({ ...JSON.parse(bytes.toString('utf8')), transactionId: 'tx-rewritten',
+          previousJournalFingerprint: previous?.transactionFingerprint ?? null });
+        rewrite(fake, entries.get(ENTRY(sequence)), canonicalJsonBytes(previous));
+      }
+      rewriteHead(fake, entries, previous, 4);
+    }],
+    ['its last entry and head taken back', ({ fake, entries }) => {
+      entries.delete(ENTRY(4));
+      rewriteHead(fake, entries, JSON.parse(entries.get(ENTRY(3)).bytes.toString('utf8')), 3);
+    }],
+    ['a missing entry in the middle', ({ entries }) => entries.delete(ENTRY(2))],
+    ['a missing last entry', ({ entries }) => entries.delete(ENTRY(4))],
+    ['an entry after a gap', ({ fake, entries }) => entries.set(ENTRY(6), fake.file(entries.get(ENTRY(4)).bytes))],
+    ['a foreign next entry', ({ fake, entries }) => entries.set(ENTRY(5), fake.file(entries.get(ENTRY(1)).bytes))],
+    ['a missing head', ({ entries }) => entries.delete('head.json')],
+    // Both entries are read and linked before the head refuses them.
+    ['two correct next entries without their head', ({ fake, entries, last }) => {
+      const fifth = nextJournal(last, 'resource-published', 'intent');
+      entries.set(ENTRY(5), fake.file(canonicalJsonBytes(fifth)));
+      entries.set(ENTRY(6), fake.file(canonicalJsonBytes(nextJournal(fifth, 'resource-published', 'observed'))));
+    }],
+    ['a listing without size and times', ({ fake }) => { fake.fileState = () => undefined; }],
+  ]) {
+    test(`a journal with ${name} is refused in the same session (${mode})`, () => {
+      const model = journalModel(mode);
+      try {
+        model.session.readJournal();
+        const { fileState } = model.fake;
+        const kept = new Map(model.entries);
+        const contents = [...kept].map(([, node]) => ({ node, bytes: node.bytes, facts: node.facts }));
+        change(model);
+        const { writes } = model.session;
+        // Refused every time: a failed pass must not become the new verified state.
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          assert.throws(() => model.session.readJournal(), { code: 'SERVICE_MANUAL_CLEANUP', ambiguous: true });
+        }
+        assert.equal(model.session.writes, writes);
+        // With the original files, the session works again.
+        model.fake.fileState = fileState;
+        for (const { node, bytes, facts } of contents) Object.assign(node, { bytes, facts });
+        model.entries.clear();
+        for (const [key, node] of kept) model.entries.set(key, node);
+        assert.equal(model.session.readJournal().entries.length, 4);
+      } finally { model.session.close(); }
+    });
+  }
+}
+
+test('an addon that reports no size and times is refused before the first journal entry', () => {
+  const { fileState } = FakeServiceNative.prototype;
+  const fake = new FakeServiceNative();
+  fake.fileState = () => undefined;
+  const store = storeFor(fake);
+  assert.throws(() => store.bootstrap(), { code: 'SERVICE_UNSUPPORTED', ambiguous: false });
+  assert.equal(fake.serviceDirectory('transaction', 'bot', false) ?? null, null);
+  for (const mode of ['openMutation', 'openRecovery']) {
+    assert.throws(() => store[mode](), { code: 'SERVICE_UNSUPPORTED', writes: 0, ambiguous: false }, mode);
+  }
+  store.openReadOnly().close();
+  // The store itself is complete, so the right addon can go on with it.
+  fake.fileState = fileState;
+  const session = store.openMutation();
+  try { session.appendJournal(transactionFixture()); } finally { session.close(); }
+});
+
+test('a replaced journal entry with the same inode number and bytes is read again and accepted', () => {
+  const { fake, session, entries, reads } = journalModel('openMutation');
+  try {
+    reads();
+    const { identity, facts, bytes } = entries.get(ENTRY(2));
+    entries.set(ENTRY(2), Object.assign(fake.file(bytes), { identity, facts, touched: 1 }));
+    assert.deepEqual(reads().names, ['head.json', ENTRY(2)]);
+  } finally { session.close(); }
+});
+
+test('a journal entry that is replaced between the listing and its first read is refused', () => {
+  const { fake, store, session, entries } = journalModel('openMutation');
+  session.close();
+  const { fileState } = fake;
+  let replacing = true;
+  fake.fileState = (node) => {
+    const state = fileState.call(fake, node);
+    if (replacing && node === entries.get(ENTRY(2))) entries.set(ENTRY(2), fake.file(node.bytes));
+    return state;
+  };
+  assert.throws(() => store.openRecovery(), { code: 'SERVICE_MANUAL_CLEANUP', ambiguous: true });
+  replacing = false;
+  store.openRecovery().close();
+});
+
+test('an entry changed without a sign in size and times is noticed by the next session', () => {
+  // The accepted limit of this rule, for example after a changed clock.
+  const model = journalModel('openMutation');
+  const node = model.entries.get(ENTRY(2));
+  node.state = model.fake.fileState(node);
+  rewrite(model.fake, node, '{}');
+  assert.equal(model.session.readJournal().entries.length, 4);
+  model.session.close();
+  expectCode(() => model.store.openRecovery(), 'SERVICE_MANUAL_CLEANUP');
+});
+
 function bindModelServiceNative(fake) {
   const backend = fake.facade;
   const nativeCalls = [];

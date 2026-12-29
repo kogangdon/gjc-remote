@@ -309,6 +309,15 @@ passes values, opaque handles, byte buffers, receipts, and native errors
 unchanged. It exposes no raw addon, management, inventory, workspace-serving,
 generic dispatch, filesystem fallback, or role-substitution surface.
 
+On Linux, `list_service_directory` adds `state` to each regular file below the control root:
+one opaque string with its size, times and other `fstat` values. It is there to notice that a
+file has changed, not to prove its content. The private successor addon does not return it.
+**Use the addon that was built from the same commit as the JavaScript.** The contract
+revision is unchanged, so neither it nor the release builder notices an addon of an earlier
+build. A Linux mutation or recovery session refuses such an addon with `SERVICE_UNSUPPORTED`
+before its first journal entry. The V3 first install does not, because it reads every entry
+each time.
+
 The record APIs retain their 16 MiB bound. Artifact writers and readers instead
 stream files up to 2 GiB using chunks of 1 byte through 1 MiB. A zero-byte file
 uses no write chunks; a positive-size read at offset zero proves empty EOF.

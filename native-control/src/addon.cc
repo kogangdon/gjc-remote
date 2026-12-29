@@ -20984,6 +20984,10 @@ struct ServiceStoreDirectoryEntry {
 #ifdef GJC_INSTALL_SESSION_V3
   uint64_t size = 0;
 #endif
+#if defined(__linux__) && !defined(GJC_SUCCESSOR_LOCKS)
+  // Size and times of a CONTROL file. Empty for everything else.
+  std::string state;
+#endif
 };
 
 bool EnumerateServiceStoreDirectory(
@@ -21711,6 +21715,12 @@ bool EnumerateServiceStoreDirectory(
                 child, directory, &identity)
             : CaptureAllowedServiceFileIdentity(
                 child, directory, &identity));
+#ifndef GJC_SUCCESSOR_LOCKS
+    std::string state;
+    if (valid && S_ISREG(metadata.st_mode) && directory->root_kind == "control") {
+      valid = ServiceArtifactStateToken(child, &state);
+    }
+#endif
 #ifdef GJC_INSTALL_SESSION_V3
     uint64_t size = 0;
     if (directory->root_kind == "staging") {
@@ -21732,6 +21742,9 @@ bool EnumerateServiceStoreDirectory(
     entries->push_back({name, identity});
 #ifdef GJC_INSTALL_SESSION_V3
     entries->back().size = size;
+#endif
+#ifndef GJC_SUCCESSOR_LOCKS
+    entries->back().state = std::move(state);
 #endif
     errno = 0;
   }
@@ -22072,6 +22085,9 @@ napi_value ListServiceDirectory(napi_env env,
     if (candidate && S_ISREG(entries[index].identity.mode)) {
       ServiceSetDouble(env, entry, "size", static_cast<double>(entries[index].size));
     }
+#endif
+#if defined(__linux__) && !defined(GJC_SUCCESSOR_LOCKS)
+    if (!entries[index].state.empty()) ServiceSetString(env, entry, "state", entries[index].state);
 #endif
     napi_set_named_property(
         env, entry, "identity",
