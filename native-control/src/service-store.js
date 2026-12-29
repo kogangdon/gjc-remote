@@ -2773,7 +2773,7 @@ class Session {
       throwStore('SERVICE_MANUAL_CLEANUP', 'validate_service_records', this.#calls.writes, true);
     }
     if (!lifecyclePending && latestTransaction?.phase === 'withdrawn') {
-      this.#assertWithdrawnEmpty('validate_service_records', 'SERVICE_MANUAL_CLEANUP', true);
+      this.#assertWithdrawn(latestTransaction, journal, 'validate_service_records', 'SERVICE_MANUAL_CLEANUP', true);
     }
     if (!lifecyclePending && latestTransaction?.phase === 'committed') {
       this.#validateCommittedMetadata({
@@ -2790,14 +2790,28 @@ class Session {
   }
 
   // A withdrawn install leaves only its journal, and perhaps the published release with
-  // its committed sequence.
-  #assertWithdrawnEmpty(operation, code, ambiguous = false) {
+  // its committed sequence. A withdrawn update or rollback leaves exactly the installation
+  // of the last committed transaction, without a startup proof: its bot may run again since.
+  #assertWithdrawn(transaction, journal, operation, code, ambiguous = false) {
     const references = this.readReferences();
     const { serviceKey } = this.#config;
-    if (['current', 'previous'].some((slot) => this.readManifest(slot).present || this.readResourceProof(slot).present) ||
+    const [currentManifest, previousManifest] = ['current', 'previous'].map((slot) => this.readManifest(slot));
+    const [currentResource, previousResource] = ['current', 'previous'].map((slot) => this.readResourceProof(slot));
+    const installed = transaction.old.disposition === 'stable';
+    if (installed) {
+      const committed = journal.entries.findLast((entry) => entry.phase === 'committed');
+      if (committed?.final.finalFingerprint !== transaction.old.oldFingerprint) {
+        throwStore(code, operation, this.#calls.writes, ambiguous);
+      }
+      try {
+        this.#validateCommittedMetadata({ currentManifest, previousManifest, currentResource, previousResource,
+          references, journal, transaction: committed });
+      } catch (error) { throwStore(code, operation, this.#calls.writes, ambiguous, error); }
+    }
+    if ((!installed && ([currentManifest, previousManifest, currentResource, previousResource].some(({ present }) => present) ||
+          (references.present && (references.value.serviceGeneration !== 0 ||
+            ['current', 'previous', 'provisional'].some((slot) => references.value[slot] !== null))))) ||
         this.readStartupProof().present || this.readTombstone().present || this.readManualCleanup().present ||
-        (references.present && (references.value.serviceGeneration !== 0 ||
-          ['current', 'previous', 'provisional'].some((slot) => references.value[slot] !== null))) ||
         [...this.#floors.values()].some(({ floor, historyPhase, historyDescriptor }) =>
           floor.value.activeReservation?.serviceKey === serviceKey ||
           (historyPhase !== 'stable' && historyDescriptor?.serviceKey === serviceKey))) {
@@ -4079,7 +4093,7 @@ class Session {
       }
       return;
     }
-    // After a withdrawn install, the service is where that install found it.
+    // After a withdrawal, the service is where the withdrawn operation found it.
     const withdrawn = previous.phase === 'withdrawn';
     if (!isServiceTransactionSettled(previous) || value.phase !== 'prepared' || value.substep !== 'none' ||
         value.serviceGeneration !== previous.serviceGeneration + (withdrawn ? 0 : 1) ||
@@ -4167,7 +4181,7 @@ class Session {
     this.#authorizeRecoveryTransaction(value, 'append_service_journal');
     if (value.phase === 'withdrawn') {
       if (this.#mode !== 'recovery') throwStore('SERVICE_ACCESS_DENIED', 'append_service_journal', this.#calls.writes);
-      this.#assertWithdrawnEmpty('append_service_journal', 'SERVICE_PENDING');
+      this.#assertWithdrawn(value, this.readJournal(), 'append_service_journal', 'SERVICE_PENDING');
     }
     if (this.#tombstone?.present &&
         (value.operation !== 'uninstall' || value.transactionId !== this.#tombstone.value.transactionId)) {
@@ -6942,7 +6956,9 @@ class Session {
   }
 
   #validateInventoryCommittedState(serviceKey, journal, records, reference, tombstone) {
-    const transaction = journal.latest;
+    // A withdrawn update or rollback left the installation of the last committed transaction.
+    const transaction = journal.latest.phase === 'withdrawn' && journal.latest.old.disposition === 'stable'
+      ? journal.entries.findLast((entry) => entry.phase === 'committed') : journal.latest;
     const {
       currentManifest,
       previousManifest,
@@ -9362,19 +9378,21 @@ class Session {
   }
 
   /**
-   * Ends the sequence step of an install that is being withdrawn. A half-written step is
-   * completed as it was recorded. Then a published release keeps its number, because its
-   * directory stays, and a reservation without a release is given up.
+   * Ends the sequence step of an install or update that is being withdrawn. A half-written
+   * step is completed as it was recorded. Then a published release keeps its number, because
+   * its directory stays, and a reservation without a release is given up. A rollback has no
+   * sequence step.
    */
   settleWithdrawnSequence(...args) {
     const operation = 'settle_withdrawn_sequence';
     this.#ensureWritable(operation);
     const latest = this.#journal.entries.at(-1);
     if (args.length !== 0 || this.#mode !== 'recovery' || this.#config.platform !== 'linux' || this.#config.install ||
-        latest?.operation !== 'install' || isServiceTransactionSettled(latest)) {
+        !['install', 'update', 'rollback'].includes(latest?.operation) || isServiceTransactionSettled(latest)) {
       throwStore('SERVICE_PENDING', operation, this.#calls.writes);
     }
     const scope = `application:${this.#config.platform}:${this.#config.architecture}`;
+    if (latest.operation === 'rollback') return this.readFloor(scope);
     const pair = this.#floors.get(scope);
     const { applicationManifestFingerprint: manifestFingerprint, releaseSequence } = latest.candidate;
     let transaction = latest;
@@ -9387,7 +9405,9 @@ class Session {
       if (pair.historyIntent !== null) {
         this.#applyFloor(scope, floorTransitionFields(pair.historyIntent.value.intendedFloor), transaction, action);
       } else if (action === 'reserve') {
-        this.#reserve(scope, { manifestFingerprint, releaseSequence }, transaction, pair.floor.value.committedSequence, 'application');
+        // An update has to advance beyond the release of this service, not beyond the host.
+        this.#reserve(scope, { manifestFingerprint, releaseSequence }, transaction,
+          this.#predecessorTransaction(latest)?.candidate.releaseSequence ?? 0, 'application');
       } else if (action === 'abandon') {
         this.#abandon(scope, transaction, 'application');
       }

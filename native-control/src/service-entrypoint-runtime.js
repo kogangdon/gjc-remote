@@ -307,7 +307,7 @@ function acquireLinuxFirstInstallationInternal(request) {
 }
 
 const SUCCESSOR_OPERATIONS = Object.freeze(['update', 'rollback', 'uninstall', 'recover']);
-const BOT_OPERATIONS = Object.freeze(['install', 'status', 'uninstall', 'recover']);
+const BOT_OPERATIONS = Object.freeze(['install', 'status', 'update', 'rollback', 'uninstall', 'recover']);
 
 function plainDataFields(value, names) {
   if (value === null || typeof value !== 'object' || types.isProxy(value) ||

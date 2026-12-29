@@ -616,6 +616,24 @@ function referencesFor(tx, current, previous, provisional = null) {
   };
   return buildServiceReferenceRecord({ serviceKey: tx.serviceKey, component: tx.component, platform: tx.platform, architecture: tx.architecture, serviceGeneration: tx.serviceGeneration, current: slot(current?.value, current?.publication), previous: slot(previous?.value, previous?.publication), provisional: slot(provisional?.value, provisional?.publication) });
 }
+// The final records of an update or rollback, built again from what the journal and the old
+// manifest hold. They must be the ones that the transaction recorded.
+function replacementRecords(head, oldManifest) {
+  const { serviceKey, component, platform, architecture, serviceGeneration, old, candidate, transition, final } = head;
+  const { configuration, configurationFingerprint, roles, rolesFingerprint } = oldManifest;
+  const shared = { serviceKey, component, platform, architecture, serviceGeneration, configurationFingerprint, rolesFingerprint,
+    applicationManifestFingerprint: candidate.applicationManifestFingerprint, shawlManifestFingerprint: candidate.shawlManifestFingerprint,
+    platformState: phaseState(platform, 'final') };
+  const resource = buildServiceResourceProof({ ...shared, operation: head.operation, transactionId: head.transactionId,
+    transactionNonce: head.transactionNonce, predecessorResourceProof: old.resourceProof,
+    platformResourceFingerprint: transition.expectedAfterResourceFingerprint });
+  const manifest = buildServiceManifest({ ...shared, configuration, roles, predecessorManifestFingerprint: old.manifestFingerprint,
+    resourceProof: resource.resourceProof });
+  if (resource.resourceProof !== final.resourceProof || manifest.manifestFingerprint !== final.manifestFingerprint) {
+    fail('SERVICE_STALE', 'recover');
+  }
+  return { resource, manifest };
+}
 function startupEvidenceFromProof(startup, probe, manifest, resource, platform, ownership, service, tree, now) {
   if (ownership === 'absent') return 'none';
   if (!startup?.present || !plain(startup.value)) return 'unavailable';
@@ -1495,7 +1513,7 @@ export class ServiceLifecycle {
       const fallback = { component: request.target.component, serviceKey: session.serviceKey, serviceGeneration: 0, manifestFingerprint: null };
       const currentManifest = manifest.present ? manifest.value : fallback;
       const latest = journal.entries.at(-1);
-      const pending = journal.pending !== null || (latest && latest.phase !== 'committed');
+      const pending = journal.pending !== null || (latest && !isServiceTransactionSettled(latest));
       const recovery = manual.present ? 'manual-cleanup' : pending ? 'pending' : 'clean';
       const evidenceProbe = manifest.present && resource.present
         ? second
@@ -2039,7 +2057,74 @@ export class ServiceLifecycle {
     required(session, 'settleWithdrawnSequence', 'settle_withdrawn_sequence');
     append('withdrawn', 'observed');
   }
-  // Finishes an interrupted uninstall, or gives an interrupted first install up, from what
+  // The records of an update or rollback while they are rotated. The old pair is always in
+  // one of the two slots.
+  #replacedPairs(session, head) {
+    const slots = ['current', 'previous'].map((slot) => ({
+      manifest: required(session, 'readManifest', 'read_manifest', slot).value,
+      resource: required(session, 'readResourceProof', 'read_resource_proof', slot).value,
+    }));
+    const manifest = slots.find((slot) => slot.manifest?.manifestFingerprint === head.old.manifestFingerprint)?.manifest;
+    const resource = slots.find((slot) => slot.resource?.resourceProof === head.old.resourceProof)?.resource;
+    if (!manifest || !resource) fail('SERVICE_STALE', 'recover');
+    return { old: { manifest, resource }, next: replacementRecords(head, manifest) };
+  }
+  // Only records are missing: the new bot is active. The older predecessor may be gone
+  // already, so the old installation cannot be the current one again.
+  #finishReplacement(session, head, append, { old, next }) {
+    if (head.phase === 'committed') return;
+    for (const [slot, pair] of [['previous', old], ['current', next]]) {
+      const manifest = required(session, 'readManifest', 'read_manifest', slot);
+      const manifestLeft = manifest.present && manifest.value.manifestFingerprint !== pair.manifest.manifestFingerprint;
+      if (manifestLeft) required(session, 'removeManifest', 'remove_manifest', slot, manifest);
+      const proof = required(session, 'readResourceProof', 'read_resource_proof', slot);
+      const proofLeft = proof.present && proof.value.resourceProof !== pair.resource.resourceProof;
+      if (proofLeft) required(session, 'removeResourceProof', 'remove_resource_proof', slot, proof);
+      if (!proof.present || proofLeft) {
+        required(session, 'publishResourceProof', 'publish_resource_proof', slot, pair.resource,
+          required(session, 'readResourceProof', 'read_resource_proof', slot));
+      }
+      if (!manifest.present || manifestLeft) {
+        required(session, 'publishManifest', 'publish_manifest', slot, pair.manifest,
+          required(session, 'readManifest', 'read_manifest', slot));
+      }
+    }
+    const references = required(session, 'readReferences', 'read_references');
+    if (!references.present) fail('SERVICE_STALE', 'recover');
+    if (references.value.serviceGeneration !== head.serviceGeneration) {
+      // A release that was the previous one already has no provisional slot.
+      const { current, previous, provisional } = references.value;
+      required(session, 'publishReferences', 'publish_references', buildServiceReferenceRecord({
+        serviceKey: head.serviceKey, component: head.component, platform: head.platform, architecture: head.architecture,
+        serviceGeneration: head.serviceGeneration, previous: current, provisional: null,
+        current: provisional ?? buildServiceReferenceSlot({ serviceGeneration: head.serviceGeneration, transactionId: head.transactionId,
+          transactionNonce: head.transactionNonce, artifacts: previous?.artifacts ?? [] }, { platform: head.platform, component: head.component }),
+      }), references);
+    }
+    append('committed', 'observed');
+  }
+  // Gives an update or rollback up. The old release is installed and runs again. The new
+  // release and its number stay, so the same update can be repeated.
+  async #restoreReplaced(session, head, append, resource, { unit, linked, running }, replaced) {
+    if (head.phase === 'withdrawn') return;
+    // Both releases run the same program file. Once the replacement of the unit has begun, a
+    // running bot can be the new one, also under the old unit.
+    if (replaced || unit !== 'old' || !linked || !running) {
+      append('stopping', 'intent');
+      await resource.restore();
+    }
+    const startup = required(session, 'readStartupProof', 'read_startup_proof');
+    if (startup.present) required(session, 'removeStartupProof', 'remove_startup_proof', startup);
+    const references = required(session, 'readReferences', 'read_references');
+    if (references.value?.provisional) {
+      const { schemaVersion, kind, referenceRecordFingerprint, ...fields } = references.value;
+      required(session, 'publishReferences', 'publish_references', buildServiceReferenceRecord({ ...fields, provisional: null }), references);
+    }
+    required(session, 'settleWithdrawnSequence', 'settle_withdrawn_sequence');
+    append('withdrawn', 'observed');
+  }
+  // Finishes an interrupted uninstall, gives an interrupted first install up, or brings the
+  // old bot back after an interrupted update or rollback, from what
   // the host shows now. The host supplies `interruptedResource`; without it, recover replays
   // the journal head as above. Every comparison comes before the first write, so a refusal
   // also keeps a manual record. Each step looks at what is left, so an interrupted recover
@@ -2058,25 +2143,47 @@ export class ServiceLifecycle {
       if (!head || head.transactionId !== request.expected.transactionId ||
           head.transactionFingerprint !== request.expected.journalFingerprint) fail('SERVICE_STALE', 'recover');
       const installing = head.operation === 'install';
-      if (!installing && head.operation !== 'uninstall') fail('SERVICE_PENDING', 'recover');
+      const uninstalling = head.operation === 'uninstall';
+      const replacing = !installing && !uninstalling;
       const manual = required(session, 'readManualCleanup', 'read_manual_cleanup');
       if (isServiceTransactionSettled(head) && journal.pending === null && !manual.present) fail('SERVICE_NOT_PENDING', 'recover');
-      resource = await this.#options.interruptedResource({ session, transaction: head });
-      const { absent, present, installed } = resource.observe();
-      const finishing = installing && (head.phase === 'committed' ||
-        (required(session, 'readManifest', 'read_manifest', 'current').value?.manifestFingerprint === head.final.manifestFingerprint &&
-          required(session, 'readResourceProof', 'read_resource_proof', 'current').value?.resourceProof === head.final.resourceProof));
-      if (finishing && !installed) fail('SERVICE_STALE', 'recover');
-      // These records are written only after the unit was proved absent.
-      const released = (installing ? ['withdrawn'] : ['references-released', 'committed']).includes(head.phase);
-      if (released && !absent) fail('SERVICE_STALE', 'recover');
+      const holds = (slot, { manifestFingerprint, resourceProof }) =>
+        (required(session, 'readManifest', 'read_manifest', slot).value?.manifestFingerprint ?? null) === manifestFingerprint &&
+        (required(session, 'readResourceProof', 'read_resource_proof', slot).value?.resourceProof ?? null) === resourceProof;
+      // An update or rollback can be given up only while both pairs are still those of the
+      // last committed transaction. The rotation starts with the removal of the older one.
+      const committed = journal.entries.findLast((entry) => entry.phase === 'committed' && entry.transactionId !== head.transactionId);
+      const finishing = head.phase !== 'withdrawn' && ((installing && (head.phase === 'committed' || holds('current', head.final))) ||
+        (replacing && !(holds('current', head.old) && committed !== undefined && holds('previous', committed.old))));
+      const pairs = replacing && finishing ? this.#replacedPairs(session, head) : null;
+      if (replacing) {
+        const { value: reference } = required(session, 'readReferences', 'read_references');
+        const application = reference?.current?.artifacts.find(({ artifactKind }) => artifactKind === 'application');
+        const rotated = finishing && reference?.serviceGeneration === head.serviceGeneration;
+        if (!rotated && (reference?.serviceGeneration !== head.old.serviceGeneration ||
+            reference.current?.transactionId !== committed?.transactionId ||
+            application?.manifestFingerprint !== head.old.applicationManifestFingerprint)) fail('SERVICE_STALE', 'recover');
+      }
+      resource = await this.#options.interruptedResource({ session, transaction: head, finishing });
+      const observed = resource.observe();
+      const { absent, present, unit, linked } = observed;
+      if (finishing && (unit !== 'final' || !linked)) fail('SERVICE_STALE', 'recover');
+      // These records are written only after the unit was proved absent, or the old one back.
+      const released = (uninstalling ? ['references-released', 'committed'] : ['withdrawn']).includes(head.phase);
+      if (released && (replacing ? unit !== 'old' || !linked : !absent)) fail('SERVICE_STALE', 'recover');
 
       changing = true;
       if (manual.present) required(session, 'clearManualCleanup', 'clear_manual_cleanup', manual, head.old);
       if (journal.pending !== null) required(session, 'appendJournal', 'append_service_journal', journal.pending);
       const append = (phase, substep) => this.#append(session, head, phase, substep);
-      if (finishing) this.#finishInstall(session, head, append);
+      if (finishing && installing) this.#finishInstall(session, head, append);
+      else if (finishing) this.#finishReplacement(session, head, append, pairs);
       else if (installing) await this.#withdrawInstall(session, head, append, resource, { absent, present });
+      else if (replacing) {
+        // Recorded before the first change of the link or the unit.
+        const replaced = journal.entries.some((entry) => entry.transactionId === head.transactionId && entry.phase === 'resource-published');
+        await this.#restoreReplaced(session, head, append, resource, observed, replaced);
+      }
       else if (!released) {
         if (present) {
           append('stopping', 'intent');
@@ -2110,7 +2217,7 @@ export class ServiceLifecycle {
         if (!references.present || !same(references.value, empty)) required(session, 'publishReferences', 'publish_references', empty, references);
         append('references-released', 'observed');
       }
-      if (!installing && head.phase !== 'committed') {
+      if (uninstalling && head.phase !== 'committed') {
         // Never commit an older pair that is still there: it would close the store.
         this.#removePair(session, 'previous');
         this.#removePair(session, 'current');

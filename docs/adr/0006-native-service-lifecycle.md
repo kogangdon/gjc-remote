@@ -196,7 +196,7 @@ namespace path. Both verify the actual peer and daemon namespace identities,
 the loopback socket pair and fresh application heartbeat. A failed isolation
 check never selects a less restrictive profile.
 
-### Linux x64 bot install, status, uninstall and recover (not qualified on a host)
+### Linux x64 bot service (not qualified on a host)
 
 The bot uses the common lifecycle, not the private daemon successor below.
 Its composition slot is empty in the shipped package, so the command still
@@ -240,8 +240,7 @@ refuses with `SERVICE_UNSUPPORTED`. A filled slot exists only in the tests.
 - Only an offline release is accepted, and a host with a committed managed daemon
   is refused.
 
-`update` and `rollback` exist in the bot host only. The command does not offer them until
-`recover` can settle an interrupted one. Their rules:
+Rules for `update` and `rollback` of the bot:
 
 - The old bot runs until the new release is published. Then it is stopped with its own
   unit, and only after that the unit is replaced. The trial and the activation are those
@@ -260,18 +259,41 @@ refuses with `SERVICE_UNSUPPORTED`. A filled slot exists only in the tests.
   records only for the previous release, opened again in the same session.
 - The older predecessor is removed only after the new bot is active. Its records go before
   the references that name it, also in an uninstall.
+- The journal is never shortened and is read completely many times. The time from the start
+  of a new bot to its boot link therefore grows with every operation, against a fixed limit
+  of 60 seconds. **This has to be solved before the bot slot is filled.**
 - A new bot that does not become ready is not replaced by the old one automatically.
+  `recover` does that, so a failure and an interruption are settled in the same way.
 
-`recover` finishes an interrupted bot uninstall and withdraws an interrupted first
-install. It does not replay the journal head, and these rules replace the general ones
-for the bot:
+`recover` finishes an interrupted bot uninstall, withdraws an interrupted first install,
+and gives an interrupted update or rollback up. It does not replay the journal head, and
+these rules replace the general ones for the bot:
+
+- An update or rollback is given up as long as both pairs of records are those of the last
+  committed transaction. The old unit and its boot link are published again, and the old
+  bot is started and has to run with one main process. This is like a reboot of an
+  installed bot: there is no new trial, and readiness is not checked. The host is left
+  unchanged only if the old bot runs with its own unit and the replacement of the unit has
+  not begun. Both releases run the same Node file, so after that a running process does not
+  show which release it is.
+- The rotation of the records begins with the removal of the older predecessor. From then
+  on the operation is finished, and only if the new unit and its boot link are the final
+  ones. The missing records are built again from the journal and the old manifest and have
+  to give the recorded fingerprints.
+- The old unit is rendered again and compared with its recorded fingerprint before the
+  first write. A tool with another unit template cannot bring it back and refuses.
+- Between the replacement of the unit file and the reload, systemd still shows the other
+  release. That is accepted only while it reports that a reload is needed.
+- The withdrawn update or rollback leaves the old installation as the current one. The
+  store compares it with the last committed transaction. A startup proof is not kept,
+  because the old bot may be another process now.
 
 - An install is given up instead of continued. Its configuration is stored only at the
   end, and a new trial would fail again while the cause is still there. Only when the
   current manifest and resource record are both final is the install finished, and only
   if the unit and its boot link are the final ones too.
-- `withdrawn` is a settled journal phase for a stock install without a predecessor. The
-  store accepts it only from recovery and only when no manifest, resource record,
+- `withdrawn` is a settled journal phase of a stock install, update or rollback. For an
+  install, the store accepts it only from recovery and only when no manifest, resource record,
   startup proof, reference slot, reservation, manual record or tombstone is left. The
   next install has the same generation and old proof and links to the withdrawn entry.
 - A half-written sequence step is completed as recorded. A published release then keeps
@@ -289,15 +311,15 @@ for the bot:
   is therefore the recorded resource fingerprint: the bytes of the root-owned unit must
   give it, and link, drop-ins, manager and processes must agree. A unit that root
   replaced with the same bytes cannot be told apart and is accepted. The same physical
-  identity is required again directly before the removal. This authority never
-  publishes or starts anything.
+  identity is required again directly before the removal. It
+  publishes and starts only the old bot of an update or rollback, never a new release.
 - Every comparison of the host comes before the first write. Only the published release of
   an install without a committed number is compared later, before that number is
   committed; no unit exists at that point. A refusal before the first write leaves
   everything as it was, also a manual-cleanup record; otherwise that record is cleared
   before the first step. The comparison is repeated after the stop and before the
   removal, so a later refusal can leave a stopped bot and an open journal.
-  A finished uninstall or a withdrawn install is `SERVICE_NOT_PENDING`.
+  A finished uninstall or a withdrawn operation is `SERVICE_NOT_PENDING`.
 - `acceptServiceDisruption: true` is always required, also when only records are left.
 - systemd remembers a failed unit without its file, so `reset-failed` runs before the
   removal, only in the state `failed` and without a process. There is no forced kill:

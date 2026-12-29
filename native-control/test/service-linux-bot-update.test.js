@@ -2,13 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { roles } from '../test-fixtures/service-linux-model.mjs';
+import { BOT_ENVIRONMENT, createBotModel, environmentText } from '../test-fixtures/service-linux-bot-model.mjs';
 import {
-  BOT_ENVIRONMENT, botInstallRequest, botRollbackRequest, botStatusRequest, botUninstallRequest, botUpdateRequest, createBotModel,
-  environmentText,
-} from '../test-fixtures/service-linux-bot-model.mjs';
-import {
-  installation, outcome, records, recover, release as one, run, trace,
+  apply, assertInstalled, fingerprint, installation, outcome, pairs, records, recover, release as one, requests, run, trace,
 } from '../test-fixtures/service-linux-bot-recovery-harness.mjs';
 import { buildSignedRelease } from '../test-fixtures/service-release-model.mjs';
 import { nativeError } from '../test-fixtures/service-store-model.mjs';
@@ -16,43 +12,7 @@ import { nativeError } from '../test-fixtures/service-store-model.mjs';
 after(() => installation.dispose());
 const two = buildSignedRelease(installation, { applicationSequence: 2, additionalPayloadEntries: 1 });
 const three = buildSignedRelease(installation, { applicationSequence: 3, additionalPayloadEntries: 2 });
-const fingerprint = (release) => installation.verifyManifest(release.application).manifestFingerprint;
 const REPLACED = ['stop', 'daemon-reload', 'start', 'daemon-reload', 'daemon-reload'];
-
-const requests = {
-  install: (_, release) => botInstallRequest(release),
-  update: ({ manifest, floor }, release) => botUpdateRequest(manifest.value, floor, release),
-  rollback: ({ manifest, references }) => botRollbackRequest(manifest.value, references.previous.artifacts[0].manifestFingerprint),
-  uninstall: ({ manifest, floor }) => botUninstallRequest(manifest.value, floor),
-};
-// The next operation in a new process.
-async function apply(state, operation, release = one) {
-  const model = createBotModel(release, state);
-  await run(model, operation, requests[operation](records(model), release));
-  return model;
-}
-function pairs(model) {
-  const session = installation.store.createServiceStore({ native: model.store.facade, roles, target: { component: 'bot' },
-    platform: 'linux', architecture: 'x64' }).openReadOnly();
-  try {
-    return ['current', 'previous'].map((slot) => {
-      const { value } = session.readManifest(slot);
-      assert.equal(session.readResourceProof(slot).value?.resourceProof, value?.resourceProof, slot);
-      return value?.applicationManifestFingerprint ?? null;
-    });
-  } finally { session.close(); }
-}
-async function assertInstalled(model, { current, previous, generation, floor }) {
-  const expected = [current, previous].map((release) => (release === null ? null : fingerprint(release)));
-  const { references: [number, ...slots], ...left } = outcome(model);
-  assert.deepEqual(left, { head: 'committed/observed', pending: false, manifest: true, resource: true, startup: true, tombstone: false,
-    manual: false, floor, unit: 'final', link: true, running: true });
-  assert.deepEqual([number, ...slots.map((slot) => slot?.artifacts[0].manifestFingerprint ?? null)], [generation, ...expected, null]);
-  assert.deepEqual(pairs(model), expected);
-  assert.ok(model.systemd.unit().includes(fingerprint(current)));
-  const status = await run(createBotModel(one, model.save()), 'status', botStatusRequest());
-  assert.deepEqual([status.ownership, status.service, status.recovery, status.serviceGeneration], ['owned', 'running', 'clean', generation]);
-}
 
 test('a bot is updated twice, rolled back, updated again and removed', async () => {
   let model = await apply(null, 'install');
