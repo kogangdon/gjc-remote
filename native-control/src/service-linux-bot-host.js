@@ -3,7 +3,7 @@ import { createServiceLifecycle } from './service-lifecycle.js';
 import { createLinuxBotReadinessObserver } from './service-linux-bot-readiness.js';
 import { createLinuxBotInterruptedResource } from './service-linux-bot-recovery.js';
 import { observeLinuxServiceAbsence } from './service-linux-status.js';
-import { createLinuxBotServiceController } from './service-linux.js';
+import { createLinuxBotServiceController, loadLinuxServiceTemplates, renderLinuxBotUnit } from './service-linux.js';
 import { createServiceStore, observeServiceCleanupOutcomeInternal } from './service-store.js';
 import { canonicalJson } from '@gjc-remote/shared/strict-json';
 
@@ -36,10 +36,30 @@ function checkInstalledUnit({ session, controller, old, configuration, operation
   }
 }
 
+// What the recovery of an update or rollback needs of the old release and of the new one.
+// The protected records name both, and the directory of the old one is opened again.
+function previousRelease({ session, transaction: { old, candidate } }) {
+  const { configuration } = session.readManifest('current').value;
+  const envelope = ({ applicationManifestFingerprint }) => session.readRetainedDeploymentEnvelope({
+    purpose: 'application', manifestFingerprint: applicationManifestFingerprint }).manifest;
+  const { entrypoints } = envelope(old);
+  const { locations } = session.readPublicationReceipt({ slot: 'current', artifactKind: 'application' });
+  const entrypointPath = locations.find(({ publishedPath }) => publishedPath === entrypoints.bot)?.absolutePath;
+  return Object.freeze({
+    unit: () => renderLinuxBotUnit(loadLinuxServiceTemplates(), { configuration, entrypointPath, restart: 'on-failure',
+      releaseFingerprint: old.applicationManifestFingerprint }),
+    launches() {
+      const manifest = envelope(candidate);
+      return [entrypointPath, `/opt/gjc-remote/releases/${manifest.archive.sha256}/${manifest.entrypoints.bot}`]
+        .map((path) => [configuration.runtimePath, path]);
+    },
+  });
+}
+
 /**
  * One bot operation over the common lifecycle, the protected store and the systemd 255
- * bot controller. Recover finishes an interrupted uninstall and withdraws an interrupted
- * first install; it does not settle an interrupted update or rollback yet.
+ * bot controller. Recover finishes an interrupted uninstall, withdraws an interrupted
+ * first install, and brings the old bot back after an interrupted update or rollback.
  * No authority has a default here: a missing one must never fall back to the real host.
  * Only an operation that starts a bot needs `preflight`. `clock` and `sleep` may be omitted.
  */
@@ -112,10 +132,11 @@ export function createLinuxBotHost({ operation, native, invoke, preflight, clock
         observeLinuxAbsence: ({ component, serviceKey }) => observeLinuxServiceAbsence({ invoke, component, serviceKey }),
       } : {}),
       ...(operation === 'recover' ? {
-        interruptedResource({ session, transaction }) {
+        interruptedResource({ session, transaction, finishing }) {
           refuseSiblings(session);
           return createLinuxBotInterruptedResource({
             native, invoke, locks: session.handoffServiceControllerLocks(), roles, transaction, sleep,
+            previous: ['update', 'rollback'].includes(transaction.operation) && !finishing ? previousRelease({ session, transaction }) : null,
           });
         },
       } : {}),

@@ -86,12 +86,11 @@ not a successful status observation.
 
 ### Bot service
 
-`install`, `status`, `uninstall` and `recover` for the bot are implemented for Linux x64 but not
-available: the default package returns `SERVICE_UNSUPPORTED`, exit 1 and
+`install`, `status`, `update`, `rollback`, `uninstall` and `recover` for the bot are implemented
+for Linux x64 but not available: the default package returns `SERVICE_UNSUPPORTED`, exit 1 and
 `writes: 0`. No complete install or uninstall has run on a host, only against an
 in-memory model. One install in a disposable WSL2 guest published a release and was
-stopped on purpose before its first unit access. `update` and `rollback` are refused for the
-bot, also with a filled slot, because `recover` cannot settle an interrupted one yet.
+stopped on purpose before its first unit access.
 
 The published unit sets `GJC_REMOTE_SYSTEMD_SERVICE=bot`. With it the bot writes one
 JSON line to its log for every change of its listener, its Discord session and its
@@ -149,6 +148,38 @@ also write its status lines.
 
 `status` needs root here. It reports a removed bot as absent after systemd has confirmed it.
 
+`update` moves a running bot to a newer release, and `rollback` goes back to exactly the
+previous one. Both keep the installed configuration and the set of hosts. The old bot runs
+until the new release is published. Then it is stopped, and the new one has to become ready
+as after an install.
+
+- **If the new bot does not become ready, the old one is not started automatically.** The
+  command fails, and the new bot may keep running without its boot link. After a reboot no
+  bot runs. Run `recover`: it brings the old bot back.
+- Use the same version of the command for `recover` as for the failed `update` or `rollback`.
+  A version with another unit template refuses with `SERVICE_UNSUPPORTED` and changes nothing.
+- A stopped, failed or edited bot is refused before anything is written. So is a release
+  number that is not higher than the installed one, or that is lower than
+  `highestReservedSequence` in the file described below.
+- Do not delete the unit file or the folder `/etc/systemd/system/multi-user.target.wants`
+  while an `update` or `rollback` is open. `recover` then refuses with `SERVICE_STALE`, and
+  there is no supported repair.
+- Both requests need `acceptServiceDisruption: true`, and an update needs the same kind of
+  `source` as an install.
+- The values for `expected` are in `/var/lib/gjc-remote/service-control/manifest/bot/`. Take
+  `serviceGeneration`, `resourceProof` and, as `currentManifestFingerprint`, the
+  `manifestFingerprint` of `current.json`. An update also needs `applicationSequenceFloor`,
+  the `committedSequence` described below. A rollback needs `predecessorManifestFingerprint`
+  instead, the `applicationManifestFingerprint` of `previous.json`.
+
+`recover` also gives up an `update` or `rollback` that was interrupted or failed. **This stops a
+new bot that already works, if its records were not written yet**, and starts the old one. It
+checks that the old bot runs, not that its hosts are connected. If the old bot was never
+stopped, it is left alone. Only if the new records were being written is the operation finished
+and the new bot kept. The same `update` can be repeated. If the new release was published
+already, it stays, and `committedSequence` is higher than before: read it again for the new
+request, otherwise the answer is `SERVICE_STALE`.
+
 `recover` finishes an `uninstall` that was interrupted, and gives up an `install` that was
 interrupted or failed. In both cases it stops the bot if it runs, also after a reboot, and
 removes it. **This includes a bot that already works but whose install did not finish.** Only
@@ -190,8 +221,8 @@ Replace `<roles>` with the same `roles` object as for `install`:
   `writes: 0` and `ambiguous: false`.
   Otherwise, or if `recover` itself was interrupted, read the values again and repeat it.
 - `SERVICE_STALE`: the values are old, or the unit, link, drop-in or process does not match
-  the installation. A bot that runs without its unit file is refused too. Stop it with
-  `systemctl stop gjc-remote-bot.service` and repeat. If only the boot link
+  the installation. A bot that runs without its unit file is refused too. After an `install`
+  or `uninstall`, stop it with `systemctl stop gjc-remote-bot.service` and repeat. If only the boot link
   `/etc/systemd/system/multi-user.target.wants/gjc-remote-bot.service` is left without the
   unit file, remove that link as well.
 - `SERVICE_TREE_AMBIGUOUS`: a process could not be read completely, for example because it
@@ -216,6 +247,13 @@ Known limits of the implementation:
   the signed `v0.4.0-rc.16` release took about 17 minutes in a WSL2 guest.
 - After an interrupted `install` the bot may still be running until `recover` is run. Its
   staged files are not deleted.
+- The journal of the bot is never shortened, and every `update` and `rollback` reads it many
+  times, so each one is slower than the one before. The last steps have to end within 60
+  seconds after the start of the new bot, and up to 50 of them may pass until it is ready. In
+  an in-memory test these steps took 4 seconds for the third operation and 11 seconds for the
+  seventh. From about then on, a bot that becomes ready late can fail its update. Repeating
+  does not help, because a failure and `recover` also make the journal longer. This has not
+  been measured on a host.
 - An `install` that ended while it created the protected store leaves
   `SERVICE_MANUAL_CLEANUP` without a journal entry. `recover` cannot settle that, and there is
   no supported repair yet.

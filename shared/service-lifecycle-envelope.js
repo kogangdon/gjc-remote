@@ -653,8 +653,8 @@ export function validateServiceTransaction(transaction) {
   // A first install starts the journal or follows a withdrawn one. The store checks which.
   const startsJournal = firstInstallRecord && (packageInstall || transaction.previousJournalFingerprint === null);
   if (startsJournal ? transaction.previousJournalFingerprint !== null : !isHex64(transaction.previousJournalFingerprint)) fail("transaction journal chain");
-  // Only an install without a predecessor can be given up: nothing is left to restore.
-  if (transaction.phase === "withdrawn" && (packageInstall || !installing || transaction.substep !== "observed")) fail("withdrawn transaction");
+  // A withdrawn install left nothing. A withdrawn update or rollback left the old installation.
+  if (transaction.phase === "withdrawn" && (packageInstall || uninstalling || transaction.substep !== "observed")) fail("withdrawn transaction");
   if (serviceTransactionFingerprint(transaction) !== transaction.transactionFingerprint) fail("service transaction fingerprint");
   return transaction;
 }

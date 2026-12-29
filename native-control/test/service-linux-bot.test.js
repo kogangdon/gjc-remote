@@ -17,8 +17,8 @@ import { checkLinuxBotEnvironment } from '../src/service-linux-bot-preflight.js'
 import { createLinuxBotReadinessObserver } from '../src/service-linux-bot-readiness.js';
 import { baseClock, bootId, roles } from '../test-fixtures/service-linux-model.mjs';
 import {
-  BOT_ENVIRONMENT, botConfiguration, botEvent, botInstallationSlot, botInstallRequest, botRecoverRequest, botStatusRequest, botUninstallRequest,
-  createBotModel, environmentText, Systemd255Bot,
+  BOT_ENVIRONMENT, botConfiguration, botEvent, botInstallationSlot, botInstallRequest, botRecoverRequest, botRollbackRequest,
+  botStatusRequest, botUninstallRequest, botUpdateRequest, createBotModel, environmentText, Systemd255Bot,
 } from '../test-fixtures/service-linux-bot-model.mjs';
 import { createPinnedDeploymentInstallation } from '../test-fixtures/pinned-deployment-installation.mjs';
 import { buildSignedRelease } from '../test-fixtures/service-release-model.mjs';
@@ -867,7 +867,7 @@ test('the bot host needs every authority and a bot target', async () => {
   assert.equal(model.steps.length, 0);
 });
 
-test('the real service command installs, uninstalls and recovers a bot from a filled slot', {
+test('the real service command installs, updates, rolls back, uninstalls and recovers a bot from a filled slot', {
   skip: process.platform !== 'linux' || process.arch !== 'x64' ? 'the entrypoint offers the slot only on Linux x64' : false,
 }, async () => {
   const lastEntry = (model) => {
@@ -949,6 +949,29 @@ test('the real service command installs, uninstalls and recovers a bot from a fi
       [0, 'ok', entry.transactionId]);
     assert.equal(createBotModel(release, readFileSync(statePath)).systemd.phase(), 'absent');
     assert.deepEqual(observed(), ['absent', 'missing']);
+    writeFileSync(statePath, complete);
+
+    // An update that failed in its trial is given up by the recover command. Then it succeeds,
+    // and the rollback brings the first release back.
+    const newer = buildSignedRelease(installation, { applicationSequence: 2, additionalPayloadEntries: 1 });
+    writeFileSync(releasePath, serialize(newer));
+    const current = () => records(createBotModel(release, readFileSync(statePath)));
+    const waiting = createBotModel(newer, complete);
+    waiting.systemd.log = () => [];
+    await assert.rejects(run(waiting, 'update', botUpdateRequest(manifest.value, floor, newer)), { code: 'SERVICE_STARTUP_TIMEOUT' });
+    writeFileSync(statePath, waiting.save());
+    const given = command('recover', botRecoverRequest(lastEntry(createBotModel(release, readFileSync(statePath)))));
+    assert.deepEqual([given.status, given.receipt.status], [0, 'ok']);
+    assert.deepEqual([current().manifest.value.manifestFingerprint, current().floor], [manifest.value.manifestFingerprint, 2]);
+    assert.deepEqual(observed(), ['owned', 'running']);
+    const updated = command('update', botUpdateRequest(manifest.value, 2, newer));
+    assert.deepEqual([updated.status, updated.receipt.status, updated.receipt.receipt.serviceGeneration], [0, 'ok', 2]);
+    assert.deepEqual(observed(), ['owned', 'running']);
+    const back = command('rollback', botRollbackRequest(current().manifest.value, manifest.value.applicationManifestFingerprint));
+    assert.deepEqual([back.status, back.receipt.status, back.receipt.receipt.serviceGeneration], [0, 'ok', 3]);
+    assert.equal(current().manifest.value.applicationManifestFingerprint, manifest.value.applicationManifestFingerprint);
+    assert.deepEqual(observed(), ['owned', 'running']);
+    writeFileSync(releasePath, serialize(release));
     writeFileSync(statePath, complete);
 
     const removed = command('uninstall', botUninstallRequest(manifest.value, floor));

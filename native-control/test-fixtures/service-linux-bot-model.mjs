@@ -159,8 +159,8 @@ export class Systemd255Bot extends FakeLinuxNative {
       KillSignal: '15', StartLimitIntervalUSec: '10min', NRestarts: String(this.restarts),
       Requires: 'sysinit.target system.slice', Conflicts: 'shutdown.target',
       After: '-.mount basic.target network-online.target sysinit.target system.slice systemd-journald.socket',
-      Before: enabled ? 'multi-user.target shutdown.target' : 'shutdown.target',
-      WantedBy: enabled ? 'multi-user.target' : '',
+      Before: this.linkLoaded ? 'multi-user.target shutdown.target' : 'shutdown.target',
+      WantedBy: this.linkLoaded ? 'multi-user.target' : '',
       UID: live ? roles.bot.value.slice(4) : '[not set]', ControlGroup: live ? `/system.slice/${BOT_UNIT}` : '',
       ConditionResult: ran ? 'yes' : 'no', AssertResult: ran ? 'yes' : 'no',
       ConditionTimestampMonotonic: ran ? '1500000' : '0', AssertTimestampMonotonic: ran ? '1500001' : '0',
@@ -178,11 +178,6 @@ export class Systemd255Bot extends FakeLinuxNative {
     }
     this.change?.(base);
     return base;
-  }
-
-  load() {
-    this.loaded = this.unit() ?? this.loaded;
-    this.linkLoaded = this.mapFor().has('enablement-link');
   }
 
   endProcess() {
@@ -204,8 +199,14 @@ export class Systemd255Bot extends FakeLinuxNative {
     if (!startWaits) this.runWaitingStart();
   }
 
+  // A process keeps the command it was started with, also after a reload.
+  begin() {
+    super.invoke(['/usr/bin/systemctl', 'start', BOT_UNIT]);
+    if (this.process !== null) this.process.launch = /^ExecStart=(.*)$/m.exec(this.loaded ?? this.unit() ?? '')?.[1] ?? null;
+  }
+
   runWaitingStart() {
-    if (this.startWaits && this.loaded !== null) super.invoke(['/usr/bin/systemctl', 'start', BOT_UNIT]);
+    if (this.startWaits && this.loaded !== null) this.begin();
     this.startWaits = false;
   }
 
@@ -243,19 +244,18 @@ export class Systemd255Bot extends FakeLinuxNative {
         return { code: 1, stdout: '', stderr: `Unit ${BOT_UNIT} not loaded.\n`, writes: 1 };
       }
       this.stopState = 'inactive';
-      // Without a boot link, the reset forgets the run and loads a changed unit file.
-      if (!this.mapFor().has('enablement-link')) {
-        this.stopped = null;
-        this.load();
-      }
+      // Unless systemd has loaded a boot link, the reset forgets the run and loads a changed
+      // unit file. The link on the disk does not matter here.
+      if (!this.linkLoaded) Object.assign(this, { stopped: null, loaded: this.unit() ?? this.loaded });
     } else if (action === 'stop') {
       // Without a boot link, a stop also loads a changed unit file.
-      if (!this.mapFor().has('enablement-link')) this.load();
+      if (!this.linkLoaded) this.loaded = this.unit() ?? this.loaded;
       Object.assign(this, { restarting: false, startWaits: false });
       if (this.stopAnswers > 0) this.stopping = true;
       else this.endProcess();
     } else {
-      super.invoke(argv);
+      if (action === 'start') this.begin();
+      else super.invoke(argv);
       if (action === 'daemon-reload') {
         this.loaded = this.unit();
         this.linkLoaded = this.mapFor().has('enablement-link');

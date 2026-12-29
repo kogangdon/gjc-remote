@@ -124,7 +124,7 @@ test("package transactions require exact V3 scope and publication phase evidence
   }
 });
 
-test("only a stock install without a predecessor can be withdrawn, and a new install may follow it", () => {
+test("a stock install, update or rollback can be withdrawn, and a new operation may follow it", () => {
   const fields = packageTransactionFields();
   const prepared = buildServiceTransaction(fields);
   const end = { phase: "withdrawn", substep: "observed", previousJournalFingerprint: prepared.transactionFingerprint };
@@ -155,8 +155,11 @@ test("only a stock install without a predecessor can be withdrawn, and a new ins
       applicationManifestFingerprint: hash("1"), shawlManifestFingerprint: null, serviceGeneration: 2, activation: "enabled",
     }, "linux"),
   };
-  assert.equal(buildServiceTransaction(update).operation, "update");
-  assert.throws(() => buildServiceTransaction({ ...update, phase: "withdrawn", substep: "observed" }), /withdrawn transaction/);
+  for (const operation of ["update", "rollback"]) {
+    const given = buildServiceTransaction({ ...update, operation, phase: "withdrawn", substep: "observed" });
+    assert.deepEqual([given.operation, isServiceTransactionSettled(given)], [operation, true]);
+    assert.throws(() => buildServiceTransaction({ ...update, operation, phase: "withdrawn", substep: "intent" }), /withdrawn transaction/);
+  }
 });
 
 test("fresh V3 journal admits every durable prefix and only complete service controller actions before commit", () => {
