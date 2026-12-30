@@ -13,6 +13,7 @@ import {
   validateServiceTrialBoundary,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { canonicalJsonHash } from '@gjc-remote/shared/strict-json';
+import { createHash } from 'node:crypto';
 
 // Windows Shawl service controller (G003 slices 9-10).  The adapter is deliberately closed:
 // all operating-system interaction is through the injected native facade and
@@ -347,6 +348,32 @@ export function buildWindowsShawlArgv(input) {
   return Object.freeze(argv);
 }
 
+const START_TYPE_CODES = Object.freeze({ auto: 2, demand: 3, disabled: 4 });
+const FAILURE_ACTION_CODES = Object.freeze({ none: 0, restart: 1, reboot: 2, 'run-command': 3 });
+
+// The same value as Win32ServiceConfigFingerprint in addon.cc. Recovery needs it for a
+// service that was left between two recorded configurations.
+export function windowsServiceConfigFingerprint(service) {
+  const hash = createHash('sha256');
+  const field = (value) => {
+    if (value === undefined || value === null) throw new TypeError('invalid Windows service configuration');
+    const bytes = Buffer.from(typeof value === 'boolean' ? (value ? '1' : '0') : String(value), 'utf8');
+    const length = Buffer.alloc(8);
+    length.writeBigUInt64BE(BigInt(bytes.length));
+    hash.update(length).update(bytes);
+  };
+  for (const value of [
+    'gjc-remote/win32-service-config/v1', service.name, service.serviceRole, service.serviceType,
+    START_TYPE_CODES[service.startType], service.errorControl, service.tagId, service.binaryPath, service.loadOrderGroup,
+    ...service.dependencies, service.accountName, service.displayName, service.description, service.delayedAutoStart,
+    service.failureResetPeriod, service.failureRebootMessage, service.failureCommand,
+    ...service.failureActions.flatMap(({ type, delayMs }) => [FAILURE_ACTION_CODES[type], delayMs]),
+    service.failureActionsOnNonCrashFailures, service.serviceSidType, ...service.requiredPrivileges,
+    service.triggerCount, service.preshutdownTimeout, service.securitySha256,
+  ]) field(value);
+  return hash.digest('hex');
+}
+
 export function windowsServiceResourceFingerprint(descriptor) {
   if (!plain(descriptor)) throw new TypeError('invalid Windows resource descriptor');
   // The platform resource CAS covers immutable SCM configuration only.  SCM
@@ -372,7 +399,34 @@ function validateConfiguration(configuration, component) {
   return true;
 }
 
-function validateSnapshot(snapshot, op) {
+/** The arguments of a serialized service command line, or null if it is not one. */
+export function parseWindowsCommandLine(binaryPath) {
+  if (typeof binaryPath !== 'string' || binaryPath.length === 0) return null;
+  const args = []; let index = 0;
+  while (index < binaryPath.length) {
+    while (index < binaryPath.length && /\s/.test(binaryPath[index])) index += 1;
+    if (index >= binaryPath.length) break;
+    if (binaryPath[index] !== '"') return null;
+    index += 1; let value = '';
+    while (index < binaryPath.length) {
+      let slashes = 0;
+      while (index < binaryPath.length && binaryPath[index] === '\\') { slashes += 1; index += 1; }
+      if (index < binaryPath.length && binaryPath[index] === '"') {
+        value += '\\'.repeat(Math.floor(slashes / 2));
+        if (slashes % 2 === 1) { value += '"'; index += 1; continue; }
+        index += 1; break;
+      }
+      value += '\\'.repeat(slashes);
+      if (index >= binaryPath.length) return null;
+      value += binaryPath[index++];
+    }
+    if (index > binaryPath.length || (index === binaryPath.length && binaryPath[index - 1] !== '"')) return null;
+    args.push(value);
+  }
+  return args;
+}
+
+export function validateWindowsServiceSnapshot(snapshot, op) {
   // snapshot schema is intentionally closed; native additions must be reviewed
   if (!exact(snapshot, SNAPSHOT_KEYS) || !exact(snapshot.runtime, RUNTIME_KEYS) ||
       typeof snapshot.name !== 'string' || typeof snapshot.serviceRole !== 'string' ||
@@ -733,7 +787,7 @@ export function createWindowsServiceController(options) {
     releaseObserver();
     fail('SERVICE_PENDING', operation, serviceControllerWrites, true, 'log-cursor-invalid');
   }
-  function query(service, operation) { if (service === null) return null; return validateSnapshot(nativeCall('query_win32_service', service), operation); }
+  function query(service, operation) { if (service === null) return null; return validateWindowsServiceSnapshot(nativeCall('query_win32_service', service), operation); }
   function expectedBinary(entrypointPath) {
     if (entrypointPath !== launch.entrypointPath) return null;
     return serializeWindowsCommandLine(buildWindowsShawlArgv({ component, serviceKey, launch }));
@@ -764,29 +818,7 @@ export function createWindowsServiceController(options) {
   // resource CAS together bind the observed path to exactly one declared
   // transaction release.
   function commandLineEntrypoint(binaryPath) {
-    if (typeof binaryPath !== 'string' || binaryPath.length === 0) return null;
-    const args = []; let index = 0;
-    while (index < binaryPath.length) {
-      while (index < binaryPath.length && /\s/.test(binaryPath[index])) index += 1;
-      if (index >= binaryPath.length) break;
-      if (binaryPath[index] !== '"') return null;
-      index += 1; let value = '';
-      while (index < binaryPath.length) {
-        let slashes = 0;
-        while (index < binaryPath.length && binaryPath[index] === '\\') { slashes += 1; index += 1; }
-        if (index < binaryPath.length && binaryPath[index] === '"') {
-          value += '\\'.repeat(Math.floor(slashes / 2));
-          if (slashes % 2 === 1) { value += '"'; index += 1; continue; }
-          index += 1; break;
-        }
-        value += '\\'.repeat(slashes);
-        if (index >= binaryPath.length) return null;
-        value += binaryPath[index++];
-      }
-      if (index > binaryPath.length || (index === binaryPath.length && binaryPath[index - 1] !== '"')) return null;
-      args.push(value);
-    }
-    const entrypointPath = args.at(-1);
+    const entrypointPath = parseWindowsCommandLine(binaryPath)?.at(-1);
     return validPath(entrypointPath) ? entrypointPath : null;
   }
   function deriveReleaseBinding(transaction, snapshot, operation) {

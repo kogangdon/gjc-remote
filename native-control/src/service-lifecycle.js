@@ -2067,6 +2067,14 @@ export class ServiceLifecycle {
     }
     append('committed', 'observed');
   }
+  // What the trial left. On Windows the startup proof names the boundary, so it goes first.
+  #removeTrialRecords(session, head) {
+    const startup = required(session, 'readStartupProof', 'read_startup_proof');
+    if (startup.present) required(session, 'removeStartupProof', 'remove_startup_proof', startup);
+    if (head.platform !== 'win32') return;
+    const boundary = required(session, 'readTrialBoundary', 'read_trial_boundary');
+    if (boundary.present) required(session, 'removeTrialBoundary', 'remove_trial_boundary', boundary);
+  }
   // Gives an unfinished first install up. The published release and its number stay, so the
   // same release can be installed again.
   async #withdrawInstall(session, head, append, resource, { absent, present }) {
@@ -2075,9 +2083,10 @@ export class ServiceLifecycle {
       append('stopping', 'intent');
       await resource.stop();
     }
-    if (!absent) resource.remove();
-    const startup = required(session, 'readStartupProof', 'read_startup_proof');
-    if (startup.present) required(session, 'removeStartupProof', 'remove_startup_proof', startup);
+    // A stopped Windows service names no process. The next recover needs this record.
+    if (head.platform === 'win32') append('quiescent', 'observed');
+    if (!absent) await resource.remove();
+    this.#removeTrialRecords(session, head);
     this.#removePair(session, 'current');
     const references = required(session, 'readReferences', 'read_references');
     if (references.present && references.value.provisional !== null) {
@@ -2143,10 +2152,18 @@ export class ServiceLifecycle {
     // running bot can be the new one, also under the old unit.
     if (replaced || unit !== 'old' || !linked || !running) {
       append('stopping', 'intent');
-      await resource.restore();
+      if (head.platform === 'win32') {
+        await resource.stop();
+        append('quiescent', 'observed');
+        // The recorded end replaces the boundary as a proof, and the store removes a boundary
+        // only here, not after the next `stopping`.
+        this.#removeTrialRecords(session, head);
+      }
+      // The Windows service has to be stopped again if this process ends after the start. The
+      // Linux resource needs no record: systemd shows every process of the unit.
+      await resource.restore(() => append('stopping', 'intent'));
     }
-    const startup = required(session, 'readStartupProof', 'read_startup_proof');
-    if (startup.present) required(session, 'removeStartupProof', 'remove_startup_proof', startup);
+    this.#removeTrialRecords(session, head);
     const references = required(session, 'readReferences', 'read_references');
     if (references.value?.provisional) {
       const { schemaVersion, kind, referenceRecordFingerprint, ...fields } = references.value;
@@ -2196,7 +2213,12 @@ export class ServiceLifecycle {
             reference.current?.transactionId !== committed?.transactionId ||
             application?.manifestFingerprint !== head.old.applicationManifestFingerprint)) fail('SERVICE_STALE', 'recover');
       }
-      resource = await this.#options.interruptedResource({ session, transaction: head, finishing });
+      // Recorded before the first change of the link or the unit. A Windows service is
+      // stopped before it is changed, and Windows may have started it again since.
+      const begun = platform === 'win32' ? 'stopping' : 'resource-published';
+      const replaced = replacing && journal.entries.some((entry) => entry.transactionId === head.transactionId && entry.phase === begun);
+      resource = await this.#options.interruptedResource({ session, transaction: head, finishing, replaced,
+        installed: () => authenticatedOldRelease(session, required(session, 'readManifest', 'read_manifest', 'current'), platform, 'recover') });
       const observed = resource.observe();
       const { absent, present, unit, linked } = observed;
       if (finishing && (unit !== 'final' || !linked)) fail('SERVICE_STALE', 'recover');
@@ -2211,11 +2233,7 @@ export class ServiceLifecycle {
       if (finishing && installing) this.#finishInstall(session, head, append);
       else if (finishing) this.#finishReplacement(session, head, append, pairs);
       else if (installing) await this.#withdrawInstall(session, head, append, resource, { absent, present });
-      else if (replacing) {
-        // Recorded before the first change of the link or the unit.
-        const replaced = journal.entries.some((entry) => entry.transactionId === head.transactionId && entry.phase === 'resource-published');
-        await this.#restoreReplaced(session, head, append, resource, observed, replaced);
-      }
+      else if (replacing) await this.#restoreReplaced(session, head, append, resource, observed, replaced);
       else if (!released) {
         if (present) {
           append('stopping', 'intent');
@@ -2227,16 +2245,18 @@ export class ServiceLifecycle {
           append('tombstoned', 'intent');
           const { transactionFingerprint } = required(session, 'readJournal', 'read_service_journal').entries.at(-1);
           const { floor } = required(session, 'readApplicationFloor', 'read_application_floor');
+          const shawl = platform === 'win32' ? required(session, 'readShawlFloor', 'read_shawl_floor').floor : null;
           required(session, 'publishTombstone', 'publish_tombstone', buildServiceTombstone({
             component: head.component, serviceKey: head.serviceKey, platform, architecture, serviceGeneration: head.serviceGeneration,
             transactionId: head.transactionId, transactionFingerprint, resourceProof: head.old.resourceProof,
-            currentManifestFingerprint: head.old.manifestFingerprint, applicationSequenceFloor: floor.committedSequence, shawlSequenceFloor: null,
+            currentManifestFingerprint: head.old.manifestFingerprint, applicationSequenceFloor: floor.committedSequence,
+            shawlSequenceFloor: shawl?.committedSequence ?? null,
           }), tombstone);
           append('tombstoned', 'observed');
         }
         if (!absent) {
           append('resource-removed', 'intent');
-          resource.remove();
+          await resource.remove();
         }
         append('resource-removed', 'observed');
         const startup = required(session, 'readStartupProof', 'read_startup_proof');

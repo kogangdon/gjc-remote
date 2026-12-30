@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { windowsServiceConfigFingerprint } from '../src/service-windows.js';
 
 const require = createRequire(import.meta.url);
 const fixture = fileURLToPath(new URL('../test-fixtures/windows-service-addon.cc', import.meta.url));
@@ -81,6 +82,7 @@ test('native Windows service configuration and stop over an in-memory service ma
       for (const key of Object.keys(planned)) {
         if (!['component', 'serviceKey', 'runtimeFingerprint'].includes(key)) assert.deepEqual(service[key], planned[key], key);
       }
+      assert.equal(windowsServiceConfigFingerprint(service), service.configFingerprint);
       assert.equal(service.preshutdownTimeout, 180_000);
       assert.equal(service.accountMatchesRole, true);
     });
@@ -118,6 +120,11 @@ test('native Windows service configuration and stop over an in-memory service ma
     const planned = native.plan(roles, application, 'trial');
     assert.equal(call('setFailureActions', handle, 'restart-3x-10s').writes, 1);
     assert.deepEqual([native.query(handle).failureActions.length, native.query(handle).failureResetPeriod], [4, 600]);
+    // Recovery calculates this value for a service between two recorded configurations.
+    for (const startType of ['auto', 'disabled', 'demand']) {
+      call('setStartType', handle, startType);
+      assert.equal(windowsServiceConfigFingerprint(native.query(handle)), native.query(handle).configFingerprint, startType);
+    }
     assert.equal(call('setFailureActions', handle, 'none').writes, 1);
     for (const key of ['failureActions', 'failureResetPeriod', 'failurePolicy', 'configFingerprint']) {
       assert.deepEqual(native.query(handle)[key], planned[key], key);

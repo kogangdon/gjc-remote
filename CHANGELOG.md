@@ -7,12 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Windows install, status and uninstall
+### Windows service lifecycle
 
-- The Windows service host can update a running service and roll it back in a test
-  composition. The command still refuses both until `recover` can settle an interrupted one.
+- The Windows command supports `update` and `rollback` of a running service, and `recover`
+  settles an interrupted install, update, rollback or uninstall. A stopped service can need
+  a restart of the computer first. None of this has run against a real service manager.
 - Bot and daemon can be installed on the same Windows host from the same release.
-- Native fixes for the coming service update: restart actions can be cleared, and a
+- Native fixes for the service update: restart actions can be cleared, and a
   corrected clock no longer looks like a restart of the computer. Both need a new native build.
 - Every Windows service install was refused after the release was published. Fixed
   together with the defects behind it: two unrelated configuration fingerprints were
@@ -35,7 +36,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   published files behind.
 - Tested only with a fake SCM. The native changes need a new signed build, and three
   steps of an install are still open (see `docs/deployment/platforms/windows.md`).
-  `update` is still refused.
 
 ### Linux bot install and uninstall, not available yet
 
