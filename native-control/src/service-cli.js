@@ -31,7 +31,7 @@ const ERROR_MESSAGES = Object.freeze({
   SERVICE_MANUAL_CLEANUP: 'service requires manual cleanup',
   SERVICE_ACCESS_DENIED: 'service access denied',
   SERVICE_ABORTED: 'service operation aborted',
-  SERVICE_OUTPUT_LIMIT: 'service receipt exceeds its size limit',
+  SERVICE_OUTPUT_LIMIT: 'service data exceeds its size limit',
   SERVICE_IO_FAILED: 'service operation failed',
   SERVICE_FAILED: 'service operation failed',
 });

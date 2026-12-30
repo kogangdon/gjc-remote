@@ -209,7 +209,6 @@ function modeledSession(release, prepared, {
   const readApplicationPublication = (input) => {
     assert.deepEqual(Object.keys(input), ['manifest']);
     const { manifest } = input;
-    assert.equal(release.platform, 'linux');
     installation.provenance.assertPinnedDeploymentManifest(manifest, 'application');
     assert.deepEqual(manifest, release.application);
     state.applicationPublicationReads.push(manifest);
@@ -230,6 +229,12 @@ function modeledSession(release, prepared, {
     assert.deepEqual(slot.artifacts.find((artifact) => artifact.artifactKind === 'application'), binding);
     const publication = observeProtectedApplication(protectedApplication, manifest, prepared.component);
     return mutateApplicationPublication === null ? publication : mutateApplicationPublication(publication);
+  };
+  const readShawlPublication = (input) => {
+    assert.deepEqual(Object.keys(input), ['manifest']);
+    installation.provenance.assertPinnedDeploymentManifest(input.manifest, 'shawl');
+    assert.deepEqual(input.manifest, release.shawl);
+    return null;
   };
   const planArtifactLocation = ({ purpose, manifest, relativePath }) => {
     installation.provenance.assertPinnedDeploymentManifest(manifest, purpose);
@@ -539,6 +544,7 @@ function modeledSession(release, prepared, {
     platform: release.platform,
     architecture: release.architecture,
     planArtifactLocation,
+    readApplicationPublication,
     retainDeploymentEnvelope,
     reserveApplicationSequence: (input) => reservePurpose('application', input),
     openArtifactAccess,
@@ -551,8 +557,7 @@ function modeledSession(release, prepared, {
   if (release.platform === 'win32') {
     session.reserveShawlSequence = (input) => reservePurpose('shawl', input);
     session.commitShawlSequence = (input) => commitPurpose('shawl', input);
-  } else {
-    session.readApplicationPublication = readApplicationPublication;
+    session.readShawlPublication = readShawlPublication;
   }
   Object.defineProperty(session, 'writes', {
     enumerable: true,
@@ -1336,8 +1341,8 @@ test('modeled composition: Windows retains both envelopes before either floor an
   const read = await harness.acquisition.readManifests();
   assert.equal(read.application.kind, 'application-deployment-manifest');
   assert.equal(read.shawl.kind, 'shawl-deployment-manifest');
-  assert.equal(Object.hasOwn(read, 'applicationPublication'), false);
-  assert.deepEqual(harness.session.controls.state.applicationPublicationReads, []);
+  assert.deepEqual([read.applicationPublication, read.shawlPublication], [null, null]);
+  assert.deepEqual(harness.session.controls.state.applicationPublicationReads, [read.application]);
   assert.equal(
     installation.provenance.assertPinnedDeploymentManifest(read.shawl, 'shawl'),
     read.shawl,
@@ -1367,7 +1372,11 @@ test('modeled composition: Windows retains both envelopes before either floor an
   });
   assert.equal(reserve.application.purpose, 'application');
   assert.equal(reserve.shawl.purpose, 'shawl');
-  assert.deepEqual(harness.session.controls.state.log, [
+  // Every location is planned before the first write.
+  const { log: steps } = harness.session.controls.state;
+  const firstWrite = steps.findIndex((entry) => !entry.startsWith('plan:'));
+  assert.ok(firstWrite > 0);
+  assert.deepEqual(steps.slice(firstWrite), [
     'retain:application',
     'retain:shawl',
     'reserve:application',
@@ -1508,12 +1517,14 @@ test('Windows acquisition refuses altered path intents and publication evidence 
     await t.test(name, async () => {
       const harness = createHarness(buildRelease({ platform: 'win32' }), options);
       try {
-        await reserveAndJournal(harness);
+        if (publicationOccurred) await reserveAndJournal(harness);
         await assert.rejects(
-          harness.acquisition.publish({ transaction: harness.reserved }),
-          acquisitionError('SERVICE_ACQUISITION_NATIVE_METADATA_INVALID', 'publish_service_acquisition'),
+          publicationOccurred ? harness.acquisition.publish({ transaction: harness.reserved }) : harness.acquisition.readManifests(),
+          acquisitionError('SERVICE_ACQUISITION_NATIVE_METADATA_INVALID',
+            publicationOccurred ? 'publish_service_acquisition' : 'read_service_acquisition_manifests'),
         );
         const { state } = harness.session.controls;
+        assert.equal(state.log.some((entry) => entry.startsWith('reserve:')), publicationOccurred);
         assert.equal(state.log.includes('publish:application'), publicationOccurred);
         assert.equal(state.log.some((entry) => entry.startsWith('commit:')), false);
         assert.equal(state.borrowed, 0);
@@ -2345,7 +2356,7 @@ test('phase, tuple, one-use and closed-state guards fail before new source or ro
       currentApplicationSequence: 0,
       currentShawlSequence: null,
     }), acquisitionError('SERVICE_ACQUISITION_INVALID', 'reserve_service_acquisition', 2));
-    assert.equal(windows.session.controls.state.log.length, 0);
+    assert.deepEqual(windows.session.controls.state.log.filter((entry) => !entry.startsWith('plan:')), []);
     await windows.acquisition.close();
   });
 

@@ -1277,6 +1277,29 @@ set/query the bounded three-at-10-seconds wrapper failure actions with a
 the boot-activation linearization point. Shawl child restart, SCM wrapper
 restart, reboot activation, clean exit, and intentional stop remain distinct.
 
+A Windows update or rollback replaces a running service in this order. The command refuses
+both with `SERVICE_UNSUPPORTED` until `recover` can settle an interrupted one.
+
+- **Before the first write:** the numbers of application and Shawl are compared with their
+  floors, the service has to run as recorded, and the installed release is verified. The
+  recorded configuration of the old service must be reproducible from its release and the
+  present `.env`, runtime and scope catalog. Otherwise nothing could bring it back.
+- **Native module:** each release is verified by its own signature, so two releases may have
+  different native builds. Signature, package, manifest, trust file and addon of the
+  installed release are compared with its signed inventory, also in the copy below
+  `node_modules` that the service loads. Contract version, revision and path must be equal.
+  A controller with another list of native capabilities refuses an earlier installation.
+- **Directly before the stop**, the same configuration is read and planned again, and the log
+  observer is opened once with the new launch. A change on the way refuses while the old
+  service still runs.
+- **The old service stops with its own configuration.** Only then is it replaced. If it had
+  to be terminated, or ended without reporting its stop (exit code 1067), the operation ends
+  there with `SERVICE_PENDING` and the old configuration, because Windows may restart such a
+  service by itself.
+- **Published directories are used again** only if a committed reference or the committed
+  sequence of a withdrawn transaction names their exact identity. Every release brings the
+  same Shawl executable with another manifest, so that manifest may differ.
+
 The records and the native answers have these limits. **None of this has run
 against a real SCM yet.**
 
@@ -1289,10 +1312,10 @@ against a real SCM yet.**
   are different values and are never compared. The platform resource fingerprint
   covers the effective configuration, because it contains the complete launch
   command line.
-- The boundary is bound to the latest transaction. An uninstall therefore removes
-  the startup proof and then the boundary directly before `prepared`, after it has
-  checked that the recorded service is installed, unchanged and running. A failure
-  in between leaves the service running and the uninstall repeatable, but `status`
+- The boundary is bound to the latest transaction. An update, rollback or uninstall
+  therefore removes the startup proof and then the boundary directly before `prepared`,
+  after it has checked that the recorded service is installed, unchanged and running. A
+  failure in between leaves the service running and the operation repeatable, but `status`
   then reports no startup evidence.
 - The native process tree cannot be read for a root that has exited. Quiescence is
   proved by reading every process captured before the stop again: each PID must be

@@ -166,7 +166,7 @@ export async function createPinnedDeploymentInstallation({
       ...(includeReleaseBuilder ? ['service-sdk-contract.js', 'service-production-closure.js', 'service-bootstrap-policy.js'] : []),
       ...(includeStore || includeAcquisition || includeReleaseBuilder ? ['service-archive.js'] : []),
       ...(includeAcquisition ? ['service-acquisition.js'] : []),
-      ...(includeNativeProvenance
+      ...(includeStore || includeNativeProvenance
         ? ['capabilities.js', 'native-provenance.js']
         : []),
     ]) {

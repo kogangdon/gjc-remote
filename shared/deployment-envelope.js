@@ -655,10 +655,8 @@ export function assertReleaseTransitionCompatible({ current, candidate, predeces
   for (const domain of FORMAT_DOMAINS[component]) {
     validateSortedUniqueStrings(observedRetainedFormats[domain], `${domain} observed formats`, (value) => FORMAT_ID.test(value), DEPLOYMENT_ENVELOPE_LIMITS.formatsPerDomain, true);
   }
-  // A live host must still refuse a different image unless both publications
-  // have been authenticated under its own retained service locks.
-  if (current.nativeControl.manifestFingerprint !== candidate.nativeControl.manifestFingerprint ||
-      current.nativeControl.manifestFingerprint !== predecessor.nativeControl.manifestFingerprint) fail("transition nativeControl contract");
+  // The native builds may differ. The caller has to verify each of them by the signature of
+  // its own release; the ABI and the manifest location were compared above.
   compareRole(current, candidate, predecessor, component, observedRetainedFormats);
   if (component === "daemon" && current.compatibility.roles.daemon.sdkExternalStateContractFingerprint !== sdkExternalStateContractFingerprint) {
     fail("SDK external-state contract mismatch");

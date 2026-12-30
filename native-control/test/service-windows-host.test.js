@@ -3,6 +3,7 @@ import test from 'node:test';
 import dotenv from 'dotenv';
 import {
   WindowsHostRefusal,
+  createWindowsHostOperation,
   createWindowsHostOperationFactory,
   deriveWindowsServiceLaunch,
 } from '../src/service-windows-host.js';
@@ -100,6 +101,7 @@ function harness({ component = 'bot', env = 'DISCORD_TOKEN=secret\n', bunfig = '
     createServiceController: (options) => {
       serviceControllers.push(options);
       return {
+        checkLaunch: async () => { calls.push(['check', options.launch.entrypointPath]); },
         planResource: ({ phase, applicationManifestFingerprint }) => Object.freeze({
           resourceFingerprint: hex(phase === 'trial' ? '1' : '2'),
           resourceDescriptor: Object.freeze({ phase, applicationManifestFingerprint }),
@@ -362,6 +364,39 @@ test('update checks the candidate against the authenticated current release and 
     'SERVICE_INVALID', 'compatibility-operation');
   await refusal((async () => options.createWindowsServiceController({ session: session('other'), request: h.request, release }))(),
     'SERVICE_INVALID', 'service-key');
+});
+
+test('a replacement is checked with the cached authority first and with a new one before the stop', async () => {
+  const h = harness();
+  const operation = h.create();
+  await operation.effectiveConfigPreflight(context(h, 'update'));
+  const options = operation.lifecycleOptions(context(h, 'update'));
+  const installed = { ...releaseFor('bot'), entrypointPath: 'C:\\ProgramData\\GJC\\app\\releases\\r0\\bot\\src\\bot.js' };
+  const input = { session: session('bot', botConfiguration), request: h.request, release: releaseFor('bot'), installed,
+    expected: { installed: hex('2'), trial: hex('1'), final: hex('2') } };
+  const reads = () => h.fake.calls.filter(([kind]) => kind === 'read').length;
+  await options.checkReplacement({ ...input, stopping: false });
+  const cached = reads();
+  await options.checkReplacement({ ...input, stopping: false });
+  assert.equal(reads(), cached);
+  await options.checkReplacement({ ...input, stopping: true });
+  assert.equal(reads(), cached + 1);
+  // The old launch has to be usable before the first write, the new one before the stop.
+  assert.deepEqual(h.calls, [['check', installed.entrypointPath], ['check', installed.entrypointPath], ['check', input.release.entrypointPath]]);
+  for (const key of ['installed', 'trial', 'final']) {
+    await refusal(options.checkReplacement({ ...input, stopping: true, expected: { ...input.expected, [key]: hex('3') } }),
+      'SERVICE_STALE', 'configuration-drift');
+  }
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.fake.openHandles(), 0);
+});
+
+test('the Windows command refuses update and rollback before it reads the host', async () => {
+  for (const name of ['update', 'rollback']) {
+    const operation = createWindowsHostOperation();
+    await refusal(operation.effectiveConfigPreflight(context(harness(), name)), 'SERVICE_UNSUPPORTED', 'recovery-unavailable');
+    operation.close();
+  }
 });
 
 test('retained operations derive configuration from the current service manifest and refuse drift', async () => {

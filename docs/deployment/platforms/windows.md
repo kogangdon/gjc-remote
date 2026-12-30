@@ -309,10 +309,19 @@ real SCM.**
   - Reading the owner of the service process needs `SeDebugPrivilege` when another
     account runs it. The installer does not enable that privilege.
   - The management account may have no read access to the log files that Shawl creates.
-- `update` is refused. When the Shawl release is unchanged this happens before any
-  write. With another Shawl release it is refused later and needs manual cleanup, so
-  do not run it. `rollback` and `recover` are not verified.
-- Install only one component per host. A second one from the same release is refused.
+- `update` and `rollback` are refused with `SERVICE_UNSUPPORTED` before any write. They
+  work in the model described above, but `recover` cannot settle an interrupted one yet.
+  `recover` is not verified for any operation.
+- Use short directories, above all for the daemon. Its registered command line repeats the
+  working, home and SDK profile directories, and Windows returns at most 8 KB of a service
+  configuration. About 35 characters for their common parent still fit, about 100 do not.
+  A longer registration is refused with `SERVICE_INVALID` before a transaction is opened.
+- Bot and daemon can be installed on one host from the same release. A release with a lower
+  number than the highest one that this host has seen is refused with
+  `RELEASE_SEQUENCE_DOWNGRADE` before a transaction is opened. If the only component of a
+  host was removed, the other one cannot be installed there afterwards.
+- An install that is refused before its transaction can leave an empty store and lock
+  files. Keep them; the install can be repeated.
 - `uninstall` needs a running, unchanged service. A stopped or missing one is refused
   with `SERVICE_STALE`, one with a changed service configuration usually with
   `SERVICE_MANUAL_CLEANUP` (with `SERVICE_STALE` if only its restart actions were
@@ -521,9 +530,12 @@ still valid does not stop `status` or `uninstall`; the service itself refuses it
 next start with `effective-config-drift`.
 Windows `update` re-observes the declared scope and requires the signed
 candidate to read every observed retained format and keep the target, runtime,
-native-control, wire, entrypoint and SDK external-state contracts of the
+wire, entrypoint and SDK external-state contracts of the
 authenticated current release (which stays the rollback predecessor); any
-crossing refuses before any journal, metadata or service write. Bot readiness is listener + Discord
+crossing refuses before any journal, metadata or service write. The native builds may
+differ: each is verified by the signature of its own release, and only the native
+contract version, revision and path have to be equal. The configuration cannot be changed
+by an update, so a changed `.env`, runtime or scope catalog refuses it. Bot readiness is listener + Discord
 login + the exact configured connected-host set/count. Daemon readiness is the
 current exact-target accepted registration. Provider and workspace health
 stay `unknown`.

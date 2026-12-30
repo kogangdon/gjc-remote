@@ -662,6 +662,45 @@ test('job flag alone cannot replace native process-tree proof; force termination
   await assert.rejects(f.serviceController.stopAndQuiesce({ deadlineMs: 1, expectedResourceFingerprint: expected }), (e) => e.code === 'SERVICE_TREE_SURVIVOR' || e.reason === 'tree-overflow' || e.reason === 'tree-survivor');
 });
 
+test('the check of a launch waits for a rotated log and ends at its limit', async () => {
+  const f = fixture();
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  const { writes } = f.serviceController;
+  const opens = () => f.native.calls.filter(([name]) => name === 'open_win32_service_log_observer').length;
+  const open = f.native.open_win32_service_log_observer;
+  let failures = ['SERVICE_OUTPUT_LIMIT', 'SERVICE_PENDING'];
+  f.native.open_win32_service_log_observer = (...args) => {
+    if (failures.length > 0) f.native.fault('open_win32_service_log_observer', { code: failures.shift(), writes: 0 });
+    return open.apply(f.native, args);
+  };
+  const controller = () => createWindowsServiceController({ native: Object.freeze({ ...f.native.facade,
+    open_win32_service_log_observer: (...args) => f.native.open_win32_service_log_observer(...args) }),
+    session: f.session, roles, configuration: botConfiguration, launch: launchFor(), shawl, clock: () => 1_000_000, sleep: async () => {} });
+  await controller().checkLaunch();
+  assert.equal(opens(), 3);
+  failures = Array(100).fill('SERVICE_OUTPUT_LIMIT');
+  await assert.rejects(controller().checkLaunch(), { code: 'SERVICE_OUTPUT_LIMIT', writes: 0 });
+  assert.equal(opens(), 3 + WINDOWS_SERVICE_CONTROLLER_LIMITS.launchCheckAttempts);
+  failures = ['SERVICE_ACCESS_DENIED'];
+  await assert.rejects(controller().checkLaunch(), { code: 'SERVICE_ACCESS_DENIED', writes: 0 });
+  assert.equal(opens(), 4 + WINDOWS_SERVICE_CONTROLLER_LIMITS.launchCheckAttempts);
+  assert.equal(f.serviceController.writes, writes);
+});
+
+test('a registration that Windows could not return again is refused by the plan', () => {
+  const plan = (length) => {
+    const base = `C:\\${'d'.repeat(length)}`;
+    const configuration = { ...daemonConfiguration, workingDirectory: `${base}\\daemon`, homeDirectory: `${base}\\home`, logDirectory: `${base}\\log` };
+    const f = fixture({ component: 'daemon', configuration });
+    return createWindowsServiceController({ native: f.native.facade, session: f.session, roles, configuration,
+      launch: launchFor('daemon', daemonKey, configuration), shawl, clock: () => 1_000_000, sleep: async () => {} })
+      .planResource({ phase: 'trial', applicationManifestFingerprint: hex('d') });
+  };
+  const { resourceDescriptor } = plan(10);
+  assert.ok(resourceDescriptor.binaryPath.length > 3000);
+  assert.throws(() => plan(150), { code: 'SERVICE_INVALID', reason: 'registration-too-long', writes: 0, ambiguous: false });
+});
+
 test('stop, predecessor-safe removal, and exact closed errors preserve cumulative writes', async () => {
   const f = fixture(); f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }); await f.serviceController.startTrial({});
   const stopped = await f.serviceController.stopAndQuiesce({ deadlineMs: 1, expectedResourceFingerprint: f.serviceController.probe().resourceFingerprint }); assert.equal(stopped.quiescent, true); const fingerprint = f.serviceController.probe().resourceFingerprint;

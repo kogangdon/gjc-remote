@@ -148,6 +148,7 @@ export function buildSignedRelease(installation, {
   omit = [],
   invalidArchive = false,
   nativeAddonMismatch = false,
+  nativeBuild = '',
   bundledTrustMismatch = false,
   entrypointExecutablePolicy = 'forbidden',
   addonExecutablePolicy = 'required',
@@ -162,10 +163,11 @@ export function buildSignedRelease(installation, {
   extraPayload = [],
   applicationSequence = 7,
   shawlSequence = 3,
+  shawlBuild = '',
   windowsBootstrap = false,
 } = {}) {
   const releaseVersion = '1.2.3';
-  const addonBytes = Buffer.from(`modeled-${platform}-${architecture}-native-addon`);
+  const addonBytes = Buffer.from(`modeled-${platform}-${architecture}-native-addon${nativeBuild}`);
   const claimedAddon = nativeAddonMismatch
     ? Buffer.from(`different-${platform}-${architecture}-native-addon`)
     : addonBytes;
@@ -359,7 +361,7 @@ export function buildSignedRelease(installation, {
   const signedApplication = installation.signManifest(application);
 
   const shawlBytes = platform === 'win32'
-    ? Buffer.from('modeled Shawl 1.9.0 executable')
+    ? Buffer.from(`modeled Shawl 1.9.0 executable${shawlBuild}`)
     : null;
   const shawl = platform === 'win32' ? buildShawlDeploymentManifest({
     signingKeyId: 'deployment-test',

@@ -362,31 +362,55 @@ export function createWindowsHostOperationFactory(dependencyValues) {
       if (!current?.present || !plain(current.value?.configuration)) refuse('SERVICE_PENDING', bound.operation, 'configuration-unavailable');
       return current.value.configuration;
     };
+    const controllerOptions = ({ session, release, captured, serviceKey }) => ({
+      native: nativeFor(bound.roles), session, roles: bound.roles,
+      configuration: captured.configuration,
+      launch: deriveWindowsServiceLaunch({ component: bound.component, serviceKey, release, authority: captured }, bound.operation),
+      shawl: {
+        path: release.supervisorPath, sha256: release.supervisorSha256,
+        manifestFingerprint: release.shawlManifestFingerprint,
+        runtimeSha256: captured.runtimeSha256, entrypointSha256: release.entrypointSha256,
+      },
+      clock: dependencies.clock, sleep: dependencies.sleep,
+    });
     const serviceControllerFor = ({ session, request, release }) => {
       const serviceKey = serviceKeyOf(session);
-      const configuration = retainedConfiguration(session, request);
-      const captured = authorityFor(configuration, serviceKey);
-      const launch = deriveWindowsServiceLaunch({ component: bound.component, serviceKey, release, authority: captured }, bound.operation);
+      const captured = authorityFor(retainedConfiguration(session, request), serviceKey);
+      const options = controllerOptions({ session, release, captured, serviceKey });
+      const { launch } = options;
       if (serviceController !== null) {
         if (serviceController.session !== session || serviceController.launch.runtimePolicyFingerprint !== launch.runtimePolicyFingerprint) {
           refuse('SERVICE_STALE', bound.operation, 'launch-drift');
         }
         return serviceController.value;
       }
-      const options = {
-        native: nativeFor(bound.roles), session, roles: bound.roles,
-        configuration, launch,
-        shawl: {
-          path: release.supervisorPath, sha256: release.supervisorSha256,
-          manifestFingerprint: release.shawlManifestFingerprint,
-          runtimeSha256: captured.runtimeSha256, entrypointSha256: release.entrypointSha256,
-        },
-        clock: dependencies.clock, sleep: dependencies.sleep,
-      };
       if (bound.operation === 'install' && Object.hasOwn(request, 'servicePassword')) options.servicePassword = request.servicePassword;
       const value = dependencies.createServiceController(options);
       serviceController = Object.freeze({ session, launch, value });
       return value;
+    };
+    const planned = (controller, release, phase) => ({
+      ...controller.planResource({ phase, applicationManifestFingerprint: release.applicationManifestFingerprint }),
+    });
+    // An update or rollback is refused unless the installed service could be configured again
+    // exactly as it was recorded: `recover` has to be able to bring it back. Called before the
+    // first write and, with everything read again, directly before the old service is stopped.
+    const checkReplacement = async ({ session, request, release, installed, expected, stopping }) => {
+      const serviceKey = serviceKeyOf(session);
+      const configuration = retainedConfiguration(session, request);
+      const captured = stopping ? captureAuthority(dependencies, nativeFor(bound.roles), {
+        component: bound.component, serviceKey, roles: bound.roles, configuration,
+      }, bound.operation) : authorityFor(configuration, serviceKey);
+      // These controllers only plan and check. The one that changes the service stays separate.
+      const controllerFor = (from) => dependencies.createServiceController(controllerOptions({ session, release: from, captured, serviceKey }));
+      const old = controllerFor(installed);
+      const next = controllerFor(release);
+      if (planned(old, installed, 'final').resourceFingerprint !== expected.installed ||
+          planned(next, release, 'trial').resourceFingerprint !== expected.trial ||
+          planned(next, release, 'final').resourceFingerprint !== expected.final) {
+        refuse('SERVICE_STALE', bound.operation, 'configuration-drift');
+      }
+      await (stopping ? next : old).checkLaunch();
     };
 
     async function effectiveConfigPreflight(context) {
@@ -407,9 +431,7 @@ export function createWindowsHostOperationFactory(dependencyValues) {
       state = 'composed';
       const planResource = ({ session, request, release }) => {
         const planner = serviceControllerFor({ session, request, release });
-        const trial = planner.planResource({ phase: 'trial', applicationManifestFingerprint: release.applicationManifestFingerprint });
-        const final = planner.planResource({ phase: 'final', applicationManifestFingerprint: release.applicationManifestFingerprint });
-        return { trial: { ...trial }, final: { ...final } };
+        return { trial: planned(planner, release, 'trial'), final: planned(planner, release, 'final') };
       };
       const compatibility = async ({ operation, request, release, old, session }) => {
         if (operation !== 'install' && operation !== 'update') refuse('SERVICE_INVALID', operation, 'compatibility-operation');
@@ -451,6 +473,7 @@ export function createWindowsHostOperationFactory(dependencyValues) {
         observeApplication,
         compatibility,
         planResource,
+        checkReplacement,
         createWindowsServiceController: serviceControllerFor,
         clock: dependencies.clock,
         sleep: dependencies.sleep,
@@ -468,7 +491,20 @@ export function createWindowsHostOperationFactory(dependencyValues) {
   };
 }
 
-export const createWindowsHostOperation = createWindowsHostOperationFactory({
+// `recover` cannot settle an interrupted update or rollback of a Windows service yet, so the
+// command does not offer them. The refusal comes before the first read of the host.
+export function createWindowsHostOperation() {
+  const operation = createProductionOperation();
+  return Object.freeze({
+    ...operation,
+    async effectiveConfigPreflight(context) {
+      if (['update', 'rollback'].includes(context?.operation)) refuse('SERVICE_UNSUPPORTED', context.operation, 'recovery-unavailable');
+      return operation.effectiveConfigPreflight(context);
+    },
+  });
+}
+
+const createProductionOperation = createWindowsHostOperationFactory({
   createNative: (options) => createServiceNative(options),
   createServiceController: (options) => createWindowsServiceController(options),
   createCompatibilityObserver: (input) => createServiceCompatibilityObserver(input),

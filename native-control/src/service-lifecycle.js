@@ -915,7 +915,8 @@ export class ServiceLifecycle {
     }
     const session = this.#openMutation(operation, request, platform); let serviceController = null; let acquisition = null; let tx = null;
     let finalCompatibilityPending = false;
-    const replacing = platform === 'linux' && (operation === 'update' || operation === 'rollback');
+    const replacing = operation === 'update' || operation === 'rollback';
+    let checkReplacement = null;
     const checkInstallWork = () => {
       if (installChecks !== undefined) required(installChecks, 'checkpoint', 'check_first_install');
     };
@@ -1021,15 +1022,14 @@ export class ServiceLifecycle {
         acquisition = await this.#acquisition(session, request);
         const manifests = await requiredAsync(acquisition, 'readManifests', 'read_service_acquisition_manifests');
         release = normalizeRelease({ manifest: manifests.application, shawlManifest: manifests.shawl, applicationManifestFingerprint: manifests.application?.manifestFingerprint, shawlManifestFingerprint: manifests.shawl?.manifestFingerprint, releaseSequence: manifests.application?.releaseSequence, releaseTreeFingerprint: manifests.application?.inventory?.treeFingerprint ?? manifests.application?.releaseTreeFingerprint, compatibilityFingerprint: manifests.application?.compatibilityFingerprint ?? (manifests.application?.compatibility ? hash(manifests.application.compatibility) : null), entrypointPath: manifests.application?.entrypointPath ?? manifests.application?.entrypoints?.[request.target.component] }, request, platform);
-        const applicationPublication = platform === 'linux'
-          ? manifests.applicationPublication ?? null
-          : null;
+        const applicationPublication = manifests.applicationPublication ?? null;
+        const shawlPublication = platform === 'win32' ? manifests.shawlPublication ?? null : null;
         if (packageInstall && applicationPublication !== null) fail('SERVICE_STALE', operation);
         const applicationIntent = applicationPublication === null
           ? planApplicationLocation(session, release.manifest, request.target.component, operation)
           : null;
         const shawlManifest = manifests.shawl;
-        const shawlIntent = platform === 'win32'
+        const shawlIntent = platform === 'win32' && shawlPublication === null
           ? planShawlLocation(session, shawlManifest, operation)
           : null;
         // The trial plan binds either a native absence intent or a positive
@@ -1045,10 +1045,11 @@ export class ServiceLifecycle {
         if (applicationPublication !== null) {
           release = releaseFromPublication(release, applicationPublication, request.target.component, operation);
           if (release.entrypointSha256 !== entry.sha256 ||
-              applicationPublication.binding.directoryIdentity.owner !== request.roles.system.value) {
+              (platform === 'linux' && applicationPublication.binding.directoryIdentity.owner !== request.roles.system.value)) {
             fail('SERVICE_SCOPE_MISMATCH', operation);
           }
         }
+        if (shawlPublication !== null) release = releaseWithShawlPublication(release, shawlManifest, shawlPublication, operation);
         plannedIntents = { application: applicationIntent, shawl: shawlIntent };
         release = Object.freeze({
           ...release,
@@ -1056,7 +1057,7 @@ export class ServiceLifecycle {
           entrypointSha256: entry.sha256,
           ...(platform === 'win32' ? {
             shawlManifest,
-            supervisorPath: shawlIntent.absolutePath,
+            supervisorPath: shawlIntent === null ? release.supervisorPath : shawlIntent.absolutePath,
             supervisorSha256: shawlManifest.executable.sha256,
           } : {}),
         });
@@ -1064,15 +1065,35 @@ export class ServiceLifecycle {
       // An update has to advance beyond this service's own release. The host-wide number can
       // be higher, for example after a rollback. A wrong number is refused before `prepared`.
       let ownSequence = null;
-      if (replacing && operation === 'update') {
+      if (operation === 'update') {
         const own = required(session, 'readRetainedDeploymentEnvelope', 'read_retained_deployment_envelope', { purpose: 'application', manifestFingerprint: old.applicationManifestFingerprint });
         ownSequence = own?.manifest?.releaseSequence;
-        const { floor } = required(session, 'readApplicationFloor', 'read_application_floor');
         if (!Number.isSafeInteger(ownSequence)) fail('SERVICE_PENDING', operation);
         if (release.releaseSequence <= ownSequence) fail('RELEASE_SEQUENCE_NOT_ADVANCING', operation);
+      }
+      // On Windows the first install of a second component can meet a higher number as well.
+      if (operation === 'update' || (operation === 'install' && platform === 'win32')) {
+        const { floor } = required(session, 'readApplicationFloor', 'read_application_floor');
         if (release.releaseSequence < floor.highestReservedSequence) fail('RELEASE_SEQUENCE_DOWNGRADE', operation);
         if (release.releaseSequence === floor.highestReservedSequence &&
             release.applicationManifestFingerprint !== floor.highestReservedManifestFingerprint) fail('RELEASE_SEQUENCE_CONFLICT', operation);
+        if (platform === 'win32') {
+          const { floor: shawlFloor } = required(session, 'readShawlFloor', 'read_shawl_floor');
+          const { releaseSequence, manifestFingerprint } = release.shawlManifest;
+          if (releaseSequence < shawlFloor.highestReservedSequence) fail('RELEASE_SEQUENCE_DOWNGRADE', operation);
+          if (releaseSequence === shawlFloor.highestReservedSequence &&
+              manifestFingerprint !== shawlFloor.highestReservedManifestFingerprint) fail('RELEASE_SEQUENCE_CONFLICT', operation);
+          // The references cannot name one application release with two supervisor manifests.
+          const retained = (kind) => references.value?.previous?.artifacts.find(({ artifactKind }) => artifactKind === kind)?.manifestFingerprint;
+          if (retained('application') === release.applicationManifestFingerprint &&
+              retained('shawl') !== manifestFingerprint) fail('SERVICE_SCOPE_MISMATCH', operation);
+        }
+      }
+      if (replacing && platform === 'win32') {
+        // Linux compares its releases in the bot host. A candidate is verified when it is acquired.
+        for (const slot of operation === 'rollback' ? ['current', 'previous'] : ['current']) {
+          required(session, 'verifyInstalledNativeControl', 'verify_installed_native_control', { slot });
+        }
       }
       const beforeResource = operation === 'install' ? null : oldResource.platformResourceFingerprint;
       if (operation !== 'install' && !validHash(beforeResource)) fail('SERVICE_SCOPE_MISMATCH', operation);
@@ -1112,7 +1133,7 @@ export class ServiceLifecycle {
         platform, architecture, serviceGeneration: generation, old, candidate, transition, final, phase: 'prepared',
         substep: 'none', previousJournalFingerprint: journal.head?.present ? journal.head.value.transactionFingerprint : null,
       });
-      if (operation !== 'uninstall' && platform !== 'linux') tx = prepared;
+      if (operation === 'install' && platform !== 'linux') tx = prepared;
       const serviceControllerRelease = release ?? (operation === 'uninstall'
         ? authenticatedOldRelease(session, current, platform, operation)
         : null);
@@ -1138,11 +1159,18 @@ export class ServiceLifecycle {
             (platform === 'win32' && installed.service?.runtime?.state !== 'running')) {
           fail('SERVICE_STALE', operation, writesOf(session, serviceController));
         }
+        if (replacing && platform === 'win32') {
+          const installedRelease = authenticatedOldRelease(session, current, platform, operation);
+          const expected = { installed: beforeResource, trial: trialResource, final: finalResource };
+          checkReplacement = (stopping) => requiredAsync(this.#options, 'checkReplacement', 'check_service_replacement',
+            { session, request, release, installed: installedRelease, expected, stopping });
+          await checkReplacement(false);
+        }
         if (platform === 'win32') {
           // The store binds the trial boundary to the latest transaction, which is
           // still the installation here. Remove the proof first: without its boundary
           // it would close the store. A failure in between leaves the service running
-          // and this uninstall repeatable.
+          // and this command repeatable.
           if (startup.present) required(session, 'removeStartupProof', 'remove_startup_proof', startup);
           const boundary = required(session, 'readTrialBoundary', 'read_trial_boundary');
           if (boundary.present) required(session, 'removeTrialBoundary', 'remove_trial_boundary', boundary);
@@ -1238,9 +1266,8 @@ export class ServiceLifecycle {
         if (bound.entrypointSha256 !== release.entrypointSha256 ||
             !sameArtifactPath(bound.entrypointPath, release.entrypointPath, platform) ||
             (platform === 'linux' && bound.publicationReceipts.application.publication.binding.directoryIdentity.owner !== request.roles.system.value) ||
-            (platform === 'linux' && release.publicationReceipts?.application &&
-              !same(release.publicationReceipts.application.publication,
-                bound.publicationReceipts.application.publication)) ||
+            ['application', 'shawl'].some((kind) => release.publicationReceipts?.[kind] &&
+              !same(release.publicationReceipts[kind].publication, bound.publicationReceipts[kind].publication)) ||
             (platform === 'win32' && (bound.supervisorSha256 !== release.supervisorSha256 ||
               !sameWindowsPath(bound.supervisorPath, release.supervisorPath)))) {
           fail('SERVICE_MANUAL_CLEANUP', operation, writesOf(session, serviceController));
@@ -1297,9 +1324,15 @@ export class ServiceLifecycle {
         this.#removePair(session, 'current');
       } else {
         if (replacing) {
-          // The old service stops with its own unit. Only then is the unit replaced.
+          // The old service stops with its own configuration. Only then is that replaced.
           this.#append(session, tx, 'transition-marker-intent', 'observed');
-          await requiredAsync(serviceController, 'stopAndQuiesce', 'stop_and_quiesce', { expectedResourceFingerprint: beforeResource });
+          // The publication took time. A configuration that has changed since would be refused
+          // only after the stop, and then nothing could start the old service again.
+          if (checkReplacement !== null) await checkReplacement(true);
+          const stopped = await requiredAsync(serviceController, 'stopAndQuiesce', 'stop_and_quiesce', { expectedResourceFingerprint: beforeResource });
+          // Windows can restart a terminated service by itself, also while it is being
+          // configured. The old configuration stays, so the old service can come back.
+          if (platform === 'win32' && stopped?.forced !== false) fail('SERVICE_PENDING', operation, writesOf(session, serviceController));
         }
         const suppressed = { phase: replacing ? 'resource-published' : 'transition-marker-intent', release: { entrypointPath: release.entrypointPath, applicationManifestFingerprint: release.applicationManifestFingerprint }, expectedCurrentSha256: expectedCurrentResource };
         if (platform === 'linux') suppressed.siblings = siblings;
@@ -1315,7 +1348,6 @@ export class ServiceLifecycle {
             serviceGeneration: old.serviceGeneration, current: null, previous: null, provisional,
           }), references);
         }
-        if (operation !== 'install' && !replacing) await requiredAsync(serviceController, 'stopAndQuiesce', 'stop_and_quiesce', { expectedResourceFingerprint: beforeResource });
         if (installChecks !== undefined) await requiredAsync(installChecks, 'armWitness', 'arm_install_witness', { session, request, release, planned, tx });
         checkInstallWork();
         const trial = await requiredAsync(serviceController, 'startTrial', 'start_trial', { expectedResourceFingerprint: trialResource });
