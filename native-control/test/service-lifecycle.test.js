@@ -982,6 +982,7 @@ test('Windows rollback retains its authenticated Shawl publication through relea
       assert.equal(publication, publications.shawl);
       calls.push('shawl-verified');
     },
+    verifyInstalledNativeControl: ({ slot }) => { calls.push(`native-verified:${slot}`); },
     acceptProvisionalMetadata: () => assert.fail('fixture stops before metadata writes'),
     publishCurrentMetadata: () => assert.fail('fixture stops before metadata writes'),
     close: () => calls.push('close'),
@@ -1013,7 +1014,7 @@ test('Windows rollback retains its authenticated Shawl publication through relea
     },
     acceptServiceDisruption: true,
   }), (error) => error.name === 'ServiceLifecycleError' && error.cause === stoppedAtPlanner);
-  assert.deepEqual(calls, ['application-verified', 'shawl-verified', 'plan', 'close']);
+  assert.deepEqual(calls, ['application-verified', 'shawl-verified', 'native-verified:current', 'native-verified:previous', 'plan', 'close']);
   assert.equal(session.writes, 0);
 });
 
@@ -1044,7 +1045,7 @@ function windowsCandidateFixture(signedEntrypoint, store = null, acquisitionOver
   const shawl = windowsShawlManifest({ manifestFingerprint: '4'.repeat(64) });
   const intents = { application: windowsLocationIntent(manifest), shawl: windowsShawlIntent(shawl) };
   const absent = () => ({ present: false, value: null });
-  const floor = () => ({ floor: { committedSequence: 0 } });
+  const floor = () => ({ floor: { committedSequence: 0, highestReservedSequence: 0, highestReservedManifestFingerprint: null } });
   const session = {
     platform: 'win32', architecture: 'x64', component: 'bot', serviceKey: 'bot', writes: 0,
     readManifest: absent,
@@ -1055,6 +1056,8 @@ function windowsCandidateFixture(signedEntrypoint, store = null, acquisitionOver
     readSiblingReferences: () => [],
     readJournal: () => ({ entries: [], head: absent(), pending: null }),
     assertFloorCas: () => ({ application: floor(), shawl: floor() }),
+    readApplicationFloor: floor,
+    readShawlFloor: floor,
     planArtifactLocation(input) {
       assert.equal(this.writes, 0);
       const expected = input.purpose === 'application'

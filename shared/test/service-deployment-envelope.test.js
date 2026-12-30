@@ -414,7 +414,7 @@ test("deployment source and bootstrap schemas reject caller URLs and platform-in
   }, { platform: "win32", architecture: "x64" }));
 });
 
-test("archive comparison separates native build identity from the host transition authority", () => {
+test("archive and transition comparison accept another native build with the same contract", () => {
   const current = applicationManifest().manifest;
   const next = structuredClone(applicationManifest({ version: "1.2.4", sequence: 8 }).manifest);
   assert.doesNotThrow(() => assertReleaseArchiveCompatibility(current, next));
@@ -422,10 +422,10 @@ test("archive comparison separates native build identity from the host transitio
   assert.throws(() => assertReleaseArchiveCompatibility(current, next), /fingerprint/);
   next.manifestFingerprint = applicationDeploymentManifestFingerprint(next);
   assert.doesNotThrow(() => assertReleaseArchiveCompatibility(current, next));
-  assert.throws(() => assertReleaseTransitionCompatible({
+  assert.equal(assertReleaseTransitionCompatible({
     current, candidate: next, predecessor: current, component: "bot",
     observedRetainedFormats: { "bot-mapping-reader": [] },
-  }), /transition nativeControl contract/);
+  }), next);
   for (const change of [{ contractRevision: 4 }, { contractVersion: 6 }, { manifestPath: "native-control/other.json" }]) {
     const altered = structuredClone(next);
     Object.assign(altered.nativeControl, change);

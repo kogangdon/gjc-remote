@@ -76,6 +76,7 @@ import {
   createServiceArtifactAccessInternal,
   createScratchArtifactCollectorInternal,
 } from './service-artifacts.js';
+import { verifyInstalledNativeBuildManifest } from './native-provenance.js';
 import { inspectApplicationArchive } from './service-archive.js';
 import { installLinuxCandidateInternal, pendingLinuxCandidateInternal } from './service-linux-install-candidate.js';
 
@@ -1832,7 +1833,7 @@ class Session {
   #references;
   #observedPublications = new Map();
   #plannedArtifactLocations = new Map();
-  #reusedApplicationPublications = new Map();
+  #reusedPublications = new Map();
   #observedSharedTemplateBindings = new Set();
   #serviceControllerLockHandoff;
   #provisionalMetadata = null;
@@ -1908,7 +1909,9 @@ class Session {
       readReferences: () => self.readReferences(),
       readSiblingReferences: () => self.readSiblingReferences(),
       readPublicationReceipt: (input) => self.readPublicationReceipt(input),
+      verifyInstalledNativeControl: (...args) => self.verifyInstalledNativeControl(...args),
       readApplicationPublication: (...args) => self.readApplicationPublication(...args),
+      readShawlPublication: (...args) => self.readShawlPublication(...args),
       planArtifactLocation: (...args) => self.planArtifactLocation(...args),
       publishReferences: (value, expected) => self.publishReferences(value, expected),
       observeZeroReferences: (artifact) => self.observeZeroReferences(artifact),
@@ -3380,7 +3383,7 @@ class Session {
         throwStore('SERVICE_PENDING', 'close_service_store', this.#calls.writes);
       }
       this.#plannedArtifactLocations.clear();
-      this.#reusedApplicationPublications.clear();
+      this.#reusedPublications.clear();
       this.#closed = true;
       this.#closeReport = report;
       return report;
@@ -5339,11 +5342,9 @@ class Session {
         operation,
         deadlineMs,
       ) => operationCall(operation, () => {
-        if (this.#config.platform === 'linux') {
-          for (const publication of this.#reusedApplicationPublications.values()) {
-            if (publication.binding.artifactFingerprint === name) {
-              throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
-            }
+        for (const publication of this.#reusedPublications.values()) {
+          if (publication.binding.artifactFingerprint === name) {
+            throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
           }
         }
         const result = installation
@@ -7678,6 +7679,24 @@ class Session {
     manifest,
     operation,
   ) {
+    const bytes = this.#readPublishedFile(directoryHandle, directoryIdentity, APPLICATION_BUNDLE_INVENTORY_PATH, {
+      size: manifest.inventory.byteLength, sha256: manifest.inventory.sha256, profile: 'service-release-file',
+    }, operation);
+    let inventory;
+    try {
+      inventory = parseCanonicalJsonBytes(bytes, INVENTORY_LIMITS);
+      validateBundleInventory(inventory, { platform: this.#config.platform });
+      validateApplicationDeploymentManifest(manifest, inventory);
+    } catch (error) {
+      throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true, error);
+    }
+    return inventory;
+  }
+
+  // One file below a published release, compared with its signed size and hash.
+  #readPublishedFile(directoryHandle, directoryIdentity, relativePath, record, operation) {
+    const { size, sha256, profile } = record;
+    const [name, ...below] = relativePath.split('/');
     const bridge = this.#artifactBridge();
     const listing = validateArtifactListResult(
       this.#calls,
@@ -7690,30 +7709,32 @@ class Session {
       this.#config.platform,
       directoryIdentity,
     );
-    const entry = listing.entries.find(
-      ({ name }) => name === APPLICATION_BUNDLE_INVENTORY_PATH,
-    ) ?? null;
-    if (entry === null || entry.identity.profile !== 'service-release-file') {
+    const entry = findEntry(listing, name);
+    const expectedProfile = below.length === 0 ? profile : 'service-release-directory';
+    if (entry === null || entry.identity.profile !== expectedProfile) {
       throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
     }
-    validateServiceNativeIdentity(
-      entry.identity,
-      this.#config.platform,
-      'service-release-file',
-    );
+    validateServiceNativeIdentity(entry.identity, this.#config.platform, expectedProfile);
     if (entry.identity.owner !== this.#artifactOwner) {
       throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
     }
+    if (below.length !== 0) {
+      const child = bridge.openDirectory(directoryHandle, name, 'read-existing', entry.identity, operation);
+      const nested = { hasPrimary: false, value: undefined };
+      try {
+        return this.#readPublishedFile(child.handle, child.identity, below.join('/'), record, operation);
+      } catch (error) {
+        nested.hasPrimary = true; nested.value = error;
+        throw error;
+      } finally {
+        if (nested.hasPrimary) throwAfterCleanup(this.#calls, nested.value, () => bridge.closeHandle(child.handle, operation));
+        else bridge.closeHandle(child.handle, operation);
+      }
+    }
 
-    const reader = bridge.openReader(
-      directoryHandle,
-      APPLICATION_BUNDLE_INVENTORY_PATH,
-      manifest.inventory.byteLength,
-      null,
-      operation,
-    );
-    if (reader === null || reader.facts.size !== manifest.inventory.byteLength ||
-        reader.facts.sha256 !== manifest.inventory.sha256 ||
+    const reader = bridge.openReader(directoryHandle, name, size, null, operation);
+    if (reader === null || reader.facts.size !== size ||
+        reader.facts.sha256 !== sha256 ||
         !artifactFactsMatchIdentity(reader.facts, entry.identity)) {
       if (reader !== null) bridge.closeHandle(reader.handle, operation);
       throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
@@ -7742,23 +7763,11 @@ class Session {
       if (primary.hasPrimary) throwAfterCleanup(this.#calls, primary.value, () => bridge.closeHandle(reader.handle, operation));
       else bridge.closeHandle(reader.handle, operation);
     }
-    if (offset !== manifest.inventory.byteLength) {
-      throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
-    }
     const bytes = Buffer.concat(parts, offset);
-    if (createHash('sha256').update(bytes).digest('hex') !==
-        manifest.inventory.sha256) {
+    if (offset !== size || createHash('sha256').update(bytes).digest('hex') !== sha256) {
       throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
     }
-    let inventory;
-    try {
-      inventory = parseCanonicalJsonBytes(bytes, INVENTORY_LIMITS);
-      validateBundleInventory(inventory, { platform: this.#config.platform });
-      validateApplicationDeploymentManifest(manifest, inventory);
-    } catch (error) {
-      throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true, error);
-    }
-    return inventory;
+    return bytes;
   }
 
   #resolvePublishedLocations(binding, manifest, directoryHandle, inventory, operation) {
@@ -7872,22 +7881,31 @@ class Session {
     return Object.freeze(locations);
   }
 
-  readApplicationPublication(input) {
-    const operation = 'read_application_publication';
+  readApplicationPublication(...args) {
+    return this.#readCommittedPublication('application', args);
+  }
+
+  // Every release brings the same supervisor executable, so its directory usually exists.
+  readShawlPublication(...args) {
+    this.#requireShawl('read_shawl_publication');
+    return this.#readCommittedPublication('shawl', args);
+  }
+
+  #readCommittedPublication(kind, args) {
+    const operation = `read_${kind}_publication`;
     this.#ensureOpen(operation);
-    const fields = dataValues(input, ['manifest']);
-    if (arguments.length !== 1 || fields === null) {
+    const fields = dataValues(args[0], ['manifest']);
+    if (args.length !== 1 || fields === null) {
       throwStore('SERVICE_INVALID', operation, this.#calls.writes);
     }
-    if (this.#config.platform !== 'linux') {
-      throwStore('SERVICE_UNSUPPORTED', operation, this.#calls.writes);
-    }
-    this.#assertPinnedManifest(fields.manifest, 'application');
-    const manifest = this.#snapshot(fields.manifest, validateApplicationDeploymentManifest, operation);
+    this.#assertPinnedManifest(fields.manifest, kind);
+    const manifest = this.#snapshot(fields.manifest,
+      kind === 'application' ? validateApplicationDeploymentManifest : validateShawlDeploymentManifest, operation);
     if (manifest.target.platform !== this.#config.platform ||
         manifest.target.architecture !== this.#config.architecture) {
       throwStore('SERVICE_SCOPE_MISMATCH', operation, this.#calls.writes);
     }
+    const artifactFingerprint = kind === 'application' ? manifest.archive.sha256 : manifest.executable.sha256;
 
     // A content-addressed name alone grants no reuse authority. Locate an
     // exact protected binding from a committed service, including another
@@ -7907,8 +7925,8 @@ class Session {
         throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
       }
       const matches = ['current', 'previous'].flatMap((slot) =>
-        reference[slot]?.artifacts.filter((artifact) => artifact.artifactKind === 'application' &&
-          artifact.artifactFingerprint === manifest.archive.sha256) ?? []);
+        reference[slot]?.artifacts.filter((artifact) => artifact.artifactKind === kind &&
+          artifact.artifactFingerprint === artifactFingerprint) ?? []);
       if (matches.length === 0) continue;
       if (this.#config.install || matches.some((binding) => binding.schemaVersion !== 1)) {
         throwStore('SERVICE_UNSUPPORTED', operation, this.#calls.writes);
@@ -7937,7 +7955,7 @@ class Session {
         ),
       );
       for (const binding of matches) {
-        if (!this.#artifactMatchesDeployment(binding, 'application', manifest) ||
+        if (!this.#artifactMatchesDeployment(binding, kind, manifest) ||
             binding.directoryIdentity.owner !== this.#artifactOwner ||
             (identity !== null && !sameJson(identity, binding.directoryIdentity))) {
           throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
@@ -7945,44 +7963,54 @@ class Session {
         identity = binding.directoryIdentity;
       }
     }
-    const publication = identity === null ? this.#withdrawnPublication(fields.manifest)
-      : this.#observePublication(fields.manifest, identity, 'application');
-    if (publication !== null) this.#reusedApplicationPublications.set(manifest.manifestFingerprint, publication);
+    const publication = identity === null ? this.#withdrawnPublication(fields.manifest, kind)
+      : this.#observePublication(fields.manifest, identity, kind);
+    if (publication !== null) this.#reusedPublications.set(manifest.manifestFingerprint, publication);
     return publication;
   }
 
   // The release of a withdrawn install has no reference. Its committed sequence still
-  // names the exact directory, so the name alone never grants the reuse.
-  #withdrawnPublication(manifest) {
-    const { floor, pending } = this.readFloor(`application:${this.#config.platform}:${this.#config.architecture}`);
-    if (pending || floor.committedManifestFingerprint !== manifest.manifestFingerprint ||
+  // names the exact directory, so the name alone never grants the reuse. The next release
+  // has another Shawl manifest for the same executable, so that manifest may differ.
+  #withdrawnPublication(manifest, kind) {
+    const { floor, pending } = this.readFloor(kind === 'application'
+      ? `application:${this.#config.platform}:${this.#config.architecture}` : 'shawl:win32:x64');
+    if (pending || (kind === 'application' && floor.committedManifestFingerprint !== manifest.manifestFingerprint) ||
         !this.#journal.entries.some((entry) => entry.phase === 'withdrawn' &&
           entry.transactionId === floor.committedTransactionId && entry.transactionNonce === floor.committedTransactionNonce)) {
       return null;
     }
-    const publication = this.#publishedRelease(manifest);
-    if (publication !== null && publication.binding.bindingFingerprint !== floor.committedPublicationFingerprint) {
-      throwStore('SERVICE_MANUAL_CLEANUP', 'read_application_publication', this.#calls.writes, true);
+    const publication = this.#publishedRelease(manifest, kind);
+    if (publication === null) return null;
+    const { artifactKind, rootKind, artifactFingerprint, treeFingerprint, directoryIdentity, directoryIdentityFingerprint } = publication.binding;
+    const committed = buildServiceArtifactBinding({
+      artifactKind, rootKind, artifactFingerprint, manifestFingerprint: floor.committedManifestFingerprint,
+      treeFingerprint, directoryIdentity, directoryIdentityFingerprint,
+    }, this.#config.platform);
+    if (committed.bindingFingerprint !== floor.committedPublicationFingerprint) {
+      throwStore('SERVICE_MANUAL_CLEANUP', `read_${kind}_publication`, this.#calls.writes, true);
     }
     return publication;
   }
 
-  #publishedRelease(manifest) {
-    const operation = 'observe_application_publication';
+  #publishedRelease(manifest, kind = 'application') {
+    const operation = `observe_${kind}_publication`;
+    const rootKind = kind === 'application' ? 'releases' : 'shawl';
     let root = null;
     let entry = null;
     const primary = { hasPrimary: false, value: undefined };
     try {
-      const raw = this.#calls.invoke('open_service_root', 'releases', 'read-existing');
+      const raw = this.#calls.invoke('open_service_root', rootKind, 'read-existing');
       if (raw !== null) {
-        root = validateOwnedRootResult(this.#calls, raw, this.#config.platform, 'releases', this.#artifactOwner);
+        root = validateOwnedRootResult(this.#calls, raw, this.#config.platform, rootKind, this.#artifactOwner);
         if (root.writes !== 0 || root.rootBinding.rolesFingerprint !== this.#root.rootBinding.rolesFingerprint ||
-            root.rootBinding.rootPath !== LINUX_RELEASE_ROOT) {
+            (this.#config.platform === 'linux' && root.rootBinding.rootPath !== LINUX_RELEASE_ROOT)) {
           throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
         }
         entry = findEntry(validateArtifactListResult(this.#calls, this.#calls.invoke(
           'list_service_directory', root.handle, ARTIFACT_DIRECTORY_ENTRIES, this.#artifact.handle,
-        ), this.#config.platform, root.rootBinding.identity), manifest.archive.sha256);
+        ), this.#config.platform, root.rootBinding.identity),
+        kind === 'application' ? manifest.archive.sha256 : manifest.executable.sha256);
       }
     } catch (error) {
       primary.hasPrimary = true; primary.value = error;
@@ -7990,7 +8018,7 @@ class Session {
     } finally {
       finishCleanup(this.#calls, primary, [root?.handle]);
     }
-    return entry === null ? null : this.#observePublication(manifest, entry.identity, 'application');
+    return entry === null ? null : this.#observePublication(manifest, entry.identity, kind);
   }
 
   planArtifactLocation(input) {
@@ -8138,43 +8166,8 @@ class Session {
     if (!this.#artifactMatchesDeployment(binding, input.artifactKind, manifest)) {
       throwStore('SERVICE_MANUAL_CLEANUP', 'read_publication_receipt', this.#calls.writes, true);
     }
-    let root = null;
-    let directory = null;
-    let locations = null;
-    const primary = { hasPrimary: false, value: undefined };
-    try {
-      root = validateOwnedRootResult(
-        this.#calls,
-        this.#calls.invoke('open_service_root', rootKind, 'read-existing'),
-        this.#config.platform,
-        rootKind,
-        this.#artifactOwner,
-      );
-      if (root.writes !== 0 || root.rootBinding.rolesFingerprint !== this.#root.rootBinding.rolesFingerprint ||
-          (this.#config.platform === 'linux' && root.rootBinding.rootPath !== LINUX_RELEASE_ROOT)) {
-        throwStore('SERVICE_MANUAL_CLEANUP', 'read_publication_receipt', this.#calls.writes, true);
-      }
-      directory = validateOwnedDirectoryResult(this.#calls, this.#calls.invoke(
-        'open_service_directory', root.handle, binding.artifactFingerprint, 'read-existing',
-        binding.directoryIdentity, this.#artifact.handle,
-      ), this.#config.platform);
-      if (directory.writes !== 0 || !sameJson(directory.identity, binding.directoryIdentity) ||
-          canonicalJsonHash(directory.identity) !== binding.directoryIdentityFingerprint) {
-        throwStore('SERVICE_MANUAL_CLEANUP', 'read_publication_receipt', this.#calls.writes, true);
-      }
-      locations = this.#resolvePublishedLocations(
-        binding,
-        manifest,
-        directory.handle,
-        null,
-        'read_publication_receipt',
-      );
-    } catch (error) {
-      primary.hasPrimary = true; primary.value = error;
-      throw error;
-    } finally {
-      finishCleanup(this.#calls, primary, [root?.handle, directory?.handle]);
-    }
+    const locations = this.#withPublishedDirectory(binding, 'read_publication_receipt', (directory) =>
+      this.#resolvePublishedLocations(binding, manifest, directory.handle, null, 'read_publication_receipt'));
     const receipt = Object.freeze({ binding: cloneJson(binding), locations });
     publicationBindings.set(receipt, {
       token: this.#token,
@@ -8186,6 +8179,102 @@ class Session {
     });
     this.#observedPublications.set(binding.bindingFingerprint, receipt);
     return receipt;
+  }
+
+  // Each release is verified by its own signature, so two releases may have different native
+  // builds. The signed inventory names the exact files of the installed one.
+  verifyInstalledNativeControl(input) {
+    const operation = 'verify_installed_native_control';
+    this.#ensureOpen(operation);
+    const fields = dataValues(input, ['slot']);
+    if (arguments.length !== 1 || fields === null || !['current', 'previous'].includes(fields.slot)) {
+      throwStore('SERVICE_INVALID', operation, this.#calls.writes);
+    }
+    const binding = this.readReferences().value?.[fields.slot]?.artifacts
+      .find(({ artifactKind }) => artifactKind === 'application') ?? null;
+    if (binding === null) throwStore('SERVICE_STALE', operation, this.#calls.writes);
+    const { manifest } = this.#readVerifiedRetainedDeploymentForArtifact(
+      'application', binding.manifestFingerprint, operation).verified;
+    if (!this.#artifactMatchesDeployment(binding, 'application', manifest)) {
+      throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+    }
+    return this.#withPublishedDirectory(binding, operation, (directory) => {
+      const inventory = this.#readPublishedBundleInventory(directory.handle, directory.identity, manifest, operation);
+      const { manifestPath } = manifest.nativeControl;
+      const readRecord = (path) => {
+        const record = inventory.payloadEntries.find((entry) => entry.path === path);
+        if (record === undefined) throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+        return this.#readPublishedFile(directory.handle, directory.identity, path, {
+          size: record.size, sha256: record.sha256,
+          profile: record.executablePolicy === 'required' ? 'service-release-executable' : 'service-release-file',
+        }, operation);
+      };
+      // The service loads the copy below node_modules, so both copies have to be intact.
+      const read = (path) => {
+        const bytes = readRecord(path);
+        if (!bytes.equals(readRecord(`node_modules/@gjc-remote/${path}`))) {
+          throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+        }
+        return bytes;
+      };
+      read('native-control/release-keys/trusted.json');
+      const addonSha256 = createHash('sha256')
+        .update(read(`${manifestPath.slice(0, manifestPath.lastIndexOf('/'))}/native_control.node`)).digest('hex');
+      const files = {
+        packageBytes: read('native-control/package.json'),
+        manifestBytes: read(manifestPath),
+        signatureBytes: read(`${manifestPath}.sig`),
+      };
+      let native;
+      try {
+        native = verifyInstalledNativeBuildManifest({
+          ...files, platform: this.#config.platform, architecture: this.#config.architecture,
+        });
+      } catch (error) {
+        throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true, error);
+      }
+      if (native.addonSha256 !== addonSha256 ||
+          native.manifestFingerprint !== manifest.nativeControl.manifestFingerprint ||
+          native.contractVersion !== manifest.nativeControl.contractVersion ||
+          native.contractRevision !== manifest.nativeControl.contractRevision) {
+        throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+      }
+      return native;
+    });
+  }
+
+  #withPublishedDirectory(binding, operation, use) {
+    const { rootKind } = binding;
+    let root = null;
+    let directory = null;
+    const primary = { hasPrimary: false, value: undefined };
+    try {
+      root = validateOwnedRootResult(
+        this.#calls,
+        this.#calls.invoke('open_service_root', rootKind, 'read-existing'),
+        this.#config.platform,
+        rootKind,
+        this.#artifactOwner,
+      );
+      if (root.writes !== 0 || root.rootBinding.rolesFingerprint !== this.#root.rootBinding.rolesFingerprint ||
+          (this.#config.platform === 'linux' && root.rootBinding.rootPath !== LINUX_RELEASE_ROOT)) {
+        throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+      }
+      directory = validateOwnedDirectoryResult(this.#calls, this.#calls.invoke(
+        'open_service_directory', root.handle, binding.artifactFingerprint, 'read-existing',
+        binding.directoryIdentity, this.#artifact.handle,
+      ), this.#config.platform);
+      if (directory.writes !== 0 || !sameJson(directory.identity, binding.directoryIdentity) ||
+          canonicalJsonHash(directory.identity) !== binding.directoryIdentityFingerprint) {
+        throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
+      }
+      return use(directory);
+    } catch (error) {
+      primary.hasPrimary = true; primary.value = error;
+      throw error;
+    } finally {
+      finishCleanup(this.#calls, primary, [root?.handle, directory?.handle]);
+    }
   }
 
   observeZeroReferences(artifact) {
@@ -8296,14 +8385,11 @@ class Session {
       this.#calls.invoke('close_service_handle', root.handle);
       root = undefined;
       const receipt = Object.freeze({ binding: cloneJson(binding), locations });
-      const reused = this.#config.platform === 'linux' && kind === 'application'
-        ? this.#reusedApplicationPublications.get(manifest.manifestFingerprint) ?? null
-        : null;
+      const reused = this.#reusedPublications.get(manifest.manifestFingerprint) ?? null;
       // A target appearing after absence planning is not a committed reuse
       // authority, even if its bytes and profiles match the signed tree.
-      if (this.#config.platform === 'linux' && kind === 'application' &&
-          ((disposition === 'reused' && reused === null) ||
-           (disposition === 'published' && reused !== null))) {
+      if ((disposition === 'reused' && reused === null) ||
+          (disposition === 'published' && reused !== null)) {
         throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
       }
       if (reused !== null && !sameJson(reused, receipt)) {
@@ -8780,16 +8866,22 @@ class Session {
         floor.committedTransactionNonce === transaction.transactionNonce &&
         this.#sameRetainedTransactionIdentity(floor.committedTransactionFingerprint, transaction);
     };
-    if (transaction.operation === 'rollback' && this.#config.platform === 'linux') {
+    if (transaction.operation === 'rollback') {
       // A rollback has no sequence step of its own. Its authority is the retained previous
       // release, opened again in this session, with a number that was admitted before.
       const { candidate } = transaction;
-      const { floor, historyPhase } = application;
-      const retained = this.readReferences().value?.previous?.artifacts.find(({ artifactKind }) => artifactKind === 'application');
-      if (historyPhase !== 'stable' || floor.value.activeReservation !== null ||
-          candidate.releaseSequence > floor.value.highestReservedSequence ||
-          retained?.manifestFingerprint !== candidate.applicationManifestFingerprint ||
-          ![...this.#observedPublications.values()].some(({ binding }) => binding.bindingFingerprint === retained.bindingFingerprint)) {
+      const artifacts = this.readReferences().value?.previous?.artifacts ?? [];
+      const retained = (kind, scope, manifestFingerprint) => {
+        const { floor, historyPhase } = scope ?? {};
+        const artifact = artifacts.find(({ artifactKind }) => artifactKind === kind);
+        return historyPhase === 'stable' && floor.value.activeReservation === null &&
+          artifact !== undefined && artifact.manifestFingerprint === manifestFingerprint &&
+          [...this.#observedPublications.values()].some(({ binding }) => binding.bindingFingerprint === artifact.bindingFingerprint);
+      };
+      if (candidate.releaseSequence > application.floor.value.highestReservedSequence ||
+          !retained('application', application, candidate.applicationManifestFingerprint) ||
+          (this.#config.platform === 'win32' &&
+            !retained('shawl', this.#floors.get('shawl:win32:x64'), candidate.shawlManifestFingerprint))) {
         throwStore('SERVICE_PENDING', 'publish_current_metadata', this.#calls.writes);
       }
       return;

@@ -20,9 +20,13 @@ import { canonicalJsonHash } from '@gjc-remote/shared/strict-json';
 // supplied trust/root overrides.
 export const WINDOWS_SERVICE_CONTROLLER_LIMITS = Object.freeze({
   argvElementBytes: 4096,
+  // QueryServiceConfigW returns at most 8 KB: a 64-bit structure of 64 bytes and all strings
+  // of the service in UTF-16, each with its terminator.
+  registrationBytes: 8192,
   outputBytes: 64 * 1024,
   startPollAttempts: 60,
   startPollMs: 250,
+  launchCheckAttempts: 20,
   startupWindowMs: 60_000,
   stopWindowMs: 35_000,
   // One native observer page.  The gate reads at most startupReadPages pages
@@ -42,8 +46,12 @@ export const WINDOWS_SERVICE_ERROR_CODES = Object.freeze([
   'SERVICE_PENDING', 'SERVICE_IO_FAILED', 'SERVICE_TRIAL_NOT_OBSERVED',
   'SERVICE_STARTUP_TIMEOUT', 'SERVICE_MANUAL_CLEANUP', 'SERVICE_AMBIGUOUS',
   'SERVICE_PROCESS_AMBIGUOUS', 'SERVICE_TREE_OVERFLOW',
-  'SERVICE_TREE_AMBIGUOUS', 'SERVICE_TREE_SURVIVOR',
+  'SERVICE_TREE_AMBIGUOUS', 'SERVICE_TREE_SURVIVOR', 'SERVICE_OUTPUT_LIMIT',
 ]);
+
+// ERROR_PROCESS_ABORTED: the wrapper ended without reporting its stop. Windows may restart
+// it by itself, exactly as after a termination by this controller.
+const WRAPPER_ABORTED = 1067;
 
 export const WINDOWS_SERVICE_CONTROLLER_REASONS = Object.freeze([
   'resource-drift', 'activation-drift', 'tree-not-quiescent',
@@ -52,7 +60,7 @@ export const WINDOWS_SERVICE_CONTROLLER_REASONS = Object.freeze([
   'foreign-resource', 'unmarked-resource', 'process-epoch-changed',
   'ambiguous-process-tree', 'process-tree-overflow', 'tree-survivor',
   'deletion-pending', 'recreated-resource', 'config-drift', 'log-cursor-invalid',
-  'stale-epoch',
+  'stale-epoch', 'registration-too-long',
 ]);
 
 const NATIVE = Object.freeze([
@@ -737,6 +745,10 @@ export function createWindowsServiceController(options) {
       applicationManifestFingerprint, phase);
     if (!exact(value, ['descriptor', 'configFingerprint', 'writes']) || value.writes !== 0 ||
         value.configFingerprint !== value.descriptor?.configFingerprint) fail('SERVICE_INVALID', operation, serviceControllerWrites, true);
+    // A longer registration could be written but never read again. Long directories cause it.
+    const { binaryPath, loadOrderGroup, accountName, displayName } = value.descriptor;
+    const characters = [binaryPath, loadOrderGroup, accountName, displayName, ''].reduce((sum, text) => sum + String(text).length + 1, 0);
+    if (64 + characters * 2 > WINDOWS_SERVICE_CONTROLLER_LIMITS.registrationBytes) fail('SERVICE_INVALID', operation, serviceControllerWrites, false, 'registration-too-long');
     const resourceDescriptor = validateResourceDescriptor(value.descriptor, component, serviceKey, operation);
     return freeze({
       resourceFingerprint: windowsServiceResourceFingerprint(resourceDescriptor),
@@ -1031,6 +1043,24 @@ export function createWindowsServiceController(options) {
       return resourcePlan(input.phase, input.applicationManifestFingerprint, operation);
     },
     probe() { return probe(); },
+    // Opens and closes the log observer with this launch. The native call checks the same
+    // files, permissions and runtime as the configuration of the service, without a write,
+    // so a launch that could not be used is refused while the old service still runs.
+    async checkLaunch() {
+      const operation = 'check_win32_service_launch';
+      for (let attempt = 1; ; attempt += 1) {
+        const service = handle('query', operation);
+        if (service === null) fail('SERVICE_NOT_FOUND', operation, serviceControllerWrites);
+        try {
+          closeObserverHandle(openObserver(service, null, operation).handle);
+          return;
+        } catch (error) {
+          // A rotated log or a process that is just ending is no answer yet.
+          if (!['SERVICE_PENDING', 'SERVICE_OUTPUT_LIMIT'].includes(error?.code) || attempt >= WINDOWS_SERVICE_CONTROLLER_LIMITS.launchCheckAttempts) throw error;
+        } finally { close(service); }
+        await sleepMs(WINDOWS_SERVICE_CONTROLLER_LIMITS.startPollMs);
+      }
+    },
     publishSuppressedResource(input) {
       const operation = 'publish_suppressed_resource'; if (!exact(input, ['phase', 'release', 'expectedCurrentSha256'])) fail('SERVICE_INVALID', operation, serviceControllerWrites);
       if (!['transition-marker-intent', 'resource-published'].includes(input.phase) || (input.expectedCurrentSha256 !== null && !validHash(input.expectedCurrentSha256))) fail('SERVICE_INVALID', operation, serviceControllerWrites);
@@ -1400,8 +1430,9 @@ export function createWindowsServiceController(options) {
           // process-tree enumerator for an empty result while the root is
           // still alive; an empty race would be a false quiescence proof.
           if (current.runtime.processId === 0 && current.runtime.state === 'stopped') {
-            stopReceipt = await postStopTreeReceipt(captured, false, operation, until);
-            if (!stopReceipt || stopReceipt.tree !== 'empty' || stopReceipt.forced || stopReceipt.terminated < 0) fail('SERVICE_TREE_AMBIGUOUS', operation, serviceControllerWrites, true, 'ambiguous-process-tree');
+            const aborted = current.runtime.win32ExitCode === WRAPPER_ABORTED;
+            stopReceipt = await postStopTreeReceipt(captured, aborted, operation, until);
+            if (!stopReceipt || stopReceipt.tree !== 'empty' || stopReceipt.forced !== aborted || stopReceipt.terminated < 0) fail('SERVICE_TREE_AMBIGUOUS', operation, serviceControllerWrites, true, 'ambiguous-process-tree');
             append('quiescent', 'intent');
             append('quiescent', 'observed');
             return freeze({ serviceName: name, quiescent: true, tree: stopReceipt.tree, forced: stopReceipt.forced, terminated: stopReceipt.terminated, writes: stopReceipt.writes });

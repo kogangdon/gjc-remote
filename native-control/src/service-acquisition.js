@@ -60,16 +60,17 @@ const NATIVE_METADATA = Object.freeze(new Map([
   ['native-control/release-keys/trusted.json', 64 * 1024],
 ]));
 const SESSION_METHODS = Object.freeze([
+  'readApplicationPublication',
   'retainDeploymentEnvelope',
   'reserveApplicationSequence',
   'commitApplicationSequence',
   'planArtifactLocation',
 ]);
 const WINDOWS_SESSION_METHODS = Object.freeze([
+  'readShawlPublication',
   'reserveShawlSequence',
   'commitShawlSequence',
 ]);
-const LINUX_SESSION_METHODS = Object.freeze(['readApplicationPublication']);
 const ERROR_CODES = new Set([
   'DEPLOYMENT_FILE_INVALID',
   'DEPLOYMENT_INPUT_INVALID',
@@ -364,7 +365,7 @@ function createAcquisition(options, candidate, linuxBot = false) {
     for (const name of [
       ...SESSION_METHODS,
       ...(candidate ? [] : ['openArtifactAccess']),
-      ...(platform === 'win32' ? WINDOWS_SESSION_METHODS : LINUX_SESSION_METHODS),
+      ...(platform === 'win32' ? WINDOWS_SESSION_METHODS : []),
     ]) {
       const method = dataProperty(suppliedSession, name);
       if (typeof method !== 'function') throw new TypeError('session method');
@@ -462,6 +463,7 @@ function createAcquisition(options, candidate, linuxBot = false) {
   let manifests = null;
   let preInspectedInventoryFingerprint = null;
   let preInspectedLocations = null;
+  let preInspectedShawl = null;
   let reservedIdentity = null;
   const activeResources = [];
 
@@ -786,14 +788,16 @@ function createAcquisition(options, candidate, linuxBot = false) {
       // of the signed source archive (inventory verified against the signed
       // manifest) and is re-proven against the staged bytes at publish.
       const signedEntrypoint = await preInspectApplication(operation);
+      if (shawl !== null) {
+        preInspectedShawl = inspectLocations('shawl', shawl.manifest, shawlLocationRequests(shawl.manifest), operation);
+      }
       phase = 'manifests-read';
       return Object.freeze({
         application: application.manifest,
         shawl: shawl?.manifest ?? null,
         signedEntrypoint,
-        ...(session.platform === 'linux'
-          ? { applicationPublication: preInspectedLocations.publication }
-          : {}),
+        applicationPublication: preInspectedLocations.publication,
+        ...(shawl === null ? {} : { shawlPublication: preInspectedShawl.publication }),
       });
     });
   }
@@ -996,6 +1000,24 @@ function createAcquisition(options, candidate, linuxBot = false) {
     }));
   }
 
+  // Staging may create fixed-root ancestors. Capture the write-free location intents before
+  // those expected creations change the native absence anchor. A committed protected
+  // publication instead supplies positive identity authority; never reinterpret its
+  // existence as absence.
+  function inspectLocations(purpose, manifest, requests, operation) {
+    const publication = invokeSession(purpose === 'application' ? 'readApplicationPublication' : 'readShawlPublication',
+      { manifest }, operation);
+    if (publication !== null) {
+      if (candidate) throw acquisitionFailure('SERVICE_STALE', operation, currentWrites());
+      assertPublishedLocationAuthorities(publication, purpose, manifest, requests, null, operation);
+    }
+    return Object.freeze({
+      requests,
+      publication,
+      intents: publication === null ? planLocationIntents(purpose, manifest, requests, operation) : null,
+    });
+  }
+
   function assertPublishedLocationAuthorities(
     publication,
     purpose,
@@ -1025,7 +1047,6 @@ function createAcquisition(options, candidate, linuxBot = false) {
       ? manifest.archive.sha256
       : manifest.executable.sha256;
     if (receipt === null || binding === null || !Array.isArray(receipt.locations) ||
-        (intents === null && session.platform !== 'linux') ||
         (intents !== null && (!Array.isArray(intents) || intents.length !== requests.length)) ||
         receipt.locations.length !== requests.length ||
         binding.schemaVersion !== (candidate ? 3 : 1) ||
@@ -1347,25 +1368,8 @@ function createAcquisition(options, candidate, linuxBot = false) {
       );
     }
     preInspectedInventoryFingerprint = canonicalJsonHash(inventory, INVENTORY_LIMITS);
-    if (session.platform === 'linux') {
-      const requests = applicationLocationRequests(manifest, inventory, session.component, operation);
-      const publication = invokeSession('readApplicationPublication', { manifest }, operation);
-      if (publication !== null) {
-        if (candidate) throw acquisitionFailure('SERVICE_STALE', operation, currentWrites());
-        assertPublishedLocationAuthorities(publication, 'application', manifest, requests, null, operation);
-      }
-      // Staging may create fixed-root ancestors. Capture the write-free
-      // location intents before those expected creations change the native
-      // absence anchor. A committed protected publication instead supplies
-      // positive identity authority; never reinterpret its existence as absence.
-      preInspectedLocations = Object.freeze({
-        requests,
-        publication,
-        intents: publication === null
-          ? planLocationIntents('application', manifest, requests, operation)
-          : null,
-      });
-    }
+    preInspectedLocations = inspectLocations('application', manifest,
+      applicationLocationRequests(manifest, inventory, session.component, operation), operation);
     return Object.freeze({ path: record.path, sha256: record.sha256, size: record.size });
   }
 
@@ -1489,22 +1493,16 @@ function createAcquisition(options, candidate, linuxBot = false) {
       );
     }
 
-    const locationRequests = session.platform === 'linux'
-      ? preInspectedLocations.requests
-      : applicationLocationRequests(manifest, inventory, session.component, operation);
-    const locationIntents = session.platform === 'linux'
-      ? preInspectedLocations.intents
-      : planLocationIntents('application', manifest, locationRequests, operation);
     if (staged) publication = staged.access.publishCandidate();
     checkDeadline(operation);
     assertPublishedLocationAuthorities(
       publication,
       'application',
       manifest,
-      locationRequests,
-      locationIntents,
+      preInspectedLocations.requests,
+      preInspectedLocations.intents,
       operation,
-      session.platform === 'linux' ? preInspectedLocations.publication : null,
+      preInspectedLocations.publication,
     );
     if (staged) await closeRequired(staged.entry, operation);
     checkDeadline(operation);
@@ -1535,22 +1533,16 @@ function createAcquisition(options, candidate, linuxBot = false) {
       deadlineChunks(reader.chunks, operation),
     );
     await closeRequired(readerEntry, operation);
-    const locationRequests = shawlLocationRequests(manifest);
-    const locationIntents = planLocationIntents(
-      'shawl',
-      manifest,
-      locationRequests,
-      operation,
-    );
     const publication = access.publishCandidate();
     checkDeadline(operation);
     assertPublishedLocationAuthorities(
       publication,
       'shawl',
       manifest,
-      locationRequests,
-      locationIntents,
+      preInspectedShawl.requests,
+      preInspectedShawl.intents,
       operation,
+      preInspectedShawl.publication,
     );
     await closeRequired(accessEntry, operation);
     invokeSession('commitShawlSequence', {

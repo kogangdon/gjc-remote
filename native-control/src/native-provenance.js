@@ -448,11 +448,22 @@ function parseNativeSidecar(bytes) {
 // publication, and use the normal loader/startup export verification before
 // activation. Cross-target code is never executed by this metadata verifier.
 export function verifyPinnedNativeBuildManifest(input) {
+  return verifyNativeBuildManifest(input, true);
+}
+
+// The same for a release that is installed already. Its own trust file may name other keys
+// than this controller, so only the signature has to match a key that is pinned here. The
+// caller compares the trust file with the signed inventory of that release.
+export function verifyInstalledNativeBuildManifest(input) {
+  return verifyNativeBuildManifest(input, false);
+}
+
+function verifyNativeBuildManifest(input, bundled) {
   const values = exactDataValues(input, [
     'manifestBytes',
     'signatureBytes',
     'packageBytes',
-    'bundledTrustBytes',
+    ...(bundled ? ['bundledTrustBytes'] : []),
     'platform',
     'architecture',
   ]);
@@ -473,10 +484,10 @@ export function verifyPinnedNativeBuildManifest(input) {
       values.packageBytes,
       packageLimits.maxBytes,
     ),
-    bundledTrust: snapshotInputBytes(
+    ...(bundled ? { bundledTrust: snapshotInputBytes(
       values.bundledTrustBytes,
       trustLimits.maxBytes,
-    ),
+    ) } : {}),
   });
   if (Object.values(bytes).some((value) => value === null)) {
     provenanceError('NATIVE_PROVENANCE_INPUT_INVALID');
@@ -513,7 +524,7 @@ export function verifyPinnedNativeBuildManifest(input) {
   let bundledKeys;
   try {
     keys = parsePinnedTrust(readPinnedTrustBytes());
-    bundledKeys = parsePinnedTrust(bytes.bundledTrust);
+    bundledKeys = bundled ? parsePinnedTrust(bytes.bundledTrust) : keys;
   } catch (error) {
     provenanceError(error instanceof PinnedTrustInvalidError
       ? 'NATIVE_PROVENANCE_TRUST_INVALID'
