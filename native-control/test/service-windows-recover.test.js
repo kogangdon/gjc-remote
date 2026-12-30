@@ -304,6 +304,20 @@ test('a proof of the end does not count for a Windows service that was started a
   }
 });
 
+test('a proof of the end does not count after recover itself has started the old Windows service', async () => {
+  // The recover ends after the start, then the wrapper ends and leaves its application.
+  const states = await trace(load(failed), (host) => recover(host));
+  const host = load(states.find(({ step }) => step === 'set_win32_service_start_type').state);
+  assert.notEqual(host.scm.childProcess, null);
+  host.scm.child.lingers = Number.POSITIVE_INFINITY;
+  host.scm.process = null;
+  host.scm.service.runtime = { ...host.scm.service.runtime, state: 'stopped', processId: 0, win32ExitCode: 1067 };
+  await assertRefused(host, 'SERVICE_PROCESS_AMBIGUOUS');
+  host.scm.reboot();
+  await recover(host);
+  await assertInstalled(host, FIRST, 'withdrawn/observed');
+});
+
 test('recover finds the application of a Windows service whose configured path has another case', async () => {
   const host = load(failed);
   host.scm.child.executable = host.configuration.runtimePath.toUpperCase();

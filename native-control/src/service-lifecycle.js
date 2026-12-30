@@ -2155,8 +2155,13 @@ export class ServiceLifecycle {
       if (head.platform === 'win32') {
         await resource.stop();
         append('quiescent', 'observed');
+        // The recorded end replaces the boundary as a proof, and the store removes a boundary
+        // only here, not after the next `stopping`.
+        this.#removeTrialRecords(session, head);
       }
-      await resource.restore();
+      // The Windows service has to be stopped again if this process ends after the start. The
+      // Linux resource needs no record: systemd shows every process of the unit.
+      await resource.restore(() => append('stopping', 'intent'));
     }
     this.#removeTrialRecords(session, head);
     const references = required(session, 'readReferences', 'read_references');

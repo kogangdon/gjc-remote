@@ -263,8 +263,9 @@ export function createWindowsInterruptedResource({
   /**
    * Configures the stopped service as the old one, starts it, and only then lets Windows
    * start it by itself again. This is like a restart of an installed service, not a trial.
+   * `starting` records the start before it happens, so that no earlier proof counts after it.
    */
-  async function restore() {
+  async function restore(starting) {
     const launch = oldLaunch();
     const service = open('mutate');
     need(service !== null);
@@ -274,6 +275,7 @@ export function createWindowsInterruptedResource({
       if (current.snapshot.description !== markerOf(old)) current = write(service, 'set_win32_service_marker', markerOf(old));
       if (current.unit !== 'old') current = write(service, 'configure_win32_service_launch', launch);
       need(current.unit === 'old');
+      starting();
       stopped = false;
       write(service, 'start_win32_service');
       for (let poll = 0; ; poll += 1) {

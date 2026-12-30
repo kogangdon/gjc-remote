@@ -1314,10 +1314,8 @@ are finished.
   since the computer was started), or an install that never reached its start. With automatic
   start nothing is proved, because Windows can start the service at any moment. Without a
   proof, `recover` refuses with `SERVICE_PROCESS_AMBIGUOUS` before the first write, and the
-  computer has to be restarted. The start of the old service by `recover` is not recorded. If
-  that `recover` does not finish and the wrapper ends at any time before the next one, the
-  earlier `quiescent/observed` still counts, and only Shawl's kill-on-close job ends the
-  application.
+  computer has to be restarted. Directly before `recover` starts the old service, it records
+  `stopping/intent` again, so that an earlier `quiescent/observed` no longer counts.
 - **Stop:** automatic start and restart actions are taken away first. Every process below the
   wrapper has to end. A wrapper that does not stop is terminated.
 - **Restore:** old marker, old command line, start, one wrapper with exactly one application,
