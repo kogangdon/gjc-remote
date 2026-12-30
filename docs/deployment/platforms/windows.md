@@ -249,8 +249,9 @@ The selected primary supervisor is Shawl v1.9.0. Its tested distributed binary i
 The repository contains the source-level lifecycle CLI, orchestration,
 protected store, Linux/Windows service controller contracts, and fake-native transaction
 tests. These artifacts establish the source contract only; signed deployment
-assets, production signing/trust, real SCM mutation, and disposable Windows
-host evidence remain unclaimed. ADR 0006 records the disposable Linux guest
+assets, production signing/trust, complete commands against a real SCM, and qualifying
+disposable Windows host evidence remain unclaimed. Single native functions ran in one
+Windows guest (see the known limits below). ADR 0006 records the disposable Linux guest
 runs and their limits.
 
 The Shawl contract uses absolute Node/Bun paths, a protected log directory, `--kill-process-tree`, restart on non-zero exit (`--restart-if-not 0`, not `--restart`), and a restart delay. Its stop bounds are 20 seconds for the daemon and 30 seconds for the bot. The daemon's `GJC_SHUTDOWN_TIMEOUT_MS` must remain below its supervisor stop timeout.
@@ -291,7 +292,10 @@ qualified on a real host before it counts as release evidence.
 ### Known limits of the Windows lifecycle
 
 All six operations complete in a model that joins the real host composition, store and
-controller with a fake SCM. **They have not run against a real SCM.**
+controller with a fake SCM. **The complete commands have not run against a real SCM.** In
+one disposable Windows 11 guest, unsigned development builds created and protected a service with the
+real Shawl and a stand-in bot, changed its start type and restart actions, started it, opened
+its log observer, and stopped and terminated it.
 
 - **A new signed native build is needed.** The addon of releases up to
   `v0.4.0-rc.16` does not set the preshutdown timeout that the plan expects, cannot
@@ -299,14 +303,20 @@ controller with a fake SCM. **They have not run against a real SCM.**
   Shawl reports late. An install with it leaves a service or published files behind.
   It also cannot clear the restart actions of a service, and it takes a corrected clock
   for a restart of the computer.
-- **Three steps of an install may still fail.** They were found by reading the code and
-  are not confirmed by a run. They must be settled before that build is signed. A
-  failure leaves the created or started service behind.
-  - The configuration check before the trial compares the exact security descriptor.
-    What a real SCM returns after the installer sets it has not been checked.
-  - Reading the owner of the service process needs `SeDebugPrivilege` when another
-    account runs it. The installer does not enable that privilege.
-  - The management account may have no read access to the log files that Shawl creates.
+- **The account that runs the command needs `SeDebugPrivilege` and `SeBackupPrivilege`.**
+  An elevated administrator normally holds both, but a policy can take them away. Processes
+  and log files of the service account do not admit an administrator. The command uses a
+  privilege only after such a refusal, only for that one open, and only on its own thread.
+  Without them, install, update and rollback are refused with `SERVICE_ACCESS_DENIED`
+  before a transaction is opened. `status`, `uninstall` and `recover` of a running service
+  are refused as well, and so is `recover` if it has to configure the old service again.
+- If the clock is set back while a service starts, its application can look older than Shawl.
+  Commands that read the processes of the service are then refused. Run the command again. If
+  it is still refused, restart the computer first.
+- Windows does not cancel a restart that it has already scheduled. After Shawl ended
+  abnormally, the service can start again about 10 seconds later, even if its restart
+  actions were cleared in between. If `uninstall` or `recover` fails at that moment, wait
+  until the service runs or stays stopped, then run `recover`.
 - A failed or interrupted operation stays open until `recover` settles it. An open
   operation of one component also blocks install and update of the other one.
   - **Install:** the service is removed, and the install can be repeated.

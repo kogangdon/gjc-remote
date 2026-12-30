@@ -565,6 +565,8 @@ void SetNtError(LONG status) {
   else if (static_cast<ULONG>(status) == 0xC0000034u) SetLastError(ERROR_FILE_NOT_FOUND);
   else if (static_cast<ULONG>(status) == 0xC000003Au) SetLastError(ERROR_PATH_NOT_FOUND);
   else if (static_cast<ULONG>(status) == 0xC0000022u) SetLastError(ERROR_ACCESS_DENIED);
+  else if (static_cast<ULONG>(status) == 0xC0000043u) SetLastError(ERROR_SHARING_VIOLATION);
+  else if (static_cast<ULONG>(status) == 0xC0000056u) SetLastError(ERROR_DELETE_PENDING);
   else if (static_cast<ULONG>(status) == 0xC0000002u ||
            static_cast<ULONG>(status) == 0xC0000010u ||
            static_cast<ULONG>(status) == 0xC00000BBu) SetLastError(ERROR_NOT_SUPPORTED);
@@ -6805,10 +6807,270 @@ struct ServiceProcessFacts {
   uint32_t depth = 0;
 };
 
-enum class ProcessReadResult { Ok, Absent, Unreadable };
+// Denied: this account can never read the process. Unreadable can be temporary.
+enum class ProcessReadResult { Ok, Absent, Unreadable, Denied };
 thread_local bool gServiceTreeOverflow = false;
+// The last tree contained a process that this account can never read.
+thread_local bool gServiceTreeDenied = false;
 
 #ifdef _WIN32
+bool InventoryTokenPrivilegeAttributes(HANDLE token, const LUID& privilege,
+                                       DWORD* attributes) {
+  DWORD bytes = 0;
+  SetLastError(ERROR_SUCCESS);
+  if (GetTokenInformation(token, TokenPrivileges, nullptr, 0, &bytes) ||
+      GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+      bytes < offsetof(TOKEN_PRIVILEGES, Privileges)) return false;
+  std::vector<uint8_t> buffer;
+  try {
+    buffer.resize(bytes);
+  } catch (...) {
+    return false;
+  }
+  if (!GetTokenInformation(token, TokenPrivileges, buffer.data(), bytes,
+                           &bytes) ||
+      bytes < offsetof(TOKEN_PRIVILEGES, Privileges)) return false;
+  const auto* privileges =
+      reinterpret_cast<const TOKEN_PRIVILEGES*>(buffer.data());
+  const size_t available =
+      (bytes - offsetof(TOKEN_PRIVILEGES, Privileges)) /
+      sizeof(LUID_AND_ATTRIBUTES);
+  if (privileges->PrivilegeCount > available) return false;
+  for (DWORD index = 0; index < privileges->PrivilegeCount; ++index) {
+    const LUID_AND_ATTRIBUTES& item = privileges->Privileges[index];
+    if (item.Luid.LowPart == privilege.LowPart &&
+        item.Luid.HighPart == privilege.HighPart) {
+      *attributes = item.Attributes;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool InventoryTokenUser(HANDLE token, std::string* user) {
+  DWORD bytes = 0;
+  if (GetTokenInformation(token, TokenUser, nullptr, 0, &bytes) ||
+      GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0) return false;
+  std::vector<uint8_t> buffer;
+  try {
+    buffer.resize(bytes);
+  } catch (...) {
+    return false;
+  }
+  if (!GetTokenInformation(token, TokenUser, buffer.data(), bytes, &bytes))
+    return false;
+  LPWSTR sid = nullptr;
+  if (!ConvertSidToStringSidW(
+          reinterpret_cast<TOKEN_USER*>(buffer.data())->User.Sid, &sid)) return false;
+  *user = Utf8(sid);
+  LocalFree(sid);
+  return true;
+}
+
+bool InventoryTokenUserIs(HANDLE token, const std::string& expected_sid) {
+  std::string user;
+  return InventoryTokenUser(token, &user) && user == expected_sid;
+}
+
+// Enables one privilege only on a duplicate of the current effective token, then
+// restores that token's original privilege state and thread impersonation context.
+class ScopedThreadPrivilege {
+ public:
+  explicit ScopedThreadPrivilege(const wchar_t* name) : name_(name) {}
+  ScopedThreadPrivilege(const ScopedThreadPrivilege&) =
+      delete;
+  ScopedThreadPrivilege& operator=(
+      const ScopedThreadPrivilege&) = delete;
+
+  ~ScopedThreadPrivilege() {
+    if (scoped_token_ != nullptr || previous_thread_token_ != nullptr ||
+        installed_) Restore();
+  }
+
+  bool Enable(const std::string& expected_sid) {
+    HANDLE source = nullptr;
+    if (OpenThreadToken(
+            GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE |
+                TOKEN_IMPERSONATE,
+            TRUE, &previous_thread_token_)) {
+      source = previous_thread_token_;
+    } else if (GetLastError() == ERROR_NO_TOKEN) {
+      if (!OpenProcessToken(
+              GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE,
+              &source)) return false;
+    } else {
+      return false;
+    }
+
+    const bool duplicated = DuplicateTokenEx(
+        source, TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_IMPERSONATE,
+        nullptr, SecurityImpersonation, TokenImpersonation,
+        &scoped_token_) != FALSE;
+    if (source != previous_thread_token_) CloseHandle(source);
+    if (!duplicated) {
+      CloseHandles();
+      return false;
+    }
+
+    if (!LookupPrivilegeValueW(nullptr, name_, &privilege_) ||
+        !InventoryTokenPrivilegeAttributes(
+            scoped_token_, privilege_, &previous_attributes_)) {
+      CloseHandles();
+      return false;
+    }
+    previous_privilege_.PrivilegeCount = 1;
+    previous_privilege_.Privileges[0].Luid = privilege_;
+    previous_privilege_.Privileges[0].Attributes = previous_attributes_;
+    previous_privilege_valid_ = true;
+
+    TOKEN_PRIVILEGES enabled{};
+    enabled.PrivilegeCount = 1;
+    enabled.Privileges[0].Luid = privilege_;
+    enabled.Privileges[0].Attributes = previous_attributes_ | SE_PRIVILEGE_ENABLED;
+    SetLastError(ERROR_SUCCESS);
+    const BOOL adjusted = AdjustTokenPrivileges(
+        scoped_token_, FALSE, &enabled, 0, nullptr, nullptr);
+    const DWORD adjust_error = GetLastError();
+    DWORD current_attributes = 0;
+    if (!adjusted || adjust_error == ERROR_NOT_ALL_ASSIGNED ||
+        !InventoryTokenPrivilegeAttributes(
+            scoped_token_, privilege_, &current_attributes) ||
+        (current_attributes & SE_PRIVILEGE_ENABLED) == 0) {
+      Restore();
+      return false;
+    }
+
+    if (!SetThreadToken(nullptr, scoped_token_)) {
+      Restore();
+      return false;
+    }
+    installed_ = true;
+    HANDLE effective = nullptr;
+    DWORD effective_attributes = 0;
+    const bool enabled_on_thread =
+        OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &effective) &&
+        InventoryTokenUserIs(effective, expected_sid) &&
+        InventoryTokenPrivilegeAttributes(
+            effective, privilege_, &effective_attributes) &&
+        (effective_attributes & SE_PRIVILEGE_ENABLED) != 0;
+    if (effective) CloseHandle(effective);
+    if (!enabled_on_thread) {
+      Restore();
+      return false;
+    }
+    return true;
+  }
+
+  bool Restore() {
+    bool privilege_restored = true;
+    if (scoped_token_ != nullptr && previous_privilege_valid_) {
+      SetLastError(ERROR_SUCCESS);
+      const BOOL adjusted = AdjustTokenPrivileges(
+          scoped_token_, FALSE, &previous_privilege_, 0, nullptr, nullptr);
+      const DWORD adjust_error = GetLastError();
+      DWORD actual_attributes = 0;
+      privilege_restored = adjusted &&
+          adjust_error != ERROR_NOT_ALL_ASSIGNED &&
+          InventoryTokenPrivilegeAttributes(
+              scoped_token_, privilege_, &actual_attributes) &&
+          actual_attributes == previous_attributes_;
+    }
+    bool identity_restored = true;
+    if (installed_) {
+      identity_restored = previous_thread_token_ != nullptr
+          ? SetThreadToken(nullptr, previous_thread_token_) != FALSE
+          : RevertToSelf() != FALSE;
+      if (identity_restored) installed_ = false;
+    }
+    if (!installed_) CloseHandles();
+    if (!privilege_restored || !identity_restored) restore_failed_ = true;
+    return !restore_failed_;
+  }
+
+  // Whether this thread runs as before again.
+  bool IdentityRestored() const { return !installed_; }
+
+ private:
+  void CloseHandles() {
+    if (scoped_token_ != nullptr) CloseHandle(scoped_token_);
+    if (previous_thread_token_ != nullptr) CloseHandle(previous_thread_token_);
+    scoped_token_ = nullptr;
+    previous_thread_token_ = nullptr;
+    previous_privilege_valid_ = false;
+  }
+
+  const wchar_t* name_;
+  HANDLE scoped_token_ = nullptr;
+  HANDLE previous_thread_token_ = nullptr;
+  LUID privilege_{};
+  DWORD previous_attributes_ = 0;
+  TOKEN_PRIVILEGES previous_privilege_{};
+  bool previous_privilege_valid_ = false;
+  bool installed_ = false;
+  bool restore_failed_ = false;
+};
+
+constexpr wchar_t kDebugPrivilege[] = L"SeDebugPrivilege";
+constexpr wchar_t kBackupPrivilege[] = L"SeBackupPrivilege";
+
+// Runs `open` with one privilege on this thread and takes the privilege away before the
+// result is used. Returns the error of `open`, or ERROR_PRIVILEGE_NOT_HELD. The caller
+// closes what was opened if the returned error is not ERROR_SUCCESS.
+template <typename Open>
+DWORD WithThreadPrivilege(const wchar_t* privilege, const Open& open) {
+  HANDLE token = nullptr;
+  std::string user;
+  const bool known = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) &&
+      InventoryTokenUser(token, &user);
+  if (token) CloseHandle(token);
+  if (!known) return ERROR_PRIVILEGE_NOT_HELD;
+  ScopedThreadPrivilege scoped(privilege);
+  const DWORD error = scoped.Enable(user) ? open() : ERROR_PRIVILEGE_NOT_HELD;
+  const bool restored = scoped.Restore();
+  if (!scoped.IdentityRestored()) {
+    scoped.Restore();
+    if (!scoped.IdentityRestored()) {
+      // Every later file and service call of this thread would use the privilege.
+      TerminateProcess(GetCurrentProcess(), ERROR_CANNOT_IMPERSONATE);
+      __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+    }
+  }
+  return restored ? error : ERROR_PRIVILEGE_NOT_HELD;
+}
+
+// Whether the token of this process has the privileges that reading a service of
+// another account needs. They may be disabled.
+bool HoldsServicePrivileges() {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+  bool held = true;
+  for (const wchar_t* name : {kDebugPrivilege, kBackupPrivilege}) {
+    LUID privilege{};
+    DWORD attributes = 0;
+    held = held && LookupPrivilegeValueW(nullptr, name, &privilege) &&
+        InventoryTokenPrivilegeAttributes(token, privilege, &attributes);
+  }
+  CloseHandle(token);
+  return held;
+}
+
+// A process of a service account does not admit an administrator. Only then the
+// privilege is used, and only for this open.
+HANDLE OpenServiceProcess(DWORD access, uint32_t pid, DWORD* error) {
+  HANDLE process = OpenProcess(access, FALSE, pid);
+  *error = process ? ERROR_SUCCESS : GetLastError();
+  if (*error != ERROR_ACCESS_DENIED) return process;
+  *error = WithThreadPrivilege(kDebugPrivilege, [&]() -> DWORD {
+    process = OpenProcess(access, FALSE, pid);
+    return process ? ERROR_SUCCESS : GetLastError();
+  });
+  if (*error != ERROR_SUCCESS && process) {
+    CloseHandle(process);
+    process = nullptr;
+  }
+  return process;
+}
+
 bool WindowsProcessParent(uint32_t pid, uint32_t* parent) {
   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   if (snapshot == INVALID_HANDLE_VALUE) return false;
@@ -6834,12 +7096,13 @@ ProcessReadResult ReadServiceProcessFacts(uint32_t pid,
                                           HANDLE retained = nullptr) {
   const bool owns_handle = retained == nullptr;
   HANDLE process = retained;
+  DWORD error = ERROR_SUCCESS;
   if (owns_handle) {
-    process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
-                          FALSE, pid);
+    process = OpenServiceProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, pid, &error);
   }
   if (!process) {
-    const DWORD error = GetLastError();
+    if (error == ERROR_PRIVILEGE_NOT_HELD) return ProcessReadResult::Denied;
     return error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_FOUND
         ? ProcessReadResult::Absent : ProcessReadResult::Unreadable;
   }
@@ -6881,9 +7144,12 @@ ProcessReadResult ReadServiceProcessFacts(uint32_t pid,
                                    &kernel_after, &user_after) &&
       creation.dwLowDateTime == creation_after.dwLowDateTime &&
       creation.dwHighDateTime == creation_after.dwHighDateTime;
+  // An ended process stays open as long as another program holds a handle to it.
+  const DWORD waited = WaitForSingleObject(process, 0);
   if (token) CloseHandle(token);
   if (owns_handle) CloseHandle(process);
-  if (!valid) return ProcessReadResult::Unreadable;
+  if (waited == WAIT_OBJECT_0) return ProcessReadResult::Absent;
+  if (!valid || waited != WAIT_TIMEOUT) return ProcessReadResult::Unreadable;
   ULARGE_INTEGER started{};
   started.LowPart = creation.dwLowDateTime;
   started.HighPart = creation.dwHighDateTime;
@@ -7077,6 +7343,24 @@ bool ServiceProcessIdentityMatches(const ServiceProcessFacts& actual,
       actual.executable == executable && actual.owner == owner;
 }
 
+#ifdef _WIN32
+// Windows keeps the ID of a parent that has ended, and gives it to new processes. So a
+// foreign process can look like a child of the service. One such process refuses the tree.
+bool WindowsDescendantsBelong(const std::vector<ServiceProcessFacts>& processes,
+                              uint32_t root_pid,
+                              const std::string& root_owner) {
+  std::map<uint32_t, uint64_t> started;
+  for (const auto& process : processes) started[process.pid] = process.start_time;
+  for (const auto& process : processes) {
+    if (process.pid == root_pid) continue;
+    const auto parent = started.find(process.parent_pid);
+    if (process.owner != root_owner || parent == started.end() ||
+        process.start_time < parent->second) return false;
+  }
+  return true;
+}
+#endif
+
 bool BuildServiceProcessTree(uint32_t root_pid, const std::string& root_start,
                              const std::string& root_executable,
                              const std::string& root_owner,
@@ -7124,11 +7408,15 @@ bool BuildServiceProcessTree(uint32_t root_pid, const std::string& root_start,
   for (const auto& [pid, depth] : depths) {
     ServiceProcessFacts facts;
     const uint32_t parent = parents[pid];
-    if (ReadServiceProcessFacts(pid, &facts, &parent) !=
-        ProcessReadResult::Ok) return false;
+    const ProcessReadResult read = ReadServiceProcessFacts(pid, &facts, &parent);
+    if (read == ProcessReadResult::Denied) gServiceTreeDenied = true;
+    if (read != ProcessReadResult::Ok) return false;
     facts.depth = depth;
     processes->push_back(std::move(facts));
   }
+#ifdef _WIN32
+  if (!WindowsDescendantsBelong(*processes, root_pid, root_owner)) return false;
+#endif
   std::sort(processes->begin(), processes->end(),
       [](const ServiceProcessFacts& left,
          const ServiceProcessFacts& right) {
@@ -7148,6 +7436,7 @@ bool StableServiceProcessTree(uint32_t root_pid,
                               std::vector<ServiceProcessFacts>* processes,
                               std::string* fingerprint) {
   std::vector<ServiceProcessFacts> first, second;
+  gServiceTreeDenied = false;
   if (!BuildServiceProcessTree(root_pid, root_start, root_executable,
                                root_owner, &first) ||
       !BuildServiceProcessTree(root_pid, root_start, root_executable,
@@ -7165,6 +7454,16 @@ bool StableServiceProcessTree(uint32_t root_pid,
   return true;
 }
 
+// A missing privilege does not go away, so its code must not be one that is tried again.
+void ServiceTreeError(napi_env env, const char* code, const char* operation) {
+  if (gServiceTreeDenied) {
+    ServiceError(env, "SERVICE_ACCESS_DENIED", operation);
+    return;
+  }
+  ServiceError(env, gServiceTreeOverflow ? "SERVICE_TREE_OVERFLOW" : code,
+               operation, 0, true);
+}
+
 napi_value ReadProcessFacts(napi_env env, napi_callback_info info) {
   napi_value args[1];
   uint32_t pid = 0;
@@ -7179,6 +7478,10 @@ napi_value ReadProcessFacts(napi_env env, napi_callback_info info) {
     napi_value absent;
     napi_get_null(env, &absent);
     return absent;
+  }
+  if (read == ProcessReadResult::Denied) {
+    ServiceError(env, "SERVICE_ACCESS_DENIED", "read_process_facts");
+    return nullptr;
   }
   if (read != ProcessReadResult::Ok) {
     ServiceError(env, "SERVICE_PROCESS_AMBIGUOUS", "read_process_facts",
@@ -7208,10 +7511,7 @@ napi_value EnumerateProcessTree(napi_env env, napi_callback_info info) {
   gServiceTreeOverflow = false;
   if (!StableServiceProcessTree(pid, start, executable, owner,
                                 &processes, &fingerprint)) {
-    ServiceError(env,
-        gServiceTreeOverflow ? "SERVICE_TREE_OVERFLOW"
-                             : "SERVICE_TREE_AMBIGUOUS",
-        "enumerate_process_tree", 0, true);
+    ServiceTreeError(env, "SERVICE_TREE_AMBIGUOUS", "enumerate_process_tree");
     return nullptr;
   }
   napi_value result, array;
@@ -9347,6 +9647,11 @@ napi_value PlanWin32ServiceResource(napi_env env,
     ServiceError(env, "SERVICE_INVALID", "plan_win32_service_resource");
     return nullptr;
   }
+  // Without them the service could be created, but not observed.
+  if (!HoldsServicePrivileges()) {
+    ServiceError(env, "SERVICE_ACCESS_DENIED", "plan_win32_service_resource");
+    return nullptr;
+  }
   Win32ServiceLaunch launch;
   Win32ServiceSnapshot snapshot;
   if (!CaptureWin32ServiceLaunch(env, args[2], name, role, roles, &launch,
@@ -10045,9 +10350,7 @@ napi_value TerminateWin32ServiceTree(napi_env env,
   if (!StableServiceProcessTree(root_pid, root_start, root_executable,
           root_owner, &processes, &fingerprint) ||
       fingerprint != expected_tree) {
-    ServiceError(env,
-        gServiceTreeOverflow ? "SERVICE_TREE_OVERFLOW" : "SERVICE_STALE",
-                 "terminate_win32_service_tree", 0, true);
+    ServiceTreeError(env, "SERVICE_STALE", "terminate_win32_service_tree");
     return nullptr;
   }
   struct RetainedProcess {
@@ -10056,9 +10359,10 @@ napi_value TerminateWin32ServiceTree(napi_env env,
   };
   std::vector<RetainedProcess> retained;
   for (const auto& process : processes) {
-    HANDLE retained_handle = OpenProcess(
+    DWORD open_error = ERROR_SUCCESS;
+    HANDLE retained_handle = OpenServiceProcess(
         PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE |
-            SYNCHRONIZE, FALSE, process.pid);
+            SYNCHRONIZE, process.pid, &open_error);
     ServiceProcessFacts current;
     if (!retained_handle ||
         ReadServiceProcessFacts(process.pid, &current, nullptr,
@@ -10068,8 +10372,8 @@ napi_value TerminateWin32ServiceTree(napi_env env,
         current.owner != process.owner) {
       if (retained_handle) CloseHandle(retained_handle);
       for (const auto& value : retained) CloseHandle(value.handle);
-      ServiceError(env, "SERVICE_STALE",
-                   "terminate_win32_service_tree", 0, true);
+      gServiceTreeDenied = open_error == ERROR_PRIVILEGE_NOT_HELD;
+      ServiceTreeError(env, "SERVICE_STALE", "terminate_win32_service_tree");
       return nullptr;
     }
     retained.push_back({retained_handle, process});
@@ -10080,9 +10384,7 @@ napi_value TerminateWin32ServiceTree(napi_env env,
           root_owner, &final_processes, &final_fingerprint) ||
       final_fingerprint != fingerprint) {
     for (const auto& value : retained) CloseHandle(value.handle);
-    ServiceError(env,
-        gServiceTreeOverflow ? "SERVICE_TREE_OVERFLOW" : "SERVICE_STALE",
-                 "terminate_win32_service_tree", 0, true);
+    ServiceTreeError(env, "SERVICE_STALE", "terminate_win32_service_tree");
     return nullptr;
   }
   std::sort(retained.begin(), retained.end(),
@@ -13214,59 +13516,6 @@ ServiceContainerState PrepareServiceBaseContainer(
 }
 
 #ifdef _WIN32
-bool InventoryTokenPrivilegeAttributes(HANDLE token, const LUID& privilege,
-                                       DWORD* attributes) {
-  DWORD bytes = 0;
-  SetLastError(ERROR_SUCCESS);
-  if (GetTokenInformation(token, TokenPrivileges, nullptr, 0, &bytes) ||
-      GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
-      bytes < offsetof(TOKEN_PRIVILEGES, Privileges)) return false;
-  std::vector<uint8_t> buffer;
-  try {
-    buffer.resize(bytes);
-  } catch (...) {
-    return false;
-  }
-  if (!GetTokenInformation(token, TokenPrivileges, buffer.data(), bytes,
-                           &bytes) ||
-      bytes < offsetof(TOKEN_PRIVILEGES, Privileges)) return false;
-  const auto* privileges =
-      reinterpret_cast<const TOKEN_PRIVILEGES*>(buffer.data());
-  const size_t available =
-      (bytes - offsetof(TOKEN_PRIVILEGES, Privileges)) /
-      sizeof(LUID_AND_ATTRIBUTES);
-  if (privileges->PrivilegeCount > available) return false;
-  for (DWORD index = 0; index < privileges->PrivilegeCount; ++index) {
-    const LUID_AND_ATTRIBUTES& item = privileges->Privileges[index];
-    if (item.Luid.LowPart == privilege.LowPart &&
-        item.Luid.HighPart == privilege.HighPart) {
-      *attributes = item.Attributes;
-      return true;
-    }
-  }
-  return false;
-}
-
-bool InventoryTokenUserIs(HANDLE token, const std::string& expected_sid) {
-  DWORD bytes = 0;
-  if (GetTokenInformation(token, TokenUser, nullptr, 0, &bytes) ||
-      GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0) return false;
-  std::vector<uint8_t> buffer;
-  try {
-    buffer.resize(bytes);
-  } catch (...) {
-    return false;
-  }
-  if (!GetTokenInformation(token, TokenUser, buffer.data(), bytes, &bytes))
-    return false;
-  LPWSTR sid = nullptr;
-  const bool converted = ConvertSidToStringSidW(
-      reinterpret_cast<TOKEN_USER*>(buffer.data())->User.Sid, &sid) != FALSE;
-  const bool matches = converted && expected_sid == Utf8(sid);
-  if (sid) LocalFree(sid);
-  return matches;
-}
-
 bool CurrentInventoryThreadIsManagement(const std::string& management_sid) {
   HANDLE token = nullptr;
   if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token))
@@ -13275,141 +13524,6 @@ bool CurrentInventoryThreadIsManagement(const std::string& management_sid) {
   CloseHandle(token);
   return matches;
 }
-
-// SeRestorePrivilege is needed to provision the daemon-owned reader base.
-// Enable it only on a duplicate of the current effective token, then restore
-// that token's original privilege state and thread impersonation context.
-class ScopedInventoryRestorePrivilege {
- public:
-  ScopedInventoryRestorePrivilege() = default;
-  ScopedInventoryRestorePrivilege(const ScopedInventoryRestorePrivilege&) =
-      delete;
-  ScopedInventoryRestorePrivilege& operator=(
-      const ScopedInventoryRestorePrivilege&) = delete;
-
-  ~ScopedInventoryRestorePrivilege() {
-    if (scoped_token_ != nullptr || previous_thread_token_ != nullptr ||
-        installed_) Restore();
-  }
-
-  bool Enable(const std::string& management_sid) {
-    HANDLE source = nullptr;
-    if (OpenThreadToken(
-            GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE |
-                TOKEN_IMPERSONATE,
-            TRUE, &previous_thread_token_)) {
-      source = previous_thread_token_;
-    } else if (GetLastError() == ERROR_NO_TOKEN) {
-      if (!OpenProcessToken(
-              GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE,
-              &source)) return false;
-    } else {
-      return false;
-    }
-
-    const bool duplicated = DuplicateTokenEx(
-        source, TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_IMPERSONATE,
-        nullptr, SecurityImpersonation, TokenImpersonation,
-        &scoped_token_) != FALSE;
-    if (source != previous_thread_token_) CloseHandle(source);
-    if (!duplicated) {
-      CloseHandles();
-      return false;
-    }
-
-    if (!LookupPrivilegeValueW(nullptr, L"SeRestorePrivilege", &restore_privilege_) ||
-        !InventoryTokenPrivilegeAttributes(
-            scoped_token_, restore_privilege_, &previous_attributes_)) {
-      CloseHandles();
-      return false;
-    }
-    previous_privilege_.PrivilegeCount = 1;
-    previous_privilege_.Privileges[0].Luid = restore_privilege_;
-    previous_privilege_.Privileges[0].Attributes = previous_attributes_;
-    previous_privilege_valid_ = true;
-
-    TOKEN_PRIVILEGES enabled{};
-    enabled.PrivilegeCount = 1;
-    enabled.Privileges[0].Luid = restore_privilege_;
-    enabled.Privileges[0].Attributes = previous_attributes_ | SE_PRIVILEGE_ENABLED;
-    SetLastError(ERROR_SUCCESS);
-    const BOOL adjusted = AdjustTokenPrivileges(
-        scoped_token_, FALSE, &enabled, 0, nullptr, nullptr);
-    const DWORD adjust_error = GetLastError();
-    DWORD current_attributes = 0;
-    if (!adjusted || adjust_error == ERROR_NOT_ALL_ASSIGNED ||
-        !InventoryTokenPrivilegeAttributes(
-            scoped_token_, restore_privilege_, &current_attributes) ||
-        (current_attributes & SE_PRIVILEGE_ENABLED) == 0) {
-      Restore();
-      return false;
-    }
-
-    if (!SetThreadToken(nullptr, scoped_token_)) {
-      Restore();
-      return false;
-    }
-    installed_ = true;
-    HANDLE effective = nullptr;
-    DWORD effective_attributes = 0;
-    const bool enabled_on_thread =
-        OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &effective) &&
-        InventoryTokenUserIs(effective, management_sid) &&
-        InventoryTokenPrivilegeAttributes(
-            effective, restore_privilege_, &effective_attributes) &&
-        (effective_attributes & SE_PRIVILEGE_ENABLED) != 0;
-    if (effective) CloseHandle(effective);
-    if (!enabled_on_thread) {
-      Restore();
-      return false;
-    }
-    return true;
-  }
-
-  bool Restore() {
-    bool privilege_restored = true;
-    if (scoped_token_ != nullptr && previous_privilege_valid_) {
-      SetLastError(ERROR_SUCCESS);
-      const BOOL adjusted = AdjustTokenPrivileges(
-          scoped_token_, FALSE, &previous_privilege_, 0, nullptr, nullptr);
-      const DWORD adjust_error = GetLastError();
-      DWORD actual_attributes = 0;
-      privilege_restored = adjusted &&
-          adjust_error != ERROR_NOT_ALL_ASSIGNED &&
-          InventoryTokenPrivilegeAttributes(
-              scoped_token_, restore_privilege_, &actual_attributes) &&
-          actual_attributes == previous_attributes_;
-    }
-    bool identity_restored = true;
-    if (installed_) {
-      identity_restored = previous_thread_token_ != nullptr
-          ? SetThreadToken(nullptr, previous_thread_token_) != FALSE
-          : RevertToSelf() != FALSE;
-      if (identity_restored) installed_ = false;
-    }
-    if (!installed_) CloseHandles();
-    if (!privilege_restored || !identity_restored) restore_failed_ = true;
-    return !restore_failed_;
-  }
-
- private:
-  void CloseHandles() {
-    if (scoped_token_ != nullptr) CloseHandle(scoped_token_);
-    if (previous_thread_token_ != nullptr) CloseHandle(previous_thread_token_);
-    scoped_token_ = nullptr;
-    previous_thread_token_ = nullptr;
-    previous_privilege_valid_ = false;
-  }
-
-  HANDLE scoped_token_ = nullptr;
-  HANDLE previous_thread_token_ = nullptr;
-  LUID restore_privilege_{};
-  DWORD previous_attributes_ = 0;
-  TOKEN_PRIVILEGES previous_privilege_{};
-  bool previous_privilege_valid_ = false;
-  bool installed_ = false;
-  bool restore_failed_ = false;
-};
 
 bool InventoryProvisionContainerIdentity(
     HANDLE handle, const InventoryRoles& roles,
@@ -13703,7 +13817,8 @@ napi_value ProvisionInventoryBases(napi_env env, napi_callback_info info) {
     return nullptr;
   }
 
-  ScopedInventoryRestorePrivilege restore_privilege;
+  // Needed to provision the daemon-owned reader base.
+  ScopedThreadPrivilege restore_privilege(L"SeRestorePrivilege");
   if (!restore_privilege.Enable(roles.management)) {
     const bool restored = restore_privilege.Restore();
     CloseHandle(parent);

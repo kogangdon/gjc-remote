@@ -1312,7 +1312,9 @@ are finished.
   have ended: `quiescent/observed` after the last trial start and the last recorded stop, a
   trial boundary of another boot without a later recorded stop, exit code 1077 (not started
   since the computer was started), or an install that never reached its start. With automatic
-  start nothing is proved, because Windows can start the service at any moment. Without a
+  start nothing is proved, because Windows can start the service at any moment. With restart
+  actions only exit code 1077 or an end that this run has seen counts, because Windows also
+  restarts a service that ended abnormally. Without a
   proof, `recover` refuses with `SERVICE_PROCESS_AMBIGUOUS` before the first write, and the
   computer has to be restarted. Directly before `recover` starts the old service, it records
   `stopping/intent` again, so that an earlier `quiescent/observed` no longer counts.
@@ -1324,8 +1326,22 @@ are finished.
 - **Host authority** is read only if the old service has to be configured again. A changed
   `.env`, runtime or scope catalog then refuses before the first write.
 
-The records and the native answers have these limits. **None of this has run
-against a real SCM yet.**
+The management account reads processes and log files of the service account. Neither admits
+an administrator, so the native module borrows a privilege under these rules:
+
+- **Only after `ERROR_ACCESS_DENIED`** of the plain open, only for one more open of the same
+  object, and only on a duplicate token of the calling thread. `SeDebugPrivilege` is used for
+  a process, `SeBackupPrivilege` for a log file. If the thread cannot be given its identity
+  back, the process ends at once.
+- **A log file** opened this way must have one name and belong to the account of the service.
+- **A process tree** is refused as a whole if one descendant belongs to another account or
+  started before its parent. Windows reuses process IDs, so a foreign process can look like a
+  child, and the tree is what a forced stop terminates.
+- The access list of the log directory stays as it is. An inheritable entry would give access
+  for good and would invalidate directories that operators have prepared.
+
+The records and the native answers have these limits. **The complete commands have not run
+against a real SCM yet.** Single native functions ran in one disposable Windows 11 guest.
 
 - The native reader returns the directory that contains a published file. For the
   nested bot and daemon entrypoints that is not the release root, so only owner

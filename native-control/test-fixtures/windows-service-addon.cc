@@ -15,6 +15,7 @@
 #include <windows.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <tlhelp32.h>
 #include <algorithm>
 #include <cstring>
 #include <string>
@@ -268,7 +269,8 @@ BOOL WINAPI FakeLookupSid(LPCWSTR, PSID sid, LPWSTR name, LPDWORD name_units, LP
     if (EqualSid(sid, known)) found = &entry;
     LocalFree(known);
   }
-  if (!found) return Refuse(ERROR_NONE_MAPPED);
+  // The account that runs the test is a real one. It is needed as the acting role.
+  if (!found) return LookupAccountSidW(nullptr, sid, name, name_units, domain, domain_units, use);
   const DWORD name_length = static_cast<DWORD>(found->user.size() + 1);
   const DWORD domain_length = static_cast<DWORD>(found->domain.size() + 1);
   *use = SidTypeUser;
@@ -284,8 +286,29 @@ BOOL WINAPI FakeLookupSid(LPCWSTR, PSID sid, LPWSTR name, LPDWORD name_units, LP
   return TRUE;
 }
 
+// Lets the end of a borrowed privilege fail this many times.
+unsigned revert_failures = 0;
+BOOL WINAPI FakeRevertToSelf() {
+  if (revert_failures == 0) return RevertToSelf();
+  --revert_failures;
+  return Refuse(ERROR_ACCESS_DENIED);
+}
+
+// One process that the process list reports with another parent, as after a reused ID.
+DWORD pretended_pid = 0;
+DWORD pretended_parent = 0;
+BOOL PretendParent(BOOL found, LPPROCESSENTRY32W entry) {
+  if (found && pretended_pid != 0 && entry->th32ProcessID == pretended_pid) entry->th32ParentProcessID = pretended_parent;
+  return found;
+}
+BOOL WINAPI FakeProcessFirst(HANDLE snapshot, LPPROCESSENTRY32W entry) { return PretendParent(Process32FirstW(snapshot, entry), entry); }
+BOOL WINAPI FakeProcessNext(HANDLE snapshot, LPPROCESSENTRY32W entry) { return PretendParent(Process32NextW(snapshot, entry), entry); }
+
 }  // namespace
 
+#define Process32FirstW FakeProcessFirst
+#define Process32NextW FakeProcessNext
+#define RevertToSelf FakeRevertToSelf
 #define OpenSCManagerW FakeOpenManager
 #define OpenServiceW FakeOpenService
 #define CreateServiceW FakeCreateService
@@ -441,6 +464,237 @@ napi_value FixtureLineageBootId(napi_env env, napi_callback_info) {
   return result;
 }
 
+// The functions below work on real processes and files of the test itself.
+napi_value FixtureFailure(napi_env env, const char* what) {
+  Throw(env, "ERR_SERVICE_FIXTURE", what);
+  return nullptr;
+}
+
+// privileges("read" | "disable" | "remove"): the state of this process and thread.
+napi_value FixturePrivileges(napi_env env, napi_callback_info info) {
+  napi_value args[1], result;
+  std::string action;
+  HANDLE token = nullptr;
+  if (!InventoryArgs(env, info, 1, args) || !InventoryString(env, args[0], &action) ||
+      !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, &token)) {
+    return FixtureFailure(env, "process token");
+  }
+  napi_create_object(env, &result);
+  for (const wchar_t* name : {kDebugPrivilege, kBackupPrivilege}) {
+    TOKEN_PRIVILEGES change{};
+    change.PrivilegeCount = 1;
+    change.Privileges[0].Attributes = action == "remove" ? SE_PRIVILEGE_REMOVED : 0;
+    DWORD attributes = 0;
+    if (!LookupPrivilegeValueW(nullptr, name, &change.Privileges[0].Luid) ||
+        (action != "read" && !AdjustTokenPrivileges(token, FALSE, &change, 0, nullptr, nullptr))) {
+      CloseHandle(token);
+      return FixtureFailure(env, "privilege");
+    }
+    const bool held = InventoryTokenPrivilegeAttributes(token, change.Privileges[0].Luid, &attributes);
+    ServiceSetString(env, result, name == kDebugPrivilege ? "debug" : "backup",
+        !held ? "absent" : (attributes & SE_PRIVILEGE_ENABLED) ? "enabled" : "disabled");
+  }
+  CloseHandle(token);
+  HANDLE thread = nullptr;
+  const bool impersonating = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thread) ||
+      GetLastError() != ERROR_NO_TOKEN;
+  if (thread) CloseHandle(thread);
+  std::string user;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    InventoryTokenUser(token, &user);
+    CloseHandle(token);
+  }
+  ServiceSetString(env, result, "user", user);
+  ServiceSetBoolean(env, result, "held", HoldsServicePrivileges());
+  ServiceSetBoolean(env, result, "impersonating", impersonating);
+  return result;
+}
+
+// failReverts(count): the next attempts to give a borrowed privilege back fail.
+napi_value FixtureFailReverts(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  uint32_t count = 0;
+  if (!InventoryArgs(env, info, 1, args) || !ServiceUint32(env, args[0], &count, 0, 10)) {
+    return FixtureFailure(env, "count");
+  }
+  revert_failures = count;
+  return nullptr;
+}
+
+// pretendParent(pid, parent): see FakeProcessNext. Two zeros end it.
+napi_value FixturePretendParent(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  uint32_t pid = 0, parent = 0;
+  if (!InventoryArgs(env, info, 2, args) || !ServiceUint32(env, args[0], &pid, 0, 0x7fffffffu) ||
+      !ServiceUint32(env, args[1], &parent, 0, 0x7fffffffu)) return FixtureFailure(env, "parent");
+  pretended_pid = pid;
+  pretended_parent = parent;
+  return nullptr;
+}
+
+HANDLE deleted_file = INVALID_HANDLE_VALUE;
+
+// holdDeleted(path): the file is deleted, but its name stays until releaseDeleted().
+napi_value FixtureHoldDeleted(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  std::string path;
+  if (deleted_file != INVALID_HANDLE_VALUE || !InventoryArgs(env, info, 1, args) || !InventoryString(env, args[0], &path)) {
+    return FixtureFailure(env, "deleted file");
+  }
+  deleted_file = CreateFileW(Wide(path).c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+  FILE_DISPOSITION_INFO disposition{TRUE};
+  return deleted_file != INVALID_HANDLE_VALUE &&
+      SetFileInformationByHandle(deleted_file, FileDispositionInfo, &disposition, sizeof(disposition))
+      ? nullptr : FixtureFailure(env, "deleted file");
+}
+
+napi_value FixtureReleaseDeleted(napi_env, napi_callback_info) {
+  if (deleted_file != INVALID_HANDLE_VALUE) CloseHandle(deleted_file);
+  deleted_file = INVALID_HANDLE_VALUE;
+  return nullptr;
+}
+
+HANDLE closed_process = nullptr;
+
+// startClosed(commandLine): a process that nobody may open without a privilege.
+napi_value FixtureStartClosed(napi_env env, napi_callback_info info) {
+  napi_value args[1], result;
+  std::string command;
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (closed_process || !InventoryArgs(env, info, 1, args) || !InventoryString(env, args[0], &command) ||
+      !ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P", SDDL_REVISION_1, &descriptor, nullptr)) {
+    return FixtureFailure(env, "process descriptor");
+  }
+  SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION process{};
+  std::wstring line = Wide(command);
+  const bool started = CreateProcessW(nullptr, line.data(), &security, nullptr, FALSE,
+      CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process) != FALSE;
+  LocalFree(descriptor);
+  if (!started) return FixtureFailure(env, "process start");
+  CloseHandle(process.hThread);
+  closed_process = process.hProcess;
+  napi_create_uint32(env, process.dwProcessId, &result);
+  return result;
+}
+
+// endClosed(keep): ends that process. With `keep` its handle stays open.
+napi_value FixtureEndClosed(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  bool keep = false;
+  if (!InventoryArgs(env, info, 1, args) || napi_get_value_bool(env, args[0], &keep) != napi_ok || !closed_process) {
+    return FixtureFailure(env, "process end");
+  }
+  TerminateProcess(closed_process, 0);
+  const bool ended = WaitForSingleObject(closed_process, 10000) == WAIT_OBJECT_0;
+  if (!keep) {
+    CloseHandle(closed_process);
+    closed_process = nullptr;
+  }
+  return ended ? nullptr : FixtureFailure(env, "process still runs");
+}
+
+// plainError(kind, pid or path): the error of an open without any privilege of its own.
+napi_value FixturePlainError(napi_env env, napi_callback_info info) {
+  napi_value args[2], result;
+  std::string kind, target;
+  if (!InventoryArgs(env, info, 2, args) || !InventoryString(env, args[0], &kind) || !InventoryString(env, args[1], &target)) {
+    return FixtureFailure(env, "plain open");
+  }
+  HANDLE handle = kind == "process"
+      ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, static_cast<DWORD>(std::stoul(target)))
+      : CreateFileW(Wide(target).c_str(), FILE_READ_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  const DWORD error = GetLastError();
+  const bool opened = handle != nullptr && handle != INVALID_HANDLE_VALUE;
+  if (opened) CloseHandle(handle);
+  napi_create_uint32(env, opened ? 0 : error, &result);
+  return result;
+}
+
+// restrict(path, sddl): access list of a file or of a link itself, and its owner if the text
+// names one. The owner of a file can always change its list, but not its owner.
+napi_value FixtureRestrict(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  std::string path, sddl;
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!InventoryArgs(env, info, 2, args) || !InventoryString(env, args[0], &path) || !InventoryString(env, args[1], &sddl) ||
+      !ConvertStringSecurityDescriptorToSecurityDescriptorW(Wide(sddl).c_str(), SDDL_REVISION_1, &descriptor, nullptr)) {
+    return FixtureFailure(env, "file descriptor");
+  }
+  const bool owner = sddl.rfind("O:", 0) == 0;
+  HANDLE file = INVALID_HANDLE_VALUE;
+  if (owner) {
+    file = CreateFileW(Wide(path).c_str(), WRITE_DAC | WRITE_OWNER, 7, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  } else {
+    // CreateFileW also asks for rights that a closed file does not give to its owner.
+    std::wstring name = L"\\??\\" + Wide(path);
+    const auto bytes = static_cast<USHORT>(name.size() * sizeof(wchar_t));
+    NativeUnicodeString unicode{bytes, bytes, name.data()};
+    NativeObjectAttributes attributes{sizeof(attributes), nullptr, &unicode, kObjCaseInsensitive, nullptr, nullptr};
+    NativeIoStatusBlock status{};
+    if (NtCreateFileApi()(&file, WRITE_DAC, &attributes, &status, nullptr, FILE_ATTRIBUTE_NORMAL, 7,
+            kFileOpen, kFileOpenReparsePoint, nullptr, 0) < 0) file = INVALID_HANDLE_VALUE;
+  }
+  const bool changed = file != INVALID_HANDLE_VALUE && SetKernelObjectSecurity(file,
+      DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION | (owner ? OWNER_SECURITY_INFORMATION : 0), descriptor) != FALSE;
+  if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+  LocalFree(descriptor);
+  return changed ? nullptr : FixtureFailure(env, "file security");
+}
+
+// readLog(directory, base, account): the live log file as the observer reads it.
+napi_value FixtureReadLog(napi_env env, napi_callback_info info) {
+  napi_value args[3], result;
+  std::string path, base, account;
+  if (!InventoryArgs(env, info, 3, args) || !InventoryString(env, args[0], &path) ||
+      !InventoryString(env, args[1], &base) || !InventoryString(env, args[2], &account)) {
+    return FixtureFailure(env, "log");
+  }
+  HANDLE directory = OpenWindowsPathNoFollow(path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, VerifiedObjectType::Directory);
+  if (directory == INVALID_HANDLE_VALUE) return FixtureFailure(env, "log directory");
+  std::vector<LogObserverEntry> entries;
+  LogObserverFileRead read;
+  LogObserverOutcome outcome = LogObserverScanFamily(directory, {base + "_rCURRENT.log"}, base, account, &entries);
+  if (outcome.status == LogObserverStatus::Ok) {
+    outcome = LogObserverReadFile(directory, entries[0].name, entries[0].identity, account, 0, entries[0].length, 0, &read);
+  }
+  CloseHandle(directory);
+  static const char* const names[] = {"ok", "retry", "stale", "limit", "denied", "failed"};
+  napi_create_object(env, &result);
+  ServiceSetString(env, result, "status", names[static_cast<size_t>(outcome.status)]);
+  ServiceSetString(env, result, "text", std::string(read.copied.begin(), read.copied.end()));
+  return result;
+}
+
+// belong([pid, parent, start, ...], owners, rootOwner): the first process is the root.
+napi_value FixtureBelong(napi_env env, napi_callback_info info) {
+  napi_value args[3], result;
+  std::string root_owner;
+  uint32_t length = 0;
+  if (!InventoryArgs(env, info, 3, args) || !InventoryString(env, args[2], &root_owner) ||
+      napi_get_array_length(env, args[1], &length) != napi_ok) return FixtureFailure(env, "tree");
+  std::vector<ServiceProcessFacts> processes(length);
+  for (uint32_t index = 0; index < length; ++index) {
+    uint32_t numbers[3]{};
+    napi_value value;
+    for (uint32_t field = 0; field < 3; ++field) {
+      if (napi_get_element(env, args[0], index * 3 + field, &value) != napi_ok ||
+          napi_get_value_uint32(env, value, &numbers[field]) != napi_ok) return FixtureFailure(env, "tree");
+    }
+    if (napi_get_element(env, args[1], index, &value) != napi_ok ||
+        !InventoryString(env, value, &processes[index].owner)) return FixtureFailure(env, "tree");
+    processes[index].pid = numbers[0];
+    processes[index].parent_pid = numbers[1];
+    processes[index].start_time = numbers[2];
+  }
+  napi_get_boolean(env, WindowsDescendantsBelong(processes, processes[0].pid, root_owner), &result);
+  return result;
+}
+
 napi_value InitWindowsServiceFixture(napi_env env, napi_value exports) {
   // Captures the intrinsics of the production argument parsers. Its exports stay private.
   napi_value initialized;
@@ -459,6 +713,20 @@ napi_value InitWindowsServiceFixture(napi_env env, napi_value exports) {
     {"bootIdentity", nullptr, FixtureBootIdentity, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"readBootId", nullptr, ReadBootId, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"lineageBootId", nullptr, FixtureLineageBootId, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"processFacts", nullptr, ReadProcessFacts, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"processTree", nullptr, EnumerateProcessTree, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"privileges", nullptr, FixturePrivileges, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"failReverts", nullptr, FixtureFailReverts, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"planResource", nullptr, PlanWin32ServiceResource, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"pretendParent", nullptr, FixturePretendParent, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"holdDeleted", nullptr, FixtureHoldDeleted, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"releaseDeleted", nullptr, FixtureReleaseDeleted, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"startClosed", nullptr, FixtureStartClosed, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"endClosed", nullptr, FixtureEndClosed, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"plainError", nullptr, FixturePlainError, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"restrict", nullptr, FixtureRestrict, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"readLog", nullptr, FixtureReadLog, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"belong", nullptr, FixtureBelong, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
   napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods);
   return exports;

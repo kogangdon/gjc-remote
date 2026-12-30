@@ -62,6 +62,7 @@ struct Win32LogObserver {
   std::string boot_fingerprint;
   std::string config_fingerprint;
   std::string log_directory;
+  std::string service_account;
   std::string supervisor_path;
   std::string runtime_path;
   LogObserverFamily families[2];
@@ -376,11 +377,66 @@ LogObserverOutcome LogObserverListDirectory(HANDLE directory,
   }
 }
 
+// Whether an opened file has one name and belongs to the account of the service.
+LogObserverOutcome LogObserverCheckOwned(HANDLE file, const std::string& account) {
+  FILE_STANDARD_INFO facts{};
+  if (!GetFileInformationByHandleEx(file, FileStandardInfo, &facts, sizeof(facts)))
+    return LogObserverFail(LogObserverStatus::Failed, "io");
+  // Shawl removes old files while they are read.
+  if (facts.DeletePending || facts.NumberOfLinks == 0)
+    return LogObserverFail(LogObserverStatus::Retry, "log-continuity");
+  PSID expected = nullptr;
+  PSID owner = nullptr;
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  const bool owned = facts.NumberOfLinks == 1 &&
+      ConvertStringSidToSidW(Wide(account).c_str(), &expected) &&
+      GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner,
+                      nullptr, nullptr, nullptr, &descriptor) == ERROR_SUCCESS &&
+      owner && EqualSid(owner, expected);
+  if (descriptor) LocalFree(descriptor);
+  if (expected) LocalFree(expected);
+  return owned ? LogObserverOutcome{}
+               : LogObserverFail(LogObserverStatus::Denied, "access-denied");
+}
+
+// Shawl creates its files for the service account and SYSTEM only, so an administrator
+// is refused. Only then the privilege is used, only for this open, and only for a file
+// that belongs to the account of the service.
+HANDLE LogObserverOpenFile(HANDLE directory, const std::string& name, DWORD access,
+                           const std::string& account, LogObserverOutcome* outcome) {
+  const std::wstring wide = Wide(name);
+  HANDLE file = OpenWindowsRelative(directory, wide, access, kFileOpen,
+                                    VerifiedObjectType::File);
+  DWORD error = file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+  *outcome = LogObserverOutcome{};
+  if (error == ERROR_ACCESS_DENIED) {
+    error = WithThreadPrivilege(kBackupPrivilege, [&]() -> DWORD {
+      file = OpenWindowsRelative(directory, wide, access | READ_CONTROL, kFileOpen,
+          VerifiedObjectType::File, nullptr,
+          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+          kFileOpenForBackupIntent);
+      return file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    });
+    if (error == ERROR_PRIVILEGE_NOT_HELD) error = ERROR_ACCESS_DENIED;
+    if (error == ERROR_SUCCESS) *outcome = LogObserverCheckOwned(file, account);
+  }
+  if (error != ERROR_SUCCESS) {
+    *outcome = LogObserverFail(LogObserverOpenError(error),
+        error == ERROR_ACCESS_DENIED ? "access-denied" : "log-continuity");
+  }
+  if (outcome->status != LogObserverStatus::Ok && file != INVALID_HANDLE_VALUE) {
+    CloseHandle(file);
+    file = INVALID_HANDLE_VALUE;
+  }
+  return file;
+}
+
 // Enumerates one family: identity and length of every family file, ordered as
 // rotated files by name (timestamp, then restart index) and the live file last.
 LogObserverOutcome LogObserverScanFamily(
     HANDLE directory, const std::vector<std::string>& names,
-    const std::string& base, std::vector<LogObserverEntry>* entries) {
+    const std::string& base, const std::string& account,
+    std::vector<LogObserverEntry>* entries) {
   entries->clear();
   std::vector<LogObserverEntry> rotated;
   std::vector<LogObserverEntry> live;
@@ -389,13 +445,10 @@ LogObserverOutcome LogObserverScanFamily(
     if (kind == 0) continue;
     if (rotated.size() + live.size() >= kLogObserverFamilyEntries)
       return LogObserverFail(LogObserverStatus::Limit, "output-limit");
-    HANDLE file = OpenWindowsRelative(directory, Wide(name),
-        FILE_READ_ATTRIBUTES, kFileOpen, VerifiedObjectType::File);
-    if (file == INVALID_HANDLE_VALUE) {
-      const DWORD error = GetLastError();
-      return LogObserverFail(LogObserverOpenError(error),
-          error == ERROR_ACCESS_DENIED ? "access-denied" : "log-continuity");
-    }
+    LogObserverOutcome opened;
+    HANDLE file = LogObserverOpenFile(directory, name, FILE_READ_ATTRIBUTES,
+                                      account, &opened);
+    if (file == INVALID_HANDLE_VALUE) return opened;
     LogObserverEntry entry;
     entry.name = name;
     entry.rotated = kind == 1;
@@ -434,16 +487,12 @@ struct LogObserverFileRead {
 // reads [0, end) once, hashing both prefixes and copying the new suffix.
 LogObserverOutcome LogObserverReadFile(
     HANDLE directory, const std::string& name, const std::string& identity,
-    uint64_t verify_length, uint64_t end, uint64_t copy_from,
-    LogObserverFileRead* read) {
-  HANDLE file = OpenWindowsRelative(directory, Wide(name),
-      FILE_READ_DATA | FILE_READ_ATTRIBUTES, kFileOpen,
-      VerifiedObjectType::File);
-  if (file == INVALID_HANDLE_VALUE) {
-    const DWORD error = GetLastError();
-    return LogObserverFail(LogObserverOpenError(error),
-        error == ERROR_ACCESS_DENIED ? "access-denied" : "log-continuity");
-  }
+    const std::string& account, uint64_t verify_length, uint64_t end,
+    uint64_t copy_from, LogObserverFileRead* read) {
+  LogObserverOutcome outcome;
+  HANDLE file = LogObserverOpenFile(directory, name,
+      FILE_READ_DATA | FILE_READ_ATTRIBUTES, account, &outcome);
+  if (file == INVALID_HANDLE_VALUE) return outcome;
   std::string opened;
   LARGE_INTEGER length{};
   if (!LogObserverIdentity(
@@ -529,6 +578,7 @@ LogObserverOutcome LogObserverUpdatePartial(uint64_t* partial,
 // Initial capture: the cursor starts at the current end of every family file.
 LogObserverOutcome LogObserverCaptureFamily(
     HANDLE directory, const std::vector<LogObserverEntry>& entries,
+    const std::string& account,
     LogObserverFamily* family) {
   if (entries.size() > kLogObserverFilesPerFamily)
     return LogObserverFail(LogObserverStatus::Limit, "output-limit");
@@ -540,7 +590,7 @@ LogObserverOutcome LogObserverCaptureFamily(
       return LogObserverFail(LogObserverStatus::Limit, "output-limit");
     LogObserverFileRead read;
     LogObserverOutcome outcome = LogObserverReadFile(
-        directory, entry.name, entry.identity, 0, entry.length, 0, &read);
+        directory, entry.name, entry.identity, account, 0, entry.length, 0, &read);
     if (outcome.status != LogObserverStatus::Ok) return outcome;
     outcome = LogObserverUpdatePartial(&partial, read, 0, entry.length);
     if (outcome.status != LogObserverStatus::Ok) return outcome;
@@ -565,6 +615,7 @@ LogObserverOutcome LogObserverCaptureFamily(
 // observed length, and the exact observed prefix.  Nothing is re-read past it.
 LogObserverOutcome LogObserverVerifyFamily(
     HANDLE directory, const std::vector<LogObserverEntry>& entries,
+    const std::string& account,
     LogObserverFamily* family) {
   size_t last_index = 0;
   for (size_t position = 0; position < family->files.size(); ++position) {
@@ -581,7 +632,7 @@ LogObserverOutcome LogObserverVerifyFamily(
       return LogObserverFail(LogObserverStatus::Stale, "log-continuity");
     LogObserverFileRead read;
     const LogObserverOutcome outcome = LogObserverReadFile(
-        directory, entry.name, entry.identity, file.observed, file.observed,
+        directory, entry.name, entry.identity, account, file.observed, file.observed,
         file.observed, &read);
     if (outcome.status != LogObserverStatus::Ok) return outcome;
     if (read.verify_sha256 != file.prefix_sha256)
@@ -596,6 +647,7 @@ LogObserverOutcome LogObserverVerifyFamily(
 // commits only when both families and the process epochs verified.
 LogObserverOutcome LogObserverAdvanceFamily(
     HANDLE directory, const std::vector<LogObserverEntry>& entries,
+    const std::string& account,
     LogObserverFamily* family, uint64_t* budget,
     std::vector<LogObserverChunk>* chunks, bool* eof) {
   struct Kept { LogObserverFile file; size_t entry; };
@@ -645,7 +697,7 @@ LogObserverOutcome LogObserverAdvanceFamily(
       return LogObserverFail(LogObserverStatus::Limit, "output-limit");
     LogObserverFileRead read;
     LogObserverOutcome outcome = LogObserverReadFile(
-        directory, entry.name, entry.identity, file.observed, end,
+        directory, entry.name, entry.identity, account, file.observed, end,
         file.observed, &read);
     if (outcome.status != LogObserverStatus::Ok) return outcome;
     if (read.verify_sha256 != file.prefix_sha256)
@@ -681,7 +733,7 @@ LogObserverOutcome LogObserverAdvanceFamily(
       return LogObserverFail(LogObserverStatus::Limit, "output-limit");
     LogObserverFileRead read;
     LogObserverOutcome outcome = LogObserverReadFile(
-        directory, entry.name, entry.identity, 0, take, 0, &read);
+        directory, entry.name, entry.identity, account, 0, take, 0, &read);
     if (outcome.status != LogObserverStatus::Ok) return outcome;
     if (take > 0) {
       outcome = LogObserverUpdatePartial(&partial, read, 0, take);
@@ -790,6 +842,8 @@ LogObserverOutcome LogObserverReadEpochs(const Win32LogObserver& observer,
   ServiceProcessFacts wrapper;
   const ProcessReadResult wrapper_read =
       ReadServiceProcessFacts(status.dwProcessId, &wrapper);
+  if (wrapper_read == ProcessReadResult::Denied)
+    return LogObserverFail(LogObserverStatus::Denied, "access-denied");
   if (wrapper_read != ProcessReadResult::Ok) {
     return LogObserverFail(LogObserverStatus::Retry, "process-ambiguous");
   }
@@ -820,6 +874,8 @@ LogObserverOutcome LogObserverReadEpochs(const Win32LogObserver& observer,
       const ProcessReadResult child_read =
           ReadServiceProcessFacts(row.first, &child);
       if (child_read == ProcessReadResult::Absent) continue;
+      if (child_read == ProcessReadResult::Denied)
+        return LogObserverFail(LogObserverStatus::Denied, "access-denied");
       if (child_read != ProcessReadResult::Ok)
         return LogObserverFail(LogObserverStatus::Retry, "process-ambiguous");
       // A reused parent pid is not ancestry.
@@ -969,16 +1025,17 @@ LogObserverOutcome LogObserverObserve(
         break;
       }
       std::vector<LogObserverEntry> entries;
+      const std::string& account = observer.service_account;
       outcome = LogObserverScanFamily(directory, names, work[index].base,
-                                      &entries);
+                                      account, &entries);
       if (outcome.status != LogObserverStatus::Ok) break;
       bool family_eof = true;
       if (mode == 0) {
-        outcome = LogObserverCaptureFamily(directory, entries, &work[index]);
+        outcome = LogObserverCaptureFamily(directory, entries, account, &work[index]);
       } else if (mode == 1) {
-        outcome = LogObserverVerifyFamily(directory, entries, &work[index]);
+        outcome = LogObserverVerifyFamily(directory, entries, account, &work[index]);
       } else {
-        outcome = LogObserverAdvanceFamily(directory, entries, &work[index],
+        outcome = LogObserverAdvanceFamily(directory, entries, account, &work[index],
                                            &remaining, &collected,
                                            &family_eof);
       }
@@ -1161,6 +1218,7 @@ napi_value OpenWin32ServiceLogObserver(napi_env env,
   observer->service_key = service_key;
   observer->config_fingerprint = launch.effective_config_fingerprint;
   observer->log_directory = launch.log_directory;
+  observer->service_account = bot ? service->roles.bot : service->roles.daemon;
   observer->supervisor_path = launch.supervisor_path;
   observer->runtime_path = launch.runtime_path;
   observer->families[0].family = "wrapper";

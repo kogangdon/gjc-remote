@@ -133,9 +133,11 @@ export function createWindowsInterruptedResource({
 
   // Whether every process of a service without a PID has ended. An automatic service can be
   // started by Windows at any moment, so nothing is proved for it.
-  function ended({ startType, runtime }) {
+  function ended({ startType, failurePolicy, runtime }) {
     if (startType === 'auto') return false;
     if (stopped || runtime.win32ExitCode === NEVER_STARTED) return true;
+    // Windows also starts a service again that ended abnormally, whatever its start type is.
+    if (failurePolicy !== 'none') return false;
     const entries = session.readJournal().entries.filter(({ transactionId }) => transactionId === transaction.transactionId);
     const last = (name, step) => entries.findLastIndex(({ phase, substep }) => phase === name && (step === undefined || substep === step));
     const started = last('trial-start-intent');

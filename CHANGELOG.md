@@ -11,7 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The Windows command supports `update` and `rollback` of a running service, and `recover`
   settles an interrupted install, update, rollback or uninstall. A stopped service can need
-  a restart of the computer first. None of this has run against a real service manager.
+  a restart of the computer first. The complete commands have not run against a real service
+  manager.
+- The Windows command can read the processes and the Shawl log files of a service account.
+  Before, a started service could not be observed, so an install could not have completed. The
+  account that runs the command needs `SeDebugPrivilege` and `SeBackupPrivilege`. A foreign
+  process that only looks like a child of the service is no longer terminated with it.
 - Bot and daemon can be installed on the same Windows host from the same release.
 - Native fixes for the service update: restart actions can be cleared, and a
   corrected clock no longer looks like a restart of the computer. Both need a new native build.
