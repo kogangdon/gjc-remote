@@ -40,6 +40,7 @@ struct FakeService {
   // One refused or silently ignored ChangeServiceConfig2W level.
   DWORD refuse_level = 0;
   DWORD ignore_level = 0;
+  DWORD keep_reset_period = 0;  // Failure actions are replaced, their reset period is not.
   unsigned stops = 0;
 };
 FakeService fake;
@@ -210,7 +211,7 @@ BOOL WINAPI FakeChangeConfig2(SC_HANDLE, DWORD level, LPVOID information) {
     // Microsoft: without an array pointer, count and reset period are ignored.
     const auto* value = static_cast<SERVICE_FAILURE_ACTIONSW*>(information);
     if (value->lpsaActions) {
-      fake.reset_period = value->dwResetPeriod;
+      if (!fake.keep_reset_period) fake.reset_period = value->dwResetPeriod;
       fake.actions.assign(value->lpsaActions, value->lpsaActions + value->cActions);
     }
   } else if (level == SERVICE_CONFIG_FAILURE_ACTIONS_FLAG) {
@@ -362,7 +363,7 @@ napi_value ResetFakeService(napi_env env, napi_callback_info info) {
   return WrapWin32ServiceHandle(env, handle);
 }
 
-// configure({ state, pid, stopError, stopPid, stopChangesConfig, refuseLevel, ignoreLevel }, [states])
+// configure({ state, pid, stopError, stopPid, stopChangesConfig, refuseLevel, ignoreLevel, keepResetPeriod }, [states])
 napi_value ConfigureFakeService(napi_env env, napi_callback_info info) {
   napi_value args[2];
   size_t count = 2;
@@ -373,6 +374,7 @@ napi_value ConfigureFakeService(napi_env env, napi_callback_info info) {
       FixtureNumber(env, args[0], "stopError", &fake.stop_error) && FixtureNumber(env, args[0], "stopPid", &fake.stop_pid) &&
       FixtureNumber(env, args[0], "stopChangesConfig", &changes) && FixtureNumber(env, args[0], "refuseLevel", &fake.refuse_level) &&
       FixtureNumber(env, args[0], "ignoreLevel", &fake.ignore_level) &&
+      FixtureNumber(env, args[0], "keepResetPeriod", &fake.keep_reset_period) &&
       napi_get_array_length(env, args[1], &length) == napi_ok;
   fake.stop_changes_config = changes != 0;
   std::vector<DWORD> states;
@@ -412,6 +414,33 @@ napi_value PlanFakeService(napi_env env, napi_callback_info info) {
   return Win32ServiceResourceDescriptorValue(env, "GJCRemoteBot", "bot", snapshot);
 }
 
+// bootIdentity(bootTime, bias): two decimal strings, as the kernel reports them.
+napi_value FixtureBootIdentity(napi_env env, napi_callback_info info) {
+  napi_value args[2], result;
+  std::string time, bias;
+  uint64_t original = 0;
+  if (!InventoryArgs(env, info, 2, args) || !InventoryString(env, args[0], &time) ||
+      !InventoryString(env, args[1], &bias)) {
+    Throw(env, "ERR_SERVICE_FIXTURE", "invalid fixture boot time");
+    return nullptr;
+  }
+  if (windows_lineage::OriginalBootTime(std::stoll(time), std::stoull(bias), &original)) {
+    const std::string identity = "win32:" + std::to_string(original);
+    napi_create_string_utf8(env, identity.c_str(), identity.size(), &result);
+  } else {
+    napi_get_null(env, &result);
+  }
+  return result;
+}
+
+// The boot that a lineage scope compares with its binding.
+napi_value FixtureLineageBootId(napi_env env, napi_callback_info) {
+  napi_value result;
+  const std::string identity = Utf8(windows_lineage::CurrentBootId());
+  napi_create_string_utf8(env, identity.c_str(), identity.size(), &result);
+  return result;
+}
+
 napi_value InitWindowsServiceFixture(napi_env env, napi_value exports) {
   // Captures the intrinsics of the production argument parsers. Its exports stay private.
   napi_value initialized;
@@ -427,6 +456,9 @@ napi_value InitWindowsServiceFixture(napi_env env, napi_value exports) {
     {"setFailureActions", nullptr, SetWin32ServiceFailureActions, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"setFailureFlag", nullptr, SetWin32ServiceFailureActionsFlag, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"stop", nullptr, StopWin32Service, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"bootIdentity", nullptr, FixtureBootIdentity, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"readBootId", nullptr, ReadBootId, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"lineageBootId", nullptr, FixtureLineageBootId, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
   napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods);
   return exports;

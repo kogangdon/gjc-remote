@@ -309,9 +309,9 @@ passes values, opaque handles, byte buffers, receipts, and native errors
 unchanged. It exposes no raw addon, management, inventory, workspace-serving,
 generic dispatch, filesystem fallback, or role-substitution surface.
 
-On Linux, `list_service_directory` adds `state` to each regular file below the control root:
-one opaque string with its size, times and other `fstat` values. It is there to notice that a
-file has changed, not to prove its content. The private successor addon does not return it.
+`list_service_directory` adds `state` to each regular file below the control root:
+one opaque string with its size, times and other file system values. It is there to notice that
+a file has changed, not to prove its content. The store does not use it on Windows yet. The private successor addon does not return it.
 **Use the addon that was built from the same commit as the JavaScript.** The contract
 revision is unchanged, so neither it nor the release builder notices an addon of an earlier
 build. A Linux mutation or recovery session refuses such an addon with `SERVICE_UNSUPPORTED`

@@ -21,6 +21,13 @@ const roles = { management: sid('S-1-5-21-1-2-3-1001'), bot: sid('S-1-5-21-1-2-3
 const application = 'd'.repeat(64);
 const marker = `gjc-remote:v1:${application}`;
 
+test('the native sources read the Windows boot time in one place and take its bias out', () => {
+  const [addon, lineage, observer] = ['addon.cc', 'windows-lineage.h', 'service-log-observer.inc']
+    .map((name) => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8').replaceAll('\r\n', '\n'));
+  assert.deepEqual([addon, lineage, observer].map((source) => source.split('"NtQuerySystemInformation"').length - 1), [0, 1, 0]);
+  assert.match(lineage, /OriginalBootTime\(value\.boot_time\.QuadPart, value\.boot_time_bias, original\)/);
+});
+
 // The real protect, setters, stop, planner and fingerprints over one in-memory
 // service. This is not evidence for a real service manager.
 test('native Windows service configuration and stop over an in-memory service manager', {
@@ -104,6 +111,32 @@ test('native Windows service configuration and stop over an in-memory service ma
     const handle = published();
     native.configure({ refuseLevel: FAILURE_ACTIONS }, []);
     assert.deepEqual(refusal(() => call('setFailureActions', handle, 'restart-3x-10s')), ['SERVICE_IO_FAILED', 0, false]);
+  });
+
+  await context.test('restart actions can be set and cleared again', () => {
+    const handle = published();
+    const planned = native.plan(roles, application, 'trial');
+    assert.equal(call('setFailureActions', handle, 'restart-3x-10s').writes, 1);
+    assert.deepEqual([native.query(handle).failureActions.length, native.query(handle).failureResetPeriod], [4, 600]);
+    assert.equal(call('setFailureActions', handle, 'none').writes, 1);
+    for (const key of ['failureActions', 'failureResetPeriod', 'failurePolicy', 'configFingerprint']) {
+      assert.deepEqual(native.query(handle)[key], planned[key], key);
+    }
+    // A reset period that stays behind is not a cleared policy.
+    call('setFailureActions', handle, 'restart-3x-10s');
+    native.configure({ keepResetPeriod: 1 }, []);
+    assert.deepEqual(refusal(() => call('setFailureActions', handle, 'none')), ['SERVICE_MANUAL_CLEANUP', 1, true]);
+  });
+
+  await context.test('a corrected clock does not look like another boot', () => {
+    // Measured on one computer: the clock was corrected by 10.7 seconds after the boot.
+    const boot = 134414801635000000n;
+    const identity = (correction) => native.bootIdentity(String(boot + correction), String(BigInt.asUintN(64, correction)));
+    for (const correction of [107263144n, 0n, -50000000n]) assert.equal(identity(correction), `win32:${boot}`);
+    assert.notEqual(native.bootIdentity(String(boot + 1n), '0'), `win32:${boot}`);
+    for (const [time, bias] of [['0', '0'], ['-1', '0'], ['5', '5'], ['5', '6']]) assert.equal(native.bootIdentity(time, bias), null);
+    assert.match(native.readBootId(), /^win32:[1-9][0-9]*$/);
+    assert.equal(native.lineageBootId(), native.readBootId());
   });
 
   // The query before the request sees `before`, the query after it sees `after`.

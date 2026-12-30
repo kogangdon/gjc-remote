@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Windows install, status and uninstall
 
+- Native fixes for the coming service update: restart actions can be cleared, and a
+  corrected clock no longer looks like a restart of the computer. Both need a new native build.
 - Every Windows service install was refused after the release was published. Fixed
   together with the defects behind it: two unrelated configuration fingerprints were
   compared, the release was not protected before the trial, `status` and `uninstall`

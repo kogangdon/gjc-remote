@@ -176,7 +176,9 @@ test('native store source reports size and times of control files in the applica
   const source = readFileSync(sourcePath, 'utf8').replaceAll('\r\n', '\n');
   const list = source.slice(source.indexOf('napi_value ListServiceDirectory(napi_env env,\n'));
   assert.match(list.slice(0, list.indexOf('\n}\n')),
-    /#if defined\(__linux__\) && !defined\(GJC_SUCCESSOR_LOCKS\)\n    if \(!entries\[index\]\.state\.empty\(\)\) ServiceSetString\(env, entry, "state", entries\[index\]\.state\);\n#endif/);
+    /#ifndef GJC_SUCCESSOR_LOCKS\n    if \(!entries\[index\]\.state\.empty\(\)\) ServiceSetString\(env, entry, "state", entries\[index\]\.state\);\n#endif/);
+  // The Windows branch, then the Linux branch of the same function.
+  assert.match(source, /std::string state;\n        if \(valid && !is_directory && directory->root_kind == "control"\) \{\n          valid = ServiceArtifactStateToken\(child, &state\);\n        \}\n        if \(child != INVALID_HANDLE_VALUE\) CloseHandle\(child\);/);
   assert.match(source, /#ifndef GJC_SUCCESSOR_LOCKS\n    std::string state;\n    if \(valid && S_ISREG\(metadata\.st_mode\) && directory->root_kind == "control"\) \{\n      valid = ServiceArtifactStateToken\(child, &state\);\n    \}\n#endif/);
 });
 

@@ -85,7 +85,17 @@ inline bool Hash(const std::wstring& text) {
   return true;
 }
 
-inline std::wstring CurrentBootId() {
+// Every correction of the clock moves the reported boot time and adds the same amount to
+// its bias. Without the bias the value stays the same until the next boot.
+inline bool OriginalBootTime(int64_t boot_time, uint64_t boot_time_bias, uint64_t* original) {
+  const uint64_t value = static_cast<uint64_t>(boot_time) - boot_time_bias;
+  if (boot_time <= 0 || static_cast<int64_t>(value) <= 0) return false;
+  *original = value;
+  return true;
+}
+
+// The only reader of the boot time: every boot identity of the addon has to be the same.
+inline bool ReadBootTime(uint64_t* original) {
   struct SystemTimeOfDayInformation {
     LARGE_INTEGER boot_time, current_time, timezone_bias;
     ULONG timezone_id, reserved;
@@ -95,10 +105,16 @@ inline std::wstring CurrentBootId() {
   auto query = reinterpret_cast<Query>(GetProcAddress(
       GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
   ULONG returned = 0;
-  if (!query || query(3, &value, sizeof(value), &returned) < 0 ||
-      returned < sizeof(value.boot_time) || value.boot_time.QuadPart <= 0)
+  return query && query(3, &value, sizeof(value), &returned) >= 0 &&
+      returned == sizeof(value) &&
+      OriginalBootTime(value.boot_time.QuadPart, value.boot_time_bias, original);
+}
+
+inline std::wstring CurrentBootId() {
+  uint64_t boot_time = 0;
+  if (!ReadBootTime(&boot_time))
     throw Error("LINEAGE_TRACKING_LOST", "Native boot identity unavailable");
-  return L"win32:" + std::to_wstring(static_cast<uint64_t>(value.boot_time.QuadPart));
+  return L"win32:" + std::to_wstring(boot_time);
 }
 
 // Only these temporary duplicates may cross a process creation boundary. The
