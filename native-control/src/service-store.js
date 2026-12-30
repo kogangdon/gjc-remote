@@ -2828,6 +2828,7 @@ class Session {
           (references.present && (references.value.serviceGeneration !== 0 ||
             ['current', 'previous', 'provisional'].some((slot) => references.value[slot] !== null))))) ||
         this.readStartupProof().present || this.readTombstone().present || this.readManualCleanup().present ||
+        (this.#config.platform === 'win32' && this.#readTrialBoundary(journal, operation).present) ||
         [...this.#floors.values()].some(({ floor, historyPhase, historyDescriptor }) =>
           floor.value.activeReservation?.serviceKey === serviceKey ||
           (historyPhase !== 'stable' && historyDescriptor?.serviceKey === serviceKey))) {
@@ -3590,8 +3591,11 @@ class Session {
         ? currentResource.value
         : null;
     const terminalOrQuiescent = ['quiescent', 'activation-observed', 'committed', 'tombstoned', 'resource-removed', 'references-released', 'manual-cleanup'].includes(latest.phase);
+    // A process can end after the boundary and before the records of the new release. That
+    // store has to open, so that `recover` can settle it. A new boundary still needs them.
+    const interrupted = operation !== 'publish_trial_boundary' && !isServiceTransactionSettled(latest);
     if (resource === null) {
-      if (!terminalOrQuiescent) this.#trialBoundaryFailure(operation, 'SERVICE_PENDING');
+      if (!terminalOrQuiescent && !interrupted) this.#trialBoundaryFailure(operation, 'SERVICE_PENDING');
     } else if (resource.serviceGeneration !== transaction.serviceGeneration ||
         resource.operation !== transaction.operation ||
         resource.applicationManifestFingerprint !== boundary.applicationManifestFingerprint ||
@@ -3603,6 +3607,11 @@ class Session {
       this.#trialBoundaryFailure(operation);
     } else {
       const manifest = useProvisional ? provisional.manifest : this.readManifest('current').value;
+      // The resource record is written before the manifest.
+      if (interrupted && !useProvisional &&
+          (!manifest || manifest.manifestFingerprint === transaction.old.manifestFingerprint)) {
+        return { transaction, latest, resource };
+      }
       if (!manifest) this.#trialBoundaryFailure(operation, 'SERVICE_PENDING');
       this.#scope(manifest, operation);
       this.#scopeRoles(manifest, operation);
@@ -3695,7 +3704,8 @@ class Session {
     const journal = this.readJournal();
     const boundary = expectedReceipt.value;
     const binding = this.#validateTrialBoundaryBinding(boundary, journal, 'remove_trial_boundary');
-    if (!['activation-observed', 'committed', 'tombstoned', 'resource-removed', 'references-released'].includes(binding.latest.phase) ||
+    if (!['activation-observed', 'committed', 'tombstoned', 'resource-removed', 'references-released',
+      ...(this.#mode === 'recovery' ? ['quiescent'] : [])].includes(binding.latest.phase) ||
         binding.latest.substep !== 'observed') {
       throwStore('SERVICE_PENDING', 'remove_trial_boundary', this.#calls.writes);
     }
@@ -9512,14 +9522,26 @@ class Session {
     const operation = 'settle_withdrawn_sequence';
     this.#ensureWritable(operation);
     const latest = this.#journal.entries.at(-1);
-    if (args.length !== 0 || this.#mode !== 'recovery' || this.#config.platform !== 'linux' || this.#config.install ||
+    if (args.length !== 0 || this.#mode !== 'recovery' || this.#config.install ||
         !['install', 'update', 'rollback'].includes(latest?.operation) || isServiceTransactionSettled(latest)) {
       throwStore('SERVICE_PENDING', operation, this.#calls.writes);
     }
-    const scope = `application:${this.#config.platform}:${this.#config.architecture}`;
-    if (latest.operation === 'rollback') return this.readFloor(scope);
+    const application = `application:${this.#config.platform}:${this.#config.architecture}`;
+    if (latest.operation !== 'rollback') {
+      const scopes = [['application', application], ...(this.#config.platform === 'win32' ? [['shawl', 'shawl:win32:x64']] : [])];
+      // A half-written step is completed before the other floor is changed.
+      const rank = ([, scope]) => (this.#floors.get(scope).historyPhase === 'stable' ? 1 : 0);
+      for (const [kind, scope] of scopes.sort((left, right) => rank(left) - rank(right))) {
+        this.#settleWithdrawnFloor(kind, scope, latest, operation);
+      }
+    }
+    return this.readFloor(application);
+  }
+
+  #settleWithdrawnFloor(kind, scope, latest, operation) {
     const pair = this.#floors.get(scope);
-    const { applicationManifestFingerprint: manifestFingerprint, releaseSequence } = latest.candidate;
+    const manifestFingerprint = latest.candidate[`${kind}ManifestFingerprint`];
+    const retained = () => this.#readVerifiedRetainedDeploymentForArtifact(kind, manifestFingerprint, operation).verified.manifest;
     let transaction = latest;
     if (pair.historyPhase !== 'stable') {
       const { action, transactionFingerprint } = pair.historyIntent?.value ?? pair.historyDescriptor;
@@ -9531,18 +9553,20 @@ class Session {
         this.#applyFloor(scope, floorTransitionFields(pair.historyIntent.value.intendedFloor), transaction, action);
       } else if (action === 'reserve') {
         // An update has to advance beyond the release of this service, not beyond the host.
+        // The journal holds only the number of the application.
+        const releaseSequence = kind === 'application' ? latest.candidate.releaseSequence : retained().releaseSequence;
         this.#reserve(scope, { manifestFingerprint, releaseSequence }, transaction,
-          this.#predecessorTransaction(latest)?.candidate.releaseSequence ?? 0, 'application');
+          this.#predecessorTransaction(latest)?.candidate.releaseSequence ?? 0, kind);
       } else if (action === 'abandon') {
-        this.#abandon(scope, transaction, 'application');
+        this.#abandon(scope, transaction, kind);
       }
       // A commit without its intent needs the publication, which is observed below.
     }
-    if (pair.floor.value.activeReservation === null) return this.readFloor(scope);
-    const { manifest } = this.#readVerifiedRetainedDeploymentForArtifact('application', manifestFingerprint, operation).verified;
-    const publication = this.#publishedRelease(manifest);
-    return publication === null ? this.#abandon(scope, transaction, 'application')
-      : this.#commit(scope, manifest, transaction, publication, 'application');
+    if (pair.floor.value.activeReservation === null) return;
+    const manifest = retained();
+    const publication = this.#publishedRelease(manifest, kind);
+    if (publication === null) this.#abandon(scope, transaction, kind);
+    else this.#commit(scope, manifest, transaction, publication, kind);
   }
 
   abandonShawlSequence(input) {

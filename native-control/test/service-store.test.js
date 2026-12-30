@@ -7319,7 +7319,7 @@ test('Windows boundary model: canonical provisional F cannot bypass final OS, la
 test('Windows boundary model: selected bad current F never falls back to historical absence', () => {
   for (const phase of ['starting', 'quiescent']) {
     for (const defect of ['final-os', 'final-proof', 'final-manifest', 'mixed-manifest', 'missing-manifest']) {
-      const { fake, session, predecessor, installed, transaction } = windowsStartupStoreModel({ operation: 'update', currentPair: true });
+      const { fake, session, predecessor, installed, transaction, boundary } = windowsStartupStoreModel({ operation: 'update', currentPair: true });
       try {
         if (phase === 'quiescent') session.appendJournal(nextJournal(transaction, 'quiescent', 'observed'));
         let resource = installed.resource;
@@ -7340,8 +7340,16 @@ test('Windows boundary model: selected bad current F never falls back to histori
         else fake.putRaw('manifest', 'bot', 'current.json', canonicalJsonBytes(manifest));
         const before = session.writes;
         const nativeBefore = fake.totalWrites;
-        const code = ['final-os', 'final-proof'].includes(defect) ? 'SERVICE_SCOPE_MISMATCH' : 'SERVICE_PENDING';
-        expectCode(() => session.readTrialBoundary(), code);
+        if (['mixed-manifest', 'missing-manifest'].includes(defect)) {
+          // A process can end between the two records, so `recover` has to read this
+          // boundary. A new one is still refused.
+          const receipt = session.readTrialBoundary();
+          assert.equal(receipt.value.boundaryFingerprint, boundary.boundaryFingerprint);
+          expectCode(() => session.publishTrialBoundary(boundary, receipt), 'SERVICE_PENDING');
+        } else {
+          const code = ['final-os', 'final-proof'].includes(defect) ? 'SERVICE_SCOPE_MISMATCH' : 'SERVICE_PENDING';
+          expectCode(() => session.readTrialBoundary(), code);
+        }
         assert.equal(session.writes, before, `${phase}/${defect}`);
         assert.equal(fake.totalWrites, nativeBefore, `${phase}/${defect}`);
       } finally {
@@ -7351,12 +7359,22 @@ test('Windows boundary model: selected bad current F never falls back to histori
   }
 });
 
-test('Windows boundary model: reopening pending O-only metadata does not reconstruct provisional F', () => {
-  const { fake, store, session, predecessor } = windowsStartupStoreModel({ operation: 'update' });
+test('Windows boundary model: an interrupted update with only the old records opens, but does not reconstruct provisional F', () => {
+  const { fake, store, session, predecessor, installed, transaction, boundary } = windowsStartupStoreModel({ operation: 'update' });
   session.close();
   const before = fake.totalWrites;
-  expectCode(() => store.openReadOnly(), 'SERVICE_MANUAL_CLEANUP');
-  expectCode(() => store.openRecovery(), 'SERVICE_MANUAL_CLEANUP');
+  const readOnly = store.openReadOnly();
+  assert.equal(readOnly.readTrialBoundary().value.boundaryFingerprint, boundary.boundaryFingerprint);
+  readOnly.close();
+  const recovery = store.openRecovery();
+  try {
+    const receipt = recovery.readTrialBoundary();
+    assert.equal(receipt.value.boundaryFingerprint, boundary.boundaryFingerprint);
+    expectCode(() => recovery.publishTrialBoundary(boundary, receipt), 'SERVICE_PENDING');
+    expectCode(() => recovery.publishStartupProof(startupProofFor(transaction, installed.resource, boundary), recovery.readStartupProof()), 'SERVICE_SCOPE_MISMATCH');
+  } finally {
+    recovery.close();
+  }
   assert.equal(fake.totalWrites, before);
   assert.deepEqual(fake.recordBytes('manifest', 'bot', 'current.json'), canonicalJsonBytes(predecessor.manifest));
   assert.deepEqual(fake.recordBytes('manifest', 'bot', 'current-resource.json'), canonicalJsonBytes(predecessor.resource));

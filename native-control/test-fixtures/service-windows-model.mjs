@@ -7,7 +7,8 @@ import {
   buildServiceCursorSet, buildServiceFamilyCursor, buildServiceFileCursor,
 } from '@gjc-remote/shared/service-lifecycle-envelope';
 import {
-  buildWindowsShawlArgv, serializeWindowsCommandLine, windowsServiceName, windowsServiceRuntimePolicyFingerprint,
+  buildWindowsShawlArgv, serializeWindowsCommandLine, windowsServiceConfigFingerprint, windowsServiceName,
+  windowsServiceRuntimePolicyFingerprint,
 } from '../src/service-windows.js';
 
 export const hash = (value) => createHash('sha256').update(String(value)).digest('hex');
@@ -72,12 +73,7 @@ export function launchFor(component = 'bot', serviceKey = 'bot', configuration =
 
 // The fields that the native configuration fingerprint covers. It changes with the
 // start type and the failure actions, not only with the launch.
-export function win32ConfigFingerprint(service) {
-  return hash(JSON.stringify(['name', 'serviceRole', 'serviceType', 'startType', 'errorControl', 'tagId', 'binaryPath',
-    'loadOrderGroup', 'dependencies', 'accountName', 'displayName', 'description', 'delayedAutoStart', 'failureResetPeriod',
-    'failureRebootMessage', 'failureCommand', 'failureActions', 'failureActionsOnNonCrashFailures', 'serviceSidType',
-    'requiredPrivileges', 'triggerCount', 'preshutdownTimeout', 'securitySha256'].map((key) => service[key])));
-}
+export const win32ConfigFingerprint = windowsServiceConfigFingerprint;
 
 export function serviceResourceDescriptor(component, serviceKey, launch, applicationManifestFingerprint, phase = 'trial', configuration = component === 'bot' ? botConfiguration : daemonConfiguration) {
   const name = windowsServiceName(component, serviceKey);
@@ -125,6 +121,10 @@ export class FakeWindowsNative {
     this.strict = false;
     // Exit code that the manager reports once the wrapper has stopped by itself.
     this.stopExitCode = 0;
+    // Queries that report a pending state without a process ID, after a start or at the end of a
+    // stop, and opens that still find a deleted service because another program holds it.
+    this.startPending = 0; this.startPendingLeft = 0; this.stopTail = 0; this.stopTailLeft = 0;
+    this.deleteLingers = 0; this.deletePending = 0;
     this.boot = 'win32:1'; this.service = existing === null ? null : this.normalize(existing); this.process = null; this.nextPid = 5000;
     // Native log observer model: append-only wrapper/child logs, a boot tick
     // clock, and cursor sets built through the shared envelope.
@@ -173,6 +173,7 @@ export class FakeWindowsNative {
         this.stopPendingPolls -= 1;
         if (this.stopPendingPolls === 0) { this.process = null; service.runtime = { ...service.runtime, state: 'stopped', processId: 0, startTime: '', fingerprint: hash('runtime') }; }
         else service.runtime = { ...service.runtime, state: 'stop-pending', processId: this.process.pid, startTime: this.process.startTime, fingerprint: service.runtime.fingerprint };
+      } else if (this.startPendingLeft > 0) { this.startPendingLeft -= 1; service.runtime = { ...service.runtime, state: 'start-pending', processId: 0 };
       } else service.runtime = { ...service.runtime, state: 'running', processId: this.process.pid, startTime: this.process.startTime, fingerprint: service.runtime.fingerprint };
     } else if (service.runtime.processId > 0) {
       // The SCM snapshot reports the wrapper as stopped after controller loss;
@@ -184,6 +185,7 @@ export class FakeWindowsNative {
   }
   open_win32_service(name, serviceRole, nativeRoles, access) {
     this.call('open_win32_service', [name, serviceRole, nativeRoles, access]);
+    if (this.deletePending > 0) { this.deletePending -= 1; if (this.deletePending === 0) this.service = null; }
     if (this.service !== null && this.service.serviceRole !== this.component) {
       const error = new Error('foreign owner'); Object.assign(error, { code: 'SERVICE_ACCESS_DENIED', writes: 0, ambiguous: true }); throw error;
     }
@@ -198,7 +200,11 @@ export class FakeWindowsNative {
     this.call('query_win32_service', [handle]);
     if (this.lateStopActive && this.process !== null) {
       if (this.lateStopLeft > 0) this.lateStopLeft -= 1;
-      else { this.process = null; this.lateStopActive = false; this.service.runtime = { ...this.service.runtime, state: 'stopped', processId: 0, startTime: '', win32ExitCode: this.stopExitCode, fingerprint: hash(`stopped-${this.nextPid}`) }; }
+      else { this.process = null; this.lateStopActive = false; this.service.runtime = { ...this.service.runtime, state: 'stopped', processId: 0, startTime: '', win32ExitCode: this.stopExitCode, fingerprint: hash(`stopped-${this.nextPid}`) };
+        if (this.stopTail > 0) { this.stopTailLeft = this.stopTail; this.service.runtime.state = 'stop-pending'; this.service.runtime.fingerprint = hash(`ending-${this.nextPid}`); } }
+    } else if (this.stopTailLeft > 0) {
+      this.stopTailLeft -= 1;
+      if (this.stopTailLeft === 0) { this.service.runtime.state = 'stopped'; this.service.runtime.fingerprint = hash(`stopped-${this.nextPid}`); }
     }
     return this.snapshot();
   }
@@ -216,6 +222,7 @@ export class FakeWindowsNative {
     this.writes += 1;
     return { name };
   }
+  ended() { return this.process === null && this.service.runtime.state === 'stopped'; }
   expect(name, config, runtime, allowed = true) {
     if (!this.strict || (allowed && config === win32ConfigFingerprint(this.service) && runtime === this.service.runtime.fingerprint)) return;
     throw Object.assign(new Error(`${name} refused`), { code: 'SERVICE_STALE', writes: 0, ambiguous: true });
@@ -224,7 +231,7 @@ export class FakeWindowsNative {
   set_win32_service_marker(handle, config, runtime, description) { this.call('set_win32_service_marker', [handle, config, runtime, description]); this.expect('set_win32_service_marker', config, runtime); this.service.description = description; return this.result(1); }
   configure_win32_service_launch(handle, config, runtime, launch) {
     this.call('configure_win32_service_launch', [...arguments].slice(1));
-    this.expect('configure_win32_service_launch', config, runtime, this.process === null && ['disabled', 'demand'].includes(this.service.startType));
+    this.expect('configure_win32_service_launch', config, runtime, this.ended() && ['disabled', 'demand'].includes(this.service.startType));
     this.launch = launch; this.service.binaryPath = serializeWindowsCommandLine(buildWindowsShawlArgv({ component: this.component, serviceKey: this.serviceKey, launch })); this.service.runtimeFingerprint = null; return this.result(1);
   }
   set_win32_service_start_type(handle, config, runtime, type) { this.call('set_win32_service_start_type', [handle, config, runtime, type]); this.expect('set_win32_service_start_type', config, runtime); this.service.startType = type; return this.result(1); }
@@ -232,14 +239,28 @@ export class FakeWindowsNative {
   set_win32_service_failure_actions_flag(handle, config, runtime, enabled) { this.call('set_win32_service_failure_actions_flag', [handle, config, runtime, enabled]); this.expect('set_win32_service_failure_actions_flag', config, runtime); this.service.failureActionsOnNonCrashFailures = enabled; return this.result(1); }
   start_win32_service(handle, config, runtime) {
     this.call('start_win32_service', [handle, config, runtime]);
-    this.expect('start_win32_service', config, runtime, this.process === null && this.service.startType === 'demand' && this.service.failurePolicy === 'none');
-    this.nextPid += 1; this.childProcess = null; this.childOpens = 0;
+    this.expect('start_win32_service', config, runtime, this.ended() && this.service.startType === 'demand' && this.service.failurePolicy === 'none');
+    this.launchProcess();
+    return this.result(1);
+  }
+  // Windows restarts: every process ends, and an automatic service is started again.
+  reboot() {
+    this.boot = `win32:${Number(this.boot.slice('win32:'.length)) + 1}`; this.tick = 1_000;
+    this.process = null; this.childProcess = null; this.lateStopActive = false; this.stopPendingActive = false;
+    if (this.service === null) return;
+    this.service.runtime = { ...this.service.runtime, state: 'stopped', processId: 0, startTime: '', win32ExitCode: 1077, fingerprint: hash(`booted-${this.boot}`) };
+    if (this.service.startType === 'auto') this.launchProcess();
+  }
+  // Windows applies the restart actions to a wrapper that ended without reporting its stop.
+  restartAfterFailure() { if (this.process === null && this.service?.failurePolicy === policyFinal) this.launchProcess(); }
+  launchProcess() {
+    this.nextPid += 1; this.childProcess = null; this.childOpens = 0; this.startPendingLeft = this.startPending;
     const pid = this.nextPid;
-    this.process = { pid, startTime: `start-${pid}`, fingerprint: hash(`epoch-${pid}`), treeFingerprint: hash(`tree-${pid}`), wrapperEpoch: hash(`wrapper-epoch-${pid}`), childEpoch: hash(`child-epoch-${pid}`), logTree: hash(`log-tree-${pid}`) };
+    this.process = { pid, startTime: `start-${pid}`, fingerprint: hash(`epoch-${pid}`), treeFingerprint: hash(`tree-${pid}`), wrapperEpoch: hash(`wrapper-epoch-${pid}`), childEpoch: hash(`child-epoch-${pid}`), logTree: hash(`log-tree-${pid}`),
+      binaryPath: this.service.binaryPath };
     this.service.runtime = { ...this.service.runtime, state: 'running', processId: pid, startTime: this.process.startTime, win32ExitCode: 0, fingerprint: hash(this.strict ? `running-${pid}` : 'runtime') };
     this.appendLog('wrapper', `shawl: started ${pid}\n`);
     if (this.readyMode !== 'none') this.appendLog('child', `${JSON.stringify(this.readyEvent(this.readyMode === 'foreign' ? hex('0') : this.process.childEpoch))}\n`);
-    return this.result(1);
   }
   appendLog(family, text) { this.logs[family] = Buffer.concat([this.logs[family], Buffer.from(text, 'utf8')]); }
   readyEvent(processEpochFingerprint) {
@@ -313,12 +334,12 @@ export class FakeWindowsNative {
     if (!this.retainTree) { this.process = null; this.service.runtime = { ...this.service.runtime, state: 'stopped', processId: 0, startTime: '', fingerprint: hash('runtime') }; }
     return this.result(1, { tree: this.retainTree ? 'survivor' : 'empty', forced: false, terminated: this.retainTree ? 0 : 1 });
   }
-  delete_win32_service(handle, config, runtime) { this.call('delete_win32_service', [handle, config, runtime]); this.expect('delete_win32_service', config, runtime, this.process === null); if (!this.retainAfterDelete) this.service = null; this.process = null; return this.result(1, { deletionPending: this.retainAfterDelete === true }); }
+  delete_win32_service(handle, config, runtime) { this.call('delete_win32_service', [handle, config, runtime]); this.expect('delete_win32_service', config, runtime, this.ended()); this.deletePending = this.deleteLingers; if (!this.retainAfterDelete && this.deletePending === 0) this.service = null; this.process = null; return this.result(1, { deletionPending: this.retainAfterDelete === true }); }
   terminate_win32_service_tree(handle, config, pid, startTime, executable, owner, treeFingerprint) { this.call('terminate_win32_service_tree', [handle, config, pid, startTime, executable, owner, treeFingerprint]); this.process = null; this.service.runtime = { ...this.service.runtime, state: 'stopped', processId: 0, startTime: '', fingerprint: hash('runtime') }; return this.result(1, { tree: 'empty', forced: true, terminated: 1 }); }
   read_boot_id() { this.call('read_boot_id', []); return this.boot; }
   read_child_facts() {
     const { pid, startTime } = this.childProcess;
-    const facts = { pid, startTime, executable: this.configuration.runtimePath, owner: this.roles[this.component].value, state: 'running' };
+    const facts = { pid, startTime, executable: this.child.executable ?? this.configuration.runtimePath, owner: this.roles[this.component].value, state: 'running' };
     if (this.process !== null) return facts;
     if (this.child.unreadable > 0) {
       this.child.unreadable -= 1;
@@ -332,9 +353,14 @@ export class FakeWindowsNative {
     this.call('enumerate_process_tree', [pid, startTime, executable, owner]);
     // The native enumerator refuses a root that has exited; it never reports an empty tree.
     if (!this.process || pid !== this.process.pid) throw Object.assign(new Error('root process exited'), { code: 'SERVICE_TREE_AMBIGUOUS', writes: 0, ambiguous: true });
+    // Recovery opens no log observer, so there the child has to appear by the reads of the tree.
+    if (this.child?.trees !== undefined && this.childProcess === null) {
+      if (this.childOpens >= this.child.trees) this.childProcess = { pid: pid + 1000, startTime: `child-${pid}` };
+      this.childOpens += 1;
+    }
     if (this.badTree) return { processes: [], processCount: 1, treeFingerprint: this.process.treeFingerprint };
     if (this.childProcess !== null) {
-      return { processes: [{ pid, startTime, executable, owner }, { ...this.read_child_facts() }], processCount: 2, treeFingerprint: hash(`tree-${pid}-with-child`) };
+      return { processes: [{ pid, parentPid: 1, startTime, executable, owner }, { ...this.read_child_facts(), parentPid: pid }], processCount: 2, treeFingerprint: hash(`tree-${pid}-with-child`) };
     }
     return { processes: [{ pid, startTime, executable, owner }], processCount: 1, treeFingerprint: this.process.treeFingerprint };
   }

@@ -3,10 +3,10 @@ import test from 'node:test';
 import dotenv from 'dotenv';
 import {
   WindowsHostRefusal,
-  createWindowsHostOperation,
   createWindowsHostOperationFactory,
   deriveWindowsServiceLaunch,
 } from '../src/service-windows-host.js';
+import { productionLifecycle } from '../src/service-entrypoint-runtime.js';
 import {
   buildWindowsShawlArgv,
   windowsServiceRuntimePolicyFingerprint,
@@ -391,12 +391,17 @@ test('a replacement is checked with the cached authority first and with a new on
   assert.equal(h.fake.openHandles(), 0);
 });
 
-test('the Windows command refuses update and rollback before it reads the host', async () => {
-  for (const name of ['update', 'rollback']) {
-    const operation = createWindowsHostOperation();
-    await refusal(operation.effectiveConfigPreflight(context(harness(), name)), 'SERVICE_UNSUPPORTED', 'recovery-unavailable');
-    operation.close();
-  }
+test('a Windows recover is composed only with the authority over the interrupted service', () => {
+  const h = harness();
+  const composed = context(h, 'recover');
+  const options = h.create().lifecycleOptions(composed);
+  assert.equal(typeof options.interruptedResource, 'function');
+  // Nothing of the host is read before the store has shown what was interrupted.
+  assert.deepEqual(h.fake.calls, []);
+  const { interruptedResource, ...without } = options;
+  assert.throws(() => productionLifecycle({ options: without, ...composed }), { message: 'windows service recovery authority is unavailable', writes: 0 });
+  // With it the composition goes on to the store, which this fixture does not have.
+  assert.throws(() => productionLifecycle({ options, ...composed }), { message: 'service store authority is unavailable', writes: 0 });
 });
 
 test('retained operations derive configuration from the current service manifest and refuse drift', async () => {

@@ -9,6 +9,7 @@ import {
   createWindowsServiceController,
   windowsServiceRuntimePolicyFingerprint,
 } from './service-windows.js';
+import { createWindowsInterruptedResource } from './service-windows-recovery.js';
 import {
   SERVICE_BOOTSTRAP_EMPTY_FILE_SHA256,
   SERVICE_BOOTSTRAP_RUNTIMES,
@@ -413,6 +414,23 @@ export function createWindowsHostOperationFactory(dependencyValues) {
       await (stopping ? next : old).checkLaunch();
     };
 
+    // The host authority is read only if the old service has to be configured again. An
+    // install, an uninstall and the last records of an update do not need it.
+    const interruptedResource = ({ session, transaction, finishing, replaced, installed }) => {
+      const serviceKey = serviceKeyOf(session);
+      return createWindowsInterruptedResource({
+        native: nativeFor(bound.roles), session, roles: bound.roles, transaction, finishing, replaced,
+        clock: dependencies.clock, sleep: dependencies.sleep,
+        previous() {
+          const release = installed();
+          const captured = authorityFor(retainedConfiguration(session, bound.request), serviceKey);
+          const options = controllerOptions({ session, release, captured, serviceKey });
+          const { resourceFingerprint } = planned(dependencies.createServiceController(options), release, 'final');
+          return { launch: options.launch, resourceFingerprint };
+        },
+      });
+    };
+
     async function effectiveConfigPreflight(context) {
       const current = bind(context, 'effective_config_preflight');
       if (state !== 'new') refuse('SERVICE_INVALID', current.operation, 'preflight-repeated');
@@ -474,6 +492,7 @@ export function createWindowsHostOperationFactory(dependencyValues) {
         compatibility,
         planResource,
         checkReplacement,
+        interruptedResource,
         createWindowsServiceController: serviceControllerFor,
         clock: dependencies.clock,
         sleep: dependencies.sleep,
@@ -491,20 +510,7 @@ export function createWindowsHostOperationFactory(dependencyValues) {
   };
 }
 
-// `recover` cannot settle an interrupted update or rollback of a Windows service yet, so the
-// command does not offer them. The refusal comes before the first read of the host.
-export function createWindowsHostOperation() {
-  const operation = createProductionOperation();
-  return Object.freeze({
-    ...operation,
-    async effectiveConfigPreflight(context) {
-      if (['update', 'rollback'].includes(context?.operation)) refuse('SERVICE_UNSUPPORTED', context.operation, 'recovery-unavailable');
-      return operation.effectiveConfigPreflight(context);
-    },
-  });
-}
-
-const createProductionOperation = createWindowsHostOperationFactory({
+export const createWindowsHostOperation = createWindowsHostOperationFactory({
   createNative: (options) => createServiceNative(options),
   createServiceController: (options) => createWindowsServiceController(options),
   createCompatibilityObserver: (input) => createServiceCompatibilityObserver(input),

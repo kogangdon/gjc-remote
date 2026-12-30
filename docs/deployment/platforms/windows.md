@@ -276,9 +276,8 @@ The AUTO_START change is the boot-activation linearization point.
 
 Controller death does not stop a running trial and is not a watchdog. While
 automatic activation is suppressed, Shawl's child policy may still operate if
-its wrapper survives. Same-boot recovery requires the persisted exact boundary
-and current epoch; otherwise stop the exact tree, prove quiescence, and retrial.
-Reboot or an epoch change invalidates the old startup receipt.
+its wrapper survives. `recover` never continues a trial: it gives the operation up or
+finishes its last records. Reboot or an epoch change invalidates the old startup receipt.
 
 Windows startup evidence is deliberately conservative. A marker-only SCM
 snapshot cannot substitute for the service-scoped log epoch/cursor ABI. Missing
@@ -291,9 +290,8 @@ qualified on a real host before it counts as release evidence.
 
 ### Known limits of the Windows lifecycle
 
-`install`, `status` and `uninstall` complete in a model that joins the real host
-composition, store and controller with a fake SCM. **They have not run against a
-real SCM.**
+All six operations complete in a model that joins the real host composition, store and
+controller with a fake SCM. **They have not run against a real SCM.**
 
 - **A new signed native build is needed.** The addon of releases up to
   `v0.4.0-rc.16` does not set the preshutdown timeout that the plan expects, cannot
@@ -309,9 +307,35 @@ real SCM.**
   - Reading the owner of the service process needs `SeDebugPrivilege` when another
     account runs it. The installer does not enable that privilege.
   - The management account may have no read access to the log files that Shawl creates.
-- `update` and `rollback` are refused with `SERVICE_UNSUPPORTED` before any write. They
-  work in the model described above, but `recover` cannot settle an interrupted one yet.
-  `recover` is not verified for any operation.
+- A failed or interrupted operation stays open until `recover` settles it. An open
+  operation of one component also blocks install and update of the other one.
+  - **Install:** the service is removed, and the install can be repeated.
+  - **Update or rollback:** the old service is configured again and started, without a new
+    readiness check. If its last records had begun, the new service stays.
+  - **Uninstall:** it is finished.
+- `recover` needs `acceptServiceDisruption: true` and the transaction ID and fingerprint of
+  the last journal entry. `status` does not show the transaction ID.
+- **A stopped service can need a restart of the computer.** Without a process ID nothing
+  shows whether its old processes have ended. `recover` then refuses with
+  `SERVICE_PROCESS_AMBIGUOUS` and changes nothing. Choose restart, not shut down: with fast
+  startup, a shutdown does not count as a new start. Then run `recover` again.
+- After a failed update or an interrupted `recover`, a restart of the computer can leave the
+  service stopped until `recover` has run.
+- If `recover` still refuses with `SERVICE_PROCESS_AMBIGUOUS` after a restart, the service has
+  automatic start but cannot start, for example after a changed account password. Set its
+  start type to manual, then restart the computer, then run `recover`, in this order.
+- Do not change `.env`, runtime or scope catalog between a failed update and `recover`. The
+  old service could not be configured as it was recorded, and `recover` refuses. An editor
+  that saves `.env` as a new file changes its file ID, so restoring the text does not help.
+- If another program holds the service open, its removal does not end and `recover` fails
+  with `SERVICE_PENDING`. Close that program, for example the Services console, and run
+  `recover` again.
+- The published release of a given up install or update can be used again only by the same
+  component. Repeat that operation before the other component takes the same release. If no
+  component is installed on the host, finish the given up install first: every release
+  brings the same `shawl.exe`, so the other component cannot be installed before that.
+- An install that ended before the new service got its ownership marker is refused by
+  `recover`. Remove that service by hand, then run `recover`.
 - Use short directories, above all for the daemon. Its registered command line repeats the
   working, home and SDK profile directories, and Windows returns at most 8 KB of a service
   configuration. About 35 characters for their common parent still fit, about 100 do not.
@@ -329,18 +353,19 @@ real SCM.**
   uninstalled with this command.
 - Let running work finish before an uninstall. The process tree is read again after
   the journal is open; a short-lived child that ends during that read stops the
-  uninstall, which then needs manual cleanup.
+  uninstall, which then needs `recover`.
 - A stop waits up to 35 seconds, also when Shawl reports it late. If Shawl is still
   running then, its process tree is terminated. If Shawl has ended but one of its
-  children has not, nothing is terminated and the uninstall needs manual cleanup.
+  children has not, nothing is terminated. Restart the computer, then run `recover`.
 - Do not rename the computer while a service with a local account is installed. The
   recorded account name then no longer matches and `uninstall` is refused.
 - After an uninstall the component cannot be installed again on that host
   (`SERVICE_TOMBSTONED`). `status` reports it as absent from the protected records and
   does not query the SCM.
-- An interrupted install or uninstall has no supported repair. A trial that is not
-  ready within 60 seconds leaves a running demand-start service and a store that does
-  not open.
+- A trial that is not ready within 60 seconds fails the operation and leaves the new
+  service running with demand start until `recover`. An operation that ended while the
+  protected store was being created, or inside a native file publication, can leave a store
+  that does not open. `recover` cannot settle that.
 - Earlier versions refused every Windows install after publishing the release and
   before creating a service. Such a host keeps the published files and a
   manual-cleanup record, and no version can continue from there. No service was
@@ -501,8 +526,8 @@ producer never creates, copies, or relaxes them:
   bot starts with an empty allowlist and accepts every user in a mapped channel.
   Later releases also refuse to start (`environment-policy`) when the service
   environment contains any `DOTENV_` variable. Install does not check this and a failed
-  trial has no supported repair, so check the machine and service account variables
-  before the install.
+  trial has to be given up with `recover`, so check the machine and service account
+  variables before the install.
 - `<workingDirectory>\service-authority.json`: the declared service-scope
   catalog (daemon: including the provisioned service SDK profile root).
 - Daemon only: `<workingDirectory>\runtime-config\.bunfig.toml`, one
@@ -524,8 +549,9 @@ producer never creates, copies, or relaxes them:
 Install reads and validates these write-free before any mutation. Other
 operations reuse the configuration retained in the current service manifest
 and re-capture the same host authority (including the protected `.env` and
-runtime binary) to derive the exact Launch, so status, uninstall and recovery
-refuse when that authority is missing or invalid. A `.env` that changed but is
+runtime binary) to derive the exact Launch, so status and uninstall
+refuse when that authority is missing or invalid. `recover` reads it only if it has to
+configure the old service again. A `.env` that changed but is
 still valid does not stop `status` or `uninstall`; the service itself refuses its
 next start with `effective-config-drift`.
 Windows `update` re-observes the declared scope and requires the signed

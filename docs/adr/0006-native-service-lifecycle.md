@@ -1277,8 +1277,7 @@ set/query the bounded three-at-10-seconds wrapper failure actions with a
 the boot-activation linearization point. Shawl child restart, SCM wrapper
 restart, reboot activation, clean exit, and intentional stop remain distinct.
 
-A Windows update or rollback replaces a running service in this order. The command refuses
-both with `SERVICE_UNSUPPORTED` until `recover` can settle an interrupted one.
+A Windows update or rollback replaces a running service in this order.
 
 - **Before the first write:** the numbers of application and Shawl are compared with their
   floors, the service has to run as recorded, and the installed release is verified. The
@@ -1299,6 +1298,33 @@ both with `SERVICE_UNSUPPORTED` until `recover` can settle an interrupted one.
 - **Published directories are used again** only if a committed reference or the committed
   sequence of a withdrawn transaction names their exact identity. Every release brings the
   same Shawl executable with another manifest, so that manifest may differ.
+
+`recover` settles an interrupted Windows operation from what the service manager shows, not
+from the journal head. An install is given up and its service removed. An uninstall is
+finished. After an update or rollback the old service is configured again and started,
+without a new readiness check. Once the rotation of the records has begun, only the records
+are finished.
+
+- **Only a recorded configuration is touched:** the old, trial or final one, or an exact step
+  between them. For a step, start type, restart actions and marker are replaced by the
+  recorded values, and the fingerprint is calculated again by the rule of the native module.
+- **A stopped service names no process.** It is touched only with a proof that its processes
+  have ended: `quiescent/observed` after the last trial start and the last recorded stop, a
+  trial boundary of another boot without a later recorded stop, exit code 1077 (not started
+  since the computer was started), or an install that never reached its start. With automatic
+  start nothing is proved, because Windows can start the service at any moment. Without a
+  proof, `recover` refuses with `SERVICE_PROCESS_AMBIGUOUS` before the first write, and the
+  computer has to be restarted. The start of the old service by `recover` is not recorded. If
+  that `recover` does not finish and the wrapper ends at any time before the next one, the
+  earlier `quiescent/observed` still counts, and only Shawl's kill-on-close job ends the
+  application.
+- **Stop:** automatic start and restart actions are taken away first. Every process below the
+  wrapper has to end. A wrapper that does not stop is terminated.
+- **Restore:** old marker, old command line, start, one wrapper with exactly one application,
+  then automatic start and restart actions. Once `stopping` is recorded, the service is always
+  stopped and started again.
+- **Host authority** is read only if the old service has to be configured again. A changed
+  `.env`, runtime or scope catalog then refuses before the first write.
 
 The records and the native answers have these limits. **None of this has run
 against a real SCM yet.**
@@ -1336,14 +1362,15 @@ against a real SCM yet.**
   resolves from the role SID. The SCM can report a local account as `.\user`.
 - `stopping/observed` means that the service has taken the stop request. The same
   process may still be reported as running, because Shawl reports the stop from another
-  thread. Only the end of every captured process proves quiescence. A later `recover`
-  of an installed service in that state is refused with `SERVICE_PENDING`.
+  thread. Only the end of every captured process proves quiescence.
 
 ### Controller loss and reboot
 
 Controller death does not stop a running trial process and is not a watchdog.
 Automatic platform activation remains suppressed, but Shawl's selected child
-policy may still operate while its wrapper survives. Same-boot recovery may
+policy may still operate while its wrapper survives. The Windows host and the Linux bot
+never continue a trial: `recover` gives the operation up or finishes its records.
+Elsewhere, same-boot recovery may
 continue only from the persisted exact boundary and current epoch. Otherwise it
 stops the exact tree, proves quiescence, and performs a fresh trial. Reboot while
 suppressed leaves the service stopped and requires a fresh trial. Reboot or an

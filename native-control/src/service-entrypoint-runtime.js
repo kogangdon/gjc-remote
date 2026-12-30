@@ -453,6 +453,10 @@ function composeLifecycle({ options, operation, request, platform, architecture 
   if (replacing && typeof options.checkReplacement !== 'function') {
     unavailable('windows service replacement authority is unavailable');
   }
+  // Without it, recover would replay the journal head, which cannot settle a Windows service.
+  if (platform === 'win32' && recovery && typeof options.interruptedResource !== 'function') {
+    unavailable('windows service recovery authority is unavailable');
+  }
   // This is the sole production composition boundary.  Each layer receives
   // the concrete authority produced by the preceding layer; no empty facade,
   // store, acquisition, or service controller is ever substituted.
@@ -513,6 +517,7 @@ function composeLifecycle({ options, operation, request, platform, architecture 
     ...((mutation || recovery) ? { observeApplication: options.observeApplication, compatibility: options.compatibility, ...(acquisition ? { acquisition } : {}) } : {}),
     ...(mutation && operation !== 'uninstall' ? { planResource: options.planResource } : {}),
     ...(replacing ? { checkReplacement: options.checkReplacement } : {}),
+    ...(platform === 'win32' && recovery ? { interruptedResource: options.interruptedResource } : {}),
     clock: options.clock,
   });
   return composed;
