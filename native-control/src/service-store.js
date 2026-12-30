@@ -1176,8 +1176,8 @@ function validateListResult(calls, result, platform) {
     validateServiceNativeIdentity(result.directoryIdentity, platform, 'service-control-directory');
     let previous = null;
     for (const entry of result.entries) {
-      // The Linux addon adds size and times of each CONTROL file as one opaque value.
-      const stated = platform === 'linux' && plain(entry) && Object.hasOwn(entry, 'state');
+      // The addon adds size and times of each CONTROL file as one opaque value.
+      const stated = plain(entry) && Object.hasOwn(entry, 'state');
       if (!exact(entry, stated ? ['name', 'identity', 'state'] : ['name', 'identity']) ||
           (stated && (typeof entry.state !== 'string' || entry.state.length === 0)) ||
           typeof entry.name !== 'string' || entry.name.length === 0) {

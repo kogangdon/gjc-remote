@@ -6743,27 +6743,9 @@ napi_value ReadFileFactsNoFollow(napi_env env, napi_callback_info info) {
 
 #ifdef _WIN32
 bool ReadWindowsBootIdentity(std::string* boot_id) {
-  struct SystemTimeOfDayInformation {
-    LARGE_INTEGER boot_time;
-    LARGE_INTEGER current_time;
-    LARGE_INTEGER timezone_bias;
-    ULONG timezone_id;
-    ULONG reserved;
-    ULONGLONG boot_time_bias;
-    ULONGLONG sleep_time_bias;
-  } value{};
-  using NtQuerySystemInformationFunction =
-      LONG (NTAPI*)(ULONG, PVOID, ULONG, PULONG);
-  auto query = reinterpret_cast<NtQuerySystemInformationFunction>(
-      GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
-                     "NtQuerySystemInformation"));
-  ULONG returned = 0;
-  if (!query || query(3, &value, sizeof(value), &returned) < 0 ||
-      returned < sizeof(value.boot_time) || value.boot_time.QuadPart <= 0) {
-    return false;
-  }
-  *boot_id = "win32:" + std::to_string(
-      static_cast<uint64_t>(value.boot_time.QuadPart));
+  uint64_t boot_time = 0;
+  if (!windows_lineage::ReadBootTime(&boot_time)) return false;
+  *boot_id = "win32:" + std::to_string(boot_time);
   return true;
 }
 #endif
@@ -6775,29 +6757,11 @@ napi_value ReadBootId(napi_env env, napi_callback_info info) {
     return nullptr;
   }
 #ifdef _WIN32
-  struct SystemTimeOfDayInformation {
-    LARGE_INTEGER boot_time;
-    LARGE_INTEGER current_time;
-    LARGE_INTEGER timezone_bias;
-    ULONG timezone_id;
-    ULONG reserved;
-    ULONGLONG boot_time_bias;
-    ULONGLONG sleep_time_bias;
-  } value{};
-  using NtQuerySystemInformationFunction =
-      LONG (NTAPI*)(ULONG, PVOID, ULONG, PULONG);
-  auto query = reinterpret_cast<NtQuerySystemInformationFunction>(
-      GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
-                     "NtQuerySystemInformation"));
-  ULONG returned = 0;
-  if (!query || query(3, &value, sizeof(value), &returned) < 0 ||
-      value.boot_time.QuadPart <= 0) {
+  std::string boot;
+  if (!ReadWindowsBootIdentity(&boot)) {
     ServiceError(env, "SERVICE_IO_FAILED", "read_boot_id");
     return nullptr;
   }
-  const std::string boot =
-      "win32:" + std::to_string(
-          static_cast<uint64_t>(value.boot_time.QuadPart));
 #else
   int handle = open("/proc/sys/kernel/random/boot_id",
       O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -8285,6 +8249,7 @@ const char* Win32ActionName(DWORD value) {
 
 const char* Win32FailurePolicyName(const Win32ServiceSnapshot& snapshot) {
   if (snapshot.failure_actions.empty() &&
+      snapshot.failure_reset_period == 0 &&
       snapshot.failure_reboot_message.empty() &&
       snapshot.failure_command.empty() &&
       !snapshot.failure_actions_on_non_crash) {
@@ -9801,8 +9766,9 @@ napi_value SetWin32ServiceFailureActions(napi_env env,
   configuration.lpRebootMsg = empty;
   configuration.lpCommand = empty;
   configuration.cActions = policy == "none" ? 0 : 4;
-  configuration.lpsaActions =
-      policy == "none" ? nullptr : actions;
+  // Without an array pointer, Windows ignores the count and the reset period, and
+  // the earlier actions stay. A count of zero with a pointer removes them.
+  configuration.lpsaActions = actions;
   if (!ChangeServiceConfig2W(handle->service,
           SERVICE_CONFIG_FAILURE_ACTIONS, &configuration)) {
     ReportWin32MutationFailure(
@@ -20984,7 +20950,7 @@ struct ServiceStoreDirectoryEntry {
 #ifdef GJC_INSTALL_SESSION_V3
   uint64_t size = 0;
 #endif
-#if defined(__linux__) && !defined(GJC_SUCCESSOR_LOCKS)
+#ifndef GJC_SUCCESSOR_LOCKS
   // Size and times of a CONTROL file. Empty for everything else.
   std::string state;
 #endif
@@ -21639,15 +21605,20 @@ bool EnumerateServiceStoreDirectory(
                 ? VerifiedObjectType::Directory
                 : VerifiedObjectType::File);
         ServiceStoreIdentity identity;
-        const bool valid = child != INVALID_HANDLE_VALUE &&
+        bool valid = child != INVALID_HANDLE_VALUE &&
             (is_directory
                 ? CaptureAllowedServiceDirectoryIdentity(
                     child, directory, &identity)
                 : CaptureAllowedServiceFileIdentity(
                     child, directory, &identity));
+        std::string state;
+        if (valid && !is_directory && directory->root_kind == "control") {
+          valid = ServiceArtifactStateToken(child, &state);
+        }
         if (child != INVALID_HANDLE_VALUE) CloseHandle(child);
         if (!valid) return false;
         entries->push_back({name, identity});
+        entries->back().state = std::move(state);
       }
       if (record->NextEntryOffset == 0) break;
       if (record->NextEntryOffset <
@@ -22086,7 +22057,7 @@ napi_value ListServiceDirectory(napi_env env,
       ServiceSetDouble(env, entry, "size", static_cast<double>(entries[index].size));
     }
 #endif
-#if defined(__linux__) && !defined(GJC_SUCCESSOR_LOCKS)
+#ifndef GJC_SUCCESSOR_LOCKS
     if (!entries[index].state.empty()) ServiceSetString(env, entry, "state", entries[index].state);
 #endif
     napi_set_named_property(

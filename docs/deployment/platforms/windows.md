@@ -299,6 +299,8 @@ real SCM.**
   `v0.4.0-rc.16` does not set the preshutdown timeout that the plan expects, cannot
   match a local account that the SCM reports as `.\user`, and can refuse a stop that
   Shawl reports late. An install with it leaves a service or published files behind.
+  It also cannot clear the restart actions of a service, and it takes a corrected clock
+  for a restart of the computer.
 - **Three steps of an install may still fail.** They were found by reading the code and
   are not confirmed by a run. They must be settled before that build is signed. A
   failure leaves the created or started service behind.

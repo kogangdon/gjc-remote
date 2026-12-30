@@ -482,7 +482,7 @@ export class FakeServiceNative {
     const entries = [...directory.node.entries]
       .sort(([left], [right]) => Buffer.compare(Buffer.from(left), Buffer.from(right)))
       .map(([name, node]) => {
-        const stated = this.platform === 'linux' && directory.node.rootKind === 'control' && node.type === 'file';
+        const stated = directory.node.rootKind === 'control' && node.type === 'file';
         const state = stated ? this.fileState(node) : undefined;
         return { name, identity: clone(node.identity), ...(state === undefined ? {} : { state }) };
       });
