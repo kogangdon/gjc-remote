@@ -247,6 +247,8 @@ test('recover touches a stopped Windows service only with a proof that its proce
   for (const [operation, call] of [
     // Windows can start an automatic service at any moment, also after a recorded stop.
     ['update', 'set_win32_service_start_type'], ['uninstall', 'delete_win32_service'],
+    // The same for a service that still has its restart actions.
+    ['update', 'set_win32_service_failure_actions'],
     // The start was requested, so the service may have run.
     ['update', 'start_win32_service'], ['install', 'start_win32_service'],
   ]) {
@@ -255,7 +257,7 @@ test('recover touches a stopped Windows service only with a proof that its proce
     await assertRefused(host, 'SERVICE_PROCESS_AMBIGUOUS', {}, `${operation} ${call}`);
   }
   // The stop was recorded after every process had ended.
-  let host = await endedBefore('update', 'set_win32_service_failure_actions');
+  let host = await endedBefore('update', 'configure_win32_service_launch');
   await recover(host);
   await assertInstalled(host, FIRST, 'withdrawn/observed', 'recorded stop');
   // An install that has not reached its start.

@@ -858,6 +858,20 @@ test('runtime changes do not false-drift trial action replay', async () => {
   assert.equal(f.serviceController.probe().resourceFingerprint, identity);
 });
 
+test('a wrapper that has just ended is ambiguous and not a changed resource', async () => {
+  const f = fixture({ stopPending: true, stopPendingPolls: 50 });
+  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
+  await f.serviceController.startTrial({});
+  const controller = () => createWindowsServiceController({ native: Object.freeze({ ...f.native.facade, read_process_facts: () => null }),
+    session: f.session, roles, configuration: botConfiguration, launch: launchFor(), shawl, clock: () => 1_000_000, sleep: async () => {} });
+  const ambiguous = (error) => error.code === 'SERVICE_PROCESS_AMBIGUOUS' && error.reason === 'ambiguous-process-tree' && error.ambiguous === true;
+  assert.throws(() => controller().probe(), ambiguous);
+  // The service manager still reports the process ID of the wrapper.
+  f.native.stopPendingActive = true;
+  await assert.rejects(controller().stopAndQuiesce({ deadlineMs: 1000 }), ambiguous);
+  assert.equal(f.native.calls.some(([name]) => name === 'stop_win32_service'), false);
+});
+
 test('STOP_PENDING is polled before the first tree-empty receipt', async () => {
   const f = fixture({ stopPending: true, stopPendingPolls: 3 });
   f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });

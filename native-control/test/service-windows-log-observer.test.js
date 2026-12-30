@@ -116,10 +116,14 @@ test('native log observer is read-only and least-privilege', () => {
   ]) assert.equal(observer.includes(forbidden), false, forbidden);
   assert.match(observer, /OpenSCManagerW\(nullptr, nullptr, SC_MANAGER_CONNECT\)/);
   assert.match(observer, /OpenServiceW\([^;]*SERVICE_QUERY_STATUS\)/);
+  // Every file is opened in one function: plainly, and after a refusal with backup intent.
   assert.equal([...observer.matchAll(/OpenWindowsRelative\(/g)].length, 2);
-  for (const call of observer.matchAll(/OpenWindowsRelative\(directory, Wide\(\w+\.?\w*\),\s*([^,]+),\s*kFileOpen,/g)) {
-    assert.match(call[1], /^FILE_READ_(?:ATTRIBUTES|DATA \| FILE_READ_ATTRIBUTES)$/);
-  }
+  const open = functionBody('HANDLE LogObserverOpenFile');
+  assert.deepEqual([...open.matchAll(/OpenWindowsRelative\(directory, wide, ([^,]+), kFileOpen,/g)].map(([, access]) => access),
+    ['access', 'access | READ_CONTROL']);
+  assert.ok(open.indexOf('error == ERROR_ACCESS_DENIED') < open.indexOf('WithThreadPrivilege(kBackupPrivilege'));
+  const requested = [...observer.matchAll(/LogObserverOpenFile\(directory, name,\s*(FILE_[^,]+),\s*account,/g)].map(([, access]) => access);
+  assert.deepEqual(requested, ['FILE_READ_ATTRIBUTES', 'FILE_READ_DATA | FILE_READ_ATTRIBUTES']);
   assert.match(functionBody('HANDLE LogObserverOpenDirectory'), /OpenWindowsPathNoFollow\([\s\S]*FILE_LIST_DIRECTORY \| FILE_READ_ATTRIBUTES,[\s\S]*VerifiedObjectType::Directory\)/);
   // Every native observer result reports zero writes.
   assert.equal([...observer.matchAll(/ServiceSetUint32\(env, (?:result|clock), "writes", 0\)/g)].length, 3);

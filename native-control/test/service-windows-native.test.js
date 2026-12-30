@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -144,6 +145,172 @@ test('native Windows service configuration and stop over an in-memory service ma
     for (const [time, bias] of [['0', '0'], ['-1', '0'], ['5', '5'], ['5', '6']]) assert.equal(native.bootIdentity(time, bias), null);
     assert.match(native.readBootId(), /^win32:[1-9][0-9]*$/);
     assert.equal(native.lineageBootId(), native.readBootId());
+  });
+
+  // Real processes and files of this test. Shawl and its application run under another
+  // account, and neither its processes nor its log files admit an administrator.
+  const ERROR_DENIED = 5;
+  // Ends by itself, so that a failed test leaves no process that nobody can open.
+  const idle = `"${process.execPath}" -e "setTimeout(() => {}, 60000)"`;
+  const start = native.privileges('disable');
+  const clean = (name) => {
+    const { impersonating, debug, backup } = native.privileges('read');
+    assert.deepEqual([impersonating, debug, backup], [false, start.debug, start.backup], name);
+  };
+  const elevated = start.held ? false : 'requires an elevated token with SeDebugPrivilege and SeBackupPrivilege';
+  // CI is the regular place where these tests run, so there they must not be left out silently.
+  if (process.env.GITHUB_ACTIONS === 'true') assert.equal(elevated, false);
+  // Runs in a process of its own, because it changes or ends the process.
+  const alone = (source) => spawnSync(process.execPath, ['-e',
+    `const native = require(${JSON.stringify(addon)}); const code = (act) => { try { return act(); } catch (error) { return error.code; } }; ${source}`],
+  { encoding: 'utf8', timeout: 60_000 });
+
+  await context.test('only processes of the service account that are younger than their parent belong to a service', () => {
+    const tree = [10, 1, 100, 20, 10, 101, 30, 20, 101];
+    assert.equal(native.belong(tree, ['bot', 'bot', 'bot'], 'bot'), true);
+    for (const owners of [['bot', 'user', 'bot'], ['bot', 'bot', 'user']]) assert.equal(native.belong(tree, owners, 'bot'), false);
+    // The parent had this ID before the service got it.
+    assert.equal(native.belong([10, 1, 100, 20, 10, 99], ['bot', 'bot'], 'bot'), false);
+    assert.equal(native.belong([10, 1, 100, 20, 11, 101], ['bot', 'bot'], 'bot'), false);
+  });
+
+  await context.test('a process that started before its parent refuses the whole tree', async () => {
+    const child = spawn(process.execPath, ['-e', 'console.log(1); setInterval(() => {}, 1000)'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      await once(child.stdout, 'data');
+      const facts = native.processFacts(child.pid);
+      const tree = () => native.processTree(child.pid, facts.startTime, facts.executable, facts.owner);
+      assert.equal(tree().processes[0].pid, child.pid);
+      // As if the child had got the ID of a process that had started this one and ended.
+      native.pretendParent(process.pid, child.pid);
+      assert.throws(tree, { code: 'SERVICE_TREE_AMBIGUOUS', writes: 0 });
+    } finally {
+      native.pretendParent(0, 0);
+      child.kill();
+    }
+  });
+
+  await context.test('without the privileges the plan of a service is refused', () => {
+    const own = { ...roles, management: sid(start.user) };
+    const { status, stdout, stderr } = alone(`native.privileges('remove');
+      console.log(code(() => native.planResource('GJCRemoteBot', 'bot', {}, '${application}', 'trial', ${JSON.stringify(own)})));`);
+    assert.equal(status, 0, stderr);
+    assert.equal(stdout.trim(), 'SERVICE_ACCESS_DENIED');
+  });
+
+  await context.test('a log file that is being deleted is read again later', () => {
+    const logs = join(build, 'deleted');
+    mkdirSync(logs);
+    const base = 'gjc-remote-bot-child';
+    writeFileSync(join(logs, `${base}_rCURRENT.log`), 'one line\n');
+    native.holdDeleted(join(logs, `${base}_rCURRENT.log`));
+    try {
+      assert.deepEqual(native.readLog(logs, base, roles.bot.value), { status: 'retry', text: '' });
+    } finally { native.releaseDeleted(); }
+  });
+
+  await context.test('without the privileges a closed process is refused as denied, not as ambiguous', () => {
+    const { status, stdout, stderr } = alone(`const { held } = native.privileges('remove');
+      const pid = native.startClosed(${JSON.stringify(idle)});
+      try {
+        const plain = native.plainError('process', String(pid)); const read = code(() => native.processFacts(pid));
+        const tree = code(() => native.processTree(pid, '1', 'x', 'x'));
+        console.log(JSON.stringify([held, plain, read, tree, native.privileges('read').impersonating]));
+      } finally { native.endClosed(false); }`);
+    assert.equal(status, 0, stderr);
+    assert.deepEqual(JSON.parse(stdout), [false, ERROR_DENIED, 'SERVICE_ACCESS_DENIED', 'SERVICE_ACCESS_DENIED', false]);
+  });
+
+  await context.test('without the privileges a closed log file is refused', () => {
+    const logs = join(build, 'refused');
+    mkdirSync(logs);
+    const base = 'gjc-remote-bot-child';
+    const file = join(logs, `${base}_rCURRENT.log`);
+    writeFileSync(file, 'one line\n');
+    native.restrict(file, `O:${start.user}D:P(A;;FA;;;SY)`);
+    try {
+      const { status, stdout, stderr } = alone(`native.privileges('remove');
+        console.log(JSON.stringify([native.plainError('file', ${JSON.stringify(file)}), native.readLog(${JSON.stringify(logs)}, '${base}', '${start.user}')]));`);
+      assert.equal(status, 0, stderr);
+      assert.deepEqual(JSON.parse(stdout), [ERROR_DENIED, { status: 'denied', text: '' }]);
+    } finally {
+      native.restrict(file, 'D:P(A;;FA;;;WD)');
+      rmSync(file);
+    }
+  });
+
+  await context.test('a closed process is read with a privilege that ends with the call', { skip: elevated }, () => {
+    const pid = native.startClosed(idle);
+    try {
+      assert.equal(native.plainError('process', String(pid)), ERROR_DENIED);
+      const facts = native.processFacts(pid);
+      assert.deepEqual([facts.pid, facts.parentPid, facts.owner], [pid, process.pid, start.user]);
+      // Windows can add a console host between the two reads of the tree.
+      let tree = null;
+      for (const until = Date.now() + 20_000; tree === null;) {
+        try { tree = native.processTree(pid, facts.startTime, facts.executable, facts.owner); } catch (error) {
+          if (error.code !== 'SERVICE_TREE_AMBIGUOUS' || Date.now() > until) throw error;
+        }
+      }
+      assert.equal(tree.processes[0].pid, pid);
+      clean('after the reads');
+      assert.equal(native.plainError('process', String(pid)), ERROR_DENIED);
+      // One failed attempt to give the privilege back is repeated, and the answer is not used.
+      native.failReverts(1);
+      assert.throws(() => native.processFacts(pid), { code: 'SERVICE_ACCESS_DENIED', writes: 0 });
+      native.failReverts(1);
+      assert.throws(() => native.processTree(pid, facts.startTime, facts.executable, facts.owner),
+        { code: 'SERVICE_ACCESS_DENIED', writes: 0, ambiguous: false });
+      clean('after a repeated end');
+    } finally { native.endClosed(true); }
+    // The process has ended, but a handle to it is still open.
+    assert.equal(native.processFacts(pid), null);
+    native.endClosed(false);
+    assert.equal(native.processFacts(pid), null);
+  });
+
+  await context.test('a process that cannot give the privilege back ends at once', { skip: elevated }, () => {
+    const { status, stdout } = alone(`native.privileges('disable'); const pid = native.startClosed(${JSON.stringify('cmd.exe /c ping -n 6 127.0.0.1')});
+      native.failReverts(2); console.log('before'); code(() => native.processFacts(pid)); console.log('after');`);
+    const ERROR_CANNOT_IMPERSONATE = 1368;
+    assert.deepEqual([status, stdout.trim()], [ERROR_CANNOT_IMPERSONATE, 'before']);
+  });
+
+  await context.test('a closed log file is read only if it belongs to the account of the service', { skip: elevated }, () => {
+    const logs = join(build, 'logs');
+    mkdirSync(logs);
+    const base = 'gjc-remote-bot-child';
+    const file = join(logs, `${base}_rCURRENT.log`);
+    const administrators = 'S-1-5-32-544';
+    const closed = (owner) => native.restrict(file, `O:${owner}D:P(A;;FA;;;SY)`);
+    const remove = () => { native.restrict(file, 'D:P(A;;FA;;;WD)'); rmSync(file); };
+    writeFileSync(file, 'one line\n');
+    // A file that is open to this account needs no privilege and no owner.
+    assert.deepEqual(native.readLog(logs, base, roles.bot.value), { status: 'ok', text: 'one line\n' });
+    closed(start.user);
+    assert.equal(native.plainError('file', file), ERROR_DENIED);
+    assert.deepEqual(native.readLog(logs, base, start.user), { status: 'ok', text: 'one line\n' });
+    clean('after the log');
+    assert.deepEqual(native.readLog(logs, base, roles.bot.value), { status: 'denied', text: '' });
+    // The closed file does not let this account change its owner, so a new one is needed.
+    remove();
+    writeFileSync(file, 'one line\n');
+    closed(administrators);
+    assert.equal(native.plainError('file', file), ERROR_DENIED);
+    assert.deepEqual(native.readLog(logs, base, start.user), { status: 'denied', text: '' });
+    remove();
+
+    // A second name could be a file from somewhere else.
+    writeFileSync(join(logs, 'other'), 'other\n');
+    linkSync(join(logs, 'other'), file);
+    closed(start.user);
+    assert.deepEqual(native.readLog(logs, base, start.user), { status: 'denied', text: '' });
+    remove();
+    symlinkSync(join(logs, 'other'), file);
+    closed(start.user);
+    assert.deepEqual(native.readLog(logs, base, start.user), { status: 'failed', text: '' });
+    remove();
+    clean('after the refusals');
   });
 
   // The query before the request sees `before`, the query after it sees `after`.
