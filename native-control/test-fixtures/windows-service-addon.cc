@@ -286,10 +286,43 @@ BOOL WINAPI FakeLookupSid(LPCWSTR, PSID sid, LPWSTR name, LPDWORD name_units, LP
   return TRUE;
 }
 
+// One change of a file at an exact moment: directly before or after an open for which the
+// product borrows a privilege. `skip` such opens pass first. An empty list removes the file.
+struct ArmedChange {
+  HANDLE file = INVALID_HANDLE_VALUE;
+  bool after = false;
+  unsigned skip = 0;
+  SECURITY_INFORMATION information = 0;
+  std::vector<BYTE> list;
+} armed;
+void RunArmed(bool after) {
+  if (armed.file == INVALID_HANDLE_VALUE || armed.after != after) return;
+  if (armed.skip > 0) {
+    --armed.skip;
+    return;
+  }
+  if (armed.list.empty()) {
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    SetFileInformationByHandle(armed.file, FileDispositionInfo, &disposition, sizeof(disposition));
+  } else {
+    SetKernelObjectSecurity(armed.file, armed.information, armed.list.data());
+  }
+  CloseHandle(armed.file);
+  armed.file = INVALID_HANDLE_VALUE;
+}
+BOOL WINAPI FakeSetThreadToken(PHANDLE thread, HANDLE token) {
+  if (token) RunArmed(false);
+  return SetThreadToken(thread, token);
+}
+
 // Lets the end of a borrowed privilege fail this many times.
 unsigned revert_failures = 0;
 BOOL WINAPI FakeRevertToSelf() {
-  if (revert_failures == 0) return RevertToSelf();
+  if (revert_failures == 0) {
+    const BOOL reverted = RevertToSelf();
+    RunArmed(true);
+    return reverted;
+  }
   --revert_failures;
   return Refuse(ERROR_ACCESS_DENIED);
 }
@@ -309,6 +342,7 @@ BOOL WINAPI FakeProcessNext(HANDLE snapshot, LPPROCESSENTRY32W entry) { return P
 #define Process32FirstW FakeProcessFirst
 #define Process32NextW FakeProcessNext
 #define RevertToSelf FakeRevertToSelf
+#define SetThreadToken FakeSetThreadToken
 #define OpenSCManagerW FakeOpenManager
 #define OpenServiceW FakeOpenService
 #define CreateServiceW FakeCreateService
@@ -646,6 +680,129 @@ napi_value FixtureRestrict(napi_env env, napi_callback_info info) {
   return changed ? nullptr : FixtureFailure(env, "file security");
 }
 
+// daemonList(path, sddl, daemon): gives an object of this account that owner and list, and
+// tells how it is accepted for a daemon with this SID. The object is open to all afterwards.
+napi_value FixtureDaemonList(napi_env env, napi_callback_info info) {
+  napi_value args[3], result;
+  std::string path, sddl;
+  InventoryRoles roles{};
+  roles.system = "S-1-5-18";
+  PSECURITY_DESCRIPTOR descriptor = nullptr, open = nullptr;
+  if (!InventoryArgs(env, info, 3, args) || !InventoryString(env, args[0], &path) || !InventoryString(env, args[1], &sddl) ||
+      !InventoryString(env, args[2], &roles.daemon) ||
+      !ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;FA;;;WD)", SDDL_REVISION_1, &open, nullptr) ||
+      !ConvertStringSecurityDescriptorToSecurityDescriptorW(Wide(sddl).c_str(), SDDL_REVISION_1, &descriptor, nullptr)) {
+    return FixtureFailure(env, "list");
+  }
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  GetSecurityDescriptorControl(descriptor, &control, &revision);
+  HANDLE object = CreateFileW(Wide(path).c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER, 7, nullptr, OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  FILE_STANDARD_INFO facts{};
+  const bool set = object != INVALID_HANDLE_VALUE &&
+      GetFileInformationByHandleEx(object, FileStandardInfo, &facts, sizeof(facts)) &&
+      SetKernelObjectSecurity(object, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+          ((control & SE_DACL_PROTECTED) ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION), descriptor);
+  const bool directory = facts.Directory != FALSE;
+  const std::string accepted = !set ? "" :
+      directory && VerifyWindowsDaemonPrivateAcl(object, roles) ? "private" :
+      VerifyWindowsDaemonChildAcl(object, roles, directory) ? "child" : "refused";
+  if (set) SetKernelObjectSecurity(object, DACL_SECURITY_INFORMATION, open);
+  if (object != INVALID_HANDLE_VALUE) CloseHandle(object);
+  LocalFree(descriptor);
+  LocalFree(open);
+  if (!set) return FixtureFailure(env, "object security");
+  napi_create_string_utf8(env, accepted.c_str(), accepted.size(), &result);
+  return result;
+}
+
+// give(path, sddl): any owner and list, as an administrator. SeRestorePrivilege allows the
+// change, SeBackupPrivilege the attributes that CreateFileW also asks for in a closed folder.
+napi_value FixtureGive(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  std::string path, sddl;
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!InventoryArgs(env, info, 2, args) || !InventoryString(env, args[0], &path) || !InventoryString(env, args[1], &sddl) ||
+      !ConvertStringSecurityDescriptorToSecurityDescriptorW(Wide(sddl).c_str(), SDDL_REVISION_1, &descriptor, nullptr)) {
+    return FixtureFailure(env, "list");
+  }
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  GetSecurityDescriptorControl(descriptor, &control, &revision);
+  const auto change = [&]() -> DWORD {
+    HANDLE object = CreateFileW(Wide(path).c_str(), WRITE_DAC | WRITE_OWNER, 7, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (object == INVALID_HANDLE_VALUE) return GetLastError();
+    const DWORD changed = SetKernelObjectSecurity(object, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+        ((control & SE_DACL_PROTECTED) ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION), descriptor)
+        ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(object);
+    return changed;
+  };
+  const DWORD error = WithThreadPrivilege(kBackupPrivilege, [&]() -> DWORD {
+    return WithThreadPrivilege(L"SeRestorePrivilege", change);
+  });
+  LocalFree(descriptor);
+  return error == ERROR_SUCCESS ? nullptr : FixtureFailure(env, ("object security " + std::to_string(error)).c_str());
+}
+
+// arm(path, sddl or "", "before" or "after", skip): see ArmedChange.
+napi_value FixtureArm(napi_env env, napi_callback_info info) {
+  napi_value args[4];
+  std::string path, sddl, when;
+  uint32_t skip = 0;
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (armed.file != INVALID_HANDLE_VALUE || !InventoryArgs(env, info, 4, args) || !InventoryString(env, args[0], &path) ||
+      !InventoryString(env, args[1], &sddl) || !InventoryString(env, args[2], &when) || !ServiceUint32(env, args[3], &skip, 0, 10) ||
+      (!sddl.empty() && !ConvertStringSecurityDescriptorToSecurityDescriptorW(Wide(sddl).c_str(), SDDL_REVISION_1, &descriptor, nullptr))) {
+    return FixtureFailure(env, "change");
+  }
+  HANDLE file = INVALID_HANDLE_VALUE;
+  const DWORD error = WithThreadPrivilege(kBackupPrivilege, [&]() -> DWORD {
+    return WithThreadPrivilege(L"SeRestorePrivilege", [&]() -> DWORD {
+      file = CreateFileW(Wide(path).c_str(), WRITE_DAC | DELETE, 7, nullptr, OPEN_EXISTING,
+          FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+      return file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    });
+  });
+  armed.list.clear();
+  if (descriptor) {
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    GetSecurityDescriptorControl(descriptor, &control, &revision);
+    armed.information = DACL_SECURITY_INFORMATION |
+        ((control & SE_DACL_PROTECTED) ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION);
+    const auto* bytes = static_cast<const BYTE*>(descriptor);
+    armed.list.assign(bytes, bytes + GetSecurityDescriptorLength(descriptor));
+    LocalFree(descriptor);
+  }
+  if (error != ERROR_SUCCESS) return FixtureFailure(env, ("change " + std::to_string(error)).c_str());
+  armed.after = when == "after";
+  armed.skip = skip;
+  armed.file = file;
+  return nullptr;
+}
+
+// armed(): whether that change has not happened yet.
+napi_value FixtureArmed(napi_env env, napi_callback_info) {
+  napi_value result;
+  napi_get_boolean(env, armed.file != INVALID_HANDLE_VALUE, &result);
+  return result;
+}
+
+// pathAcl(path, profile name, roles): the check of the launch for a folder.
+napi_value FixturePathAcl(napi_env env, napi_callback_info info) {
+  napi_value args[3], result;
+  std::string path, name;
+  ServiceAclProfile profile;
+  InventoryRoles roles{};
+  if (!InventoryArgs(env, info, 3, args) || !InventoryString(env, args[0], &path) || !InventoryString(env, args[1], &name) ||
+      !ParseServiceAclProfile(name, &profile) || !InventoryRolesArg(env, args[2], &roles)) return FixtureFailure(env, "path");
+  napi_get_boolean(env, VerifyWindowsPathServiceAcl(path, roles, profile), &result);
+  return result;
+}
+
 // readLog(directory, base, account): the live log file as the observer reads it.
 napi_value FixtureReadLog(napi_env env, napi_callback_info info) {
   napi_value args[3], result;
@@ -725,6 +882,14 @@ napi_value InitWindowsServiceFixture(napi_env env, napi_value exports) {
     {"endClosed", nullptr, FixtureEndClosed, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"plainError", nullptr, FixturePlainError, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"restrict", nullptr, FixtureRestrict, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"daemonList", nullptr, FixtureDaemonList, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"give", nullptr, FixtureGive, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"arm", nullptr, FixtureArm, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"armed", nullptr, FixtureArmed, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"pathAcl", nullptr, FixturePathAcl, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"openRoot", nullptr, OpenServiceExternalRoot, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"readObject", nullptr, ReadServiceExternalObject, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"closeRoot", nullptr, CloseServiceHandle, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"readLog", nullptr, FixtureReadLog, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"belong", nullptr, FixtureBelong, nullptr, nullptr, nullptr, napi_default, nullptr},
   };

@@ -615,6 +615,33 @@ test("first-install daemon compatibility requires the observed SDK contract to m
   }), /SDK external-state contract/);
 });
 
+test("only the SDK profile root of a Windows daemon is observed without a listing", () => {
+  const sdk = sdkExternalStateContractFixture();
+  const windows = applicationManifest({ platform: "win32",
+    deploymentCompatibility: compatibility({ sdkFingerprint: sdk.sdkExternalStateContractFingerprint }) }).manifest;
+  const profile = { rootId: "daemon-sdk-profile-root", profile: "retained-state", pathFingerprint: hex("c"),
+    rootIdentityFingerprint: hex("d"), absenceFingerprint: null, listingFingerprint: null, entryCount: 0, markerBytes: 0 };
+  const verify = (rootObservation, component = "daemon") => {
+    const daemon = component === "daemon";
+    const observedRetainedFormats = daemon ? { "daemon-app-session": [], "workspace-lifecycle": [] } : { "bot-mapping-reader": [] };
+    return assertFirstServiceInstallCompatible({ candidate: windows, component, observedRetainedFormats, observedSdkContract: daemon ? sdk : null,
+      scopeReceipt: firstInstallScopeReceipt({ component, observedRetainedFormats, rootObservation,
+        sdkExternalStateContractFingerprint: daemon ? sdk.sdkExternalStateContractFingerprint : null }) });
+  };
+  assert.equal(verify(profile), windows);
+  for (const change of [{ listingFingerprint: hex("e") }, { entryCount: 1 }, { markerBytes: 1 }, { rootId: "daemon-workdir-0000" }]) {
+    assert.throws(() => verify({ ...profile, ...change }), /root observation fields/);
+  }
+  assert.throws(() => verify(profile, "bot"), /root observation fields/);
+  // Linux lists its profile root as before.
+  const linux = applicationManifest({ deploymentCompatibility: compatibility({
+    sdkFingerprint: sdk.sdkExternalStateContractFingerprint }) }).manifest;
+  const receipt = linuxFirstInstallReceipt(sdk);
+  Object.assign(receipt.rootObservations.find((root) => root.rootId === profile.rootId), profile);
+  assert.throws(() => assertFirstServiceInstallCompatible({ candidate: linux, component: "daemon", scopeReceipt: rehashFirstInstallReceipt(receipt),
+    observedRetainedFormats: receipt.observedRetainedFormats, observedSdkContract: sdk }), /root observation fields/);
+});
+
 function linuxFirstInstallReceipt(sdk, phase = "candidate") {
   const receipt = firstInstallScopeReceipt({ component: "daemon",
     observedRetainedFormats: { "daemon-app-session": [], "workspace-lifecycle": [] },

@@ -753,6 +753,8 @@ function validateFirstInstallScopeReceipt(value, component, platform) {
   for (const candidate of rootObservations) {
     const root = captureExactRecord(candidate, SERVICE_SCOPE_ROOT_KEYS, "first-install root observation");
     strictText(root.rootId, "first-install root id", 128);
+    // The SDK profile of a Windows daemon holds credentials, so it is proved but never listed.
+    const unlisted = platform === "win32" && component === "daemon" && root.rootId === "daemon-sdk-profile-root";
     if (!/^[A-Za-z][A-Za-z0-9._:-]{0,127}$/.test(root.rootId) || rootIds.has(root.rootId) ||
         !SERVICE_SCOPE_ROOT_PROFILES.has(root.profile) || !isHex64(root.pathFingerprint) ||
         !nonnegative(root.entryCount) || root.entryCount > DEPLOYMENT_ENVELOPE_LIMITS.payloadEntries ||
@@ -760,7 +762,7 @@ function validateFirstInstallScopeReceipt(value, component, platform) {
         (root.rootIdentityFingerprint === null) === (root.absenceFingerprint === null) ||
         (root.rootIdentityFingerprint !== null && !isHex64(root.rootIdentityFingerprint)) ||
         (root.absenceFingerprint !== null && !isHex64(root.absenceFingerprint)) ||
-        (root.rootIdentityFingerprint === null
+        (root.rootIdentityFingerprint === null || unlisted
           ? root.listingFingerprint !== null || root.entryCount !== 0 || root.markerBytes !== 0
           : !isHex64(root.listingFingerprint))) {
       fail("first-install root observation fields");

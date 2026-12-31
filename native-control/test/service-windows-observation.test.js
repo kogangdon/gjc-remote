@@ -275,6 +275,12 @@ test('native source binds identities, absence, role ACL profiles, and bounded re
   for (const profile of ['config', 'retained-state', 'sdk-install']) {
     assert.equal(externalProfileParser.includes(`text == "${profile}"`), true);
   }
+  // The private SDK profile exists on Windows only. Linux must go on refusing both names.
+  for (const [parser, name] of [[externalProfileParser, 'sdk-profile'], [identityProfileParser, 'service-daemon-private-directory']]) {
+    const [, windows] = parser.split('#ifdef _WIN32');
+    assert.equal(parser.split(`text == "${name}"`).length, 2, name);
+    assert.equal(windows.split('#endif')[0].includes(`text == "${name}"`), true, name);
+  }
   for (const profile of [
     'bot-config', 'daemon-config',
     'bot-retained-state', 'daemon-retained-state',
@@ -307,7 +313,7 @@ test('native source binds identities, absence, role ACL profiles, and bounded re
   assert.match(roleModes, /role == 2 \|\| role == 4 \|\| role == workload/);
   assert.match(roleModes, /role == 0 \|\| role == workload/);
   assert.match(ownerPolicy, /BotRetainedDirectory[\s\S]*?BotRetainedFile\) return 1/);
-  assert.match(ownerPolicy, /DaemonRetainedDirectory[\s\S]*?DaemonRetainedFile\) return 3/);
+  assert.match(ownerPolicy, /DaemonRetainedDirectory[\s\S]*?DaemonRetainedFile[\s\S]*?DaemonPrivateDirectory\) return 3/);
   assert.match(readObject, /external_observed_entries/);
   assert.match(readObject, /external_observed_name_bytes/);
 });
