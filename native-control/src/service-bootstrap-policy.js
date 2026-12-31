@@ -317,11 +317,8 @@ function validateRuntime(component, env, runtime) {
     return;
   }
   const configPath = env.GJC_REMOTE_RUNTIME_CONFIG_PATH;
-  const allowed = execArgv.length === 0 ||
-    (execArgv.length === 3 && execArgv[0] === '--config' && samePath(execArgv[1], configPath) &&
-      execArgv[2] === '--no-env-file') ||
-    (execArgv.length === 2 && typeof execArgv[0] === 'string' && execArgv[0].startsWith('--config=') &&
-      samePath(execArgv[0].slice('--config='.length), configPath) && execArgv[1] === '--no-env-file');
+  const allowed = execArgv.length === 2 && typeof execArgv[0] === 'string' && execArgv[0].startsWith('--config=') &&
+    samePath(execArgv[0].slice('--config='.length), configPath) && execArgv[1] === '--no-env-file';
   if (!allowed) refuse('argv-policy');
 }
 

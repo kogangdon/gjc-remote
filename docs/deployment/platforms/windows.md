@@ -295,7 +295,8 @@ All six operations complete in a model that joins the real host composition, sto
 controller with a fake SCM. **The complete commands have not run against a real SCM.** In
 one disposable Windows 11 guest, unsigned development builds created and protected a service with the
 real Shawl and a stand-in bot, changed its start type and restart actions, started it, opened
-its log observer, and stopped and terminated it.
+its log observer, and stopped and terminated it. A daemon service was created, started, observed
+and stopped there with a stand-in daemon and without the startup guard.
 
 - **A new signed native build is needed.** The addon of releases up to
   `v0.4.0-rc.16` does not set the preshutdown timeout that the plan expects, cannot
@@ -346,6 +347,18 @@ its log observer, and stopped and terminated it.
   brings the same `shawl.exe`, so the other component cannot be installed before that.
 - An install that ended before the new service got its ownership marker is refused by
   `recover`. Remove that service by hand, then run `recover`.
+- The daemon needs the [Visual C++ runtime](../daemon.md). Without it the service runs, but the
+  SDK cannot create a session.
+- **A daemon that has created a session cannot be updated yet.** The command must read the
+  session files, but the management account has no access to them. In the guest these reads
+  were refused with `SERVICE_ACCESS_DENIED`. An update reads them before it opens a
+  transaction. An install over existing session files is refused for the same reason.
+- **The daemon service cannot create a session yet**, whatever the scope catalog declares:
+  - With an SDK profile root, install requires that the daemon account cannot write there, but
+    the SDK opens a database in it. In the guest a stand-in that used the session code of the
+    daemon failed with `SQLITE_CANTOPEN`.
+  - With `profileRoot: null` the daemon starts for management only and refuses every session
+    request with `SDK_PROFILE_UNAVAILABLE`.
 - Use short directories, above all for the daemon. Its registered command line repeats the
   working, home and SDK profile directories, and Windows returns at most 8 KB of a service
   configuration. About 35 characters for their common parent still fit, about 100 do not.
@@ -539,7 +552,7 @@ producer never creates, copies, or relaxes them:
   trial has to be given up with `recover`, so check the machine and service account
   variables before the install.
 - `<workingDirectory>\service-authority.json`: the declared service-scope
-  catalog (daemon: including the provisioned service SDK profile root).
+  catalog (daemon: with the service SDK profile root, or `null` for management only).
 - Daemon only: `<workingDirectory>\runtime-config\.bunfig.toml`, one
   protected zero-byte file shared by `XDG_CONFIG_HOME` and the explicit Bun
   config path.

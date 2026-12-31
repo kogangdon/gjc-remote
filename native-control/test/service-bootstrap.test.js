@@ -69,7 +69,8 @@ function fixture(component, { managementOnly = false } = {}) {
     env,
     runtime: {
       platform: 'win32', execPath,
-      argv: [execPath, `C:\\GJC\\release\\${component}\\src\\${component}.js`], execArgv: [],
+      argv: [execPath, `C:\\GJC\\release\\${component}\\src\\${component}.js`],
+      execArgv: component === 'bot' ? [] : ['--config=C:\\GJC\\work\\runtime-config\\.bunfig.toml', '--no-env-file'],
       versions: component === 'bot' ? { node: runtime.version } : { node: '24.3.0', bun: runtime.version },
       bunRevision: component === 'bot' ? undefined : runtime.sourceRevision,
     },
@@ -459,7 +460,7 @@ test('guard refuses every launch, runtime, config, epoch and environment drift',
     ['bot', (i) => { i.runtime.argv.push('--extra'); }, 'argv-policy'],
     ['daemon', (i) => { i.runtime.argv[1] = 'C:\\GJC\\release\\bot\\src\\bot.js'; }, 'argv-policy'],
     ['daemon', (i) => { i.runtime.execArgv = ['--preload', 'x']; }, 'argv-policy'],
-    ['daemon', (i) => { i.runtime.execArgv = ['--config', 'C:\\GJC\\other.toml', '--no-env-file']; }, 'argv-policy'],
+    ['daemon', (i) => { i.runtime.execArgv = ['--config=C:\\GJC\\other.toml', '--no-env-file']; }, 'argv-policy'],
     ['daemon', (i) => { i.selfConfig.sourceIdentityFingerprint = h('other'); }, 'config-source-drift'],
     ['daemon', (i) => { i.selfConfig.writes = 1; }, 'config-source-drift'],
     ['daemon', (i) => { i.selfConfig.bytes = CONFIG_BYTES; }, 'config-source-drift'],
@@ -491,13 +492,12 @@ test('refusals carry no path, secret or config value in their message', () => {
 
 test('daemon Bun execArgv accepts only the exact fixed config and no-env-file flags', () => {
   const config = 'C:\\GJC\\work\\runtime-config\\.bunfig.toml';
-  for (const execArgv of [[], ['--config', config, '--no-env-file'], [`--config=${config}`, '--no-env-file']]) {
-    const input = fixture('daemon');
-    input.runtime.execArgv = execArgv;
-    assert.doesNotThrow(() => evaluateServiceBootstrap(input));
-  }
-  for (const execArgv of [['--no-env-file'], ['--config', config], ['--no-env-file', '--config', config],
-    ['--config', config, '--no-env-file', '--hot']]) {
+  const exact = fixture('daemon');
+  exact.runtime.execArgv = [`--config=${config}`, '--no-env-file'];
+  assert.doesNotThrow(() => evaluateServiceBootstrap(exact));
+  // Bun runs the file after a separate --config as its script, so that form is never right.
+  for (const execArgv of [[], ['--no-env-file'], [`--config=${config}`], ['--no-env-file', `--config=${config}`],
+    ['--config', config, '--no-env-file'], [`--config=${config}`, '--no-env-file', '--hot']]) {
     const input = fixture('daemon');
     input.runtime.execArgv = execArgv;
     assert.throws(() => evaluateServiceBootstrap(input), refusal('argv-policy'));
