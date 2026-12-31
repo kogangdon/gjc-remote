@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Before, a started service could not be observed, so an install could not have completed. The
   account that runs the command needs `SeDebugPrivilege` and `SeBackupPrivilege`. A foreign
   process that only looks like a child of the service is no longer terminated with it.
+- The Windows daemon service starts the entry point of the daemon. Before, Bun took the
+  configuration file in the service command for the script and ended at once without an error.
+  The service still cannot create a session, see the known limits in the Windows guide.
 - Bot and daemon can be installed on the same Windows host from the same release.
 - Native fixes for the service update: restart actions can be cleared, and a
   corrected clock no longer looks like a restart of the computer. Both need a new native build.

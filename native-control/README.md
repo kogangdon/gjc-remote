@@ -595,7 +595,9 @@ assembly, not an environment override or a field to copy into public lifecycle r
 admission requires existing user accounts for non-SYSTEM roles; factory shape
 validation does not provision accounts or establish their effective permissions.
 
-The fixed Windows daemon command passes Bun `--no-env-file` before its entrypoint.
+The fixed Windows daemon command passes Bun `--config=<file>` and `--no-env-file` before
+its entrypoint. The configuration file must be joined with `=`: Bun runs the file after a
+separate `--config` as its script and ends without an error.
 The application's pinned dotenv loader still reads the external cwd `.env`;
 Bun must not prepopulate values from `.env.local`, environment-specific files,
 or its own variable expansion. Node bot arguments do not receive this Bun flag.

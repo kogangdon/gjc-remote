@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   WINDOWS_SERVICE_CONTROLLER_LIMITS,
@@ -330,11 +334,41 @@ test('Windows service names and exact Shawl argv cover bot and daemon policy', (
     'C:\\ProgramData\\GJC\\releases\\current\\daemon.js');
   const daemon = buildWindowsShawlArgv({ component: 'daemon', serviceKey: daemonKey, launch: daemonLaunch });
   assert.deepEqual(daemon.slice(0, 6), [shawl.path, 'run', '--name', `GJCRemoteDaemon-${daemonKey}`, '--cwd', daemonLaunch.workingDirectory]);
-  assert.deepEqual(daemon.slice(-5), [daemonConfiguration.runtimePath, '--config', daemonLaunch.runtimeConfigPath, '--no-env-file', daemonLaunch.entrypointPath]);
+  assert.deepEqual(daemon.slice(daemon.indexOf('--') + 1), [daemonConfiguration.runtimePath, `--config=${daemonLaunch.runtimeConfigPath}`, '--no-env-file', daemonLaunch.entrypointPath]);
   assert.ok(daemon.includes(`GJC_CODING_AGENT_DIR=${daemonLaunch.sdkProfilePath}`));
   assert.ok(daemon.includes(`BUN_INSPECT_PRELOAD=${daemonLaunch.bootstrapPath}`));
   assert.ok(daemon.includes(`XDG_CONFIG_HOME=${daemonLaunch.runtimeConfigRoot}`));
   assert.equal(daemon.filter((argument) => argument === '--env').length, 4 + 6 + 20);
+});
+
+const bun = process.env.BUN_BIN || 'bun';
+// CI installs Bun, so there the test must not be left out silently.
+const withoutBun = process.env.GITHUB_ACTIONS !== 'true' && spawnSync(bun, ['--version']).status !== 0 ? 'requires Bun' : false;
+test('Bun runs the daemon with the arguments of the service, and not its configuration file', { skip: withoutBun }, (context) => {
+  // A path of a service can contain spaces. The temporary directory can have a short name.
+  const work = realpathSync.native(mkdtempSync(join(tmpdir(), 'gjc daemon arguments ')));
+  context.after(() => rmSync(work, { recursive: true, force: true }));
+  const config = join(work, 'runtime-config', '.bunfig.toml');
+  const entry = join(work, 'daemon.js');
+  const preload = join(work, 'service-bootstrap.js');
+  mkdirSync(join(work, 'runtime-config'));
+  writeFileSync(config, '');
+  const show = (name) => `console.log(JSON.stringify(['${name}', process.argv.slice(1), process.execArgv]));\n`;
+  writeFileSync(entry, show('daemon'));
+  writeFileSync(preload, show('guard'));
+  const launch = launchFor('daemon', daemonKey);
+  const argv = buildWindowsShawlArgv({ component: 'daemon', serviceKey: daemonKey, launch });
+  const args = argv.slice(argv.indexOf('--') + 2)
+    .map((argument) => argument.replace(launch.runtimeConfigPath, () => config).replace(launch.entrypointPath, () => entry));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:BUN_|NODE_)/i.test(key)));
+  const { status, stdout, stderr } = spawnSync(bun, args, {
+    cwd: work, encoding: 'utf8', timeout: 60_000,
+    env: { ...env, BUN_INSPECT_PRELOAD: preload, XDG_CONFIG_HOME: join(work, 'runtime-config') },
+  });
+  assert.equal(status, 0, stderr);
+  // The guard accepts exactly these values, see validateRuntime in service-bootstrap-policy.js.
+  const seen = [[entry], [`--config=${config}`, '--no-env-file']];
+  assert.deepEqual(stdout.trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)), [['guard', ...seen], ['daemon', ...seen]]);
 });
 
 test('resource identity excludes runtime fingerprints and nested SCM runtime facts', () => {

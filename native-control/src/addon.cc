@@ -9036,12 +9036,13 @@ std::map<std::string, std::string> Win32LaunchEnvironment(
   return values;
 }
 
+// Bun takes the file after a separate --config for the script to run.
 std::vector<std::string> Win32ChildArguments(
     const Win32ServiceLaunch& launch, const std::string& role) {
   if (role == "bot") {
     return {launch.runtime_path, launch.entrypoint_path};
   }
-  return {launch.runtime_path, "--config", launch.runtime_config_path,
+  return {launch.runtime_path, "--config=" + launch.runtime_config_path,
       "--no-env-file", launch.entrypoint_path};
 }
 

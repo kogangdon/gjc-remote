@@ -289,9 +289,10 @@ function serviceEnvironment(launch, component, serviceKey, launchFingerprint, po
 }
 
 function childArguments(launch, component) {
+  // Bun takes the file after a separate --config for the script to run.
   return component === 'bot'
     ? [launch.runtimePath, launch.entrypointPath]
-    : [launch.runtimePath, '--config', launch.runtimeConfigPath, '--no-env-file', launch.entrypointPath];
+    : [launch.runtimePath, `--config=${launch.runtimeConfigPath}`, '--no-env-file', launch.entrypointPath];
 }
 
 export function windowsServiceLaunchFingerprint(value, component, serviceKey) {

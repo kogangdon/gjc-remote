@@ -742,7 +742,7 @@ test('Linux facade and Windows HOME binding fail safely without exercising host 
   );
   assert.match(
     source,
-    /if \(role == "bot"\) \{\s*return \{launch\.runtime_path, launch\.entrypoint_path\};\s*\}\s*return \{launch\.runtime_path, "--config", launch\.runtime_config_path,\s*"--no-env-file", launch\.entrypoint_path\};/,
+    /if \(role == "bot"\) \{\s*return \{launch\.runtime_path, launch\.entrypoint_path\};\s*\}\s*return \{launch\.runtime_path, "--config=" \+ launch\.runtime_config_path,\s*"--no-env-file", launch\.entrypoint_path\};/,
     'only the Bun daemon suppresses automatic dotenv layers before the entrypoint',
   );
   assert.doesNotMatch(source, /wrapperEpochObserved/);
