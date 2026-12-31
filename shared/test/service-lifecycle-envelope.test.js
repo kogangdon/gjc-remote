@@ -740,7 +740,7 @@ test("Linux managed artifact identities require root, safe modes and profile acc
     const config = { ...base, profile, mode };
     assert.equal(validateServiceNativeIdentity(config, "linux", profile), config);
   }
-  for (const profile of ["service-bot-retained-directory", "service-bot-retained-file"]) {
+  for (const profile of ["service-bot-retained-directory", "service-bot-retained-file", "service-daemon-private-directory"]) {
     assert.throws(() => validateServiceNativeIdentity({ ...base, profile, mode: 0o040700 }, "linux"), /INVALID/);
   }
 });
@@ -758,6 +758,7 @@ test("Windows external-object identities use exact scoped profiles and the exist
     "service-bot-retained-file",
     "service-daemon-retained-directory",
     "service-daemon-retained-file",
+    "service-daemon-private-directory",
     "service-preserved-container-directory",
   ];
   const identity = (profile) => ({

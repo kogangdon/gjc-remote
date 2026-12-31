@@ -1326,17 +1326,28 @@ are finished.
 - **Host authority** is read only if the old service has to be configured again. A changed
   `.env`, runtime or scope catalog then refuses before the first write.
 
-The management account reads processes and log files of the service account. Neither admits
-an administrator, so the native module borrows a privilege under these rules:
+The management account reads processes and log files of the service account and the state of
+the daemon. None of them admits an administrator, so the native module borrows a privilege
+under these rules:
 
 - **Only after `ERROR_ACCESS_DENIED`** of the plain open, only for one more open of the same
   object, and only on a duplicate token of the calling thread. `SeDebugPrivilege` is used for
-  a process, `SeBackupPrivilege` for a log file. If the thread cannot be given its identity
-  back, the process ends at once.
+  a process, `SeBackupPrivilege` for a log file, for an object below a state root of the
+  daemon, and for the SDK profile root. If the thread cannot be given its identity back, the
+  process ends at once.
 - **A log file** opened this way must have one name and belong to the account of the service.
 - **A process tree** is refused as a whole if one descendant belongs to another account or
   started before its parent. Windows reuses process IDs, so a foreign process can look like a
   child, and the tree is what a forced stop terminates.
+- **Daemon state** below a work directory or workspace root must belong to the daemon account.
+  Next to the exact list, only the lists that the service token and the SDK set are accepted:
+  full access for the daemon account, optionally full access for SYSTEM and read access for one
+  logon session, and no other entry. The root itself, state of the bot, configuration and the
+  SDK installation keep the exact comparison.
+- **The SDK profile root** is writable for the daemon and private to it: one inheritable entry
+  with full access for the daemon account. Parts of the SDK set this list themselves and replace
+  any other one, so no other list is accepted. The folder holds credentials. Its identity and list are
+  compared with the attestation of the operator; what is in it is neither listed nor read.
 - The access list of the log directory stays as it is. An inheritable entry would give access
   for good and would invalidate directories that operators have prepared.
 

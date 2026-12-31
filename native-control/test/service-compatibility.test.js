@@ -164,7 +164,9 @@ function daemonSdkObserver({
   mutateCatalog = undefined,
   installationOwner = roles.management.value,
   installationAbsent = false,
-  profileEntryCount = 0,
+  profileIdentity = nativeIdentity('service-daemon-private-directory', '00000000000000000000000000000003', roles.daemon.value),
+  attestedProfile = profileIdentity,
+  sessionFiles = undefined,
   installationEntryCount = 0,
   installationListing = undefined,
   includeSidecars = false,
@@ -176,14 +178,18 @@ function daemonSdkObserver({
   const profileRoot = 'C:\\sdk-profile';
   const configIdentity = nativeIdentity('service-daemon-config-directory');
   const catalogIdentity = nativeIdentity('service-daemon-config-file', '00000000000000000000000000000002');
-  const profileIdentity = nativeIdentity('service-sdk-install-directory', '00000000000000000000000000000003');
+  // The state of the daemon below one work directory: relative path to content, null for a folder.
+  const workRoot = 'C:\\work';
+  const workIdentity = nativeIdentity('service-daemon-retained-directory', '00000000000000000000000000000008', roles.daemon.value);
+  const work = new Map(Object.entries(sessionFiles ?? {}).map(([path, content], index) => [path, { content,
+    identity: nativeIdentity(`service-daemon-retained-${content === null ? 'directory' : 'file'}`,
+      (0x9000 + index).toString(16).padStart(32, '0'), roles.daemon.value) }]));
   const installationIdentity = nativeIdentity('service-sdk-install-directory',
     '00000000000000000000000000000004', installationOwner);
   const sdkContractFingerprint = hex('9');
   const stateIdentityAttestationFields = {
     schemaVersion: 1,
-    profileIdentityFingerprint: serviceNativeIdentityFingerprint(
-      profileIdentity, 'win32', 'service-sdk-install-directory'),
+    profileIdentityFingerprint: serviceNativeIdentityFingerprint(attestedProfile, 'win32'),
     sdkExternalStateContractFingerprint: sdkContractFingerprint,
     guarantee: 'operator-attested-identity',
   };
@@ -205,7 +211,8 @@ function daemonSdkObserver({
     kind: 'windows-service-state-scope',
     serviceKey: binding.serviceKey,
     rolesFingerprint: serviceRolesFingerprint(roles, 'win32'),
-    workDirs: [],
+    workDirs: sessionFiles === undefined ? [] : [{ path: workRoot,
+      identityFingerprint: serviceNativeIdentityFingerprint(workIdentity, 'win32', 'service-daemon-retained-directory') }],
     nativeWorkspaceRoots: [],
     sdk,
   };
@@ -220,7 +227,6 @@ function daemonSdkObserver({
     kind: 'file',
     identity: nativeIdentity('service-sdk-install-file', (identityOffset + index).toString(16).padStart(32, '0')),
   }));
-  const profileEntries = directoryEntries(profileEntryCount, 100);
   const sidecarContents = new Map();
   const sidecarEntries = includeSidecars ? [
     {
@@ -268,8 +274,9 @@ function daemonSdkObserver({
         };
       }
       const rootIdentity = absolutePath === 'C:\\service' && profile === 'config' ? configIdentity :
-        absolutePath === profileRoot && profile === 'sdk-install' ? profileIdentity :
-          absolutePath === installationRoot && profile === 'sdk-install' ? installationIdentity : null;
+        absolutePath === profileRoot && profile === 'sdk-profile' ? profileIdentity :
+          absolutePath === workRoot && profile === 'retained-state' ? workIdentity :
+            absolutePath === installationRoot && profile === 'sdk-install' ? installationIdentity : null;
       if (rootIdentity === null) throw new Error(`unexpected root ${absolutePath}:${profile}`);
       return { handle: { absolutePath }, profile, absolutePath, rootIdentity, absence: null, writes: 0 };
     },
@@ -277,8 +284,13 @@ function daemonSdkObserver({
       if (handle.absolutePath === 'C:\\service' && relativePath === 'service-authority.json' && mode === 'bytes') {
         return fileObservation(catalogIdentity, catalog);
       }
-      if (handle.absolutePath === profileRoot && relativePath === '' && mode === 'directory') {
-        return directoryObservation(profileIdentity, profileEntries);
+      if (handle.absolutePath === workRoot && work.has(relativePath)) {
+        const { content, identity } = work.get(relativePath);
+        if (content !== null) return fileObservation(identity, mode === 'facts' ? null : Buffer.from(content));
+        return directoryObservation(identity, [...work].filter(([path]) => path.startsWith(`${relativePath}/`) &&
+          !path.slice(relativePath.length + 1).includes('/')).map(([path, entry]) => ({ name: path.slice(relativePath.length + 1),
+          kind: entry.content === null ? 'directory' : 'file', identity: entry.identity }))
+          .sort((left, right) => Buffer.compare(Buffer.from(left.name), Buffer.from(right.name))));
       }
       if (handle.absolutePath === installationRoot && relativePath === '' && mode === 'directory') {
         return directoryObservation(installationIdentity, installationEntries);
@@ -408,11 +420,56 @@ test('bounded listing hashes preserve canonical digests for small existing inven
   );
 });
 
-test('large SDK profile and installation listings pass the compatibility inventory hashing boundary', async () => {
+test('the private SDK profile is proved against its attestation and never listed or read', async () => {
+  // The native double knows no read below the profile root, so every read would fail differently.
+  const fixture = daemonSdkObserver();
+  await assert.rejects(() => fixture.observer.assertFirstInstall(), {
+    code: 'SERVICE_COMPATIBILITY_SDK_FILE_NOT_IN_INSTALLATION', writes: 0 });
+  assert.deepEqual(fixture.openedRoots, ['C:\\service', 'C:\\sdk-profile', 'C:\\sdk-install']);
+  assert.deepEqual(fixture.closedRoots, fixture.openedRoots);
+  const id = '00000000000000000000000000000003';
+  const [name, daemon] = ['service-daemon-private-directory', roles.daemon.value];
+  for (const [options, code] of [
+    [{ attestedProfile: nativeIdentity(name, '00000000000000000000000000000009', daemon) }, 'SERVICE_COMPATIBILITY_SDK_PROFILE_ATTESTATION'],
+    [{ attestedProfile: { ...nativeIdentity(name, id, daemon), securitySha256: hex('b') } }, 'SERVICE_COMPATIBILITY_SDK_PROFILE_ATTESTATION'],
+    [{ profileIdentity: nativeIdentity(name, id) }, 'SERVICE_COMPATIBILITY_NATIVE_OWNER'],
+    [{ profileIdentity: nativeIdentity('service-sdk-install-directory', id) }, 'SERVICE_COMPATIBILITY_NATIVE_IDENTITY'],
+    [{ profileIdentity: nativeIdentity('service-daemon-retained-directory', id, daemon) }, 'SERVICE_COMPATIBILITY_NATIVE_IDENTITY'],
+  ]) {
+    const refused = daemonSdkObserver(options);
+    await assert.rejects(() => refused.observer.assertFirstInstall(), { code, writes: 0 });
+    assert.deepEqual(refused.closedRoots, ['C:\\service', 'C:\\sdk-profile']);
+  }
+});
+
+test('files of the agent in the local folder of a session are no transcripts', async () => {
+  const transcript = `${JSON.stringify({ type: 'session', version: SDK_EXTERNAL_STATE_REQUIREMENTS.transcriptVersion })}\n`;
+  const root = '.gjc-remote-session';
+  const base = { [root]: null, [`${root}/one`]: null, [`${root}/one.jsonl`]: transcript, [`${root}/one/task.jsonl`]: transcript,
+    [`${root}/one/local`]: null, [`${root}/one/local/results.jsonl`]: '{"note":1}\n' };
+  // The next check after the sessions refuses, so the sessions themselves were accepted.
+  const accepted = 'SERVICE_COMPATIBILITY_SDK_FILE_NOT_IN_INSTALLATION';
+  const refused = 'SERVICE_COMPATIBILITY_UNSUPPORTED_SESSION_FORMAT';
+  for (const [files, code] of [
+    [{}, accepted],
+    [{ [`${root}/one/local/deep`]: null, [`${root}/one/local/deep/more.jsonl`]: 'text\n' }, accepted],
+    [{ [`${root}/one/task.jsonl`]: '{"note":1}\n' }, refused],
+    // Only the folder directly below a session counts, and only by its exact name.
+    [{ [`${root}/one/local.jsonl`]: '{"note":1}\n' }, refused],
+    [{ [`${root}/one/Local`]: null, [`${root}/one/Local/x.jsonl`]: '{"note":1}\n', [`${root}/one/local`]: undefined, [`${root}/one/local/results.jsonl`]: undefined }, refused],
+    [{ [`${root}/one/sub`]: null, [`${root}/one/sub/local`]: null, [`${root}/one/sub/local/x.jsonl`]: '{"note":1}\n' }, refused],
+    [{ [`${root}/local`]: null, [`${root}/local/x.jsonl`]: '{"note":1}\n' }, refused],
+  ]) {
+    const sessionFiles = Object.fromEntries(Object.entries({ ...base, ...files }).filter(([, content]) => content !== undefined));
+    const fixture = daemonSdkObserver({ sessionFiles });
+    await assert.rejects(() => fixture.observer.assertFirstInstall(), { code, writes: 0 }, Object.keys(files).join());
+  }
+});
+
+test('large SDK installation listings pass the compatibility inventory hashing boundary', async () => {
   // Each mapped entry contains its object plus three values: 3,000 entries
   // exceed strict-json's default 10,000-node limit without nearing inventory caps.
   for (const [label, options, expectedChildReads] of [
-    ['profile', { profileEntryCount: 3_000 }, 0],
     ['installation', { installationEntryCount: 3_000 }, 3_000],
   ]) {
     const fixture = daemonSdkObserver(options);

@@ -19,7 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process that only looks like a child of the service is no longer terminated with it.
 - The Windows daemon service starts the entry point of the daemon. Before, Bun took the
   configuration file in the service command for the script and ended at once without an error.
-  The service still cannot create a session, see the known limits in the Windows guide.
+- The SDK profile root of a Windows daemon is private to the daemon account and writable for
+  it. Before, it had to be read-only for the daemon, so the SDK could not create a session.
+  Prepare the folder and its attestation again as the Windows guide describes.
+- The Windows command can read the session files that the daemon has created. Before, an
+  install or update over existing sessions was refused. Files in the `local` folder of a
+  session are no longer taken for transcripts.
 - Bot and daemon can be installed on the same Windows host from the same release.
 - Native fixes for the service update: restart actions can be cleared, and a
   corrected clock no longer looks like a restart of the computer. Both need a new native build.

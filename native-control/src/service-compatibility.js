@@ -89,6 +89,7 @@ export const SERVICE_COMPATIBILITY_ROOT_PROFILES = Object.freeze([
   'config',
   'retained-state',
   'sdk-install',
+  'sdk-profile',
 ]);
 
 const ROOT_PROFILES = new Set(SERVICE_COMPATIBILITY_ROOT_PROFILES);
@@ -247,6 +248,7 @@ function relativePath(value, reason, allowEmpty = false, platform = 'win32') {
 
 function componentRootProfile(component, profile, directory) {
   if (profile === 'sdk-install') return directory ? 'service-sdk-install-directory' : 'service-sdk-install-file';
+  if (profile === 'sdk-profile') return 'service-daemon-private-directory';
   const componentName = component === 'bot' ? 'bot' : 'daemon';
   return `service-${componentName}-${profile === 'config' ? 'config' : 'retained'}-${directory ? 'directory' : 'file'}`;
 }
@@ -259,7 +261,7 @@ function identityFingerprint(identity, component, profile, directory, roles) {
   } catch {
     refuse('native-identity');
   }
-  const expectedOwner = profile === 'retained-state' ? roles[component].value : roles.management.value;
+  const expectedOwner = ['retained-state', 'sdk-profile'].includes(profile) ? roles[component].value : roles.management.value;
   if (identity.owner !== expectedOwner &&
       !(platform === 'linux' && profile !== 'retained-state' && identity.owner === roles.system.value)) refuse('native-owner');
   return serviceNativeIdentityFingerprint(identity, platform, expectedProfile);
@@ -834,6 +836,9 @@ function scanSessionSubtree(native, handle, workDir, relative, component, roles,
   if (observation.kind !== 'directory') refuse('session-root-type');
   const tree = scanTree(native, handle, observation.identity, component, 'retained-state', roles, budget, relative);
   for (const item of tree.items) {
+    // <session>/local holds files of the agent. They can have any name and are no transcripts.
+    const [, , folder, ...below] = item.path.split('/');
+    if (folder === 'local' && below.length > 0) continue;
     if (item.kind === 'file' && item.path.toLowerCase().endsWith('.jsonl')) {
       parseSessionHeader(native, handle, item.path, item.identityFingerprint,
         component, 'retained-state', roles, formats);
@@ -948,34 +953,16 @@ function closeServiceHandle(native, handle) {
   }
 }
 
-function observeSdkProfileRoot(native, binding, sdk, budget, observations) {
-  const openedProfile = openRoot(native, sdk.profileRoot, 'sdk-install', 'daemon', binding.roles, true);
+// The profile is private to the daemon and holds credentials. Only the root itself is proved
+// against the attestation of the operator; what is in it is neither listed nor read.
+function observeSdkProfileRoot(native, binding, sdk, observations) {
+  const openedProfile = openRoot(native, sdk.profileRoot, 'sdk-profile', 'daemon', binding.roles, true);
   try {
     if (openedProfile.identityFingerprint !== sdk.stateIdentityAttestation.profileIdentityFingerprint ||
         sdk.stateIdentityAttestation.sdkExternalStateContractFingerprint !==
           sdk.sdkExternalStateContractFingerprint) refuse('sdk-profile-attestation');
-    const beforeEntries = budget.entries;
-    const beforeMarkerBytes = budget.markerBytes;
-    const rootListing = externalObject(native, openedProfile.handle, '', 'directory', 0);
-    if (rootListing.kind !== 'directory' ||
-        serviceNativeIdentityFingerprint(rootListing.identity, 'win32', 'service-sdk-install-directory') !==
-          openedProfile.identityFingerprint) refuse('sdk-profile-root-drift');
-    const entries = validateEntries(rootListing.entries, 'daemon', 'sdk-install', binding.roles, budget, 1);
-    const listingFingerprint = canonicalJsonHash(entries.map(({ name, kind, identityFingerprint }) => ({
-      path: name,
-      kind,
-      identityFingerprint,
-    })), DIRECTORY_LISTING_HASH_LIMITS);
-    observations.push(rootObservation(
-      'daemon-sdk-profile-root',
-      'sdk-install',
-      sdk.profileRoot,
-      openedProfile.identityFingerprint,
-      null,
-      listingFingerprint,
-      budget.entries - beforeEntries,
-      budget.markerBytes - beforeMarkerBytes,
-    ));
+    observations.push(rootObservation('daemon-sdk-profile-root', 'retained-state', sdk.profileRoot,
+      openedProfile.identityFingerprint, null, null, 0, 0));
   } finally {
     closeServiceHandle(native, openedProfile.handle);
   }
@@ -1321,7 +1308,7 @@ async function deriveSdkSubject({ manifest, inventory, readPackageRoot, readByte
 
 async function inspectSdkInstallation(native, binding, sdk, budget, observations) {
   // A management-only scope still proves the SDK package, never a personal profile.
-  if (sdk.profileRoot !== null) observeSdkProfileRoot(native, binding, sdk, budget, observations);
+  if (sdk.profileRoot !== null) observeSdkProfileRoot(native, binding, sdk, observations);
   const installation = openRoot(native, sdk.installationRoot, 'sdk-install', 'daemon', binding.roles, true);
   installation.roles = binding.roles;
   try {

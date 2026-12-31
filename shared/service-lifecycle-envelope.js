@@ -1123,11 +1123,13 @@ const SERVICE_IDENTITY_PROFILES = new Set([
   "service-bot-retained-file",
   "service-daemon-retained-directory",
   "service-daemon-retained-file",
+  "service-daemon-private-directory",
   "service-preserved-container-directory",
 ]);
 const WINDOWS_ONLY_SERVICE_IDENTITY_PROFILES = new Set([
   "service-bot-retained-directory",
   "service-bot-retained-file",
+  "service-daemon-private-directory",
 ]);
 const FLOOR_SCOPE = /^(?:application:(?:linux:(?:x64|arm64)|win32:x64)|shawl:win32:x64)$/;
 const REFERENCE_SLOTS = Object.freeze(["current", "previous", "provisional"]);

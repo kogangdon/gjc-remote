@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -311,6 +311,203 @@ test('native Windows service configuration and stop over an in-memory service ma
     assert.deepEqual(native.readLog(logs, base, start.user), { status: 'failed', text: '' });
     remove();
     clean('after the refusals');
+  });
+
+  // The access lists below were measured for the daemon service with the real SDK.
+  const SESSION = 'S-1-5-5-0-293571';
+  const lists = (daemon) => ({
+    byToken: `D:(A;;FA;;;${daemon})(A;;FA;;;SY)(A;;0x1200a9;;;${SESSION})`,
+    bySdk: `D:P(A;OICI;FA;;;${daemon})`,
+    fileBySdk: `D:P(A;;FA;;;${daemon})`,
+    both: `D:(A;;FA;;;${daemon})(A;;FA;;;SY)(A;;0x1200a9;;;${SESSION})(A;OICIID;FA;;;${daemon})`,
+    inherited: `D:(A;ID;FA;;;${daemon})`,
+  });
+
+  await context.test('only the lists that the daemon and its SDK make are accepted for daemon state', () => {
+    const me = start.user;
+    const other = 'S-1-5-21-1-2-3-1002';
+    const folder = join(build, 'list-folder');
+    const file = join(build, 'list-file');
+    mkdirSync(folder);
+    writeFileSync(file, 'x');
+    const accepted = (path, sddl, daemon = me) => native.daemonList(path, `O:${me}${sddl}`, daemon);
+    const { byToken, bySdk, fileBySdk, both, inherited } = lists(me);
+    assert.equal(accepted(folder, bySdk), 'private');
+    for (const [path, sddl] of [[folder, byToken], [folder, both], [file, byToken], [file, fileBySdk], [file, inherited],
+      // The order of the entries has no meaning.
+      [folder, `D:(A;OICIID;FA;;;${me})(A;;0x1200a9;;;${SESSION})(A;;FA;;;SY)(A;;FA;;;${me})`]]) {
+      assert.equal(accepted(path, sddl), 'child', sddl);
+    }
+    // The SDK would replace every other list of the profile root. Windows reports a list as
+    // protected unless it is marked as inheriting, so the first one carries that mark.
+    for (const sddl of [`D:ARAI(A;OICI;FA;;;${me})`, `D:P(A;;FA;;;${me})`, `D:P(A;OI;FA;;;${me})`, `D:P(A;OICI;FA;;;${me})(A;;FA;;;SY)`]) {
+      assert.notEqual(accepted(folder, sddl), 'private', sddl);
+    }
+    for (const [name, sddl] of Object.entries({
+      'no list': 'D:NO_ACCESS_CONTROL', 'an empty list': 'D:P', 'no entry of the daemon': 'D:P(A;;FA;;;SY)',
+      'another account': `${fileBySdk}(A;;FR;;;${other})`, everyone: `${fileBySdk}(A;;FR;;;WD)`, administrators: `${fileBySdk}(A;;FA;;;BA)`,
+      // Only the type of the entry differs from an accepted list.
+      'a denied right': `D:P(D;;FA;;;SY)(A;;FA;;;${me})`,
+      // Windows joins entries that are fully equal, so these differ in their flags.
+      'two direct entries': `D:P(A;;FA;;;${me})(A;OICI;FA;;;${me})`,
+      'two inherited entries': `D:(A;ID;FA;;;${me})(A;OICIID;FA;;;${me})`, 'fewer rights of the daemon': `D:P(A;;0x1201ff;;;${me})`,
+      'an entry for children only': `D:P(A;OICIIO;FA;;;${me})`, 'a session that writes': `${fileBySdk}(A;;0x1201bf;;;${SESSION})`,
+      'an inheriting session': `${fileBySdk}(A;OICI;0x1200a9;;;${SESSION})`, 'two sessions': `${byToken}(A;;0x1200a9;;;S-1-5-5-0-7)`,
+      'no logon session': `${fileBySdk}(A;;0x1200a9;;;S-1-5-5)`,
+    })) assert.equal(accepted(folder, sddl), 'refused', name);
+    // The right lists for the daemon, but the object belongs to another account.
+    for (const sddl of [lists(other).bySdk, lists(other).byToken]) assert.equal(accepted(folder, sddl, other), 'refused');
+  });
+
+  await context.test('state of the daemon is read with a privilege that ends with the call', { skip: elevated }, () => {
+    const own = { ...roles, management: sid(start.user) };
+    const [daemon, bot] = [roles.daemon.value, roles.bot.value];
+    const state = join(realpathSync.native(build), 'state');
+    const work = join(state, 'work');
+    const moving = join(state, 'moving');
+    const session = '.gjc-remote-session/one';
+    const path = (relative) => join(work, ...relative.split('/'));
+    const retained = (owner) => `O:${owner}D:P(A;;0x1201ff;;;${start.user})(A;;0x1200a9;;;${roles.recovery.value})(A;;0x1201ff;;;${owner})(A;;0x1200a9;;;SY)`;
+    const { byToken, bySdk, fileBySdk, both, inherited } = lists(daemon);
+    const header = '{"type":"session","version":5}';
+    mkdirSync(path(`${session}/local`), { recursive: true });
+    writeFileSync(path(`${session}.jsonl`), `${header}\n{"secret":1}\n`);
+    writeFileSync(path(`${session}/0.bash.log`), 'output');
+    writeFileSync(path(`${session}/local/results.jsonl`), '{}\n');
+    const objects = [[`${session}/local/results.jsonl`, inherited], [`${session}/local`, both], [`${session}/0.bash.log`, fileBySdk],
+      [`${session}.jsonl`, fileBySdk], [session, bySdk], ['.gjc-remote-session', byToken]];
+    const close = (owner = daemon) => {
+      for (const [relative, sddl] of objects) native.give(path(relative), `O:${owner}${sddl.replaceAll(daemon, owner)}`);
+      native.give(work, retained(owner));
+    };
+    const within = (root, profile, act) => {
+      const { handle } = native.openRoot(root, profile, own);
+      try { return act((relative, mode, maximum = 0) => native.readObject(handle, relative, mode, maximum)); } finally { native.closeRoot(handle); }
+    };
+    const denied = { code: 'SERVICE_ACCESS_DENIED', ambiguous: false, writes: 0 };
+    try {
+      close();
+      assert.equal(native.plainError('file', path(`${session}.jsonl`)), ERROR_DENIED);
+      within(work, 'retained-state', (read) => {
+        const names = (relative) => read(relative, 'directory').entries.map(({ name, kind, identity }) => [name, kind, identity.owner, identity.profile]);
+        const [folder, file] = ['service-daemon-retained-directory', 'service-daemon-retained-file'];
+        assert.deepEqual(names(''), [['.gjc-remote-session', 'directory', daemon, folder]]);
+        assert.deepEqual(names('.gjc-remote-session'), [['one', 'directory', daemon, folder], ['one.jsonl', 'file', daemon, file]]);
+        assert.deepEqual(names(session), [['0.bash.log', 'file', daemon, file], ['local', 'directory', daemon, folder]]);
+        assert.deepEqual(names(`${session}/local`), [['results.jsonl', 'file', daemon, file]]);
+        assert.equal(read(`${session}.jsonl`, 'facts').bytes, null);
+        assert.equal(read(`${session}.jsonl`, 'first-line', 1024).bytes.toString(), `${header}\n`);
+        assert.equal(read(`${session}/0.bash.log`, 'bytes', 1024).bytes.toString(), 'output');
+        assert.equal(read(`${session}/missing`, 'facts').kind, 'absent');
+        clean('after the reads');
+
+        // One child that somebody else can read refuses the folder that lists it.
+        native.give(path(`${session}/0.bash.log`), `O:${daemon}${fileBySdk}(A;;FR;;;WD)`);
+        assert.throws(() => read(session, 'directory'), denied);
+        assert.throws(() => read(`${session}/0.bash.log`, 'bytes', 1024), denied);
+        native.give(path(`${session}/0.bash.log`), `O:${bot}${fileBySdk}`);
+        assert.throws(() => read(session, 'directory'), denied);
+        // Both names share one list, so it is opened to make the second name and to remove it.
+        const shared = `O:${daemon}D:P(A;;FA;;;${daemon})(A;;FA;;;${start.user})`;
+        native.give(path(`${session}/0.bash.log`), shared);
+        linkSync(path(`${session}/0.bash.log`), join(state, 'second-name'));
+        native.give(path(`${session}/0.bash.log`), `O:${daemon}${fileBySdk}`);
+        assert.throws(() => read(`${session}/0.bash.log`, 'bytes', 1024), denied);
+        native.give(path(`${session}/0.bash.log`), shared);
+        rmSync(join(state, 'second-name'));
+        native.give(path(`${session}/0.bash.log`), `O:${daemon}${fileBySdk}`);
+        assert.equal(read(`${session}/0.bash.log`, 'bytes', 1024).bytes.toString(), 'output');
+        // A file that is being removed is a change, so the caller may try again.
+        native.give(path(`${session}/0.bash.log`), shared);
+        native.holdDeleted(path(`${session}/0.bash.log`));
+        try { assert.throws(() => read(session, 'directory'), { code: 'SERVICE_STALE', writes: 0 }); } finally { native.releaseDeleted(); }
+        clean('after the refusals');
+      });
+
+      // Changes at the worst moment. The management account may list this root.
+      const stale = { code: 'SERVICE_STALE', writes: 0 };
+      mkdirSync(moving);
+      for (const name of ['changed', 'gone', 'pending']) {
+        writeFileSync(join(moving, name), 'x');
+        native.give(join(moving, name), `O:${daemon}${fileBySdk}`);
+      }
+      native.give(moving, retained(daemon));
+      within(moving, 'retained-state', (read) => {
+        // Removed after the refused open and before the one with the privilege.
+        native.arm(join(moving, 'gone'), '', 'before', 0);
+        assert.equal(read('gone', 'facts').kind, 'absent');
+        // Marked for removal after it was opened.
+        native.arm(join(moving, 'pending'), '', 'after', 0);
+        assert.throws(() => read('pending', 'facts'), stale);
+        // Another accepted list between the read and the last check by name.
+        native.arm(join(moving, 'changed'), byToken, 'before', 1);
+        assert.throws(() => read('changed', 'bytes', 64), stale);
+        assert.equal(native.armed(), false);
+        assert.equal(read('changed', 'bytes', 64).bytes.toString(), 'x');
+        symlinkSync(build, join(moving, 'link'), 'junction');
+        assert.throws(() => read('', 'directory'), stale);
+        clean('after the changes');
+      });
+
+      // Below a bot root and for other root types every list stays exact. The children are
+      // the ones that a daemon root accepts, so only the root decides.
+      objects.splice(objects.findIndex(([relative]) => relative.endsWith('0.bash.log')), 1);
+      close();
+      const refusesChild = (profile) => within(work, profile, (read) => assert.throws(() => read('.gjc-remote-session', 'directory'), denied, profile));
+      native.give(work, retained(bot));
+      refusesChild('retained-state');
+      native.give(work, `O:${start.user}D:P(A;;0x1201ff;;;${start.user})(A;;0x1200a9;;;${roles.recovery.value})(A;;0x1200a9;;;${daemon})(A;;0x1200a9;;;SY)`);
+      for (const profile of ['config', 'sdk-install']) refusesChild(profile);
+      close(bot);
+      refusesChild('retained-state');
+      close();
+      const unprivileged = alone(`native.privileges('remove'); const { handle } = native.openRoot(${JSON.stringify(work)}, 'retained-state', ${JSON.stringify(own)});
+        console.log(JSON.stringify([['', 'directory', 0], ['.gjc-remote-session', 'directory', 0], ['${session}.jsonl', 'facts', 0], ['${session}.jsonl', 'bytes', 64]]
+          .map((read) => code(() => native.readObject(handle, ...read)))));`);
+      assert.equal(unprivileged.status, 0, unprivileged.stderr);
+      assert.deepEqual(JSON.parse(unprivileged.stdout), Array(4).fill('SERVICE_ACCESS_DENIED'));
+      // Here the folder admits the management account, so the open of the file itself is refused.
+      const file = alone(`native.privileges('remove'); const { handle } = native.openRoot(${JSON.stringify(moving)}, 'retained-state', ${JSON.stringify(own)});
+        console.log(JSON.stringify([['changed', 'facts', 0], ['changed', 'bytes', 64]].map((read) => code(() => native.readObject(handle, ...read)))));`);
+      assert.equal(file.status, 0, file.stderr);
+      assert.deepEqual(JSON.parse(file.stdout), Array(2).fill('SERVICE_ACCESS_DENIED'));
+      for (const profile of ['config', 'sdk-install', 'sdk-profile']) assert.throws(() => native.openRoot(work, profile, own), denied);
+      // Neither list of a child makes a root.
+      for (const sddl of [byToken, bySdk]) {
+        native.give(work, `O:${daemon}${sddl}`);
+        assert.throws(() => native.openRoot(work, 'retained-state', own), denied);
+      }
+
+      const profile = join(state, 'profile');
+      mkdirSync(profile);
+      writeFileSync(join(profile, 'agent.db'), 'credential');
+      const root = 'service-daemon-private-directory';
+      native.give(profile, `O:${daemon}${bySdk}`);
+      assert.equal(native.pathAcl(profile, root, own), true);
+      const { handle, rootIdentity } = native.openRoot(profile, 'sdk-profile', own);
+      try {
+        assert.deepEqual([rootIdentity.profile, rootIdentity.owner], [root, daemon]);
+        // What is in the profile is never read.
+        for (const [relative, mode, maximum] of [['', 'directory', 0], ['agent.db', 'facts', 0], ['agent.db', 'bytes', 64]]) {
+          assert.throws(() => native.readObject(handle, relative, mode, maximum), { code: 'SERVICE_UNSUPPORTED', writes: 0 });
+        }
+      } finally { native.closeRoot(handle); }
+      clean('after the profile');
+      for (const sddl of [`O:${daemon}${byToken}`, `O:${daemon}${bySdk}(A;;FR;;;${start.user})`, `O:${bot}${bySdk}`, retained(daemon)]) {
+        native.give(profile, sddl);
+        assert.equal(native.pathAcl(profile, root, own), false, sddl);
+        assert.throws(() => native.openRoot(profile, 'sdk-profile', own), denied, sddl);
+      }
+      native.give(profile, `O:${daemon}${bySdk}`);
+      const { status, stdout, stderr } = alone(`native.privileges('remove'); const own = ${JSON.stringify(own)};
+        console.log(JSON.stringify([native.pathAcl(${JSON.stringify(profile)}, '${root}', own), code(() => native.openRoot(${JSON.stringify(profile)}, 'sdk-profile', own))]));`);
+      assert.equal(status, 0, stderr);
+      assert.deepEqual(JSON.parse(stdout), [false, 'SERVICE_ACCESS_DENIED']);
+    } finally {
+      for (const target of [join(state, 'profile'), moving, ...['changed', 'gone', 'pending'].map((name) => join(moving, name)), work, ...objects.map(([relative]) => path(relative)).reverse()]) {
+        try { native.give(target, `O:${start.user}D:(A;OICI;FA;;;WD)`); } catch { /* the first error counts */ }
+      }
+    }
   });
 
   // The query before the request sees `before`, the query after it sees `after`.

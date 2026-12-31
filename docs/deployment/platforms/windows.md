@@ -305,8 +305,8 @@ and stopped there with a stand-in daemon and without the startup guard.
   It also cannot clear the restart actions of a service, and it takes a corrected clock
   for a restart of the computer.
 - **The account that runs the command needs `SeDebugPrivilege` and `SeBackupPrivilege`.**
-  An elevated administrator normally holds both, but a policy can take them away. Processes
-  and log files of the service account do not admit an administrator. The command uses a
+  An elevated administrator normally holds both, but a policy can take them away. Processes,
+  log files and daemon state of the service account do not admit an administrator. The command uses a
   privilege only after such a refusal, only for that one open, and only on its own thread.
   Without them, install, update and rollback are refused with `SERVICE_ACCESS_DENIED`
   before a transaction is opened. `status`, `uninstall` and `recover` of a running service
@@ -349,16 +349,21 @@ and stopped there with a stand-in daemon and without the startup guard.
   `recover`. Remove that service by hand, then run `recover`.
 - The daemon needs the [Visual C++ runtime](../daemon.md). Without it the service runs, but the
   SDK cannot create a session.
-- **A daemon that has created a session cannot be updated yet.** The command must read the
-  session files, but the management account has no access to them. In the guest these reads
-  were refused with `SERVICE_ACCESS_DENIED`. An update reads them before it opens a
-  transaction. An install over existing session files is refused for the same reason.
-- **The daemon service cannot create a session yet**, whatever the scope catalog declares:
-  - With an SDK profile root, install requires that the daemon account cannot write there, but
-    the SDK opens a database in it. In the guest a stand-in that used the session code of the
-    daemon failed with `SQLITE_CANTOPEN`.
-  - With `profileRoot: null` the daemon starts for management only and refuses every session
-    request with `SDK_PROFILE_UNAVAILABLE`.
+- **The real daemon has not created a session as a service yet.** In the guest a stand-in with
+  the session code of the daemon and the real SDK created one in a private SDK profile root.
+  The compatibility check then accepted the session files and the profile root, with the
+  service running and stopped. It ended at the SDK installation, which was not there. No
+  provider login and no model request were made.
+- With `profileRoot: null` the daemon starts for management only and refuses every session
+  request with `SDK_PROFILE_UNAVAILABLE`.
+- Install and update read the session files of the daemon before they open a transaction. If
+  the daemon changes them at that moment, the command is refused, for example with
+  `SERVICE_STALE`. Run it again when the daemon is quiet. If it is still refused, look for a
+  link or junction below `.gjc-remote-session` or a declared workspace root; they are never
+  followed. `SERVICE_ACCESS_DENIED` does not go away by itself: a file there has another owner
+  or a second name (hard link), another account has access to it, or the access list of the
+  SDK profile root has changed.
+- Transcripts that `move_session` has moved into the SDK profile are not checked.
 - Use short directories, above all for the daemon. Its registered command line repeats the
   working, home and SDK profile directories, and Windows returns at most 8 KB of a service
   configuration. About 35 characters for their common parent still fit, about 100 do not.
@@ -553,6 +558,8 @@ producer never creates, copies, or relaxes them:
   variables before the install.
 - `<workingDirectory>\service-authority.json`: the declared service-scope
   catalog (daemon: with the service SDK profile root, or `null` for management only).
+- Daemon with an SDK profile root: that folder, private to the daemon account, see
+  [below](#sdk-profile-root-of-the-daemon).
 - Daemon only: `<workingDirectory>\runtime-config\.bunfig.toml`, one
   protected zero-byte file shared by `XDG_CONFIG_HOME` and the explicit Bun
   config path.
@@ -588,6 +595,55 @@ by an update, so a changed `.env`, runtime or scope catalog refuses it. Bot read
 login + the exact configured connected-host set/count. Daemon readiness is the
 current exact-target accepted registration. Provider and workspace health
 stay `unknown`.
+
+### SDK profile root of the daemon
+
+The folder holds the provider credentials and databases of the SDK. Only the daemon account
+may have access, with exactly the access list below. The command refuses any other list, and the
+SDK replaces it, for example when it opens its input history. An administrator cannot open the
+folder normally afterwards. Run this in an elevated Windows PowerShell 5.1:
+
+```powershell
+$folder = 'C:\gjc\daemon-profile'
+$daemon = ([Security.Principal.NTAccount]'gjc-daemon-svc').Translate([Security.Principal.SecurityIdentifier]).Value
+New-Item -ItemType Directory -Path $folder | Out-Null
+icacls.exe $folder /setowner "*$daemon"
+$acl = New-Object Security.AccessControl.DirectorySecurity
+$acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$daemon)", 'Access')
+[IO.Directory]::SetAccessControl($folder, $acl)
+```
+
+To repair a changed access list, set `$folder` and `$daemon`, run these two commands, and then
+the last four lines above. In the guest the repaired folder matched its earlier attestation.
+
+```powershell
+takeown.exe /f $folder
+icacls.exe $folder /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F'
+```
+
+`stateIdentityAttestation.profileIdentityFingerprint` in the scope catalog is the value that
+this read-only script prints. Save it as an `.mjs` file in the root of the release and run it
+elevated as the management account, with the five role SIDs of the host. **Delete the file
+afterwards:** install and update refuse an SDK installation with an additional file. A folder
+that was created again has another value.
+
+After a change, `attestationFingerprint` and `scopeFingerprint` have to be calculated again, in
+this order. Each is the `canonicalJsonHash` (`@gjc-remote/shared/strict-json`) of its own record
+without that field.
+
+```js
+import { createServiceNative } from './native-control/src/index.js';
+import { serviceNativeIdentityFingerprint } from '@gjc-remote/shared/service-lifecycle-envelope';
+const sid = (value) => ({ kind: 'sid', value });
+const roles = { management: sid('S-1-5-21-...'), bot: sid('S-1-5-21-...'), recovery: sid('S-1-5-21-...'),
+  daemon: sid('S-1-5-21-...'), system: sid('S-1-5-18') };
+const native = createServiceNative({ roles });
+const { handle, rootIdentity } = native.open_service_external_root('C:\\gjc\\daemon-profile', 'sdk-profile');
+console.log(serviceNativeIdentityFingerprint(rootIdentity, 'win32', 'service-daemon-private-directory'));
+native.close_service_handle(handle);
+```
+
+Log in to the provider as the daemon account with `GJC_CODING_AGENT_DIR` set to this folder.
 
 `npm run smoke:windows-host-fixture` is a credential-free foreground fixture.
 It drives the real bot/daemon startup reporters through the production

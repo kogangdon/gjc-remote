@@ -5725,12 +5725,14 @@ enum class ServiceAclProfile {
   BotRetainedFile,
   DaemonRetainedDirectory,
   DaemonRetainedFile,
+  DaemonPrivateDirectory,
 };
 
 enum class ServiceExternalProfile {
   Config,
   RetainedState,
   SdkInstall,
+  SdkProfile,
 };
 
 enum class ServiceExternalAclPolicy {
@@ -5754,6 +5756,12 @@ bool ParseServiceExternalProfile(const std::string& text,
     *profile = ServiceExternalProfile::SdkInstall;
     return true;
   }
+#ifdef _WIN32
+  if (text == "sdk-profile") {
+    *profile = ServiceExternalProfile::SdkProfile;
+    return true;
+  }
+#endif
   return false;
 }
 
@@ -5778,6 +5786,8 @@ ServiceAclProfile ServiceExternalDirectoryProfile(
       return ServiceAclProfile::ExternalAnchorDirectory;
     case ServiceExternalProfile::SdkInstall:
       return ServiceAclProfile::SdkInstallDirectory;
+    case ServiceExternalProfile::SdkProfile:
+      return ServiceAclProfile::DaemonPrivateDirectory;
   }
   return ServiceAclProfile::ExternalAnchorDirectory;
 }
@@ -5803,6 +5813,8 @@ ServiceAclProfile ServiceExternalFileProfile(
       return ServiceAclProfile::ExternalAnchorDirectory;
     case ServiceExternalProfile::SdkInstall:
       return ServiceAclProfile::SdkInstallFile;
+    case ServiceExternalProfile::SdkProfile:
+      break;  // Nothing below this root is read.
   }
   return ServiceAclProfile::ExternalAnchorDirectory;
 }
@@ -5817,7 +5829,9 @@ bool ServiceExternalPolicyAllowed(
        (policy == ServiceExternalAclPolicy::Bot ||
         policy == ServiceExternalAclPolicy::Daemon)) ||
       (profile == ServiceExternalProfile::SdkInstall &&
-       policy == ServiceExternalAclPolicy::SdkInstall);
+       policy == ServiceExternalAclPolicy::SdkInstall) ||
+      (profile == ServiceExternalProfile::SdkProfile &&
+       policy == ServiceExternalAclPolicy::Daemon);
 }
 
 bool ParseServiceAclProfile(const std::string& text,
@@ -5882,6 +5896,11 @@ bool ParseServiceAclProfile(const std::string& text,
   if (text == "service-daemon-retained-file") {
     *profile = ServiceAclProfile::DaemonRetainedFile; return true;
   }
+#ifdef _WIN32
+  if (text == "service-daemon-private-directory") {
+    *profile = ServiceAclProfile::DaemonPrivateDirectory; return true;
+  }
+#endif
   return false;
 }
 
@@ -5898,7 +5917,8 @@ bool ServiceProfileDirectory(ServiceAclProfile profile) {
       profile == ServiceAclProfile::DaemonConfigDirectory ||
       profile == ServiceAclProfile::SdkInstallDirectory ||
       profile == ServiceAclProfile::BotRetainedDirectory ||
-      profile == ServiceAclProfile::DaemonRetainedDirectory;
+      profile == ServiceAclProfile::DaemonRetainedDirectory ||
+      profile == ServiceAclProfile::DaemonPrivateDirectory;
 }
 
 bool ServiceProfileExternal(ServiceAclProfile profile) {
@@ -5914,7 +5934,8 @@ bool ServiceProfileExternal(ServiceAclProfile profile) {
       profile == ServiceAclProfile::BotRetainedDirectory ||
       profile == ServiceAclProfile::BotRetainedFile ||
       profile == ServiceAclProfile::DaemonRetainedDirectory ||
-      profile == ServiceAclProfile::DaemonRetainedFile;
+      profile == ServiceAclProfile::DaemonRetainedFile ||
+      profile == ServiceAclProfile::DaemonPrivateDirectory;
 }
 
 bool ServiceProfileOwned(ServiceAclProfile profile) {
@@ -5952,7 +5973,8 @@ size_t ServiceProfileOwner(ServiceAclProfile profile) {
       profile == ServiceAclProfile::BotRetainedFile) return 1;
   if (profile == ServiceAclProfile::DaemonLogDirectory ||
       profile == ServiceAclProfile::DaemonRetainedDirectory ||
-      profile == ServiceAclProfile::DaemonRetainedFile) return 3;
+      profile == ServiceAclProfile::DaemonRetainedFile ||
+      profile == ServiceAclProfile::DaemonPrivateDirectory) return 3;
   return 0;
 }
 
@@ -5989,7 +6011,9 @@ uint8_t ServiceRoleMode(ServiceAclProfile profile, size_t role) {
   if (profile == ServiceAclProfile::InternalContainerDirectory) {
     return role == 0 || role == 2 || role == 4 ? 7 : 5;
   }
-  if (profile == ServiceAclProfile::PreservedContainerDirectory) {
+  // The list of a private directory is not made of roles, see VerifyWindowsDaemonPrivateAcl.
+  if (profile == ServiceAclProfile::PreservedContainerDirectory ||
+      profile == ServiceAclProfile::DaemonPrivateDirectory) {
     return 0;
   }
   if (profile == ServiceAclProfile::ExternalAnchorDirectory) {
@@ -6085,8 +6109,105 @@ bool BuildWindowsServiceFileAcl(const InventoryRoles& roles,
   return SetEntriesInAclW(count, entries, nullptr, acl) == ERROR_SUCCESS;
 }
 
+struct WindowsAllowEntry {
+  std::string sid;
+  ACCESS_MASK mask = 0;
+  BYTE flags = 0;
+};
+
+// The access list of an object that the daemon account owns. False for another owner or
+// type, and for a list that is missing, empty or has anything but plain allow entries.
+bool ReadWindowsDaemonAcl(HANDLE handle, const InventoryRoles& roles, bool directory,
+                          bool* protected_list, std::vector<WindowsAllowEntry>* entries) {
+  FILE_ATTRIBUTE_TAG_INFO attributes{};
+  if (!GetFileInformationByHandleEx(
+          handle, FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
+      (attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+      directory != static_cast<bool>(attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    return false;
+  }
+  const auto text = [](PSID sid, std::string* result) {
+    LPWSTR value = nullptr;
+    if (!sid || !IsValidSid(sid) || !ConvertSidToStringSidW(sid, &value)) return false;
+    *result = Utf8(value);
+    LocalFree(value);
+    return true;
+  };
+  PSID owner = nullptr;
+  PACL acl = nullptr;
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  ACL_SIZE_INFORMATION size{};
+  std::string owner_text;
+  bool valid =
+      GetSecurityInfo(handle, SE_FILE_OBJECT,
+          OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+          &owner, nullptr, &acl, nullptr, &descriptor) == ERROR_SUCCESS &&
+      text(owner, &owner_text) && owner_text == roles.daemon &&
+      GetSecurityDescriptorControl(descriptor, &control, &revision) && acl &&
+      GetAclInformation(acl, &size, sizeof(size), AclSizeInformation) &&
+      size.AceCount > 0;
+  entries->clear();
+  for (DWORD index = 0; valid && index < size.AceCount; ++index) {
+    void* raw = nullptr;
+    valid = GetAce(acl, index, &raw) &&
+        static_cast<ACE_HEADER*>(raw)->AceType == ACCESS_ALLOWED_ACE_TYPE;
+    if (!valid) break;
+    auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+    WindowsAllowEntry entry;
+    entry.mask = ace->Mask;
+    entry.flags = ace->Header.AceFlags;
+    valid = text(reinterpret_cast<PSID>(&ace->SidStart), &entry.sid);
+    entries->push_back(std::move(entry));
+  }
+  if (descriptor) LocalFree(descriptor);
+  *protected_list = (control & SE_DACL_PROTECTED) != 0;
+  return valid;
+}
+
+// The SDK profile root. The SDK sets exactly this list itself and replaces any other one,
+// so no other list would stay equal to the attested one.
+bool VerifyWindowsDaemonPrivateAcl(HANDLE handle, const InventoryRoles& roles) {
+  bool protected_list = false;
+  std::vector<WindowsAllowEntry> entries;
+  return ReadWindowsDaemonAcl(handle, roles, true, &protected_list, &entries) &&
+      protected_list && entries.size() == 1 && entries[0].sid == roles.daemon &&
+      entries[0].mask == FILE_ALL_ACCESS &&
+      entries[0].flags == (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE);
+}
+
+// What the daemon and its SDK create below a state root: the default list of the service
+// token, the owner-only list of the SDK, or both together. No other account has access,
+// apart from SYSTEM and a logon session that may only read.
+bool VerifyWindowsDaemonChildAcl(HANDLE handle, const InventoryRoles& roles, bool directory) {
+  bool protected_list = false;
+  std::vector<WindowsAllowEntry> entries;
+  if (!ReadWindowsDaemonAcl(handle, roles, directory, &protected_list, &entries)) return false;
+  size_t direct = 0, inherited = 0, system = 0, session = 0;
+  for (const auto& entry : entries) {
+    const bool plain_flags = (entry.flags &
+        ~(OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERITED_ACE)) == 0;
+    if (entry.sid == roles.daemon && entry.mask == FILE_ALL_ACCESS && plain_flags) {
+      ++((entry.flags & INHERITED_ACE) ? inherited : direct);
+    } else if (entry.sid == roles.system && entry.mask == FILE_ALL_ACCESS && plain_flags) {
+      ++system;
+    } else if (entry.sid.rfind("S-1-5-5-", 0) == 0 &&
+               std::count(entry.sid.begin(), entry.sid.end(), '-') == 5 &&
+               entry.mask == (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE) && entry.flags == 0) {
+      ++session;
+    } else {
+      return false;
+    }
+  }
+  return direct <= 1 && inherited <= 1 && direct + inherited > 0 && system <= 1 && session <= 1;
+}
+
 bool VerifyWindowsServiceFileAcl(HANDLE handle, const InventoryRoles& roles,
                                  ServiceAclProfile profile) {
+  if (profile == ServiceAclProfile::DaemonPrivateDirectory) {
+    return VerifyWindowsDaemonPrivateAcl(handle, roles);
+  }
   FILE_ATTRIBUTE_TAG_INFO attributes{};
   if (!GetFileInformationByHandleEx(
           handle, FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
@@ -8837,13 +8958,50 @@ bool VerifyWindowsDirectoryNoFollow(const std::string& path) {
   return true;
 }
 
+constexpr DWORD kWindowsFactsAccess = READ_CONTROL | FILE_READ_ATTRIBUTES;
+
+// Objects of the daemon account do not admit an administrator. Only if this very open is
+// refused, it is repeated once with the privilege and with the rights in `borrowed`. The
+// caller checks owner and access list of the handle before it uses the object.
+HANDLE OpenWindowsDaemonObject(HANDLE parent, const std::wstring& name, DWORD plain,
+                               DWORD borrowed, VerifiedObjectType type) {
+  HANDLE handle = OpenWindowsRelative(parent, name, plain, kFileOpen, type);
+  DWORD error = handle == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+  if (error == ERROR_ACCESS_DENIED) {
+    error = WithThreadPrivilege(kBackupPrivilege, [&]() -> DWORD {
+      handle = OpenWindowsRelative(parent, name, borrowed, kFileOpen, type, nullptr,
+          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+          kFileOpenForBackupIntent);
+      return handle == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    });
+    if (error == ERROR_PRIVILEGE_NOT_HELD) error = ERROR_ACCESS_DENIED;
+    if (error != ERROR_SUCCESS && handle != INVALID_HANDLE_VALUE) {
+      CloseHandle(handle);
+      handle = INVALID_HANDLE_VALUE;
+    }
+  }
+  SetLastError(error);
+  return handle;
+}
+
+HANDLE OpenWindowsPrivateDirectory(const std::string& path) {
+  HANDLE parent = INVALID_HANDLE_VALUE;
+  std::wstring name;
+  if (!OpenWindowsParentNoFollow(path, &parent, &name)) return INVALID_HANDLE_VALUE;
+  HANDLE handle = OpenWindowsDaemonObject(parent, name, kWindowsFactsAccess,
+      kWindowsFactsAccess, VerifiedObjectType::Directory);
+  CloseHandle(parent);
+  return handle;
+}
+
 bool VerifyWindowsPathServiceAcl(const std::string& path,
                                  const InventoryRoles& roles,
                                  ServiceAclProfile profile) {
-  HANDLE handle = OpenWindowsPathNoFollow(path,
-      READ_CONTROL | FILE_READ_ATTRIBUTES,
-      ServiceProfileDirectory(profile)
-          ? VerifiedObjectType::Directory : VerifiedObjectType::File);
+  HANDLE handle = profile == ServiceAclProfile::DaemonPrivateDirectory
+      ? OpenWindowsPrivateDirectory(path)
+      : OpenWindowsPathNoFollow(path, kWindowsFactsAccess,
+            ServiceProfileDirectory(profile)
+                ? VerifiedObjectType::Directory : VerifiedObjectType::File);
   const bool verified = handle != INVALID_HANDLE_VALUE &&
       VerifyWindowsServiceFileAcl(handle, roles, profile);
   if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
@@ -9351,7 +9509,7 @@ bool CaptureWin32ServiceLaunch(napi_env env, napi_value value,
           ServiceAclProfile::BotConfigFile)) ||
       (daemon && !VerifyWin32RuntimeConfigLaunch(*launch, roles)) ||
       (launch->has_sdk_profile && (!VerifyWindowsPathServiceAcl(launch->sdk_profile_path,
-          roles, ServiceAclProfile::SdkInstallDirectory)))) return false;
+          roles, ServiceAclProfile::DaemonPrivateDirectory)))) return false;
 
   launch->launch_fingerprint = Win32LaunchFingerprint(
       *launch, role, service_key);
@@ -10938,6 +11096,8 @@ const char* ServiceProfileText(ServiceAclProfile profile) {
       return "service-daemon-retained-directory";
     case ServiceAclProfile::DaemonRetainedFile:
       return "service-daemon-retained-file";
+    case ServiceAclProfile::DaemonPrivateDirectory:
+      return "service-daemon-private-directory";
   }
   return "";
 }
@@ -16627,12 +16787,20 @@ bool RevalidateExternalArtifactAncestors(
 }
 
 #ifdef _WIN32
+// With `daemon_child` the object is one that the daemon has created below its state root,
+// so the list that such an object gets is accepted next to the exact one.
 bool CaptureServiceObservationIdentity(
     HANDLE handle, const InventoryRoles& roles,
-    ServiceAclProfile profile, ServiceStoreIdentity* identity) {
+    ServiceAclProfile profile, ServiceStoreIdentity* identity,
+    bool daemon_child = false) {
+  const bool daemon_state = daemon_child &&
+      (profile == ServiceAclProfile::DaemonRetainedDirectory ||
+       profile == ServiceAclProfile::DaemonRetainedFile);
   if (handle == INVALID_HANDLE_VALUE ||
       !ServiceProfileExternal(profile) ||
-      !VerifyWindowsServiceFileAcl(handle, roles, profile) ||
+      (!VerifyWindowsServiceFileAcl(handle, roles, profile) &&
+       !(daemon_state && VerifyWindowsDaemonChildAcl(
+             handle, roles, ServiceProfileDirectory(profile)))) ||
       !InventoryIdentity(handle, &identity->volume_serial,
                          &identity->file_id, &identity->attributes,
                          &identity->owner) ||
@@ -16752,10 +16920,14 @@ bool RevalidateServiceExternalRoot(ServiceStoreHandle* handle) {
         ServiceActorAuthorized(handle->roles);
   }
 
-  HANDLE named_root = OpenWindowsRelative(
-      handle->external_ancestors.back(), Wide(handle->name),
-      FILE_GENERIC_READ | READ_CONTROL, kFileOpen,
-      VerifiedObjectType::Directory);
+  HANDLE named_root = external_profile == ServiceExternalProfile::SdkProfile
+      ? OpenWindowsDaemonObject(
+            handle->external_ancestors.back(), Wide(handle->name),
+            kWindowsFactsAccess, kWindowsFactsAccess, VerifiedObjectType::Directory)
+      : OpenWindowsRelative(
+            handle->external_ancestors.back(), Wide(handle->name),
+            FILE_GENERIC_READ | READ_CONTROL, kFileOpen,
+            VerifiedObjectType::Directory);
   ServiceStoreIdentity named_identity, held_identity;
   const bool exact = named_root != INVALID_HANDLE_VALUE &&
       CaptureServiceObservationIdentity(
@@ -18399,15 +18571,29 @@ bool ServiceWindowsCaseFold(const std::wstring& value,
       folded->data(), count, nullptr, nullptr, 0) == count;
 }
 
+// Whether the children of this root are state that the daemon creates itself.
+bool ServiceExternalDaemonState(const ServiceStoreHandle& root) {
+  return root.external_profile == "retained-state" &&
+      root.external_policy == ServiceExternalAclPolicy::Daemon;
+}
+
+HANDLE OpenServiceObservationChild(HANDLE parent, const std::string& name, bool directory,
+                                   bool daemon_state, DWORD borrowed) {
+  const VerifiedObjectType type = directory
+      ? VerifiedObjectType::Directory : VerifiedObjectType::File;
+  return daemon_state
+      ? OpenWindowsDaemonObject(parent, Wide(name), FILE_GENERIC_READ | READ_CONTROL,
+                                borrowed, type)
+      : OpenWindowsRelative(parent, Wide(name), FILE_GENERIC_READ | READ_CONTROL,
+                            kFileOpen, type);
+}
+
 bool ServiceObservationNamedChild(
     HANDLE parent, const std::string& name, bool directory,
-    const InventoryRoles& roles, ServiceAclProfile profile,
+    const InventoryRoles& roles, ServiceAclProfile profile, bool daemon_state,
     HANDLE* opened, ServiceStoreIdentity* identity) {
-  *opened = OpenWindowsRelative(
-      parent, Wide(name), FILE_GENERIC_READ | READ_CONTROL,
-      kFileOpen,
-      directory ? VerifiedObjectType::Directory
-                : VerifiedObjectType::File);
+  *opened = OpenServiceObservationChild(parent, name, directory, daemon_state,
+      kWindowsFactsAccess | (directory ? FILE_TRAVERSE : 0));
   if (*opened == INVALID_HANDLE_VALUE) return false;
   FILE_ATTRIBUTE_TAG_INFO tag{};
   FILE_STANDARD_INFO standard{};
@@ -18423,7 +18609,7 @@ bool ServiceObservationNamedChild(
           ? standard.Directory != FALSE
           : standard.Directory == FALSE && standard.NumberOfLinks == 1) &&
       CaptureServiceObservationIdentity(
-          *opened, roles, profile, identity);
+          *opened, roles, profile, identity, daemon_state);
   if (!valid) {
     CloseHandle(*opened);
     *opened = INVALID_HANDLE_VALUE;
@@ -18432,15 +18618,13 @@ bool ServiceObservationNamedChild(
   return valid;
 }
 
+// `borrowed` are the rights that this use of the child needs, see OpenWindowsDaemonObject.
 bool ServiceObservationNamedExternalChild(
     HANDLE parent, const std::string& name, bool directory,
     const InventoryRoles& roles, ServiceExternalProfile profile,
+    bool daemon_state, DWORD borrowed,
     HANDLE* opened, ServiceStoreIdentity* identity) {
-  *opened = OpenWindowsRelative(
-      parent, Wide(name), FILE_GENERIC_READ | READ_CONTROL,
-      kFileOpen,
-      directory ? VerifiedObjectType::Directory
-                : VerifiedObjectType::File);
+  *opened = OpenServiceObservationChild(parent, name, directory, daemon_state, borrowed);
   if (*opened == INVALID_HANDLE_VALUE) return false;
   FILE_ATTRIBUTE_TAG_INFO tag{};
   FILE_STANDARD_INFO standard{};
@@ -18458,11 +18642,18 @@ bool ServiceObservationNamedExternalChild(
   ServiceExternalAclPolicy policy =
       ServiceExternalAclPolicy::Unresolved;
   if (!shape_valid ||
-      !InferServiceExternalAclPolicy(
-          *opened, roles, profile, directory, &policy, identity)) {
+      (!InferServiceExternalAclPolicy(
+           *opened, roles, profile, directory, &policy, identity) &&
+       !(daemon_state && CaptureServiceObservationIdentity(
+             *opened, roles, directory ? ServiceAclProfile::DaemonRetainedDirectory
+                                       : ServiceAclProfile::DaemonRetainedFile,
+             identity, true)))) {
+    // The daemon removes files while they are listed. That is a change and not a refusal.
+    const bool removed = daemon_state &&
+        (standard.DeletePending || standard.NumberOfLinks == 0);
     CloseHandle(*opened);
     *opened = INVALID_HANDLE_VALUE;
-    SetLastError(ERROR_ACCESS_DENIED);
+    SetLastError(removed ? ERROR_DELETE_PENDING : ERROR_ACCESS_DENIED);
     return false;
   }
   return true;
@@ -18476,11 +18667,12 @@ struct ServiceObservationDirectoryEntry {
 
 bool ServiceObservationDirectorySnapshot(
     HANDLE directory, const InventoryRoles& roles,
-    ServiceExternalProfile external_profile,
+    ServiceExternalProfile external_profile, bool daemon_state,
     std::vector<ServiceObservationDirectoryEntry>* entries,
-    bool* output_limit) {
+    bool* output_limit, bool* denied) {
   entries->clear();
   *output_limit = false;
+  *denied = false;
   std::array<uint8_t, 64 * 1024> buffer{};
   std::set<std::wstring> folded_names;
   uint64_t name_bytes = 0;
@@ -18535,7 +18727,10 @@ bool ServiceObservationDirectorySnapshot(
         HANDLE child = INVALID_HANDLE_VALUE;
         if (!ServiceObservationNamedExternalChild(
                 directory, name, is_directory, roles, external_profile,
-                &child, &entry.identity)) return false;
+                daemon_state, kWindowsFactsAccess, &child, &entry.identity)) {
+          *denied = daemon_state && GetLastError() == ERROR_ACCESS_DENIED;
+          return false;
+        }
         CloseHandle(child);
         entries->push_back(std::move(entry));
       }
@@ -18580,7 +18775,8 @@ bool ServiceObservationRevalidateDirectories(
     ServiceStoreIdentity identity;
     if (!ServiceObservationNamedChild(
             current, components[index], true, root->roles,
-            expected[index].profile, &next, &identity) ||
+            expected[index].profile, ServiceExternalDaemonState(*root),
+            &next, &identity) ||
         !SameServiceStoreIdentity(identity, expected[index])) {
       if (next != INVALID_HANDLE_VALUE) CloseHandle(next);
       return false;
@@ -19496,11 +19692,14 @@ napi_value OpenServiceExternalRoot(
   bool opened_root = false;
   for (size_t index = 0; index < parts.components.size(); ++index) {
     const bool final = index + 1 == parts.components.size();
-    HANDLE next = OpenWindowsRelative(
-        current, parts.components[index],
-        final ? FILE_GENERIC_READ | READ_CONTROL
-              : kWindowsTraversalAccess | READ_CONTROL,
-        kFileOpen, VerifiedObjectType::Directory);
+    HANDLE next = final && external_profile == ServiceExternalProfile::SdkProfile
+        ? OpenWindowsDaemonObject(current, parts.components[index],
+              kWindowsFactsAccess, kWindowsFactsAccess, VerifiedObjectType::Directory)
+        : OpenWindowsRelative(
+              current, parts.components[index],
+              final ? FILE_GENERIC_READ | READ_CONTROL
+                    : kWindowsTraversalAccess | READ_CONTROL,
+              kFileOpen, VerifiedObjectType::Directory);
     if (next == INVALID_HANDLE_VALUE) {
       const DWORD error = GetLastError();
       if (!ServiceWindowsNotFound(error)) {
@@ -19673,6 +19872,14 @@ napi_value ReadServiceExternalObject(
         "unsupported");
     return nullptr;
   }
+  if (external_profile == ServiceExternalProfile::SdkProfile) {
+    // This folder holds credentials. Its identity is proved, its content is never read.
+    ServiceObservationError(
+        env, "SERVICE_UNSUPPORTED", "read_service_external_object",
+        "unsupported");
+    return nullptr;
+  }
+  const bool daemon_state = ServiceExternalDaemonState(*external_root);
   const bool directory_mode = mode == "directory";
   const bool facts_mode = mode == "facts";
   const bool bytes_mode = mode == "bytes";
@@ -19745,7 +19952,8 @@ napi_value ReadServiceExternalObject(
     ServiceStoreIdentity identity;
     if (!ServiceObservationNamedExternalChild(
             current, components[index], true, external_root->roles,
-            external_profile, &next, &identity)) {
+            external_profile, daemon_state, kWindowsFactsAccess | FILE_TRAVERSE,
+            &next, &identity)) {
       const DWORD error = GetLastError();
       if (!ServiceWindowsNotFound(error)) {
         ServiceObservationError(
@@ -19816,6 +20024,7 @@ napi_value ReadServiceExternalObject(
         ? current_identity : ServiceStoreIdentity{};
     if (!observe_external_root && !ServiceObservationNamedExternalChild(
             current, leaf, true, external_root->roles, external_profile,
+            daemon_state, kWindowsFactsAccess | FILE_LIST_DIRECTORY,
             &directory, &identity)) {
       const DWORD error = GetLastError();
       if (ServiceWindowsNotFound(error)) {
@@ -19874,6 +20083,7 @@ napi_value ReadServiceExternalObject(
     FILE_STANDARD_INFO before_standard{}, after_standard{};
     std::vector<ServiceObservationDirectoryEntry> first, second;
     bool output_limit = false;
+    bool denied = false;
     const bool before =
         GetFileInformationByHandleEx(
             directory, FileBasicInfo, &before_basic,
@@ -19883,18 +20093,25 @@ napi_value ReadServiceExternalObject(
             sizeof(before_standard)) &&
         !before_standard.DeletePending &&
         ServiceObservationDirectorySnapshot(
-            directory, external_root->roles, external_profile,
-            &first, &output_limit);
+            directory, external_root->roles, external_profile, daemon_state,
+            &first, &output_limit, &denied);
     if (!before && output_limit) {
       ServiceObservationError(
           env, "SERVICE_OUTPUT_LIMIT", "read_service_external_object",
           "limit");
       return nullptr;
     }
+    if (!before && denied) {
+      // Without the name of the child. Trying again does not help.
+      ServiceObservationError(
+          env, "SERVICE_ACCESS_DENIED", "read_service_external_object",
+          "access-denied");
+      return nullptr;
+    }
     const bool after = before &&
         ServiceObservationDirectorySnapshot(
-            directory, external_root->roles, external_profile,
-            &second, &output_limit) &&
+            directory, external_root->roles, external_profile, daemon_state,
+            &second, &output_limit, &denied) &&
         GetFileInformationByHandleEx(
             directory, FileBasicInfo, &after_basic,
             sizeof(after_basic)) &&
@@ -19905,7 +20122,8 @@ napi_value ReadServiceExternalObject(
     const bool stable = after &&
         CaptureServiceObservationIdentity(
             directory, external_root->roles,
-            identity.profile, &final_identity) &&
+            identity.profile, &final_identity,
+            daemon_state && !observe_external_root) &&
         SameServiceStoreIdentity(identity, final_identity) &&
         before_basic.CreationTime.QuadPart ==
             after_basic.CreationTime.QuadPart &&
@@ -19998,6 +20216,8 @@ napi_value ReadServiceExternalObject(
   ServiceStoreIdentity identity;
   if (!ServiceObservationNamedExternalChild(
           current, leaf, false, external_root->roles, external_profile,
+          daemon_state,
+          kWindowsFactsAccess | (facts_mode ? 0 : FILE_READ_DATA),
           &file, &identity)) {
     const DWORD error = GetLastError();
     if (ServiceWindowsNotFound(error)) {
@@ -20176,22 +20396,21 @@ napi_value ReadServiceExternalObject(
       !CaptureServiceObservationIdentity(
           file, external_root->roles,
           identity.profile,
-          &current_identity) ||
+          &current_identity, daemon_state) ||
       !SameServiceStoreIdentity(identity, current_identity)) {
     ServiceObservationError(
         env, "SERVICE_STALE", "read_service_external_object",
         "identity-changed", true);
     return nullptr;
   }
-  HANDLE named = OpenWindowsRelative(
-      current, wide_leaf, GENERIC_READ | READ_CONTROL,
-      kFileOpen, VerifiedObjectType::File);
+  HANDLE named = OpenServiceObservationChild(
+      current, leaf, false, daemon_state, kWindowsFactsAccess);
   ServiceStoreIdentity named_identity;
   const bool named_exact = named != INVALID_HANDLE_VALUE &&
       CaptureServiceObservationIdentity(
           named, external_root->roles,
           identity.profile,
-          &named_identity) &&
+          &named_identity, daemon_state) &&
       SameServiceStoreIdentity(identity, named_identity);
   if (named != INVALID_HANDLE_VALUE) CloseHandle(named);
   if (!named_exact ||
