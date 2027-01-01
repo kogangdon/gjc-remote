@@ -36,6 +36,7 @@ import {
   validateManagedMappingRecord,
   validateManagedChannelsV2,
 } from '@gjc-remote/shared/mapping-envelope';
+import { parseChannelMap } from '@gjc-remote/shared/bot-configuration.js';
 import { validateManualCleanup } from '@gjc-remote/shared/recovery-envelope';
 import * as recoveryEnvelope from '@gjc-remote/shared/recovery-envelope';
 import * as publicationEnvelope from '@gjc-remote/shared/publication-envelope';
@@ -1399,21 +1400,49 @@ async function inspectSdkInstallation(native, binding, sdk, budget, observations
   }
 }
 
+// Each of these objects makes the bot select the managed authority, whatever is in it. One that
+// does not admit the management account exists as well.
+function managedTrace(plain, observe, isAbsent) {
+  let found;
+  try { found = observe(); } catch (error) {
+    if (plain && error?.code === 'SERVICE_ACCESS_DENIED') refuse('managed-traces');
+    throw error;
+  }
+  if (plain && !isAbsent(found)) refuse('managed-traces');
+  return found;
+}
+
+// Returns whether the channels are a plain map. Such a map has no format marker, every release
+// reads it and the service never writes it, so no retained format is recorded for it.
 function inspectBotChannels(native, binding, observations, formats) {
   const absolutePath = binding.channelsConfig;
   const file = observeFile(native, {
     rootId: 'bot-channels-config', absolutePath, profile: 'config', component: 'bot',
     roles: binding.roles, required: true, maximum: SERVICE_COMPATIBILITY_LIMITS.jsonBytes,
   });
-  try { validateManagedChannelsV2(file.value); } catch { refuse('unsupported-channels-format'); }
-  recordFormat(formats, 'bot-mapping-reader', registeredFormat('bot-mapping-reader', file.value));
+  let routes = null;
+  try {
+    // No plain map can have one of these keys.
+    if (Object.hasOwn(file.value, 'managementStamp') || Object.hasOwn(file.value, 'version')) validateManagedChannelsV2(file.value);
+    else routes = Object.values(parseChannelMap(file.value));
+  } catch { refuse('unsupported-channels-format'); }
+  const plain = routes !== null;
+  if (plain) {
+    // The bot would log in and then end without naming the reason.
+    if (binding.plainHostIds === null) refuse('plain-channels-environment');
+    if (routes.some(({ hostId }) => !binding.plainHostIds.includes(hostId))) refuse('channel-host-unknown');
+  } else {
+    recordFormat(formats, 'bot-mapping-reader', registeredFormat('bot-mapping-reader', file.value));
+  }
   observations.push(file.observation);
+  const isAbsent = ({ kind }) => kind === 'absent';
   const parent = path.dirname(absolutePath);
   const historyPath = path.join(parent, `.${path.basename(absolutePath)}.managed-history.json`);
   const blockerPath = path.join(parent, `.${path.basename(absolutePath)}.genesis-bootstrap-blocker`);
   const opened = openRoot(native, parent, 'config', 'bot', binding.roles, true);
   try {
-    const history = externalObject(native, opened.handle, path.basename(historyPath), 'facts', 0);
+    const history = managedTrace(plain,
+      () => externalObject(native, opened.handle, path.basename(historyPath), 'facts', 0), isAbsent);
     if (history.kind === 'absent') {
       observations.push(rootObservation('bot-managed-history', 'config', historyPath, null,
         absenceFingerprint(history.absence), null, 0, 0));
@@ -1435,7 +1464,8 @@ function inspectBotChannels(native, binding, observations, formats) {
           history.identity, 'win32', 'service-bot-config-file'),
         payloadFingerprint: createHash('sha256').update(bytes.bytes).digest('hex') }), 1, 0));
     }
-    const blocker = externalObject(native, opened.handle, path.basename(blockerPath), 'facts', 0);
+    const blocker = managedTrace(plain,
+      () => externalObject(native, opened.handle, path.basename(blockerPath), 'facts', 0), isAbsent);
     if (blocker.kind === 'file') refuse('genesis-blocker-present');
     if (blocker.kind === 'directory') refuse('genesis-blocker-type');
     observations.push(rootObservation('bot-genesis-blocker', 'config', blockerPath, null,
@@ -1443,14 +1473,16 @@ function inspectBotChannels(native, binding, observations, formats) {
   } finally {
     try { native.close_service_handle(opened.handle); } catch { refuse('native-close'); }
   }
+  return plain;
 }
 
-function inspectBotRetained(native, binding, budget, observations, formats) {
+function inspectBotRetained(native, binding, plain, budget, observations, formats) {
   const rootPath = path.join(path.dirname(binding.channelsConfig), '.gjc-remote-control');
-  const result = observeDirectory(native, {
+  // An empty control directory counts as well, so a plain map needs its absence.
+  const result = managedTrace(plain, () => observeDirectory(native, {
     rootId: 'bot-control-state', absolutePath: rootPath, profile: 'retained-state',
     component: 'bot', roles: binding.roles, required: false, budget,
-  });
+  }), ({ rootIdentityFingerprint }) => rootIdentityFingerprint === null);
   observations.push(result.observation);
   if (result.items.length === 0) return;
   const byPath = new Map(result.items.map((item) => [item.path, item]));
@@ -1564,8 +1596,8 @@ async function observeScope(native, binding, nativeAuthority) {
   const catalog = validateCatalog(catalogFile.bytes, binding);
   let observedSdkContract = null;
   if (binding.component === 'bot') {
-    inspectBotChannels(native, binding, observations, sets);
-    inspectBotRetained(native, binding, budget, observations, sets);
+    const plain = inspectBotChannels(native, binding, observations, sets);
+    inspectBotRetained(native, binding, plain, budget, observations, sets);
   } else {
     observedSdkContract = await inspectDaemonScope(native, binding, catalog, budget, observations, sets);
   }
@@ -1578,7 +1610,7 @@ async function observeScope(native, binding, nativeAuthority) {
 
 function captureBinding(input, testOnly = false) {
   const fields = exactData(input, [
-    'candidate', 'component', 'serviceKey', 'roles', 'workingDirectory', 'channelsConfig',
+    'candidate', 'component', 'serviceKey', 'roles', 'workingDirectory', 'channelsConfig', 'plainHostIds',
   ]);
   if (!fields || !COMPONENTS.has(fields.component)) refuse('binding');
   try { validateServiceKey(fields.serviceKey, fields.component); } catch { refuse('service-key'); }
@@ -1594,6 +1626,10 @@ function captureBinding(input, testOnly = false) {
   const channelsConfig = fields.component === 'bot'
     ? windowsPath(fields.channelsConfig, 'channels-config')
     : fields.channelsConfig === null ? null : refuse('channels-config');
+  // The hosts that the bot knows with a plain channel map, or null if it cannot start with one.
+  const plainHostIds = fields.plainHostIds === null ? null : exactArray(fields.plainHostIds, 4096);
+  if (fields.plainHostIds !== null && (!plainHostIds || fields.component !== 'bot' ||
+      plainHostIds.some((hostId) => typeof hostId !== 'string'))) refuse('host-ids');
   try {
     validateApplicationDeploymentManifest(fields.candidate);
     if (fields.candidate.target.platform !== 'win32' || fields.candidate.target.architecture !== 'x64') refuse('candidate-target');
@@ -1603,7 +1639,7 @@ function captureBinding(input, testOnly = false) {
     refuse('candidate-provenance');
   }
   return Object.freeze({ candidate: fields.candidate, component: fields.component,
-    serviceKey: fields.serviceKey, roles, workingDirectory, channelsConfig });
+    serviceKey: fields.serviceKey, roles, workingDirectory, channelsConfig, plainHostIds });
 }
 
 function createObserver(native, binding, nativeAuthority = true) {

@@ -820,6 +820,13 @@ Before candidate start:
 2. predecessor readable formats contain all observed retained formats and all
    formats the candidate can write.
 
+A plain channel map has no format marker, is read by every release and is never
+written by the service, so it adds no retained format. On Windows it is accepted
+only without any trace of the management authority beside it and only with hosts
+that the bot configuration names. A configuration made by the management
+authority is refused: its access lists and several of its records do not pass the
+preflight yet.
+
 The SDK profile/auth/config/session domain remains opaque. Its fingerprint binds
 the exact SDK package version and integrity, config schema, and audited
 settings/model/auth/session source contracts. Current, candidate, predecessor,

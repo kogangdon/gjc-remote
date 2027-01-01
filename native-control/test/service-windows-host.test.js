@@ -240,6 +240,29 @@ test('bot install composes one Launch-bound service controller and plans trial a
   assert.deepEqual(h.calls, [['install', { expectedScopeFingerprint: hex('4') }]]);
 });
 
+test('the compatibility check gets the host IDs for a plain channel map and never a token', async () => {
+  for (const [env, expected, component = 'bot'] of [
+    ['HOST_TOKENS=host-a:secret-1,host-b:secret-2\n', ['host-a', 'host-b']],
+    ['HOST_TOKENS=host-a:secret-1\nGJC_MANAGEMENT_ROLE_BINDINGS=\n', ['host-a']],
+    ['DISCORD_TOKEN=secret\n', []],
+    ['HOST_TOKENS_FILE=C:\\secrets\\hosts\nHOST_TOKENS=\n', []],
+    // The bot ends at its start with each of these and a plain map.
+    ['HOST_TOKENS=host-a=secret-1\n', null],
+    ['HOST_TOKENS=host-a:secret-1\nHOST_TOKENS_FILE=C:\\secrets\\hosts\n', null],
+    ['HOST_TOKENS=host-a:secret-1\nGJC_MANAGEMENT_ROLE_BINDINGS={}\n', null],
+    ['HOST_ID=host-a\nBOT_WS_URL=ws://127.0.0.1:7711\nHOST_TOKENS=host-a:secret-1\n', null, 'daemon'],
+  ]) {
+    const h = harness({ component, env });
+    const operation = h.create();
+    // Such an environment does not stop the operation before the check.
+    await operation.effectiveConfigPreflight(context(h));
+    const options = operation.lifecycleOptions(context(h));
+    await options.compatibility({ operation: 'install', request: h.request, release: releaseFor(component), session: session(component === 'bot' ? 'bot' : daemonKey) });
+    assert.deepEqual(h.compatibility[0].plainHostIds, expected, env);
+    assert.equal(JSON.stringify({ ...h.compatibility[0], candidate: null }).includes('secret'), false);
+  }
+});
+
 test('opaque handoff handles remain session-owned and are not forwarded as Windows service controller authority', async () => {
   const h = harness();
   const operation = h.create();

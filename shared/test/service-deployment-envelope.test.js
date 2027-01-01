@@ -633,6 +633,8 @@ test("only the SDK profile root of a Windows daemon is observed without a listin
     assert.throws(() => verify({ ...profile, ...change }), /root observation fields/);
   }
   assert.throws(() => verify(profile, "bot"), /root observation fields/);
+  // A bot with a plain channel map has no retained format and no control state.
+  assert.equal(verify({ ...profile, rootId: "bot-control-state", rootIdentityFingerprint: null, absenceFingerprint: hex("d") }, "bot"), windows);
   // Linux lists its profile root as before.
   const linux = applicationManifest({ deploymentCompatibility: compatibility({
     sdkFingerprint: sdk.sdkExternalStateContractFingerprint }) }).manifest;

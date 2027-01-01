@@ -46,7 +46,11 @@ roll it back with an ordinary text editor.
 `bot/channels.example.json` is retained only for the isolated legacy/local
 quick start. A legacy route maps one channel to exact `{hostId, workDir}` and
 does not become managed authority. Do not use that shortcut for a production
-deployment or after managed authority history exists.
+deployment or after managed authority history exists. The first of these two
+rules does not hold for the bot services: their install checks accept only a
+plain map so far, and only without any managed authority history. See
+[Windows](platforms/windows.md#channel-map-of-the-bot-service) and
+[Linux](platforms/linux.md#bot-service).
 
 `CHANNELS_CONFIG`, when set, must be an absolute path to the externally
 preprovisioned `channels.json`; it is not a release-relative path. The
