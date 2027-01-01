@@ -133,6 +133,7 @@ function binding(candidate = candidateManifest()) {
     roles,
     workingDirectory: 'C:\\service',
     channelsConfig: 'C:\\service\\channels.json',
+    plainHostIds: null,
   };
 }
 
@@ -156,6 +157,7 @@ function daemonBinding(candidate = candidateManifest()) {
     roles,
     workingDirectory: 'C:\\service',
     channelsConfig: null,
+    plainHostIds: null,
   };
 }
 
@@ -725,6 +727,98 @@ test('fake native observations cannot mint a first-install evidence receipt', as
     { code: 'SERVICE_COMPATIBILITY_RECEIPT_PROVENANCE', writes: 0 });
   await assert.rejects(() => observer.assertUpdate({ current: {} }), { code: 'SERVICE_COMPATIBILITY_BINDING', writes: 0 });
   assert.equal(closeCount, 4, 'update does not re-open native roots');
+});
+
+const PLAIN_CHANNELS = '{"_comment":"text","123":{"hostId":"host-a","workDir":"C:\\\\work"}}';
+const [HISTORY, BLOCKER, CONTROL] = ['.channels.json.managed-history.json', '.channels.json.genesis-bootstrap-blocker', '.gjc-remote-control'];
+
+// A bot whose channels.json has this text. A trace is a kind of object, or the code of a native error.
+function plainBot({ channels = PLAIN_CHANNELS, plainHostIds = ['host-a'], traces = {} } = {}) {
+  const model = { channels, open: 0 };
+  const config = nativeIdentity('service-bot-config-directory');
+  const scope = { schemaVersion: 1, kind: 'windows-service-state-scope', serviceKey: 'bot',
+    rolesFingerprint: serviceRolesFingerprint(roles, 'win32'), workDirs: [], nativeWorkspaceRoots: [], sdk: null };
+  const catalog = JSON.stringify({ ...scope, scopeFingerprint: canonicalJsonHash(scope) });
+  const absence = (name) => ({ parentIdentity: config, missingSegments: [name] });
+  const object = (kind, identity, bytes = null) => ({ kind, identity, absence: null, bytes, entries: kind === 'directory' ? [] : null, writes: 0 });
+  const file = (id, text) => object('file', nativeIdentity('service-bot-config-file', id.padStart(32, '0')), text === undefined ? null : Buffer.from(text));
+  const trace = (name) => {
+    if (/^SERVICE_/.test(traces[name])) throw Object.assign(new Error('refused'), { code: traces[name], writes: 0 });
+    return traces[name];
+  };
+  const native = {
+    open_service_external_root(absolutePath, profile) {
+      const control = absolutePath === `C:\\service\\${CONTROL}` && profile === 'retained-state';
+      assert.ok(control || (absolutePath === 'C:\\service' && profile === 'config'), absolutePath);
+      const present = !control || trace(CONTROL) !== undefined;
+      model.open += 1;
+      return { handle: { control }, profile, absolutePath, writes: 0, absence: present ? null : absence(CONTROL),
+        rootIdentity: !present ? null : control ? nativeIdentity('service-bot-retained-directory', '9'.padStart(32, '0'), roles.bot.value) : config };
+    },
+    read_service_external_object({ control }, name, mode) {
+      if (control) return object('directory', nativeIdentity('service-bot-retained-directory', '9'.padStart(32, '0'), roles.bot.value));
+      if (name === 'service-authority.json') return file('2', catalog);
+      if (name === 'channels.json') return file('3', model.channels);
+      assert.ok([HISTORY, BLOCKER].includes(name) && mode === 'facts', name);
+      const kind = trace(name);
+      return kind === undefined ? { ...object('absent', null), absence: absence(name) } : kind === 'directory' ? object(kind, config) : file('4');
+    },
+    close_service_handle() { model.open -= 1; return { writes: 0 }; },
+  };
+  return { model, observer: createServiceCompatibilityObserverForTest({ binding: { ...binding(), plainHostIds }, native }) };
+}
+
+// The test observer never gets a receipt, so an accepted scope ends with the last code and can be observed again.
+const ACCEPTED = 'SERVICE_COMPATIBILITY_RECEIPT_PROVENANCE';
+const refusedPlainBot = async (options, reason, label) => {
+  const { model, observer } = plainBot(options);
+  await assert.rejects(() => observer.assertFirstInstall(), { code: reason.startsWith('SERVICE_') ? reason : `SERVICE_COMPATIBILITY_${reason}`, writes: 0 }, label);
+  assert.equal(model.open, 0, label);
+};
+
+test('a plain channel map without managed traces is accepted for install and update', async () => {
+  for (const options of [{}, { channels: '{"123":{"hostId":"host-a","workDir":"/srv/work"}}', plainHostIds: ['host-b', 'host-a'] }, { channels: '{}', plainHostIds: [] }]) {
+    const { model, observer } = plainBot(options);
+    await assert.rejects(() => observer.assertFirstInstall(), { code: ACCEPTED, writes: 0 });
+    await assert.rejects(() => observer.assertUpdate({ current: {}, expectedScopeFingerprint: hex('a') }), { code: ACCEPTED, writes: 0 });
+    assert.equal(await observer.revalidate(), true);
+    model.channels = '{"_comment":"changed"}';
+    await assert.rejects(() => observer.revalidate(), { code: 'SERVICE_COMPATIBILITY_SCOPE_DRIFT', writes: 0 });
+    assert.equal(model.open, 0);
+  }
+});
+
+test('a plain channel map is refused after any trace of a managed configuration', async () => {
+  for (const name of [HISTORY, BLOCKER, CONTROL]) {
+    // Also an empty directory, and an object that does not admit the management account.
+    for (const kind of [name === CONTROL ? 'directory' : 'file', 'directory', 'SERVICE_ACCESS_DENIED']) {
+      await refusedPlainBot({ traces: { [name]: kind } }, 'MANAGED_TRACES', `${name} ${kind}`);
+    }
+    await refusedPlainBot({ traces: { [name]: 'SERVICE_STALE' } }, 'SERVICE_STALE', name);
+  }
+});
+
+test('a managed file keeps the codes of its own checks next to the same objects', async () => {
+  const channels = JSON.stringify(createGenesisEmptyChannels({ tokenConfigGeneration: 1, tokenConfigHostSetFingerprint: hex('b'), fenceGeneration: 1 }));
+  // The hosts and the environment are rules for a plain map only.
+  const { observer } = plainBot({ channels, plainHostIds: null });
+  await assert.rejects(() => observer.assertFirstInstall(), { code: ACCEPTED, writes: 0 });
+  await refusedPlainBot({ channels, traces: { [BLOCKER]: 'file' } }, 'GENESIS_BLOCKER_PRESENT');
+  await refusedPlainBot({ channels, traces: { [BLOCKER]: 'directory' } }, 'GENESIS_BLOCKER_TYPE');
+  await refusedPlainBot({ channels, traces: { [HISTORY]: 'directory' } }, 'MANAGED_HISTORY_TYPE');
+  for (const name of [HISTORY, BLOCKER, CONTROL]) await refusedPlainBot({ channels, traces: { [name]: 'SERVICE_ACCESS_DENIED' } }, 'SERVICE_ACCESS_DENIED', name);
+});
+
+test('a plain channel map has to fit the parser and the hosts of the bot', async () => {
+  const route = (fields) => JSON.stringify({ 123: { hostId: 'host-a', workDir: 'C:\\work', ...fields } });
+  for (const channels of ['null', '[]', '"text"', '{"version":1}', '{"managementStamp":"x"}', '{"name":{}}', '{"_comment":1}',
+    route({ workDir: 'work' }), route({ hostId: ' ' }), route({ extra: true })]) {
+    await refusedPlainBot({ channels }, 'UNSUPPORTED_CHANNELS_FORMAT', channels);
+  }
+  for (const channels of ['{"123":{},"123":{}}', `\ufeff${PLAIN_CHANNELS}`, '{']) await refusedPlainBot({ channels }, 'DECLARED_FILE_JSON', channels);
+  for (const plainHostIds of [[], ['host-b'], ['HOST-A']]) await refusedPlainBot({ plainHostIds }, 'CHANNEL_HOST_UNKNOWN', plainHostIds.join());
+  await refusedPlainBot({ plainHostIds: null }, 'PLAIN_CHANNELS_ENVIRONMENT');
+  for (const plainHostIds of ['host-a', [1]]) assert.throws(() => plainBot({ plainHostIds }), { code: 'SERVICE_COMPATIBILITY_HOST_IDS' });
 });
 
 function linuxPathInput(patch = {}) {

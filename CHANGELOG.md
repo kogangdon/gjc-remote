@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Windows command can read the session files that the daemon has created. Before, an
   install or update over existing sessions was refused. Files in the `local` folder of a
   session are no longer taken for transcripts.
+- The Windows install check accepts a bot with a plain `channels.json`. Before, no channel
+  configuration passed it. Routes to hosts that `HOST_TOKENS` does not have are refused. A
+  configuration of the management command still cannot be installed.
 - Bot and daemon can be installed on the same Windows host from the same release.
 - Native fixes for the service update: restart actions can be cleared, and a
   corrected clock no longer looks like a restart of the computer. Both need a new native build.

@@ -16,6 +16,7 @@ import {
   serviceEffectiveConfigFingerprint,
   validateServiceDotenvEntries,
 } from './service-bootstrap-policy.js';
+import { parseHostTokens } from '@gjc-remote/shared/bot-configuration.js';
 import { serviceDaemonTargetFingerprint } from '@gjc-remote/shared/service-startup-observation';
 import {
   SERVICE_MUTATION_OPERATIONS,
@@ -133,6 +134,17 @@ function readProtectedFile(native, directory, leaf, maximum, operation) {
 
 function windowsJoin(root, relative) { return `${root}\\${relative.replaceAll('/', '\\')}`; }
 
+// The hosts that a bot with a plain channel map knows: their IDs, never a token. Null if it cannot
+// start with such a map. Only the compatibility check refuses; status and uninstall do not need it.
+function plainHostIdsOf(entries) {
+  const values = new Map(entries);
+  const tokens = values.get('HOST_TOKENS') ?? '';
+  if ((values.get('GJC_MANAGEMENT_ROLE_BINDINGS') ?? '').trim() !== '') return null;
+  // The bot takes one of the two sources and refuses both together.
+  if (tokens !== '' && (values.get('HOST_TOKENS_FILE') ?? '') !== '') return null;
+  try { return Object.freeze([...parseHostTokens(tokens).keys()]); } catch { return null; }
+}
+
 // Captures the protected host authority for one configuration. Nothing here
 // is caller supplied beyond the lifecycle-validated configuration record.
 function captureAuthority(dependencies, native, { component, serviceKey, roles, configuration }, operation) {
@@ -217,6 +229,7 @@ function captureAuthority(dependencies, native, { component, serviceKey, roles, 
     effectiveConfigFingerprint,
     configSourceIdentityFingerprint: env.fileIdentityFingerprint,
     expectedState,
+    plainHostIds: component === 'bot' ? plainHostIdsOf(entries) : null,
     runtimeConfig,
     scopeFingerprint: scope.scopeFingerprint,
     sdkProfilePath: scope.sdkProfileRoot,
@@ -456,14 +469,15 @@ export function createWindowsHostOperationFactory(dependencyValues) {
         // Recovery passes the recover request; the service controller (created first)
         // already bound the authenticated recovery configuration.
         const configuration = authority?.value.configuration ?? retainedConfiguration(session, request);
+        const captured = authority?.value ?? authorityFor(configuration, serviceKeyOf(session));
         if (compatibilityObserver === null) {
           compatibilityObserver = dependencies.createCompatibilityObserver({
             candidate: release.manifest, component: bound.component, serviceKey: serviceKeyOf(session),
             roles: bound.roles, workingDirectory: configuration.workingDirectory,
             channelsConfig: bound.component === 'bot' ? configuration.channelsConfig : null,
+            plainHostIds: captured.plainHostIds,
           });
         }
-        const captured = authority?.value ?? authorityFor(configuration, serviceKeyOf(session));
         const expected = { expectedScopeFingerprint: captured.scopeFingerprint };
         if (operation === 'install') return compatibilityObserver.assertFirstInstall(expected);
         // Update: `old` is the fingerprint-only old proof; authenticate the

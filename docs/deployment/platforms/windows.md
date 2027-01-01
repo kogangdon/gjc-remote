@@ -347,6 +347,9 @@ and stopped there with a stand-in daemon and without the startup guard.
   brings the same `shawl.exe`, so the other component cannot be installed before that.
 - An install that ended before the new service got its ownership marker is refused by
   `recover`. Remove that service by hand, then run `recover`.
+- **The install check accepts a bot with a plain `channels.json` only.** A configuration that
+  the management command has made is refused. See
+  [Channel map of the bot service](#channel-map-of-the-bot-service).
 - The daemon needs the [Visual C++ runtime](../daemon.md). Without it the service runs, but the
   SDK cannot create a session.
 - **The real daemon has not created a session as a service yet.** In the guest a stand-in with
@@ -558,6 +561,8 @@ producer never creates, copies, or relaxes them:
   variables before the install.
 - `<workingDirectory>\service-authority.json`: the declared service-scope
   catalog (daemon: with the service SDK profile root, or `null` for management only).
+- Bot only: `channels.json`, a plain channel map in a protected folder, see
+  [below](#channel-map-of-the-bot-service).
 - Daemon with an SDK profile root: that folder, private to the daemon account, see
   [below](#sdk-profile-root-of-the-daemon).
 - Daemon only: `<workingDirectory>\runtime-config\.bunfig.toml`, one
@@ -595,6 +600,74 @@ by an update, so a changed `.env`, runtime or scope catalog refuses it. Bot read
 login + the exact configured connected-host set/count. Daemon readiness is the
 current exact-target accepted registration. Provider and workspace health
 stay `unknown`.
+
+### Channel map of the bot service
+
+The install check accepts only a plain map, as in `bot/channels.example.json`. Install and update
+refuse it if any of these objects is next to it, even an empty one: `.gjc-remote-control`,
+`.channels.json.managed-history.json` or `.channels.json.genesis-bootstrap-blocker`. The bot
+would then not use the plain map (`SERVICE_COMPATIBILITY_MANAGED_TRACES`).
+
+Every `hostId` in the map must be in `HOST_TOKENS` in the `.env` of the bot, in the form
+`host:token,host:token`. Leave `HOST_TOKENS_FILE` and `GJC_MANAGEMENT_ROLE_BINDINGS` empty, also
+in the variables of the computer and of the service account. The check reads only the `.env`.
+
+| Code | Cause |
+|---|---|
+| `SERVICE_INVALID` | Among others: `channels.json` is missing, or its owner or access list differs |
+| `SERVICE_ACCESS_DENIED` | Among others: the owner or access list of the folder differs |
+| `SERVICE_COMPATIBILITY_CHANNEL_HOST_UNKNOWN` | A route names a host that `HOST_TOKENS` does not have |
+| `SERVICE_COMPATIBILITY_PLAIN_CHANNELS_ENVIRONMENT` | `HOST_TOKENS` has another form or is set together with `HOST_TOKENS_FILE`, or `GJC_MANAGEMENT_ROLE_BINDINGS` is set |
+| `SERVICE_COMPATIBILITY_UNSUPPORTED_CHANNELS_FORMAT` | The map has another key, or a `workDir` is not absolute |
+| `SERVICE_COMPATIBILITY_DECLARED_FILE_JSON` | No strict JSON: a duplicate key, a byte order mark, a control character |
+
+The folder and the file belong to the management account and have exactly these access lists.
+Run this in an elevated Windows PowerShell 5.1, with the account names of the host. It keeps an
+existing map:
+
+```powershell
+$folder = 'C:\gjc\bot-config'
+$sid = { param($name) ([Security.Principal.NTAccount]$name).Translate([Security.Principal.SecurityIdentifier]).Value }
+$management = & $sid 'gjc-management'
+$bot = & $sid 'gjc-bot-svc'
+$recovery = & $sid 'gjc-recovery'
+New-Item -ItemType Directory -Force -Path $folder | Out-Null
+$file = "$folder\channels.json"
+if (-not (Test-Path -LiteralPath $file)) { [IO.File]::WriteAllText($file, '{}') }
+icacls.exe $folder /setowner "*$management"
+icacls.exe $file /setowner "*$management"
+$acl = New-Object Security.AccessControl.FileSecurity
+$acl.SetSecurityDescriptorSddlForm("D:P(A;;0x12019f;;;$management)(A;;0x120089;;;$bot)(A;;0x120089;;;$recovery)(A;;0x120089;;;SY)", 'Access')
+[IO.File]::SetAccessControl($file, $acl)
+$acl = New-Object Security.AccessControl.DirectorySecurity
+$acl.SetSecurityDescriptorSddlForm("D:P(A;;0x1201ff;;;$management)(A;;0x1200a9;;;$bot)(A;;0x1200a9;;;$recovery)(A;;0x1200a9;;;SY)", 'Access')
+[IO.Directory]::SetAccessControl($folder, $acl)
+```
+
+To repair a changed owner or access list, set `$folder` and `$file`, run these commands, and then
+all commands above again. Leave out the last two if the file is missing.
+
+```powershell
+takeown.exe /f $folder
+icacls.exe $folder /inheritance:r /grant:r '*S-1-5-32-544:F'
+takeown.exe /f $file
+icacls.exe $file /inheritance:r /grant:r '*S-1-5-32-544:F'
+```
+
+Edit the file in place as the management account and save it as UTF-8 without a byte order mark.
+Do not replace it: a new file gets another access list, and a running bot that looks at that
+moment stops taking prompts until it is restarted.
+
+The same rules hold for every later edit, but nothing checks it. With an unknown host, a relative
+`workDir` or a byte order mark the bot takes no prompt in any channel until the file is right
+again, and a bot that starts with such a file ends and is started again and again. The `.env`
+cannot be changed after the install, so a new route can only use a host that is already in
+`HOST_TOKENS`.
+
+Changed routes do not stop `status`, `rollback`, `recover` or `uninstall`. Correct a wrong map
+before a `rollback`: it is not checked there, and the older release reads the same file. A
+changed owner or access list of the file, or a missing file, stops `update` and `rollback`, and
+`recover` if it has to configure the old service again. A changed folder stops only `update`.
 
 ### SDK profile root of the daemon
 
