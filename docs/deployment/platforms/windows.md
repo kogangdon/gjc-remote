@@ -350,6 +350,30 @@ and stopped there with a stand-in daemon and without the startup guard.
 - **The install check accepts a bot with a plain `channels.json` only.** A configuration that
   the management command has made is refused. See
   [Channel map of the bot service](#channel-map-of-the-bot-service).
+- **Create an empty, protected `node_modules` folder in the root of every drive that holds a
+  release or a workspace.** Node and Bun look for a missing package in every parent folder, and
+  with the default access list of `C:\` any signed-in account can create `C:\node_modules`. A
+  release built after `v0.4.0-rc.16` contains a closed package for every missing package that its
+  own code names, so that lookup ends inside the release. Not covered are names that are made at
+  run time, a missing file of an installed package, and the code of a workspace or of an operator
+  extension, which looks in its own parent folders. For these the folder stops the lookup in the
+  root only, so no other account may be able to write in the other parent folders of a workspace
+  or an extension. A new folder in the root lets signed-in accounts change it, so set its access
+  list. Run this in an elevated Windows PowerShell 5.1, for each drive with its own letter:
+
+  ```powershell
+  & {
+    $ErrorActionPreference = 'Stop'
+    $folder = 'C:\node_modules'
+    if (Test-Path -LiteralPath $folder) { throw "$folder exists. Find out who made it." }
+    New-Item -ItemType Directory -Path $folder | Out-Null
+    icacls.exe $folder /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
+    icacls.exe $folder /setowner '*S-1-5-32-544'
+  }
+  ```
+
+  With this folder npm can take the root of the drive for a project. In a new folder without a
+  `package.json`, run `npm init` before `npm install`.
 - The daemon needs the [Visual C++ runtime](../daemon.md). Without it the service runs, but the
   SDK cannot create a session.
 - **The real daemon has not created a session as a service yet.** In the guest a stand-in with

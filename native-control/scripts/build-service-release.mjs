@@ -12,6 +12,7 @@ import {
   rm,
   stat,
 } from 'node:fs/promises';
+import { isBuiltin } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,6 +49,7 @@ import {
   SDK_EXTERNAL_STATE_REQUIREMENTS,
 } from '../src/service-sdk-contract.js';
 import {
+  closedPackageBytes,
   collectBunPackageClosure,
   bunPackageRootForPath,
   parseBunProductionLock as parseProductionLock,
@@ -913,6 +915,79 @@ async function buildProductionClosure({ materialRoot, lock, contract, platform, 
   return { nodes };
 }
 
+const SCRIPT_FILE = /\.[cm]?[jt]sx?$/i;
+const DECLARATION_FILE = /\.d\.[cm]?ts$/i;
+// Literal names only, also in comments and texts: a name too much does no harm.
+const PACKAGE_LOOKUP = /(?:\bimport\.meta\.resolve(?:Sync)?\s*\(|\bimport\s*\(?|\bfrom|[rR]equire(?:_|\d+)?(?:\([^()"'`]*\))?(?:\s*\.\s*resolve)?\s*\()\s*(?:\/\*[^*]*\*\/\s*)?(["'`])([^"'`\\\n]+)\1/g;
+const PACKAGE_NAME = /^(?:@[A-Za-z0-9][\w.-]*\/)?[A-Za-z0-9][\w.-]*(?=\/|$)/;
+
+/** The packages that a script looks up by a literal name. */
+export function lookedUpPackages(text) {
+  const names = new Set();
+  for (const [, , specifier] of text.matchAll(PACKAGE_LOOKUP)) {
+    const name = PACKAGE_NAME.exec(specifier)?.[0];
+    // `punycode/` is no builtin module, so it is looked up like any other package.
+    if (name !== undefined && specifier !== 'bun' && !isBuiltin(specifier)) names.add(name);
+  }
+  return names;
+}
+
+/**
+ * The packages that code of a release looks up and the release does not contain. `dependencies` are
+ * declared ones as pairs of a package root and a name. Windows compares file names without their case.
+ */
+export async function closedPackageNames({ paths, dependencies, read }) {
+  const files = [...paths];
+  const roots = new Set(files.filter((path) => path.endsWith('/package.json'))
+    .map((path) => path.slice(0, -'/package.json'.length).toLowerCase()));
+  const names = new Set();
+  const lookUp = (directory, value) => {
+    const name = value.toLowerCase();
+    // No package can have this name, and its path would not be read as a package root.
+    if (name.split('/').at(-1) === 'node_modules') return;
+    for (let at = directory.toLowerCase(); ; at = at.slice(0, Math.max(0, at.lastIndexOf('/')))) {
+      if (roots.has(`${at === '' ? '' : `${at}/`}node_modules/${name}`)) return;
+      if (at === '') break;
+    }
+    // No release can hold such a path, for example a device name of Windows.
+    try { assertBundlePath(`node_modules/${name}/package.json`, 'win32'); } catch { return; }
+    names.add(name);
+  };
+  for (const [root, name] of dependencies) lookUp(root, name);
+  for (const path of files) {
+    if (!SCRIPT_FILE.test(path) || DECLARATION_FILE.test(path)) continue;
+    const text = Buffer.from(await read(path)).toString('latin1');
+    for (const name of lookedUpPackages(text)) lookUp(path.slice(0, Math.max(0, path.lastIndexOf('/'))), name);
+  }
+  return [...names].sort(comparePath);
+}
+
+async function addClosedPackages({ specs, nodes, directory, addSpec }) {
+  const names = await closedPackageNames({
+    paths: specs.keys(),
+    dependencies: [...nodes.values()].flatMap(({ root, lockMetadata }) =>
+      ['optionalDependencies', 'peerDependencies'].flatMap((field) =>
+        Object.keys(lockMetadata[field] ?? {}).map((name) => [root, name]))),
+    read: (path) => readRegularBytes(specs.get(path).source, specs.get(path).size, CODES.closure),
+  });
+  await mkdir(directory, { mode: 0o700 });
+  for (const [index, name] of names.entries()) {
+    const bytes = closedPackageBytes(name);
+    const source = join(directory, `${index}.json`);
+    await writeExclusive(source, bytes);
+    addSpec({
+      path: `node_modules/${name}/package.json`,
+      source,
+      size: bytes.length,
+      sha256: hashBytes(bytes),
+      executablePolicy: 'forbidden',
+      ownerKey: `closed:${name}`,
+      packageRelativePath: 'package.json',
+    });
+  }
+  return names;
+}
+
 async function sdkContractFor({ nodes, recordsByOwner, contract, readRecordBytes }) {
   const daemon = nodes.get('workspace:daemon');
   const sdkEdge = daemon?.edges.find((edge) => edge.name === contract.sdk.packageName && edge.kind === 'dependency');
@@ -1310,11 +1385,11 @@ async function buildArchiveClosure({ inspection, packageBytesByRoot, lock, contr
   } catch (error) {
     fail(error?.code === 'SERVICE_PRODUCTION_LOCK_INVALID' ? CODES.lock : CODES.closure);
   }
-  const { nodes, admittedRoots } = closure;
+  const { nodes, closedRoots } = closure;
   const recordsByOwner = new Map([...nodes.values()].map((node) =>
     [node.key, archiveOwnRecords(inspection, node.root)]));
-  for (const root of packageBytesByRoot.keys()) if (!admittedRoots.has(root)) fail(CODES.closure);
-  const ownedPaths = new Set(['package.json', 'bun.lock']);
+  // A closed package is its manifest only. Any other file in it has no owner.
+  const ownedPaths = new Set(['package.json', 'bun.lock', ...[...closedRoots].map((root) => `${root}/package.json`)]);
   for (const records of recordsByOwner.values()) {
     for (const record of records) {
       if (ownedPaths.has(record.path)) fail(CODES.closure);
@@ -1820,6 +1895,10 @@ export async function buildUnsignedServiceRelease(input) {
       materialRoot, lock, contract, platform: input.platform, architecture: input.architecture,
       sourceRecords, addSpec,
     });
+    // On Linux only root can write in the folders above a release.
+    const closedPackages = input.platform === 'win32'
+      ? await addClosedPackages({ specs, nodes: closure.nodes, directory: join(scratch, 'closed'), addSpec })
+      : [];
     const materialized = await materializePayload({ payloadRoot, specs, platform: input.platform });
     const sdk = await sdkContractFor({
       nodes: closure.nodes,
@@ -1919,6 +1998,7 @@ export async function buildUnsignedServiceRelease(input) {
       sdkExternalStateContract: sdk.sdkContract,
       sdkClosureFingerprint: sdk.closureFingerprint,
       sdkClosurePackageCount: sdk.packageCount,
+      closedPackages,
       nativeManifestFingerprint: native.receipt.manifestFingerprint,
       nativeAddonSha256: native.receipt.addonSha256,
       source: { repository: contract.repository, tag: contract.releaseTag, commit: git.commit, tree: git.tree, bunLockSha256: lock.sha256 },

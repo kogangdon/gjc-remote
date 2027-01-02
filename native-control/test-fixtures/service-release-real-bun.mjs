@@ -79,6 +79,7 @@ const BUILD_RECEIPT_KEYS = Object.freeze([
   'sdkExternalStateContract',
   'sdkClosureFingerprint',
   'sdkClosurePackageCount',
+  'closedPackages',
   'nativeManifestFingerprint',
   'nativeAddonSha256',
   'source',

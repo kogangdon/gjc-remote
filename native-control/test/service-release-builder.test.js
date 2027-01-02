@@ -25,6 +25,8 @@ import { DEPLOYMENT_FORMAT_REGISTRY } from '@gjc-remote/shared/deployment-format
 import { canonicalJsonBytes, parseCanonicalJsonBytes } from '@gjc-remote/shared/strict-json';
 import { applicationDeploymentManifestFingerprint, buildBundleInventory } from '@gjc-remote/shared/deployment-envelope';
 import { capabilities, capabilitySignatures, contractRevision } from '../src/capabilities.js';
+import { deriveSdkSubject } from '../src/service-compatibility.js';
+import { closedPackageBytes } from '../src/service-production-closure.js';
 import { consumeApplicationArchive, inspectApplicationArchive } from '../src/service-archive.js';
 import { parseBunProductionLock as parseSharedBunProductionLock } from '../src/service-production-closure.js';
 import { createPinnedDeploymentInstallation } from '../test-fixtures/pinned-deployment-installation.mjs';
@@ -445,6 +447,7 @@ function materializeModeledProduction(cwd, {
   caseNativeAlias = false,
   caseOnlyRootAlias = false,
   consumerVersion = '1.0.0',
+  consumerScript = null,
   dependencyCredentials = false,
   debugSynthesis = false,
   omitConsumer = false,
@@ -503,6 +506,7 @@ function materializeModeledProduction(cwd, {
       write(join(consumer, 'lib/plain.js'), 'export const plain = true;\n', 0o644);
     }
     write(join(consumer, 'index.js'), 'export const consumer = true;\n');
+    if (consumerScript !== null) write(join(consumer, 'lib/lookup.js'), consumerScript);
     write(join(consumer, 'resources/complete.dat'), 'consumer complete production resource\n');
     write(join(consumer, LONG_UTF8_RESOURCE), 'portable long UTF-8 path\n');
     if (dependencyCredentials) {
@@ -777,7 +781,9 @@ test('release contract is closed and Bun JSONC parsing rejects every error and d
       Object.keys(fixture.installation.releaseBuilder).sort(),
       [
         'buildUnsignedServiceRelease',
+        'closedPackageNames',
         'loadServiceReleaseContract',
+        'lookedUpPackages',
         'matchesLinuxFirstInstallRelease',
         'parseBunProductionLock',
         'runServiceReleaseCli',
@@ -1402,11 +1408,12 @@ test('lock-synthesized peer metadata is authoritative and cross-checked', async 
       inspection.files.some((record) => record.path === 'node_modules/fixture-debug/index.js'),
       true,
     );
-    assert.equal(
-      inspection.files.some((record) => record.path.startsWith('node_modules/fixture-peer-optional/')),
-      false,
-      'absent optional peers remain absent without failing the build',
+    // The absent optional peer does not fail the build. A win32 release closes its name.
+    assert.deepEqual(
+      inspection.files.map(({ path }) => path).filter((path) => path.startsWith('node_modules/fixture-peer-optional/')),
+      POSITIVE_PLATFORM === 'win32' ? ['node_modules/fixture-peer-optional/package.json'] : [],
     );
+    assert.equal(built.closedPackages.includes('fixture-peer-optional'), POSITIVE_PLATFORM === 'win32');
     const verification = await fixture.installation.releaseBuilder.verifyUnsignedServiceRelease({
       candidateDirectory: input.outputDirectory,
     });
@@ -2243,9 +2250,11 @@ test('modeled closure binds non-root SDK bytes and excludes a non-applicable opt
     },
     nonApplicableTargetModels,
   );
+  assert.equal(nonApplicable.paths.has('node_modules/fixture-target/target.js'), false);
+  // Only a win32 release closes the name of an absent package.
   assert.equal(
     nonApplicable.paths.has('node_modules/fixture-target/package.json'),
-    false,
+    POSITIVE_PLATFORM === 'win32',
   );
   assert.equal(
     nonApplicable.paths.has('node_modules/fixture-sdk-leaf/resource.txt'),
@@ -2259,11 +2268,12 @@ test('modeled closure binds non-root SDK bytes and excludes a non-applicable opt
     optionalPeerModels,
   );
   assert.equal(optionalPeerAbsent.receipt.sdkClosurePackageCount, 2);
+  assert.equal(optionalPeerAbsent.paths.has('node_modules/fixture-optional-peer/resource.txt'), false);
   assert.equal(
     optionalPeerAbsent.paths.has(
       'node_modules/fixture-optional-peer/package.json',
     ),
-    false,
+    POSITIVE_PLATFORM === 'win32',
   );
   const optionalPeerPresent = await buildModeled(
     'optional-peer-present',
@@ -2445,9 +2455,10 @@ async function signedUpdateBundle(root, installation, base, payload, {
     manifest.windowsServiceBootstrap = installation.releaseBuilder.windowsServiceBootstrapMetadata(inventory.payloadEntries);
   }
   Object.assign(manifest.inventory, {
-    byteLength: inventoryBytes.length, sha256: sha256(inventoryBytes),
+    byteLength: inventoryBytes.length, sha256: sha256(inventoryBytes), payloadEntryCount: inventory.payloadEntryCount,
     unpackedPayloadBytes: inventory.unpackedPayloadBytes, treeFingerprint: inventory.treeFingerprint,
   });
+  manifest.archive.entryCount = inventory.payloadEntryCount + 1;
   manifest.archive.name = base.archive.name.replace(base.releaseVersion, releaseVersion);
   mkdirSync(directory);
   const file = join(directory, manifest.archive.name);
@@ -2651,7 +2662,7 @@ async function buildModePolicies(t, platform, architecture, boundaryOptions = {}
     const source = createSourceRepository(root, fixture.installation, { models, lockBytes: bunLock(models) });
     const native = createNativeInputs(root, fixture.installation, source.models.native, { platform, architecture });
     const input = await inputFor(root, source.source, native, 'candidate-mode', { platform, architecture });
-    await fixture.installation.releaseBuilder.buildUnsignedServiceRelease(input);
+    const receipt = await fixture.installation.releaseBuilder.buildUnsignedServiceRelease(input);
     const manifest = parseCanonicalJsonBytes(
       readFileSync(join(input.outputDirectory, `gjc-remote-service-${platform}-${architecture}.manifest.json`)),
       { maxBytes: 1024 * 1024, maxDepth: 32, maxNodes: 10_000 },
@@ -2659,6 +2670,9 @@ async function buildModePolicies(t, platform, architecture, boundaryOptions = {}
     const payload = await readReleasePayload(input.outputDirectory, manifest);
     const policies = new Map(payload.map(({ path, executablePolicy }) => [path, executablePolicy]));
     policies.sdkFingerprint = manifest.compatibility.roles.daemon.sdkExternalStateContractFingerprint;
+    policies.manifest = manifest;
+    policies.payload = payload;
+    policies.closedPackages = receipt.closedPackages;
     return policies;
   } finally {
     fixture.dispose();
@@ -2710,6 +2724,93 @@ test('an executable bit inside the SDK closure changes the SDK fingerprint of a 
     assert.equal(linuxExecutable.policy, 'required');
     assert.notEqual(linuxExecutable.fingerprint, linuxPlain.fingerprint);
   });
+
+const LOOKUPS = [
+  "const early = 1; import late from 'late-import';",
+  "import('dynamic-import'); __require('wrapped-require/sub.js');",
+  "require('@Scope/Mixed'); require.resolve('resolved-only');",
+  // Installed, builtin and relative names, and names that no release can hold as a package.
+  "import 'fixture-sdk-leaf'; import '@gjc-remote/native-control'; import 'node:fs'; require('fs'); import './own.js'; require('aux');",
+  "require('node_modules/any'); require('@scope/node_modules');",
+].join('\n');
+const LOOKED_UP = ['@scope/mixed', 'dynamic-import', 'late-import', 'resolved-only', 'wrapped-require'];
+
+test('a win32 release closes every package that its code looks up and that it does not contain', async (t) => {
+  const plain = await buildModePolicies(t, 'win32', 'x64');
+  const closed = await buildModePolicies(t, 'win32', 'x64', { consumerScript: LOOKUPS });
+  assert.deepEqual(closed.closedPackages.filter((name) => !plain.closedPackages.includes(name)), LOOKED_UP);
+  for (const name of LOOKED_UP) {
+    const files = closed.payload.filter(({ path }) => path.startsWith(`node_modules/${name}/`));
+    assert.deepEqual(files.map(({ path, executablePolicy }) => [path, executablePolicy]), [[`node_modules/${name}/package.json`, 'forbidden']]);
+    assert.deepEqual(files[0].bytes, closedPackageBytes(name));
+  }
+  // They are no part of the SDK, so its contract stays as it is.
+  assert.equal(closed.sdkFingerprint, plain.sdkFingerprint);
+});
+
+test('the install check accepts the closed packages of a win32 release and no other file in them', async (t) => {
+  const { manifest, payload, sdkFingerprint } = await buildModePolicies(t, 'win32', 'x64', { consumerScript: LOOKUPS });
+  const check = (files) => {
+    const contents = new Map(files.map(({ path, bytes }) => [path, bytes]));
+    return deriveSdkSubject({
+      manifest,
+      inventory: { payloadEntries: files.map(({ path, executablePolicy, bytes }) => ({ path, executablePolicy, size: bytes.length, sha256: sha256(bytes) })) },
+      readPackageRoot: async (root) => {
+        const packageBytes = contents.get(`${root}/package.json`);
+        return packageBytes === undefined ? null : { realRoot: root, packageBytes };
+      },
+      readBytes: ({ path }) => contents.get(path),
+      verifyFile() {},
+    });
+  };
+  assert.equal((await check(payload)).sdkContract.sdkExternalStateContractFingerprint, sdkFingerprint);
+  const added = { path: `node_modules/${LOOKED_UP[1]}/index.js`, executablePolicy: 'forbidden', bytes: Buffer.from('module.exports = 1;\n') };
+  await assert.rejects(check([...payload, added]), { code: 'SERVICE_COMPATIBILITY_SDK_PACKAGE_INVENTORY_UNOWNED', writes: 0 });
+});
+
+test('a linux release contains no closed package',
+  { skip: process.platform === 'win32' && 'Windows cannot build a linux release' }, async (t) => {
+    const built = await buildModePolicies(t, 'linux', POSITIVE_ARCHITECTURE, { consumerScript: LOOKUPS });
+    assert.deepEqual(built.closedPackages, []);
+    assert.equal(built.payload.some(({ path }) => LOOKED_UP.some((name) => path.startsWith(`node_modules/${name}/`))), false);
+  });
+
+test('the release check accepts a closed package only with its own manifest and only for win32', async (t) => {
+  const root = await realpath(mkdtempSync(join(tmpdir(), 'gjc-release-closed-')));
+  const fixture = await createFixture(t, { debugSynthesis: true });
+  try {
+    const { installation } = fixture;
+    const source = createSourceRepository(root, installation, { models: packageModels({ debugSynthesis: true }) });
+    const input = await inputFor(root, source.source, createNativeInputs(root, installation, source.models.native));
+    await installation.releaseBuilder.buildUnsignedServiceRelease(input);
+    const { outputDirectory: currentDirectory, platform, architecture } = input;
+    const base = parseCanonicalJsonBytes(readFileSync(join(currentDirectory, MANIFEST_NAME)));
+    write(join(currentDirectory, `${MANIFEST_NAME}.sig`), installation.signManifest(base).signatureBytes);
+    const name = 'fixture-peer-optional';
+    const others = (await readReleasePayload(currentDirectory, base)).filter(({ path }) => !path.startsWith(`node_modules/${name}/`));
+    const verify = async (files) => {
+      const payload = [...others, ...files.map(([path, bytes]) => ({ path, bytes, executablePolicy: 'forbidden' }))]
+        .sort((left, right) => Buffer.compare(Buffer.from(left.path), Buffer.from(right.path)));
+      const { directory } = await signedUpdateBundle(root, installation, base, payload);
+      return installation.releaseBuilder.verifySignedServiceUpdate({ currentDirectory, candidateDirectory: directory, platform, architecture });
+    };
+    const own = [`node_modules/${name}/package.json`, closedPackageBytes(name)];
+    const win32 = platform === 'win32';
+    // Without the exception it is a package of the lock that has another identity.
+    const [closure, lock] = ['SERVICE_RELEASE_CLOSURE_INVALID', 'SERVICE_RELEASE_LOCK_INVALID'];
+    if (win32) assert.equal((await verify([own])).kind, 'signed-service-update-preflight');
+    else await refuses(verify([own]), lock);
+    for (const [code, ...files] of [
+      [win32 ? closure : lock, own, [`node_modules/${name}/index.js`, Buffer.from('module.exports = 1;\n')]],
+      [closure, [own[0], closedPackageBytes('another-name')]],
+      [lock, [own[0], Buffer.from(JSON.stringify({ name, version: '0.0.0', private: true, exports: {} }, null, 2))]],
+      [closure, [`node_modules/fixture-consumer/${own[0]}`, own[1]]],
+    ]) await refuses(verify(files), code);
+  } finally {
+    fixture.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('per-target executable authority is closed and the rc15 historical contract hash is preserved', async (t) => {
   const fixture = await createFixture(t);

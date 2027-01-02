@@ -33,6 +33,14 @@ content-addressed release directory. Point each owned service resource directly
 to its immutable release entrypoint. Retain the current release and one exact
 immediate predecessor per service.
 
+A self-contained bundle must not take code from the folders above it. Node and
+Bun look there for every package that the bundle does not contain, and on Windows
+an ordinary account can create `C:\node_modules`. A win32 bundle therefore
+contains a closed package, which exports nothing, for every missing package that
+its code names. A hook at the start was rejected: Node has one, but none that was
+tried in Bun covers static imports and links. On Linux only root can write in the
+parents of `/opt/gjc-remote`, so the bundle stays as it is.
+
 Put acquisition, service ownership, and recovery in a dedicated
 `gjc-remote-service` domain with exactly these operations:
 
