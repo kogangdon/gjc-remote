@@ -19,12 +19,7 @@
 //     Restart=on-failure, RestartSec=10s, StartLimitIntervalSec=600s,
 //     StartLimitBurst=5, KillSignal=SIGTERM, KillMode=control-group,
 //     TimeoutStopSec=35s, UMask=0077), then creation of only the proof-owned
-//     multi-user.target.wants link — the boot-activation linearization point;
-//   - controller-loss/reboot recovery that never claims controller death
-//     stops processes: it revalidates the transition proof, activation graph,
-//     boot identity, invocation, and tree; resumes only a fresh same-epoch
-//     receipt; otherwise stops an exact lineage, proves quiescence, and
-//     retrials.
+//     multi-user.target.wants link — the boot-activation linearization point.
 //
 // OS interaction is exclusively (a) native facade primitives for
 // unit/drop-in/enablement state (open_linux_service_scope,
@@ -1593,23 +1588,6 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
   }
 
 
-  function objectReceiptsPresent(objects, objectKeys) {
-    const kinds = {
-      botUnit: 'bot-unit',
-      template: 'daemon-template',
-      dropinDirectory: 'daemon-dropin-directory',
-      dropin: 'daemon-dropin',
-      enablementLink: 'enablement-link',
-      enablementDirectory: 'enablement-directory',
-    };
-    return objectKeys.every((key) => {
-      const snapshot = objects[key];
-      if (snapshot === undefined || linkAbsent(snapshot)) return true;
-      const current = identityReceipt(snapshot);
-      return current !== null && objectIdentityReceipts.get(kinds[key]) === current;
-    });
-  }
-
   // A mutating boundary may rely only on the complete set of physical
   // receipts retained by this controller.  Bytes and paths are deliberately
   // insufficient: a same-content delete/recreate must stop before the next
@@ -2435,7 +2413,6 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
         break;
       case 'final':
       case 'activation-observed':
-      case 'recovery':
         allowed = [transition.expectedAfterResourceFingerprint, transition.expectedBeforeResourceFingerprint,
           transition.platformResourceFingerprint];
         break;
@@ -4312,8 +4289,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
      * First post-gate activation action: publishes the final
      * Restart=on-failure resource while the enablement link stays absent,
      * reloads, and revalidates siblings. Requires a fresh same-epoch startup
-     * receipt; a new process epoch invalidates the receipt and recovery
-     * resuppresses/retrials instead.
+     * receipt; a new process epoch invalidates the receipt.
      */
     armFinalRestart(input) {
       const op = 'arm_final_restart';
@@ -4700,8 +4676,7 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
 
     /**
      * Removes the exact owned unit/drop-in/enablement objects after
-     * quiescence. The shared daemon template itself is never removed here;
-     * see removeSharedTemplate.
+     * quiescence. The shared daemon template itself is never removed.
      */
     removeResource(input) {
       const op = 'remove_linux_resource';
@@ -4804,239 +4779,6 @@ function createServiceControllerWithTemplates(options, canonicalTemplates, insta
       return observation;
     },
 
-    /**
-     * Removes the exact invariant daemon template only after the last
-     * instance reference is gone. Requires the caller's zero-reference
-     * evidence binding the exact on-disk template fingerprint; this service's
-     * own reference record must no longer carry a shared-template binding.
-     * Drifted or foreign template bytes are never removed. Cross-instance
-     * reference enumeration is a confirmed slice-11 store gap; the evidence
-     * object is the integration seam for it.
-     */
-    removeSharedTemplate(input) {
-      const op = 'remove_shared_template';
-      if (!exactKeys(input, ['evidence'])) fail('SERVICE_INVALID', op, serviceControllerWrites);
-      // G004 integration seam: this slice has no store-issued opaque
-      // zero-reference receipt/revision.  A caller-shaped {kind,
-      // templateFingerprint} object is not authority and must never authorize
-      // deleting the shared template.  Keep the operation pending/manual
-      // until the store accessor supplies that opaque receipt.
-      if (component !== 'daemon') {
-        fail('SERVICE_INVALID', op, serviceControllerWrites);
-      }
-      fail('SERVICE_PENDING', op, serviceControllerWrites, false, 'template-referenced');
-    },
-
-    /**
-     * Read-only controller-loss/reboot recovery classification. Revalidates
-     * the transition proof, activation graph, boot identity, invocation, and
-     * tree against the durable journal head and returns the closed recovery
-     * classification. It never stops anything by itself and never claims a
-     * dead controller stopped a process.
-     */
-    recoverTrialState() {
-      const op = 'recover_trial_state';
-      assertActionReplayGate(op);
-      const { latest } = journalState();
-      const trialPhases = ['trial-start-intent', 'trial-start-observed', 'starting'];
-      const preTrialPhases = ['transition-marker-intent', 'quiescent', 'resource-published'];
-      const activationPhases = ['startup-observed', 'activation-observed'];
-      if (![...trialPhases, ...preTrialPhases, ...activationPhases].includes(latest.phase)) {
-        return freezeDeep({ classification: 'not-in-trial', phase: latest.phase });
-      }
-      // A fresh controller has no trusted physical baseline.  Do not probe
-      // native objects and accidentally mint one while classifying recovery.
-      if (objectIdentityReceipts.size === 0) {
-        return freezeDeep({
-          classification: 'manual-cleanup',
-          phase: latest.phase,
-          reason: 'recreated-resource',
-        });
-      }
-      const observation = probeWith(op, false);
-      if (!transactionResourcePredicate(latest, 'recovery',
-        observation.platformPhase === 'absent' ? null : observation.resourceFingerprint, undefined)) {
-        return freezeDeep({
-          classification: 'manual-cleanup',
-          phase: latest.phase,
-          reason: 'resource-drift',
-        });
-      }
-      // T/activation-graph revalidation: the observed resource must be a
-      // closed exact state carrying a release fingerprint this transaction
-      // declares (candidate or old); anything else is drift.
-      const parsedRelease = parseReleaseFingerprint(observation.objects, component);
-      const declaredRelease = parsedRelease !== null &&
-        (parsedRelease === latest.candidate.applicationManifestFingerprint ||
-          (latest.old.applicationManifestFingerprint !== null &&
-            parsedRelease === latest.old.applicationManifestFingerprint));
-      const absentResource = observation.platformPhase === 'absent';
-      const trialResource = latest.transition.platformResourceFingerprint;
-      const predecessorResource = latest.operation !== 'install' &&
-        latest.operation !== 'uninstall' &&
-        isHex64(latest.transition.expectedBeforeResourceFingerprint) &&
-        latest.old.applicationManifestFingerprint !== null &&
-        parsedRelease === latest.old.applicationManifestFingerprint &&
-        observation.resourceFingerprint === latest.transition.expectedBeforeResourceFingerprint &&
-        observation.platformPhase === 'final';
-      const declaredResources = new Set([
-        trialResource,
-        latest.transition.expectedBeforeResourceFingerprint,
-        latest.transition.expectedAfterResourceFingerprint,
-      ].filter((value) => isHex64(value)));
-      const activationResource = latest.phase === 'activation-observed' &&
-        declaredResources.has(observation.resourceFingerprint);
-      const exactResource = latest.phase === 'activation-observed'
-        ? declaredRelease && activationResource &&
-          (observation.platformPhase === 'trial' ||
-            observation.platformPhase === 'final-restart-armed' ||
-            observation.platformPhase === 'final')
-        : latest.phase === 'transition-marker-intent' || latest.phase === 'quiescent'
-          ? absentResource || predecessorResource
-          : declaredRelease && observation.resourceFingerprint === trialResource &&
-            observation.platformPhase === 'trial';
-      if (!exactResource) {
-        return freezeDeep({
-          classification: 'manual-cleanup',
-          phase: latest.phase,
-          reason: 'resource-drift',
-        });
-      }
-      // A predecessor continuation is safe only when this live session has
-      // already observed every object it would rely on.  Durable journal
-      // bytes and fresh same-content objects are insufficient authority after
-      // a restart; return without mutation and require manual cleanup.
-      if (predecessorResource && !objectReceiptsPresent(observation.objects,
-        component === 'bot'
-          ? ['botUnit', 'enablementLink']
-          : ['template', 'dropinDirectory', 'dropin', 'enablementLink'])) {
-        return freezeDeep({
-          classification: 'manual-cleanup',
-          phase: latest.phase,
-          reason: 'recreated-resource',
-        });
-      }
-      const live = liveEpoch(op);
-      let lineage = lineageMatches(live);
-      if (lineage && live !== null) {
-        const cgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
-        lineage = cgroup !== null && cgroupMatchesTree(cgroup, {
-          processes: live.treeProcesses,
-          treeFingerprint: live.treeFingerprint,
-          processCount: live.treeProcesses?.length ?? 0,
-        }, live.mainPid);
-      }
-      if (absentResource && live !== null) {
-        return freezeDeep({
-          classification: 'manual-cleanup',
-          phase: latest.phase,
-          reason: 'resource-drift',
-        });
-      }
-      if (latest.phase === 'startup-observed' || latest.phase === 'activation-observed') {
-        const receipt = session.readStartupProof();
-        if (!receipt.present) {
-          return freezeDeep({
-            classification: 'manual-cleanup',
-            phase: latest.phase,
-            reason: 'startup-receipt-invalidated',
-          });
-        }
-        const proof = receipt.value;
-        const expectedApplication = proof?.applicationManifestFingerprint;
-        const expectedResourceProof = expectedApplication === latest.candidate.applicationManifestFingerprint
-          ? latest.final.resourceProof
-          : expectedApplication === latest.old.applicationManifestFingerprint
-            ? latest.old.resourceProof
-            : null;
-        if (!plain(proof) || proof.transactionId !== latest.transactionId ||
-            proof.component !== component || proof.serviceKey !== serviceKey ||
-            proof.platform !== 'linux' || proof.architecture !== architecture ||
-            proof.serviceGeneration !== latest.serviceGeneration ||
-            !isHex64(expectedResourceProof) || proof.resourceProof !== expectedResourceProof ||
-            proof.platformState?.phase !== 'trial') {
-          return freezeDeep({
-            classification: 'manual-cleanup',
-            phase: latest.phase,
-            reason: 'startup-receipt-invalidated',
-          });
-        }
-        let evidenceOk = true;
-        if (live !== null && lineage) {
-          const trialEntry = [...session.readJournal().entries]
-            .reverse().find((entry) => entry.phase === 'trial-start-observed' &&
-              entry.substep === 'observed');
-          if (!trialEntry || startupContext === null ||
-              trialEntry.transactionFingerprint !== startupContext.transactionFingerprint) {
-            evidenceOk = false;
-          } else {
-            const currentCgroup = nativeCall('read_linux_service_cgroup', names.cgroupPath);
-            const currentTree = {
-              processes: live.treeProcesses,
-              treeFingerprint: live.treeFingerprint,
-              processCount: live.treeProcesses?.length ?? 0,
-            };
-            try { assertTrialJournal(startupContext, op); }
-            catch { evidenceOk = false; }
-            evidenceOk = evidenceOk && cgroupMatchesTree(currentCgroup, currentTree, live.mainPid) &&
-              proof.platformEvidenceFingerprint === platformEvidenceFingerprint({
-                unitName: names.unitName,
-                transactionFingerprint: trialEntry.transactionFingerprint,
-                invocationId: live.invocationId,
-                mainPid: live.mainPid,
-                cgroupPath: names.cgroupPath,
-                cgroupIdentity: currentCgroup.identity,
-                cgroupTreeFingerprint: currentCgroup.treeFingerprint,
-                cgroupMemberFingerprint: cgroupMemberFingerprint(currentCgroup),
-                preStartCursor: startupContext.preStartCursor,
-              });
-          }
-        }
-        const epochOk = live !== null && lineage && evidenceOk &&
-          proof.processEpochFingerprint === processEpochFingerprint(live) &&
-          proof.bootFingerprint === bootFingerprint(observation.bootId);
-        const now = nowMs();
-        const fresh = epochOk && Number.isSafeInteger(now) && now <= proof.expiresAtMs;
-        if (fresh) {
-          return freezeDeep({ classification: 'resume-activation', phase: latest.phase });
-        }
-        // Reboot, a new invocation, or an expired receipt invalidates the
-        // startup evidence; recovery resuppresses, stops the exact tree when
-        // provable, and retrials rather than declaring readiness
-        // retrospectively.
-        if (live === null) {
-          return freezeDeep({ classification: 'resuppress-and-retrial', phase: latest.phase });
-        }
-        return freezeDeep({
-          classification: lineage ? 'resuppress-and-retrial' : 'manual-cleanup',
-          phase: latest.phase,
-          ...(lineage ? {} : { reason: 'resource-drift' }),
-        });
-      }
-      if (preTrialPhases.includes(latest.phase)) {
-        // No trial intent was journaled yet: a running tree is unexpected
-        // activation that may be stopped only with exact T-bound lineage.
-        if (live === null) {
-          return freezeDeep({ classification: 'continue', phase: latest.phase });
-        }
-        return freezeDeep({
-          classification: lineage ? 'stop-and-continue' : 'manual-cleanup',
-          phase: latest.phase,
-          ...(lineage ? {} : { reason: 'resource-drift' }),
-        });
-      }
-      // trial-start-intent / trial-start-observed / starting: no durable gate
-      // boundary exists, so a running tree is unexpected activation that may
-      // be stopped only with the exact T-bound lineage.
-      if (live === null) {
-        return freezeDeep({ classification: 'retrial', phase: latest.phase });
-      }
-      return freezeDeep({
-        classification: lineage ? 'stop-and-retrial' : 'manual-cleanup',
-        phase: latest.phase,
-        ...(lineage ? {} : { reason: 'resource-drift' }),
-      });
-    },
   };
 
   // The lifecycle looks up cleanup evidence by the returned object's identity.

@@ -1886,7 +1886,6 @@ for (const empty of [false, true]) {
     } });
     const fingerprint = fixture.session.state.proof.platformEvidenceFingerprint;
     fixture.native.appendRuntimeJournal();
-    assert.equal(fixture.serviceController.recoverTrialState().classification, 'resume-activation');
     fixture.serviceController.armFinalRestart({ release: release(), siblings: [] });
     fixture.native.appendRuntimeJournal();
     fixture.serviceController.enableFinal();
@@ -3031,57 +3030,6 @@ test('daemon drop-in directory replay permits only the exact pre-drop-in gap', (
   assert.equal(replayed.platformPhase, 'trial');
 });
 
-test('controller loss and reboot classify without claiming controller death stopped a tree', async () => {
-  const fixture = serviceControllerFixture();
-  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await fixture.serviceController.startTrial({});
-  assert.deepEqual(fixture.serviceController.recoverTrialState(), { classification: 'stop-and-retrial', phase: 'trial-start-observed' });
-  await fixture.serviceController.runStartupGate({ trial, observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }) });
-  assert.equal(fixture.serviceController.recoverTrialState().classification, 'resume-activation');
-  fixture.native.boot = 'linux:00000000-0000-0000-0000-000000000002';
-  assert.equal(fixture.serviceController.recoverTrialState().classification, 'resuppress-and-retrial');
-});
-
-test('pre-suppression recovery refuses predecessor resource without live identity receipts', () => {
-  const oldRelease = hex('9');
-  const transaction = transactionFixture({
-    releaseFingerprint: oldRelease,
-    trialReleaseFingerprint: oldRelease,
-    candidateFingerprint: hex('a'),
-    predecessor: true,
-  });
-  const fixture = serviceControllerFixture({ transaction });
-  const rendered = renderLinuxBotUnit(fakeTemplates(), {
-    configuration: botConfiguration,
-    entrypointPath: '/srv/releases/current/daemon.js',
-    restart: 'on-failure',
-    releaseFingerprint: oldRelease,
-  });
-  const map = fixture.native.mapFor('bot');
-  map.set('bot-unit', { state: 'file', bytes: rendered, identity: fakePhysicalIdentity('old-final') });
-  map.set('enablement-link', {
-    state: 'symlink',
-    target: '/etc/systemd/system/gjc-remote-bot.service',
-    identity: fakePhysicalIdentity('old-link'),
-  });
-  assert.deepEqual(fixture.serviceController.recoverTrialState(), {
-    classification: 'manual-cleanup',
-    phase: 'transition-marker-intent',
-    reason: 'recreated-resource',
-  });
-  map.get('bot-unit').bytes = renderLinuxBotUnit(fakeTemplates(), {
-    configuration: botConfiguration,
-    entrypointPath: '/srv/releases/current/daemon.js',
-    restart: 'on-failure',
-    releaseFingerprint: hex('c'),
-  });
-  assert.deepEqual(fixture.serviceController.recoverTrialState(), {
-    classification: 'manual-cleanup',
-    phase: 'transition-marker-intent',
-    reason: 'recreated-resource',
-  });
-});
-
 test('daemon template fingerprint and active shared-template references refuse mutation', () => {
   const foreignFingerprint = hex('f');
   const fixture = serviceControllerFixture({
@@ -3451,24 +3399,6 @@ test('activation refuses a startup receipt from another transaction', async () =
     (error) => error.code === 'SERVICE_STALE' && error.reason === 'startup-receipt-invalidated');
 });
 
-test('recovery refuses a resource fingerprint outside transaction T', async () => {
-  const fixture = serviceControllerFixture();
-  fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  await fixture.serviceController.startTrial({});
-  const map = fixture.native.mapFor(fixture.native.serviceKey);
-  map.get('bot-unit').bytes = renderLinuxBotUnit(fakeTemplates(), {
-    configuration: botConfiguration,
-    entrypointPath: '/srv/releases/current/daemon.js',
-    restart: 'no',
-    releaseFingerprint: hex('c'),
-  });
-  assert.deepEqual(fixture.serviceController.recoverTrialState(), {
-    classification: 'manual-cleanup',
-    phase: 'trial-start-observed',
-    reason: 'resource-drift',
-  });
-});
-
 test('service controller pins template bytes against caller mutation', () => {
   const templates = fakeTemplates();
   const original = Buffer.from(templates.daemonTemplate);
@@ -3484,13 +3414,6 @@ test('unit path values containing spaces are explicitly refused', () => {
     configuration: { ...botConfiguration, workingDirectory: '/srv/gjc remote-bot' },
     entrypointPath: '/srv/releases/current/bot.js', restart: 'no', releaseFingerprint: hex('a'),
   }), (error) => error.code === 'SERVICE_INVALID');
-});
-
-test('shared template removal requires the pending G004 opaque store receipt', () => {
-  const fixture = serviceControllerFixture({ component: 'daemon', serviceKey: `daemon-host-${'1'.repeat(64)}` });
-  assert.throws(() => fixture.serviceController.removeSharedTemplate({
-    evidence: { kind: 'linux-shared-template-zero-references/v1', templateFingerprint: hash(fixture.native.sharedTemplate ?? fakeTemplates().daemonTemplate) },
-  }), (error) => error.code === 'SERVICE_PENDING' && error.reason === 'template-referenced');
 });
 
 test('each publish mutation has an independent action edge', () => {
@@ -3546,6 +3469,18 @@ test('a fresh controller refuses an action head without live action and identity
   );
 });
 
+test('a probe of a fresh controller does not make the unit its own', async () => {
+  const first = serviceControllerFixture();
+  first.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
+  await first.serviceController.startTrial({});
+  const fresh = serviceControllerFixture({ native: first.native, transaction: first.transaction, sessionObject: first.session });
+  assert.equal(fresh.serviceController.probe().platformPhase, 'trial');
+  const { writes } = first.native;
+  await assert.rejects(fresh.serviceController.stopAndQuiesce(),
+    (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'recreated-resource' && error.writes === 0);
+  assert.equal(first.native.writes, writes);
+});
+
 test('cgroup identity replacement invalidates the startup epoch before application evidence', async () => {
   const fixture = serviceControllerFixture();
   fixture.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
@@ -3558,38 +3493,6 @@ test('cgroup identity replacement invalidates the startup epoch before applicati
     }),
     (error) => error.code === 'SERVICE_TRIAL_NOT_OBSERVED' && error.reason === 'epoch-lost',
   );
-});
-
-test('fresh recovery rejects platform evidence after a journal cursor drift', async () => {
-  const first = serviceControllerFixture();
-  first.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  const trial = await first.serviceController.startTrial({});
-  await first.serviceController.runStartupGate({
-    trial,
-    observeApplication: async () => ({ applicationEvidenceFingerprint: hex('1'), connectivityObservation: 'last-observed-connected' }),
-  });
-  first.native.cursor = 'fake-2';
-  const recovered = serviceControllerFixture({ native: first.native, transaction: first.transaction, sessionObject: first.session });
-  assert.deepEqual(recovered.serviceController.recoverTrialState(), {
-    classification: 'manual-cleanup',
-    phase: 'startup-observed',
-    reason: 'recreated-resource',
-  });
-});
-
-test('fresh-controller probe does not mint receipts for subsequent recovery', async () => {
-  const first = serviceControllerFixture();
-  first.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null, siblings: [] });
-  await first.serviceController.startTrial({});
-  const recovered = serviceControllerFixture({ native: first.native, transaction: first.transaction, sessionObject: first.session });
-  recovered.serviceController.probe();
-  const calls = recovered.native.calls.length;
-  assert.deepEqual(recovered.serviceController.recoverTrialState(), {
-    classification: 'manual-cleanup',
-    phase: 'trial-start-observed',
-    reason: 'recreated-resource',
-  });
-  assert.equal(recovered.native.calls.length, calls);
 });
 
 test('caller expected resource cannot override transaction T', async () => {

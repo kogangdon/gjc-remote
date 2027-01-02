@@ -444,20 +444,6 @@ test('retained operations derive configuration from the current service manifest
     'SERVICE_STALE', 'launch-drift');
 });
 
-test('recovery compatibility uses the configuration bound by the recovery service controller', async () => {
-  const h = harness();
-  const operation = h.create();
-  const recoverRequest = { schemaVersion: 1, target: h.request.target, roles, expected: {} };
-  const ctx = { operation: 'recover', request: recoverRequest, platform: 'win32', architecture: 'x64' };
-  const options = operation.lifecycleOptions(ctx);
-  const s = session('bot');
-  const release = releaseFor('bot');
-  options.createWindowsServiceController({ session: s, request: { ...recoverRequest, configuration: botConfiguration }, release });
-  await options.compatibility({ operation: 'install', request: recoverRequest, release, session: s });
-  assert.equal(h.compatibility[0].workingDirectory, botConfiguration.workingDirectory);
-  assert.equal(typeof options.observeApplication({}), 'function');
-});
-
 test('Launch derivation refuses releases without signed bootstrap metadata or bound paths', () => {
   const h = harness();
   const authority = {

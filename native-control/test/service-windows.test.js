@@ -31,7 +31,6 @@ import {
 } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { createServiceStartupObserver } from '../src/service-startup-observer.js';
 import {
-  hash,
   hex,
   roles,
   botConfiguration,
@@ -42,7 +41,6 @@ import {
   launchFor,
   serviceResourceDescriptor,
   FakeWindowsNative,
-  win32ConfigFingerprint,
 } from '../test-fixtures/service-windows-model.mjs';
 
 function sessionFixture(transaction, references = { present: false, value: null }) {
@@ -159,7 +157,7 @@ function fixture(options = {}) {
   return { serviceController, native, session, transaction, advance: (ms) => { now += ms; } };
 }
 
-function freshServiceController(f, { component = f.session.component, serviceKey = f.session.serviceKey, configuration = component === 'bot' ? botConfiguration : daemonConfiguration, applicationManifestFingerprint = hex('d'), entrypointPath = 'C:\\ProgramData\\GJC\\releases\\current\\bot.js' } = {}) {
+function freshServiceController(f, { component = f.session.component, serviceKey = f.session.serviceKey, configuration = component === 'bot' ? botConfiguration : daemonConfiguration, entrypointPath = 'C:\\ProgramData\\GJC\\releases\\current\\bot.js' } = {}) {
   const launch = launchFor(component, serviceKey, configuration, entrypointPath);
   return createWindowsServiceController({ native: f.native.facade, session: f.session, roles, configuration, launch, shawl, clock: () => 1_000_000, sleep: async () => {} });
 }
@@ -524,65 +522,6 @@ test('raw native create effect accumulates reported and unknown setter failures 
   }
 });
 
-test('C4 callable recovery carries the durable journal phase rather than the platform phase', async () => {
-  const f = fixture();
-  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  await f.serviceController.startTrial({});
-  const recovery = freshServiceController(f).recoverTrialState();
-  assert.equal(recovery.recovery, 'resume');
-  assert.ok(recovery.trial, 'resume must carry an actually reconstructed callable trial');
-  assert.equal(recovery.platformPhase, 'trial');
-  const head = f.session.state.entries.at(-1);
-  assert.equal(head.phase, 'trial-start-observed');
-  assert.equal(recovery.phase, head.phase);
-});
-
-test('C4 action recovery reports its classified input phase after promoting the journal head', async () => {
-  const f = fixture();
-  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  await f.serviceController.startTrial({});
-  const previous = f.session.state.entries.at(-1);
-  const action = buildServiceTransaction({ ...previous, phase: 'trial-start-intent', substep: 'action', previousJournalFingerprint: previous.transactionFingerprint });
-  f.session.state.entries.push(action);
-  const recovery = freshServiceController(f).recoverTrialState();
-  assert.equal(recovery.recovery, 'resume');
-  assert.ok(recovery.trial);
-  assert.equal(f.session.state.entries.at(-1).phase, 'trial-start-observed');
-  assert.equal(recovery.phase, action.phase);
-  assert.notEqual(recovery.phase, f.session.state.entries.at(-1).phase);
-});
-
-test('C4 manual-cleanup recovery carries the durable journal phase without authorizing replay', () => {
-  const f = fixture();
-  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  f.native.service.startType = 'disabled';
-  const fresh = freshServiceController(f);
-  const before = fresh.writes;
-  const recovery = fresh.recoverTrialState();
-  assert.equal(recovery.recovery, 'manual-cleanup');
-  assert.equal(recovery.trial, undefined);
-  assert.equal(fresh.writes, before);
-  assert.equal(recovery.phase, f.session.state.entries.at(-1).phase);
-});
-
-test('C4 final-looking recovery remains pending with its durable phase and never claims resume', async () => {
-  const f = fixture();
-  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  const trial = await f.serviceController.startTrial({});
-  await f.serviceController.runStartupGate({ trial, observeApplication: observeWith() });
-  f.serviceController.armFinalRestart();
-  f.serviceController.enableFinal();
-  const fresh = freshServiceController(f);
-  const before = fresh.writes;
-  const recovery = fresh.recoverTrialState();
-  assert.equal(recovery.platformPhase, 'final');
-  assert.equal(recovery.recovery, 'pending');
-  assert.equal(recovery.reason, 'log-cursor-invalid');
-  assert.equal(recovery.trial, undefined);
-  assert.equal(fresh.writes, before);
-  assert.equal(recovery.phase, f.session.state.entries.at(-1).phase);
-});
-
 test('C1 final resource binding prefers its observed identity over the same release projected trial', async () => {
   const f = fixture();
   f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
@@ -610,13 +549,6 @@ test('C1 final resource binding refuses when observed and projected identities a
     (error) => error.code === 'SERVICE_MANUAL_CLEANUP' && error.reason === 'resource-drift');
   assert.equal(fresh.writes, 0);
   assert.deepEqual(f.native.calls.slice(before).filter(([name]) => !['open_win32_service', 'query_win32_service', 'close_win32_service'].includes(name)), []);
-});
-
-test('controller loss, reboot, and changed process epochs classify as retrial', async () => {
-  const f = fixture(); f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }); const trial = await f.serviceController.startTrial({});
-  f.native.process = null; assert.equal(f.serviceController.recoverTrialState().recovery, 'retrial'); assert.equal(f.serviceController.recoverTrialState().reason, 'controller-loss');
-  const g = fixture(); g.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null }); const gt = await g.serviceController.startTrial({});
-  await g.serviceController.runStartupGate({ trial: gt, observeApplication: observeWith() }); g.native.boot = 'win32:2'; assert.equal(g.serviceController.recoverTrialState().reason, 'reboot');
 });
 
 test('final activation rechecks the native observer before AUTO and failure actions', async () => {
@@ -1019,67 +951,6 @@ test('STOP_PENDING writes:0 acknowledgement and action-head replay never issue a
   assert.equal(g.native.calls.filter(([name]) => name === 'stop_win32_service').length, beforeCalls);
   assert.equal(g.session.state.entries.filter((entry) => entry.phase === 'stopping').length, 2);
   assert.equal(g.session.state.entries.some((entry) => entry.phase === 'quiescent'), false);
-});
-
-test('fresh-controller trial recovery advertises callable continuation for action, observed, and starting heads', async () => {
-  for (const head of ['action', 'observed', 'starting']) {
-    const f = fixture();
-    f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-    await f.serviceController.startTrial({});
-    const base = f.session.state.entries.findLast((entry) => entry.phase === 'resource-published');
-    const phase = head === 'action' ? 'trial-start-intent' : head === 'observed' ? 'trial-start-observed' : 'starting';
-    const substep = head === 'action' ? 'action' : head === 'observed' ? 'observed' : 'intent';
-    f.session.state.entries.push(buildServiceTransaction({ ...base, phase, substep, previousJournalFingerprint: base.transactionFingerprint }));
-    const fresh = freshServiceController(f);
-    const recovery = fresh.recoverTrialState();
-
-    assert.equal(recovery.recovery, 'resume');
-    assert.ok(recovery.trial);
-    await fresh.runStartupGate({ trial: recovery.trial, observeApplication: observeWith() });
-  }
-});
-
-test('recovery derives the declared marker/path pair when constructor release is undeclared', async () => {
-  const f = fixture();
-  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(), expectedCurrentSha256: null });
-  await f.serviceController.startTrial({});
-  const fresh = freshServiceController(f, { applicationManifestFingerprint: hex('e'), entrypointPath: 'C:\\ProgramData\\GJC\\releases\\newer\\bot.js' });
-  const recovery = fresh.recoverTrialState();
-  assert.equal(recovery.recovery, 'resume');
-  assert.equal(recovery.trial.releaseBinding.applicationManifestFingerprint, hex('d'));
-  assert.equal(recovery.trial.releaseBinding.entrypointPath, release().entrypointPath);
-});
-
-test('recovery binds the old entrypoint when old and candidate entrypoints differ', () => {
-  const candidatePath = 'C:\\ProgramData\\GJC\\releases\\current\\bot.js';
-  const oldPath = 'C:\\ProgramData\\GJC\\releases\\old\\bot.js';
-  const f = fixture({ entrypointPath: candidatePath });
-  f.serviceController.publishSuppressedResource({ phase: 'transition-marker-intent', release: release(hex('d')), expectedCurrentSha256: null });
-  const asDescriptor = (snapshot) => ({ name: snapshot.name, component: 'bot', serviceKey: 'bot', serviceRole: snapshot.serviceRole, serviceType: snapshot.serviceType, startType: snapshot.startType, errorControl: snapshot.errorControl, tagId: snapshot.tagId, binaryPath: snapshot.binaryPath, loadOrderGroup: snapshot.loadOrderGroup, dependencies: snapshot.dependencies, accountName: snapshot.accountName, displayName: snapshot.displayName, description: snapshot.description, delayedAutoStart: snapshot.delayedAutoStart, failureResetPeriod: snapshot.failureResetPeriod, failureRebootMessage: snapshot.failureRebootMessage, failureCommand: snapshot.failureCommand, failureActionsOnNonCrashFailures: snapshot.failureActionsOnNonCrashFailures, failureActions: snapshot.failureActions, failurePolicy: snapshot.failurePolicy, serviceSidType: snapshot.serviceSidType, requiredPrivileges: snapshot.requiredPrivileges, triggerCount: snapshot.triggerCount, preshutdownTimeout: snapshot.preshutdownTimeout, securitySha256: snapshot.securitySha256, aclMatches: snapshot.aclMatches, accountMatchesRole: snapshot.accountMatchesRole, configFingerprint: snapshot.configFingerprint, runtimeFingerprint: null });
-  const candidateLaunch = launchFor('bot', 'bot', botConfiguration, candidatePath);
-  const oldLaunch = launchFor('bot', 'bot', botConfiguration, oldPath);
-  const candidateSnapshot = { ...f.native.service, binaryPath: serializeWindowsCommandLine(buildWindowsShawlArgv({ component: 'bot', serviceKey: 'bot', launch: candidateLaunch })) };
-  const candidateResource = windowsServiceResourceFingerprint(asDescriptor(candidateSnapshot));
-  const oldSnapshot = { ...candidateSnapshot, binaryPath: serializeWindowsCommandLine(buildWindowsShawlArgv({ component: 'bot', serviceKey: 'bot', launch: oldLaunch })), description: `gjc-remote:v1:${hex('a')}`, startType: 'demand', failurePolicy: 'none', failureResetPeriod: 0, failureActions: [] };
-  oldSnapshot.configFingerprint = win32ConfigFingerprint(oldSnapshot);
-  const oldResource = windowsServiceResourceFingerprint(asDescriptor(oldSnapshot));
-  const finalResource = f.serviceController.planResource({ phase: 'final', applicationManifestFingerprint: hex('d') }).resourceFingerprint;
-  const oldMetadata = serviceMetadataFor({ ...transactionFixture({ applicationManifestFingerprint: hex('a') }), transition: { expectedAfterResourceFingerprint: oldResource } });
-  const old = buildServiceOldProof({ disposition: 'stable', manifestFingerprint: oldMetadata.manifest.manifestFingerprint, resourceProof: oldMetadata.resource.resourceProof, applicationManifestFingerprint: hex('a'), shawlManifestFingerprint: shawl.manifestFingerprint, serviceGeneration: 1, activation: 'enabled' }, 'win32');
-  const candidate = buildServiceCandidateProof({ disposition: 'release', applicationManifestFingerprint: hex('d'), shawlManifestFingerprint: shawl.manifestFingerprint, releaseSequence: 2, releaseTreeFingerprint: hex('e'), compatibilityFingerprint: hex('f') }, 'win32');
-  const transition = buildServiceTransitionProof({ oldFingerprint: old.oldFingerprint, candidateFingerprint: candidate.candidateFingerprint, expectedBeforeResourceFingerprint: oldResource, expectedAfterResourceFingerprint: finalResource, platformResourceFingerprint: candidateResource, platformState: buildServicePlatformState('win32', 'trial') }, 'win32');
-  const metadata = serviceMetadataFor({ transactionId: 'tx-update', transactionNonce: '3'.repeat(32), operation: 'update', component: 'bot', serviceKey: 'bot', platform: 'win32', architecture: 'x64', serviceGeneration: 2, old, candidate, transition });
-  const final = buildServiceFinalProof({ disposition: 'stable', manifestFingerprint: metadata.manifest.manifestFingerprint, resourceProof: metadata.resource.resourceProof, applicationManifestFingerprint: hex('d'), shawlManifestFingerprint: shawl.manifestFingerprint, serviceGeneration: 2, activation: 'enabled' }, 'win32');
-  const fields = { transactionId: 'tx-update', transactionNonce: '3'.repeat(32), operation: 'update', component: 'bot', serviceKey: 'bot', platform: 'win32', architecture: 'x64', serviceGeneration: 2, old, candidate, transition, final };
-  const prepared = buildServiceTransaction({ ...fields, phase: 'prepared', substep: 'none', previousJournalFingerprint: hex('0') });
-  f.session.state.entries = [buildServiceTransaction({ ...fields, phase: 'transition-marker-intent', substep: 'observed', previousJournalFingerprint: prepared.transactionFingerprint })];
-  f.native.service = oldSnapshot;
-  f.native.process = { pid: 5001, startTime: 'start-5001', fingerprint: hash('epoch-5001'), treeFingerprint: hash('tree-5001') };
-  f.native.service.runtime = { ...f.native.service.runtime, state: 'running', processId: 5001, startTime: 'start-5001', fingerprint: hash('runtime') };
-  const recovery = freshServiceController(f, { applicationManifestFingerprint: hex('d'), entrypointPath: candidatePath }).recoverTrialState();
-  assert.equal(recovery.recovery, 'resume');
-  assert.equal(recovery.releaseBinding.entrypointPath, oldPath);
-  assert.equal(recovery.releaseBinding.applicationManifestFingerprint, hex('a'));
 });
 
 test('deletion retry validates tombstoned action and accepts delayed absence without DeleteService replay', async () => {

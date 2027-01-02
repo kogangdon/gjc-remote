@@ -466,8 +466,6 @@ export function createWindowsHostOperationFactory(dependencyValues) {
       };
       const compatibility = async ({ operation, request, release, old, session }) => {
         if (operation !== 'install' && operation !== 'update') refuse('SERVICE_INVALID', operation, 'compatibility-operation');
-        // Recovery passes the recover request; the service controller (created first)
-        // already bound the authenticated recovery configuration.
         const configuration = authority?.value.configuration ?? retainedConfiguration(session, request);
         const captured = authority?.value ?? authorityFor(configuration, serviceKeyOf(session));
         if (compatibilityObserver === null) {

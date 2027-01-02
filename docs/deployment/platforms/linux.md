@@ -51,12 +51,11 @@ then create only the proof-owned `multi-user.target.wants` link. Link creation
 is the boot-activation linearization point.
 
 Controller death does not stop a running trial and is not a watchdog. Automatic
-activation remains suppressed; same-boot recovery may continue only from the
-exact persisted boundary and current epoch. Otherwise stop the exact lineage,
-prove quiescence, and retrial. Reboot while suppressed leaves the service
-stopped and requires a fresh trial. The isolated successor profile below is
-narrower: it resumes an update at two planned hand-over points only and
-refuses everything else.
+activation remains suppressed, and a reboot while suppressed leaves the service
+stopped. `recover`
+never continues a trial: it gives the operation up or finishes its records. The
+isolated successor profile below is different: it resumes an update at two
+planned hand-over points only and refuses everything else.
 
 The daemon's shared template is immutable and release-independent; each
 instance is pinned by its proof-owned drop-in and derived `HOST_ID` service

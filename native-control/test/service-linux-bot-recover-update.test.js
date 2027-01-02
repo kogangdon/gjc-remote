@@ -336,6 +336,7 @@ test('recover does not report an old bot that does not start, and can be repeate
       const { invoke } = model;
       model.invoke = (argv) => {
         if (argv[1] !== 'start') return invoke(argv);
+        model.commandWrites += 1;
         model.systemd.stopState = 'failed';
         return { code: 1, stdout: '', stderr: 'refused\n', writes: 1 };
       };
@@ -343,7 +344,10 @@ test('recover does not report an old bot that does not start, and can be repeate
   ]) {
     const model = createBotModel(one, failed);
     arrange(model);
-    await assert.rejects(recover(model), { code, ambiguous: true });
+    await assert.rejects(recover(model), (error) => {
+      assert.deepEqual([error.code, error.ambiguous, error.writes], [code, true, model.writes()]);
+      return error.writes > 0;
+    });
     assert.equal(records(model).entry.phase, 'stopping');
     const again = next(model);
     await recover(again);
