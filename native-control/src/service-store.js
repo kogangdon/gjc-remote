@@ -10,8 +10,6 @@ import {
   SERVICE_LIFECYCLE_LIMITS,
   LINUX_PACKAGE_PROFILE,
   buildServiceTransaction,
-  buildServiceArtifactCleanup,
-  buildServiceArtifactScratchCleanup,
   buildServiceArtifactBinding,
   buildServiceFloorHistoryIntent,
   buildServiceFloorHistoryState,
@@ -30,7 +28,6 @@ import {
   serviceNativeIdentityFingerprint,
   serviceRolesFingerprint,
   validateServiceArtifactBinding,
-  validateServiceArtifactCleanup,
   validateServiceArtifactFileFacts,
   validateServiceCandidateProof,
   validateServiceControlRootBinding,
@@ -72,12 +69,9 @@ import {
   verifyPinnedDeploymentProvenance,
 } from './deployment-provenance.js';
 import {
-  createServicePublishedArtifactCollectorInternal,
   createServiceArtifactAccessInternal,
-  createScratchArtifactCollectorInternal,
 } from './service-artifacts.js';
 import { verifyInstalledNativeBuildManifest } from './native-provenance.js';
-import { inspectApplicationArchive } from './service-archive.js';
 import { installLinuxCandidateInternal, pendingLinuxCandidateInternal } from './service-linux-install-candidate.js';
 
 export const SERVICE_STORE_LIMITS = Object.freeze({
@@ -100,7 +94,6 @@ export const SERVICE_STORE_LAYOUT = Object.freeze({
   journalHead: 'head.json',
   tombstone: 'current.json',
   manualCleanup: 'current.json',
-  artifactCleanup: 'artifact-cleanup.json',
 });
 
 const METADATA_NATIVE = Object.freeze([
@@ -120,7 +113,6 @@ const ARTIFACT_NATIVE = Object.freeze([
   'finish_service_artifact_write',
   'open_service_artifact_reader',
   'read_service_artifact_chunk',
-  'remove_service_artifact_file_exact',
   'seal_service_directory',
   'open_service_artifact_source',
 ]);
@@ -140,10 +132,6 @@ const OPEN_NAMESPACES = Object.freeze(['transaction', 'manifest', 'reference', '
 const SERVICE_DIRECT = Object.freeze(['transaction', 'manifest', 'tombstone', 'manual']);
 const MANIFEST_FILE_SET = new Set(['current.json', 'previous.json', 'current-resource.json', 'previous-resource.json', 'startup.json', SERVICE_STORE_LAYOUT.trialBoundary]);
 const SINGLE_FILE_SET = new Set(['current.json']);
-const MANUAL_FILE_SET = new Set([
-  SERVICE_STORE_LAYOUT.manualCleanup,
-  SERVICE_STORE_LAYOUT.artifactCleanup,
-]);
 const JOURNAL_ENTRY = /^entry-([0-9]{16})\.json$/;
 const RETAINED_DEPLOYMENT_ENVELOPE = /^deployment-(application|shawl)-([0-9a-f]{64})\.json$/;
 const RETAINED_DEPLOYMENT_ERROR_CODES = new Set([
@@ -165,12 +153,6 @@ const RETAINED_DEPLOYMENT_ERROR_CODES = new Set([
   'DEPLOYMENT_TRUST_DOMAIN_COLLISION',
   'DEPLOYMENT_TRUST_INVALID',
   'DEPLOYMENT_TRUST_UNAVAILABLE',
-]);
-const ARTIFACT_CLEANUP_ERROR_CODES = new Set([
-  ...RETAINED_DEPLOYMENT_ERROR_CODES,
-  'SERVICE_CRYPTO_UNAVAILABLE',
-  'SERVICE_REFERENCED',
-  'SERVICE_UNSUPPORTED',
 ]);
 const NONCE = /^[0-9a-f]{32}$/;
 const TUPLES = new Set(['linux:x64', 'linux:arm64', 'win32:x64']);
@@ -703,7 +685,6 @@ class Calls {
     this.subject = subject;
     this.writes = 0;
     this.writesKnown = true;
-    this.handleOwner = null;
     this.entries = [];
     this.handles = new Map();
     this.activeLocks = [];
@@ -720,13 +701,7 @@ class Calls {
     if (name === 'close_service_handle') {
       // Unknown handles are borrowed, not ours to close.
       if (!closing) this.error('SERVICE_INVALID', name);
-      if (closing.state === 'closed') {
-        if (this.handleOwner !== null) {
-          const index = this.handleOwner.handles.lastIndexOf(args[0]);
-          if (index !== -1) this.handleOwner.handles.splice(index, 1);
-        }
-        return undefined;
-      }
+      if (closing.state === 'closed') return undefined;
       if (closing.state === 'attempted-unconfirmed') throw closing.failure;
       if (closing.dependents.size !== 0) {
         this.error('SERVICE_PENDING', name);
@@ -822,27 +797,6 @@ class Calls {
         this.handles.set(handle, entry);
         if (entry.resource === 'LOCK') this.activeLocks.push(entry);
       }
-    }
-    if ((name === 'close_service_handle' || finishing) &&
-        this.handleOwner !== null) {
-      const handle = args[0];
-      const index = this.handleOwner.handles.lastIndexOf(handle);
-      if (index !== -1) this.handleOwner.handles.splice(index, 1);
-    }
-    if (this.handleOwner !== null && value !== null &&
-        typeof value === 'object') {
-      let descriptor;
-      try {
-        descriptor = Object.getOwnPropertyDescriptor(value, 'handle');
-      } catch {}
-      if (descriptor?.get === undefined &&
-          descriptor?.set === undefined &&
-          descriptor?.value !== null &&
-          descriptor?.value !== undefined &&
-          !this.handleOwner.handles.includes(descriptor.value)) {
-        this.handleOwner.handles.push(descriptor.value);
-      }
-
     }
     if ((install || this.writeReceipts?.has(name)) &&
         (value === null || typeof value !== 'object' || !Object.hasOwn(value, 'writes'))) {
@@ -975,9 +929,9 @@ class Calls {
     return report;
   }
 
-  closeAll(borrowedDependencies = []) {
+  closeAll() {
     this.settling = true;
-    return this.closeHandles(this.entries.filter((entry) => !borrowedDependencies.includes(entry.handle)).map((entry) => entry.handle));
+    return this.closeHandles(this.entries.map((entry) => entry.handle));
   }
 
   withScopeSpan(operation, invoke) {
@@ -1003,54 +957,6 @@ class Calls {
         if (uncertain) this.error('SERVICE_MANUAL_CLEANUP', operation, true);
       }
     }
-  }
-
-  adoptHandle(handle) {
-    if (this.handleOwner === null) return;
-    if (!this.handleOwner.handles.includes(handle)) {
-      this.error(
-        'SERVICE_MANUAL_CLEANUP',
-        'adopt_service_handle_owner',
-        true,
-      );
-    }
-  }
-
-  disownHandle(handle) {
-    if (this.handleOwner === null) return;
-    const index = this.handleOwner.handles.lastIndexOf(handle);
-    if (index !== -1) this.handleOwner.handles.splice(index, 1);
-  }
-
-  beginHandleOwner() {
-    if (this.handleOwner !== null) {
-      this.error('SERVICE_PENDING', 'begin_service_handle_owner');
-    }
-    const owner = { handles: [] };
-    this.handleOwner = owner;
-    return owner;
-  }
-
-  retryHandleOwner(owner) {
-    if (this.handleOwner !== owner) {
-      this.error(
-        'SERVICE_MANUAL_CLEANUP',
-        'retry_service_handle_owner',
-        true,
-      );
-    }
-    this.closeHandles(owner.handles);
-  }
-
-  releaseHandleOwner(owner) {
-    if (this.handleOwner !== owner || owner.handles.length !== 0) {
-      this.error(
-        'SERVICE_MANUAL_CLEANUP',
-        'release_service_handle_owner',
-        true,
-      );
-    }
-    this.handleOwner = null;
   }
 
 
@@ -1843,11 +1749,6 @@ class Session {
   #globalRecoveryBinding;
   #recoveryBinding;
   #artifactAccesses = 0;
-  #artifactCleanup;
-  #cleanupMetadataMutation = false;
-  #artifactCollectionActive = false;
-  #artifactCleanupUncertain = false;
-  #artifactCollectorOwner = null;
 
   constructor({ calls, mode, config, scopes, rolesFingerprint, rootResult, artifact, shared, service, namespaces, history, registrationSnapshot = null }) {
     this.#calls = calls;
@@ -1915,14 +1816,6 @@ class Session {
       planArtifactLocation: (...args) => self.planArtifactLocation(...args),
       publishReferences: (value, expected) => self.publishReferences(value, expected),
       observeZeroReferences: (artifact) => self.observeZeroReferences(artifact),
-      collectPublishedArtifact: (...args) =>
-        self.collectPublishedArtifact(args),
-      recoverPublishedArtifactCollection: (...args) =>
-        self.recoverPublishedArtifactCollection(args),
-      collectScratchArtifacts: (...args) =>
-        self.collectScratchArtifacts(args),
-      recoverScratchArtifactCollection: (...args) =>
-        self.recoverScratchArtifactCollection(args),
       ...(this.#config.install ? {} : {
         observeApplicationPublication: (manifest, identity) => self.observeApplicationPublication(manifest, identity),
       }),
@@ -1997,23 +1890,7 @@ class Session {
   #ensureWritable(operation) {
     this.#ensureOpen(operation);
     if (this.#mode === 'read-only') throwStore('SERVICE_ACCESS_DENIED', operation, this.#calls.writes);
-    if (this.#artifactAccesses !== 0 &&
-        !this.#cleanupMetadataMutation) {
-      throwStore('SERVICE_PENDING', operation, this.#calls.writes);
-    }
-    if (this.#artifactCleanup?.present &&
-        !this.#cleanupMetadataMutation) {
-      throwStore('SERVICE_PENDING', operation, this.#calls.writes);
-    }
-    if (this.#artifactCleanupUncertain &&
-        !this.#cleanupMetadataMutation) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
+    if (this.#artifactAccesses !== 0) throwStore('SERVICE_PENDING', operation, this.#calls.writes);
     if (this.#manual?.present && operation !== 'clear_manual_cleanup') {
       throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes);
     }
@@ -2167,7 +2044,6 @@ class Session {
       );
     }
     const value = Object.freeze({ handle: opened.handle, identity: cloneJson(opened.identity) });
-    this.#calls.disownHandle(opened.handle);
     this.#serviceDirectories.set(namespace, value);
     return value;
   }
@@ -2219,7 +2095,6 @@ class Session {
       handle: opened.handle,
       identity: cloneJson(opened.identity),
     });
-    this.#calls.disownHandle(opened.handle);
     this.#historyDirectories.set(name, value);
     return value;
   }
@@ -2427,56 +2302,8 @@ class Session {
     for (const scope of this.#scopes) this.#loadFloor(scope);
     this.#tombstone = this.readTombstone();
     this.#manual = this.readManualCleanup();
-    this.#artifactCleanup = this.#readArtifactCleanup();
     this.#validateServiceFiles();
     this.#journal = this.#validateServiceRecords();
-    if (this.#artifactCleanup.present) {
-      const record = this.#artifactCleanup.value;
-      const transaction = this.#retainedTransactionByFingerprint(
-        record.transactionFingerprint,
-      );
-      try {
-        if (transaction === null) {
-          throw new TypeError('missing cleanup transaction');
-        }
-        if (record.scope === 'scratch') {
-          this.#validateCleanupRecordJournal(
-            record,
-            transaction,
-            'validate_artifact_cleanup',
-          );
-          const retained = this.#assertScratchCleanupProvenance(
-            record,
-            'validate_artifact_cleanup',
-          );
-          if (transaction.phase !== 'committed') {
-            this.#assertFloorAbandonEvidence(
-              record.purpose,
-              transaction,
-              record.releaseSequence,
-              record.manifestFingerprint,
-              'validate_artifact_cleanup',
-            );
-          }
-        } else {
-          this.#assertArtifactCleanupTransaction(
-            transaction,
-            'validate_artifact_cleanup',
-          );
-        }
-      } catch (error) {
-        if (error?.name === 'ServiceStoreError' &&
-            error.code === 'SERVICE_PENDING') {
-          throw error;
-        }
-        throwStore(
-          'SERVICE_MANUAL_CLEANUP',
-          'validate_artifact_cleanup',
-          this.#calls.writes,
-          true,
-        );
-      }
-    }
     this.#deriveRecoveryBinding();
   }
 
@@ -2568,9 +2395,9 @@ class Session {
         }
       }
     }
-    for (const [namespace, allowed] of [['tombstone', SINGLE_FILE_SET], ['manual', MANUAL_FILE_SET]]) {
+    for (const namespace of ['tombstone', 'manual']) {
       const directory = this.#serviceDirectory(namespace, false);
-      if (directory && this.#list(directory.handle, this.#service.handle).entries.some((entry) => !allowed.has(entry.name))) {
+      if (directory && this.#list(directory.handle, this.#service.handle).entries.some((entry) => !SINGLE_FILE_SET.has(entry.name))) {
         throwStore('SERVICE_MANUAL_CLEANUP', `validate_${namespace}_records`, this.#calls.writes, true);
       }
     }
@@ -2725,7 +2552,7 @@ class Session {
     }
     const lifecyclePending = journal.pending !== null ||
       (latestTransaction !== undefined && !isServiceTransactionSettled(latestTransaction));
-    if (this.#config.packageStatus && (lifecyclePending || this.#artifactCleanup.present)) {
+    if (this.#config.packageStatus && lifecyclePending) {
       throwStore('SERVICE_PENDING', 'validate_package_settlement', this.#calls.writes);
     }
     if (latestTransaction === undefined &&
@@ -3363,8 +3190,7 @@ class Session {
   close() {
     if (this.#closed) return this.#closeReport;
     try {
-      if (this.#artifactCollectionActive ||
-          (this.#artifactAccesses !== 0 && this.#artifactCollectorOwner === null)) {
+      if (this.#artifactAccesses !== 0) {
         this.#calls.report();
         throwStore('SERVICE_PENDING', 'close_service_store', this.#calls.writes);
       }
@@ -3372,17 +3198,7 @@ class Session {
       // settlement. Do not revoke that operation's remaining native calls.
       this.#closing = true;
       this.#calls.settling = true;
-      if (this.#artifactCollectorOwner !== null) {
-        // A failed collector close retains its borrow. Its unresolved ledger
-        // entries fence parents, but unrelated resources can still close.
-        try { this.#retryArtifactCollectorCleanup('close_service_store'); } catch {}
-      }
-      const report = this.#calls.closeAll(this.#artifactAccesses === 0 ? [] : [
-        this.#root.handle, this.#artifact.handle, this.#shared.handle, this.#service.handle,
-      ]);
-      if (this.#artifactAccesses !== 0) {
-        throwStore('SERVICE_PENDING', 'close_service_store', this.#calls.writes);
-      }
+      const report = this.#calls.closeAll();
       this.#plannedArtifactLocations.clear();
       this.#reusedPublications.clear();
       this.#closed = true;
@@ -3759,235 +3575,6 @@ class Session {
     return platform === 'linux' ? roles.system.value : roles.management.value;
   }
 
-  #validateArtifactCleanupHost(record, serviceKey, operation) {
-    const artifactOwner = this.#artifactOwner;
-    const targetOwners = record.scope === 'scratch'
-      ? [
-        record.stagingRootIdentity.owner,
-        record.scratchIdentity.owner,
-        record.markerFacts.owner,
-        record.assetFacts?.owner ?? artifactOwner,
-        record.candidateIdentity?.owner ?? artifactOwner,
-      ]
-      : [record.artifactRootIdentity.owner];
-    if (record.serviceKey !== serviceKey ||
-        record.platform !== this.#config.platform ||
-        record.architecture !== this.#config.architecture ||
-        record.rolesFingerprint !== this.#rolesFingerprint ||
-        !sameJson(record.roles, this.#config.roles) ||
-        targetOwners.some((owner) => owner !== artifactOwner) ||
-        record.artifactLockIdentity.owner !==
-          this.#artifact.identity.owner ||
-        !sameJson(record.artifactLockIdentity, this.#artifact.identity) ||
-        record.controlRootBindingFingerprint !==
-          this.#root.rootBinding.bindingFingerprint) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
-    return record;
-  }
-
-
-  #cleanupFloorScope(purpose) {
-    return purpose === 'application'
-      ? `application:${this.#config.platform}:${this.#config.architecture}`
-      : 'shawl:win32:x64';
-  }
-
-  #validateCleanupRecordJournal(cleanup, transaction, operation) {
-    if (!transaction ||
-        transaction.transactionId !== cleanup.transactionId ||
-        transaction.transactionNonce !== cleanup.transactionNonce ||
-        transaction.serviceGeneration !== cleanup.serviceGeneration ||
-        this.#transactionIdentity(transaction) !==
-          cleanup.transactionIdentity) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
-  }
-
-  #assertFloorAbandonEvidence(
-    purpose,
-    transaction,
-    releaseSequence,
-    manifestFingerprint,
-    operation,
-  ) {
-    const scope = this.#cleanupFloorScope(purpose);
-    const pair = this.#floors.get(scope);
-    if (!pair) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
-    if (pair.historyPhase !== 'stable' ||
-        pair.floor.value.activeReservation !== null) {
-      throwStore('SERVICE_PENDING', operation, this.#calls.writes);
-    }
-    const listing = this.#list(this.#history.handle, this.#artifact.handle);
-    let admitted = false;
-    for (const entry of listing.entries) {
-      const descriptor = parseFloorHistoryName(scope, entry.name);
-      if (descriptor === null || descriptor.action !== 'abandon' ||
-          descriptor.transactionFingerprint !==
-            transaction.transactionFingerprint ||
-          descriptor.serviceKey !== transaction.serviceKey) {
-        continue;
-      }
-      const directory = this.#historyDirectory(
-        scope,
-        descriptor.revision,
-        false,
-        descriptor,
-      );
-      if (!directory) {
-        throwStore(
-          'SERVICE_MANUAL_CLEANUP',
-          operation,
-          this.#calls.writes,
-          true,
-        );
-      }
-      const intent = this.#read(
-        directory.handle,
-        SERVICE_STORE_LAYOUT.floorHistoryIntent,
-        validateServiceFloorHistoryIntent,
-        `floor-history-intent:${scope}:${descriptor.revision}`,
-      );
-      const state = this.#read(
-        directory.handle,
-        SERVICE_STORE_LAYOUT.floorHistoryState,
-        validateServiceFloorHistoryState,
-        `floor-history-state:${scope}:${descriptor.revision}`,
-      );
-      if (!intent.present || !state.present ||
-          intent.value.action !== 'abandon' ||
-          intent.value.transactionFingerprint !==
-            transaction.transactionFingerprint ||
-          intent.value.serviceKey !== transaction.serviceKey ||
-          state.value.action !== 'abandon' ||
-          state.value.transactionFingerprint !==
-            transaction.transactionFingerprint ||
-          state.value.serviceKey !== transaction.serviceKey) {
-        throwStore(
-          'SERVICE_MANUAL_CLEANUP',
-          operation,
-          this.#calls.writes,
-          true,
-        );
-      }
-      const intended = intent.value.intendedFloor;
-      if (intended.activeReservation === null &&
-          intended.highestReservedSequence === releaseSequence &&
-          intended.highestReservedManifestFingerprint ===
-            manifestFingerprint) {
-        admitted = true;
-      }
-    }
-    if (!admitted) {
-      throwStore('SERVICE_PENDING', operation, this.#calls.writes);
-    }
-  }
-
-  #assertScratchCleanupTransaction(
-    transaction,
-    purpose,
-    manifest,
-    operation,
-  ) {
-    transaction = this.#validateTransaction(transaction, operation);
-    this.#scope(transaction, operation);
-    if (!['install', 'update'].includes(transaction.operation)) {
-      throwStore('SERVICE_PENDING', operation, this.#calls.writes);
-    }
-    const retained = this.#retainedTransactionByFingerprint(
-      transaction.transactionFingerprint,
-    );
-    if (retained === null || !sameJson(retained, transaction)) {
-      throwStore('SERVICE_PENDING', operation, this.#calls.writes);
-    }
-    if (retained.phase === 'committed') return transaction;
-    const latest = this.#journal.entries.at(-1);
-    if (latest === undefined || latest.phase === 'committed' ||
-        this.#journal.pending !== null ||
-        this.#transactionIdentity(latest) !==
-          this.#transactionIdentity(transaction)) {
-      throwStore('SERVICE_PENDING', operation, this.#calls.writes);
-    }
-    this.#assertFloorAbandonEvidence(
-      purpose,
-      transaction,
-      manifest.releaseSequence,
-      manifest.manifestFingerprint,
-      operation,
-    );
-    return transaction;
-  }
-
-  #assertScratchCleanupProvenance(record, operation) {
-    const retained = this.#readVerifiedRetainedDeploymentForArtifact(
-      record.purpose,
-      record.manifestFingerprint,
-      operation,
-    );
-    const manifest = retained.verified.manifest;
-    const size = record.purpose === 'application'
-      ? manifest.archive.byteLength
-      : manifest.executable.byteLength;
-    const digest = record.purpose === 'application'
-      ? manifest.archive.sha256
-      : manifest.executable.sha256;
-    if (retained.recordSha256 !== record.retainedEnvelopeRecordSha256 ||
-        retained.verified.signingKeyId !== record.signingKeyId ||
-        retained.verified.signingKeyFingerprint !==
-          record.signingKeyFingerprint ||
-        manifest.target.platform !== this.#config.platform ||
-        manifest.target.architecture !== this.#config.architecture ||
-        manifest.releaseSequence !== record.releaseSequence ||
-        record.assetSha256 !== digest || record.assetSize !== size) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
-    return retained;
-  }
-  #readArtifactCleanup() {
-    try {
-      const receipt = this.#readService(
-        'manual',
-        SERVICE_STORE_LAYOUT.artifactCleanup,
-        validateServiceArtifactCleanup,
-        'artifact-cleanup',
-      );
-      if (receipt.present) {
-        this.#validateArtifactCleanupHost(
-          receipt.value,
-          this.#config.serviceKey,
-          'read_artifact_cleanup',
-        );
-      }
-      return receipt;
-    } catch (error) {
-      this.#throwArtifactCleanupFailure(
-        error,
-        'read_artifact_cleanup',
-      );
-    }
-  }
 
   publishManualCleanup(value, expected) {
     value = this.#snapshot(value, validateServiceManualCleanup, 'publish_manual_cleanup');
@@ -4619,9 +4206,6 @@ class Session {
   readRetainedDeploymentEnvelope(input) {
     const operation = 'read_retained_deployment_envelope';
     try {
-      // Session callers consume the verified deployment record directly.
-      // Artifact cleanup uses the private helper below when it also needs
-      // the retained-record digest for provenance binding.
       return this.#readRetainedDeploymentEnvelope(input, operation);
     } catch (error) {
       throwRetainedDeploymentFailure(error, operation, this.#calls.writes);
@@ -4678,10 +4262,7 @@ class Session {
         true,
       );
     }
-    return Object.freeze({
-      verified,
-      recordSha256: canonicalJsonHash(record.value),
-    });
+    return verified;
   }
 
   #readRetainedDeploymentEnvelope(input, operation) {
@@ -4913,19 +4494,6 @@ class Session {
           }
           return reopened;
         }),
-      adoptHandle: (handle, operation) => operationCall(operation, () => {
-        this.#calls.adoptHandle(handle);
-      }),
-      disownHandle: (handle, operation) =>
-        operationCall(operation, () => {
-          this.#calls.disownHandle(handle);
-        }),
-      openRoot: (rootKind, access, operation) => operationCall(operation, () => {
-        if (access !== 'write-existing') {
-          throwStore('SERVICE_INVALID', operation, this.#calls.writes);
-        }
-        return openValidatedRoot(rootKind, access, operation);
-      }),
       openDirectory: (
         parent,
         name,
@@ -5255,70 +4823,6 @@ class Session {
             eof: result.eof,
           });
         }),
-      removeFile: (parent, name, expectedFacts, operation) =>
-        operationCall(operation, () => {
-          validateServiceArtifactFileFacts(
-            expectedFacts,
-            this.#config.platform,
-          );
-          if (this.#config.platform === 'linux' && !validArtifactAccess(expectedFacts)) {
-            throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
-          }
-          const result = this.#calls.invoke(
-            'remove_service_artifact_file_exact',
-            parent,
-            name,
-            expectedFacts,
-            this.#artifact.handle,
-          );
-          if (!exact(result, ['removed', 'writes']) ||
-              result.removed !== true ||
-              !validWrites(result.writes) ||
-              result.writes < 1) {
-            throwStore(
-              'SERVICE_MANUAL_CLEANUP',
-              operation,
-              this.#calls.writes,
-              true,
-            );
-          }
-          return Object.freeze({ removed: true });
-        }),
-      removeObject: (parent, name, expectedIdentity, operation) =>
-        operationCall(operation, () => {
-          validateServiceNativeIdentity(
-            expectedIdentity,
-            this.#config.platform,
-          );
-          if (!['service-release-directory', 'service-staging-directory']
-              .includes(expectedIdentity.profile)) {
-            throwStore(
-              'SERVICE_MANUAL_CLEANUP',
-              operation,
-              this.#calls.writes,
-              true,
-            );
-          }
-          const result = this.#calls.invoke(
-            'remove_service_object_exact',
-            parent,
-            name,
-            { identity: expectedIdentity },
-            this.#artifact.handle,
-          );
-          if (!exact(result, ['removed', 'writes']) ||
-              result.removed !== true ||
-              !validWrites(result.writes) ||
-              result.writes < 1) {
-            throwStore(
-              'SERVICE_MANUAL_CLEANUP',
-              operation,
-              this.#calls.writes,
-              true,
-            );
-          }
-          return Object.freeze({ removed: true });
-        }),
       sealDirectory: (directory, expectedIdentity, operation) =>
         operationCall(operation, () => {
           const result = installation
@@ -5455,7 +4959,7 @@ class Session {
       const operation = 'settle_package_publication';
       this.#ensureOpen(operation);
       if (this.#artifactAccesses !== 1 || this.#mode !== 'mutation' ||
-          this.#manual?.present || this.#artifactCleanup?.present || this.#artifactCleanupUncertain) {
+          this.#manual?.present) {
         throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
       }
       // Reopen and authenticate floor, witness and history on both sides of
@@ -5662,13 +5166,6 @@ class Session {
       transaction,
       operation,
     );
-    this.#assertNoArtifactCleanupTarget(
-      fields.purpose === 'application' ? 'releases' : 'shawl',
-      fields.purpose === 'application'
-        ? manifest.archive.sha256
-        : manifest.executable.sha256,
-      operation,
-    );
     let released = false;
     const onClose = () => {
       if (released) return;
@@ -5702,949 +5199,6 @@ class Session {
     }
   }
 
-  #assertArtifactCleanupTransaction(transaction, operation) {
-    transaction = this.#validateTransaction(transaction, operation);
-    if (transaction.schemaVersion !== 1) throwStore('SERVICE_UNSUPPORTED', operation, this.#calls.writes);
-    this.#scope(transaction, operation);
-    const retained = this.#retainedTransactionByFingerprint(
-      transaction.transactionFingerprint,
-    );
-    const latest = this.#journal.entries.at(-1);
-    if (transaction.phase !== 'committed' ||
-        retained === null ||
-        !sameJson(retained, transaction) ||
-        latest?.transactionFingerprint !==
-          transaction.transactionFingerprint ||
-        this.#transactionIdentity(transaction) !==
-          this.#transactionIdentity(latest)) {
-      throwStore('SERVICE_PENDING', operation, this.#calls.writes);
-    }
-    return transaction;
-  }
-
-  #assertArtifactCleanupProvenance(record, operation) {
-    const retained = this.#readVerifiedRetainedDeploymentForArtifact(
-      record.purpose,
-      record.manifestFingerprint,
-      operation,
-    );
-    const manifest = retained.verified.manifest;
-    const digest = record.purpose === 'application'
-      ? manifest.archive.sha256
-      : manifest.executable.sha256;
-    const tree = record.purpose === 'application'
-      ? manifest.inventory.treeFingerprint
-      : null;
-    if (retained.recordSha256 !==
-          record.retainedEnvelopeRecordSha256 ||
-        retained.verified.signingKeyId !== record.signingKeyId ||
-        retained.verified.signingKeyFingerprint !==
-          record.signingKeyFingerprint ||
-        manifest.target.platform !== this.#config.platform ||
-        manifest.target.architecture !== this.#config.architecture ||
-        record.artifactBinding.artifactFingerprint !== digest ||
-        record.artifactBinding.treeFingerprint !== tree) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
-    return retained;
-  }
-
-  #withArtifactCleanupMetadata(callback) {
-    if (this.#cleanupMetadataMutation) {
-      throwStore(
-        'SERVICE_PENDING',
-        'write_artifact_cleanup',
-        this.#calls.writes,
-      );
-    }
-    this.#cleanupMetadataMutation = true;
-    try {
-      return callback();
-    } finally {
-      this.#cleanupMetadataMutation = false;
-    }
-  }
-
-  #throwArtifactCleanupFailure(
-    error,
-    fallbackOperation,
-    preserveOperation = true,
-  ) {
-    let code = 'SERVICE_IO_FAILED';
-    let operation = fallbackOperation;
-    let ambiguous = true;
-    try {
-      const descriptors = Object.getOwnPropertyDescriptors(error);
-      const candidateCode = descriptors.code?.get === undefined &&
-        descriptors.code?.set === undefined
-        ? descriptors.code?.value
-        : null;
-      const candidateOperation =
-        descriptors.operation?.get === undefined &&
-        descriptors.operation?.set === undefined
-          ? descriptors.operation?.value
-          : null;
-      if (ARTIFACT_CLEANUP_ERROR_CODES.has(candidateCode)) {
-        code = candidateCode;
-        ambiguous = descriptors.ambiguous?.get === undefined &&
-          descriptors.ambiguous?.set === undefined &&
-          descriptors.ambiguous?.value === true;
-      }
-      if (preserveOperation &&
-          typeof candidateOperation === 'string' &&
-          [
-            'collect_published_artifact',
-            'recover_published_artifact_collection',
-            'collect_scratch_artifacts',
-            'recover_scratch_artifact_collection',
-            'inspect_published_service_artifact',
-            'collect_published_service_artifact',
-            'capture_scratch_artifact_authority',
-            'collect_scratch_artifact_space',
-            'observe_zero_references',
-            'verify_deployment_provenance',
-            'artifact-cleanup',
-            'advance_artifact_cleanup',
-          ].includes(candidateOperation)) {
-        operation = candidateOperation;
-      }
-    } catch {}
-    throwStore(
-      code,
-      operation,
-      this.#calls.writes,
-      ambiguous,
-    );
-  }
-
-  #beginArtifactCollection(operation, invocation) {
-    if (this.#artifactCollectorOwner !== null ||
-        this.#artifactCollectionActive) {
-      throwStore(
-        'SERVICE_PENDING',
-        operation,
-        this.#calls.writes,
-      );
-    }
-    const owner = {
-      handleOwner: this.#calls.beginHandleOwner(),
-      collector: null,
-      invocation,
-    };
-    this.#artifactCollectorOwner = owner;
-    this.#artifactAccesses += 1;
-    this.#artifactCollectionActive = true;
-    return owner;
-  }
-
-  #completeArtifactCollection(owner) {
-    if (this.#artifactCollectorOwner !== owner) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        'release_published_artifact_collector',
-        this.#calls.writes,
-        true,
-      );
-    }
-    this.#calls.retryHandleOwner(owner.handleOwner);
-    if (owner.collector !== null) {
-      owner.collector.retryClose();
-      owner.collector = null;
-    }
-    this.#calls.releaseHandleOwner(owner.handleOwner);
-    this.#artifactCollectorOwner = null;
-    this.#artifactAccesses -= 1;
-    this.#artifactCollectionActive = false;
-  }
-
-  #createArtifactCollector(input) {
-    const owner = this.#artifactCollectorOwner;
-    if (owner === null || !this.#artifactCollectionActive ||
-        owner.collector !== null) {
-      throwStore(
-        'SERVICE_PENDING',
-        input.phase === null
-          ? 'inspect_published_service_artifact'
-          : 'collect_published_service_artifact',
-        this.#calls.writes,
-      );
-    }
-    const collector =
-      createServicePublishedArtifactCollectorInternal(input);
-    owner.collector = collector;
-    return collector;
-  }
-
-  async #runArtifactCollector(collector, method) {
-    const owner = this.#artifactCollectorOwner;
-    if (owner === null || !this.#artifactCollectionActive ||
-        owner.collector !== collector) {
-      throwStore(
-        'SERVICE_PENDING',
-        'run_published_artifact_collector',
-        this.#calls.writes,
-      );
-    }
-    const result = await collector[method]();
-    collector.retryClose();
-    owner.collector = null;
-    return result;
-  }
-
-  #retryArtifactCollectorCleanup(
-    operation = 'retry_published_artifact_collector',
-  ) {
-    const owner = this.#artifactCollectorOwner;
-    if (owner === null) return false;
-    if (this.#artifactCollectionActive) {
-      throwStore(
-        'SERVICE_PENDING',
-        'retry_published_artifact_collector',
-        this.#calls.writes,
-      );
-    }
-    try {
-      this.#calls.retryHandleOwner(owner.handleOwner);
-      if (owner.collector !== null) {
-        owner.collector.retryClose();
-        owner.collector = null;
-      }
-      this.#calls.releaseHandleOwner(owner.handleOwner);
-    } catch (error) {
-      this.#throwArtifactCleanupFailure(error, operation, false);
-    }
-    this.#artifactCollectorOwner = null;
-    this.#artifactAccesses -= 1;
-    return true;
-  }
-
-  #advanceArtifactCleanupPhase(phase) {
-    const current = this.#artifactCleanup;
-    if (!current?.present) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        'advance_artifact_cleanup',
-        this.#calls.writes,
-        true,
-      );
-    }
-    const phases = current.value.scope === 'scratch'
-      ? current.value.purpose === 'shawl'
-        ? [
-          'candidate-payload-removing',
-          'candidate-root-removing',
-          'asset-removing',
-          'marker-removing',
-          'scratch-root-removing',
-        ]
-        : [
-          'candidate-payload-removing',
-          'candidate-inventory-removing',
-          'candidate-root-removing',
-          'asset-removing',
-          'marker-removing',
-          'scratch-root-removing',
-        ]
-      : ['payload-removing', 'inventory-removing', 'root-removing'];
-    const index = phases.indexOf(current.value.phase);
-    if (index === -1 || index + 1 >= phases.length ||
-        phase !== phases[index + 1]) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        'advance_artifact_cleanup',
-        this.#calls.writes,
-        true,
-      );
-    }
-    const {
-      cleanupFingerprint: ignored,
-      ...fields
-    } = current.value;
-    const next = current.value.scope === 'scratch'
-      ? buildServiceArtifactScratchCleanup({
-        ...fields,
-        phase,
-        revision: index + 1,
-      })
-      : buildServiceArtifactCleanup({
-        ...fields,
-        phase,
-        revision: index + 1,
-      });
-    this.#artifactCleanup = this.#withArtifactCleanupMetadata(() =>
-      this.#publishService(
-        'manual',
-        SERVICE_STORE_LAYOUT.artifactCleanup,
-        next,
-        validateServiceArtifactCleanup,
-        current,
-        'artifact-cleanup',
-      ));
-  }
-
-  async #executeArtifactCleanup(record, manifest, operation) {
-    if (record.scope !== 'published') {
-      throwStore(
-        'SERVICE_PENDING',
-        operation,
-        this.#calls.writes,
-      );
-    }
-    const intents = this.#protectedArtifactCleanupIntents(operation);
-    if (!intents.some((intent) =>
-      intent.cleanupFingerprint === record.cleanupFingerprint)) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
-    const observation = this.#observeZeroReferences(
-      record.artifactBinding,
-      record.cleanupFingerprint,
-    );
-    if (observation.artifactPhysicalTargetFingerprint !==
-          record.artifactPhysicalTargetFingerprint) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
-    const collector = this.#createArtifactCollector({
-      bridge: this.#artifactBridge(),
-      purpose: record.purpose,
-      manifest,
-      artifact: record.artifactBinding,
-      platform: this.#config.platform,
-      expectedRootBindingFingerprint:
-        record.artifactRootBindingFingerprint,
-      expectedRootIdentity: record.artifactRootIdentity,
-      phase: record.phase,
-      advancePhase: (phase) =>
-        this.#advanceArtifactCleanupPhase(phase),
-    });
-    await this.#runArtifactCollector(collector, 'collect');
-    const directory = this.#serviceDirectory('manual', false);
-    if (!directory) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
-    this.#artifactCleanupUncertain = true;
-    this.#artifactCleanup = this.#withArtifactCleanupMetadata(() =>
-      this.#remove(
-        directory.handle,
-        SERVICE_STORE_LAYOUT.artifactCleanup,
-        this.#artifactCleanup,
-        'artifact-cleanup',
-        this.#service.handle,
-        operation,
-      ));
-    this.#artifactCleanupUncertain = false;
-    return Object.freeze({
-      collected: true,
-      artifactBindingFingerprint:
-        record.artifactBinding.bindingFingerprint,
-    });
-  }
-
-  async collectPublishedArtifact(args) {
-    const invocation = Object.freeze({});
-    try {
-      const result = await this.#collectPublishedArtifact(
-        args,
-        invocation,
-      );
-      const owner = this.#artifactCollectorOwner;
-      if (owner?.invocation === invocation) {
-        this.#completeArtifactCollection(owner);
-      }
-      return result;
-    } catch (error) {
-      if (this.#artifactCollectorOwner?.invocation === invocation) {
-        this.#artifactCollectionActive = false;
-      }
-      this.#throwArtifactCleanupFailure(
-        error,
-        'collect_published_artifact',
-      );
-    }
-  }
-
-  async #collectPublishedArtifact(args, invocation) {
-    const operation = 'collect_published_artifact';
-    this.#ensureWritable(operation);
-    if (!Array.isArray(args) || args.length !== 1) {
-      throwStore('SERVICE_INVALID', operation, this.#calls.writes);
-    }
-    const input = args[0];
-    const fields = dataValues(
-      input,
-      ['purpose', 'manifest', 'transaction', 'publication'],
-    );
-    if (fields === null ||
-        !['application', 'shawl'].includes(fields.purpose)) {
-      throwStore('SERVICE_INVALID', operation, this.#calls.writes);
-    }
-    this.#assertPinnedManifest(fields.manifest, fields.purpose);
-    const manifest = this.#snapshot(
-      fields.manifest,
-      fields.purpose === 'application'
-        ? validateApplicationDeploymentManifest
-        : validateShawlDeploymentManifest,
-      operation,
-    );
-    if (manifest.target.platform !== this.#config.platform ||
-        manifest.target.architecture !== this.#config.architecture ||
-        (fields.purpose === 'shawl' &&
-         this.#config.platform !== 'win32')) {
-      throwStore(
-        'SERVICE_SCOPE_MISMATCH',
-        operation,
-        this.#calls.writes,
-      );
-    }
-    const transaction = this.#assertArtifactCleanupTransaction(
-      fields.transaction,
-      operation,
-    );
-    const artifact = this.#publication(
-      fields.publication,
-      manifest.manifestFingerprint,
-      fields.purpose,
-      operation,
-    );
-    const retained = this.#readVerifiedRetainedDeploymentForArtifact(
-      fields.purpose,
-      manifest.manifestFingerprint,
-      operation,
-    );
-    if (!sameJson(retained.verified.manifest, manifest)) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
-    this.#beginArtifactCollection(operation, invocation);
-    this.#protectedArtifactCleanupIntents(operation);
-    const zero = this.#observeZeroReferences(artifact);
-    const inspector = this.#createArtifactCollector({
-      bridge: this.#artifactBridge(),
-      purpose: fields.purpose,
-      manifest,
-      artifact,
-      platform: this.#config.platform,
-      expectedRootBindingFingerprint: null,
-      expectedRootIdentity: null,
-      phase: null,
-      advancePhase: () => {
-        throwStore(
-          'SERVICE_INVALID',
-          operation,
-          this.#calls.writes,
-        );
-      },
-    });
-    const inspected = await this.#runArtifactCollector(
-      inspector,
-      'inspect',
-    );
-    const record = buildServiceArtifactCleanup({
-      component: this.#config.component,
-      serviceKey: this.#config.serviceKey,
-      platform: this.#config.platform,
-      architecture: this.#config.architecture,
-      serviceGeneration: transaction.serviceGeneration,
-      transactionId: transaction.transactionId,
-      transactionNonce: transaction.transactionNonce,
-      transactionFingerprint: transaction.transactionFingerprint,
-      transactionIdentity: this.#transactionIdentity(transaction),
-      purpose: fields.purpose,
-      manifestFingerprint: manifest.manifestFingerprint,
-      signingKeyId: retained.verified.signingKeyId,
-      signingKeyFingerprint:
-        retained.verified.signingKeyFingerprint,
-      retainedEnvelopeRecordSha256: retained.recordSha256,
-      artifactBinding: artifact,
-      artifactPhysicalTargetFingerprint:
-        serviceArtifactPhysicalTargetFingerprint(
-          artifact,
-          this.#config.platform,
-        ),
-      artifactRootBindingFingerprint:
-        inspected.artifactRootBindingFingerprint,
-      artifactRootIdentity: inspected.artifactRootIdentity,
-      controlRootBindingFingerprint:
-        this.#root.rootBinding.bindingFingerprint,
-      roles: this.#config.roles,
-      rolesFingerprint: this.#rolesFingerprint,
-      artifactLockIdentity: this.#artifact.identity,
-      zeroReferenceObservationFingerprint:
-        zero.observationFingerprint,
-      phase: 'payload-removing',
-      revision: 0,
-    });
-    this.#artifactCleanupUncertain = true;
-    this.#artifactCleanup = this.#withArtifactCleanupMetadata(() =>
-      this.#publishService(
-        'manual',
-        SERVICE_STORE_LAYOUT.artifactCleanup,
-        record,
-        validateServiceArtifactCleanup,
-        this.#artifactCleanup,
-        'artifact-cleanup',
-      ));
-    return await this.#executeArtifactCleanup(
-      record,
-      manifest,
-      operation,
-    );
-  }
-
-  async recoverPublishedArtifactCollection(args) {
-    const invocation = Object.freeze({});
-    try {
-      const result = await this.#recoverPublishedArtifactCollection(
-        args,
-        invocation,
-      );
-      const owner = this.#artifactCollectorOwner;
-      if (owner?.invocation === invocation) {
-        this.#completeArtifactCollection(owner);
-      }
-      return result;
-    } catch (error) {
-      if (this.#artifactCollectorOwner?.invocation === invocation) {
-        this.#artifactCollectionActive = false;
-      }
-      this.#throwArtifactCleanupFailure(
-        error,
-        'recover_published_artifact_collection',
-      );
-    }
-  }
-
-  async #recoverPublishedArtifactCollection(args, invocation) {
-    const operation = 'recover_published_artifact_collection';
-    this.#ensureOpen(operation);
-    if (!Array.isArray(args) || args.length !== 0) {
-      throwStore('SERVICE_INVALID', operation, this.#calls.writes);
-    }
-    if (this.#mode === 'read-only') {
-      throwStore('SERVICE_ACCESS_DENIED', operation, this.#calls.writes);
-    }
-    const releasedCollector =
-      this.#retryArtifactCollectorCleanup(operation);
-    if (this.#artifactAccesses !== 0) {
-      throwStore('SERVICE_PENDING', operation, this.#calls.writes);
-    }
-    if (this.#manual?.present) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-      );
-    }
-    if (!this.#artifactCleanup?.present) {
-      if (releasedCollector) {
-        return Object.freeze({
-          collected: false,
-          cleanupReleased: true,
-        });
-      }
-      throwStore('SERVICE_STALE', operation, this.#calls.writes);
-    }
-    const record = this.#artifactCleanup.value;
-    if (record.scope !== 'published') {
-      throwStore('SERVICE_PENDING', operation, this.#calls.writes);
-    }
-    const transaction = this.#retainedTransactionByFingerprint(
-      record.transactionFingerprint,
-    );
-    if (transaction === null) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
-    try {
-      this.#assertArtifactCleanupTransaction(transaction, operation);
-    } catch {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
-    const retained = this.#assertArtifactCleanupProvenance(
-      record,
-      operation,
-    );
-    this.#beginArtifactCollection(operation, invocation);
-    return await this.#executeArtifactCleanup(
-      record,
-      retained.verified.manifest,
-      operation,
-    );
-  }
-
-  #createScratchArtifactCollector(input) {
-    const owner = this.#artifactCollectorOwner;
-    if (owner === null || !this.#artifactCollectionActive ||
-        owner.collector !== null) {
-      throwStore(
-        'SERVICE_PENDING',
-        input.phase === null
-          ? 'capture_scratch_artifact_authority'
-          : 'collect_scratch_artifact_space',
-        this.#calls.writes,
-      );
-    }
-    const collector = createScratchArtifactCollectorInternal(input);
-    owner.collector = collector;
-    return collector;
-  }
-
-  async #executeScratchArtifactCleanup(record, manifest, operation) {
-    const intents = this.#protectedArtifactCleanupIntents(operation);
-    if (!intents.some((intent) =>
-      intent.cleanupFingerprint === record.cleanupFingerprint)) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
-    const collector = this.#createScratchArtifactCollector({
-      bridge: this.#artifactBridge(),
-      purpose: record.purpose,
-      manifest,
-      transaction: null,
-      transactionIdentity: null,
-      roles: null,
-      rolesFingerprint: null,
-      platform: this.#config.platform,
-      architecture: null,
-      component: null,
-      serviceKey: null,
-      authority: Object.freeze(Object.fromEntries([
-        'stagingRootBindingFingerprint',
-        'stagingRootIdentity',
-        'scratchName',
-        'scratchIdentity',
-        'markerFingerprint',
-        'markerFacts',
-        'assetName',
-        'assetSize',
-        'assetSha256',
-        'assetFacts',
-        'candidateIdentity',
-      ].map((key) => [key, record[key]]))),
-      inspectArchive: record.purpose === 'application'
-        ? (chunks) => inspectApplicationArchive({ manifest, chunks })
-        : null,
-      phase: record.phase,
-      advancePhase: (phase) => this.#advanceArtifactCleanupPhase(phase),
-    });
-    await this.#runArtifactCollector(collector, 'collect');
-    const directory = this.#serviceDirectory('manual', false);
-    if (!directory) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
-    this.#artifactCleanupUncertain = true;
-    this.#artifactCleanup = this.#withArtifactCleanupMetadata(() =>
-      this.#remove(
-        directory.handle,
-        SERVICE_STORE_LAYOUT.artifactCleanup,
-        this.#artifactCleanup,
-        'artifact-cleanup',
-        this.#service.handle,
-        operation,
-      ));
-    this.#artifactCleanupUncertain = false;
-    return Object.freeze({
-      collected: true,
-      cleanupFingerprint: record.cleanupFingerprint,
-    });
-  }
-
-  async collectScratchArtifacts(args) {
-    const invocation = Object.freeze({});
-    try {
-      const result = await this.#collectScratchArtifacts(args, invocation);
-      const owner = this.#artifactCollectorOwner;
-      if (owner?.invocation === invocation) {
-        this.#completeArtifactCollection(owner);
-      }
-      return result;
-    } catch (error) {
-      if (this.#artifactCollectorOwner?.invocation === invocation) {
-        this.#artifactCollectionActive = false;
-      }
-      this.#throwArtifactCleanupFailure(
-        error,
-        'collect_scratch_artifacts',
-      );
-    }
-  }
-
-  async #collectScratchArtifacts(args, invocation) {
-    const operation = 'collect_scratch_artifacts';
-    this.#ensureWritable(operation);
-    if (!Array.isArray(args) || args.length !== 1) {
-      throwStore('SERVICE_INVALID', operation, this.#calls.writes);
-    }
-    const fields = dataValues(args[0], ['purpose', 'manifest', 'transaction']);
-    if (fields === null ||
-        !['application', 'shawl'].includes(fields.purpose)) {
-      throwStore('SERVICE_INVALID', operation, this.#calls.writes);
-    }
-    this.#assertPinnedManifest(fields.manifest, fields.purpose);
-    const manifest = this.#snapshot(
-      fields.manifest,
-      fields.purpose === 'application'
-        ? validateApplicationDeploymentManifest
-        : validateShawlDeploymentManifest,
-      operation,
-    );
-    if (manifest.target.platform !== this.#config.platform ||
-        manifest.target.architecture !== this.#config.architecture ||
-        (fields.purpose === 'shawl' &&
-         this.#config.platform !== 'win32')) {
-      throwStore(
-        'SERVICE_SCOPE_MISMATCH',
-        operation,
-        this.#calls.writes,
-      );
-    }
-    const transaction = this.#assertScratchCleanupTransaction(
-      fields.transaction,
-      fields.purpose,
-      manifest,
-      operation,
-    );
-    if (!this.#transactionCandidateMatchesDeployment(
-      transaction,
-      fields.purpose,
-      manifest,
-    )) {
-      throwStore(
-        'SERVICE_SCOPE_MISMATCH',
-        operation,
-        this.#calls.writes,
-      );
-    }
-    const retained = this.#readVerifiedRetainedDeploymentForArtifact(
-      fields.purpose,
-      manifest.manifestFingerprint,
-      operation,
-    );
-    if (!sameJson(retained.verified.manifest, manifest)) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
-    this.#beginArtifactCollection(operation, invocation);
-    this.#protectedArtifactCleanupIntents(operation);
-    const capturer = this.#createScratchArtifactCollector({
-      bridge: this.#artifactBridge(),
-      purpose: fields.purpose,
-      manifest,
-      transaction,
-      transactionIdentity: this.#transactionIdentity(transaction),
-      roles: this.#config.roles,
-      rolesFingerprint: this.#rolesFingerprint,
-      platform: this.#config.platform,
-      architecture: this.#config.architecture,
-      component: this.#config.component,
-      serviceKey: this.#config.serviceKey,
-      authority: null,
-      inspectArchive: null,
-      phase: null,
-      advancePhase: () => {
-        throwStore('SERVICE_INVALID', operation, this.#calls.writes);
-      },
-    });
-    const capture = await this.#runArtifactCollector(capturer, 'capture');
-    if (capture === null) {
-      return Object.freeze({ collected: false, absent: true });
-    }
-    const phases = fields.purpose === 'shawl'
-      ? [
-        'candidate-payload-removing',
-        'candidate-root-removing',
-        'asset-removing',
-        'marker-removing',
-        'scratch-root-removing',
-      ]
-      : [
-        'candidate-payload-removing',
-        'candidate-inventory-removing',
-        'candidate-root-removing',
-        'asset-removing',
-        'marker-removing',
-        'scratch-root-removing',
-      ];
-    const initialPhase = capture.candidateIdentity !== null
-      ? 'candidate-payload-removing'
-      : 'asset-removing';
-    const record = buildServiceArtifactScratchCleanup({
-      component: this.#config.component,
-      serviceKey: this.#config.serviceKey,
-      platform: this.#config.platform,
-      architecture: this.#config.architecture,
-      serviceGeneration: transaction.serviceGeneration,
-      transactionId: transaction.transactionId,
-      transactionNonce: transaction.transactionNonce,
-      transactionFingerprint: transaction.transactionFingerprint,
-      transactionIdentity: this.#transactionIdentity(transaction),
-      purpose: fields.purpose,
-      manifestFingerprint: manifest.manifestFingerprint,
-      releaseSequence: manifest.releaseSequence,
-      signingKeyId: retained.verified.signingKeyId,
-      signingKeyFingerprint: retained.verified.signingKeyFingerprint,
-      retainedEnvelopeRecordSha256: retained.recordSha256,
-      controlRootBindingFingerprint:
-        this.#root.rootBinding.bindingFingerprint,
-      roles: this.#config.roles,
-      rolesFingerprint: this.#rolesFingerprint,
-      artifactLockIdentity: this.#artifact.identity,
-      ...capture,
-      phase: initialPhase,
-      revision: phases.indexOf(initialPhase),
-    });
-    this.#artifactCleanupUncertain = true;
-    this.#artifactCleanup = this.#withArtifactCleanupMetadata(() =>
-      this.#publishService(
-        'manual',
-        SERVICE_STORE_LAYOUT.artifactCleanup,
-        record,
-        validateServiceArtifactCleanup,
-        this.#artifactCleanup,
-        'artifact-cleanup',
-      ));
-    return await this.#executeScratchArtifactCleanup(
-      record,
-      manifest,
-      operation,
-    );
-  }
-
-  async recoverScratchArtifactCollection(args) {
-    const invocation = Object.freeze({});
-    try {
-      const result = await this.#recoverScratchArtifactCollection(
-        args,
-        invocation,
-      );
-      const owner = this.#artifactCollectorOwner;
-      if (owner?.invocation === invocation) {
-        this.#completeArtifactCollection(owner);
-      }
-      return result;
-    } catch (error) {
-      if (this.#artifactCollectorOwner?.invocation === invocation) {
-        this.#artifactCollectionActive = false;
-      }
-      this.#throwArtifactCleanupFailure(
-        error,
-        'recover_scratch_artifact_collection',
-      );
-    }
-  }
-
-  async #recoverScratchArtifactCollection(args, invocation) {
-    const operation = 'recover_scratch_artifact_collection';
-    this.#ensureOpen(operation);
-    if (!Array.isArray(args) || args.length !== 0) {
-      throwStore('SERVICE_INVALID', operation, this.#calls.writes);
-    }
-    if (this.#mode === 'read-only') {
-      throwStore('SERVICE_ACCESS_DENIED', operation, this.#calls.writes);
-    }
-    const releasedCollector =
-      this.#retryArtifactCollectorCleanup(operation);
-    if (this.#artifactAccesses !== 0) {
-      throwStore('SERVICE_PENDING', operation, this.#calls.writes);
-    }
-    if (this.#manual?.present) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-      );
-    }
-    if (!this.#artifactCleanup?.present) {
-      if (releasedCollector) {
-        return Object.freeze({
-          collected: false,
-          cleanupReleased: true,
-        });
-      }
-      throwStore('SERVICE_STALE', operation, this.#calls.writes);
-    }
-    const record = this.#artifactCleanup.value;
-    if (record.scope !== 'scratch') {
-      throwStore('SERVICE_PENDING', operation, this.#calls.writes);
-    }
-    const transaction = this.#retainedTransactionByFingerprint(
-      record.transactionFingerprint,
-    );
-    if (transaction === null) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
-    this.#validateCleanupRecordJournal(record, transaction, operation);
-    const retained = this.#assertScratchCleanupProvenance(
-      record,
-      operation,
-    );
-    if (transaction.phase !== 'committed') {
-      this.#assertFloorAbandonEvidence(
-        record.purpose,
-        transaction,
-        record.releaseSequence,
-        record.manifestFingerprint,
-        operation,
-      );
-    }
-    this.#beginArtifactCollection(operation, invocation);
-    return await this.#executeScratchArtifactCleanup(
-      record,
-      retained.verified.manifest,
-      operation,
-    );
-  }
-
   readReferences() {
     const receipt = this.#read(
       this.#namespaces.reference.handle, `${this.#config.serviceKey}.json`,
@@ -6658,21 +5212,6 @@ class Session {
     this.#ensureWritable('publish_references');
     value = this.#snapshot(value, validateServiceReferenceRecord, 'publish_references');
     this.#scope(value, 'publish_references');
-    const cleanupIntents = this.#protectedArtifactCleanupIntents(
-      'publish_references',
-    );
-    for (const slot of ['current', 'previous', 'provisional']) {
-      for (const artifact of value[slot]?.artifacts ?? []) {
-        if (artifact.artifactKind !== 'shared-template') {
-          this.#assertNoArtifactCleanupConflict(
-            artifact,
-            'publish_references',
-            null,
-            cleanupIntents,
-          );
-        }
-      }
-    }
     const prior = this.#boundReceipt(expected, 'references', 'publish_references');
     this.#authorizeRecoveryRecord('publish_references', value, {
       previous: prior.native === null ? null : expected.value,
@@ -6765,7 +5304,7 @@ class Session {
     return raw === null ? null : parseRecord(this.#calls, raw.bytes, validator, operation);
   }
 
-  #readInventoryJournal(entry, serviceKey, { requireCommitted = true } = {}) {
+  #readInventoryJournal(entry, serviceKey) {
     const directory = this.#openInventoryDirectory(
       this.#namespaces.transaction.handle,
       entry,
@@ -6820,7 +5359,7 @@ class Session {
           head.transactionNonce !== latest.transactionNonce ||
           head.serviceGeneration !== latest.serviceGeneration ||
           head.previousJournalFingerprint !== latest.previousJournalFingerprint ||
-          (requireCommitted && !isServiceTransactionSettled(latest))) {
+          !isServiceTransactionSettled(latest)) {
         // An entry without its head was interrupted: the head still names exactly the entry
         // before it, or is missing for the first one. The recover of that service finishes it.
         const before = entries.at(-2);
@@ -6954,7 +5493,7 @@ class Session {
   }
 
   #readInventoryManual(entry, serviceKey) {
-    if (!entry) return Object.freeze({ manual: null, cleanup: null });
+    if (!entry) return null;
     const directory = this.#openInventoryDirectory(
       this.#namespaces.manual.handle,
       entry,
@@ -6963,7 +5502,7 @@ class Session {
     const primary = { hasPrimary: false, value: undefined };
     try {
       const listing = this.#list(directory.handle, this.#artifact.handle);
-      if (listing.entries.some(({ name }) => !MANUAL_FILE_SET.has(name))) {
+      if (listing.entries.some(({ name }) => !SINGLE_FILE_SET.has(name))) {
         throwStore('SERVICE_MANUAL_CLEANUP', 'validate_reference_inventory', this.#calls.writes, true);
       }
       const manual = this.#readInventoryRecord(
@@ -6977,20 +5516,7 @@ class Session {
           manual.architecture !== this.#config.architecture)) {
         throwStore('SERVICE_MANUAL_CLEANUP', 'validate_reference_inventory', this.#calls.writes, true);
       }
-      const cleanup = this.#readInventoryRecord(
-        directory.handle,
-        SERVICE_STORE_LAYOUT.artifactCleanup,
-        validateServiceArtifactCleanup,
-        'validate_reference_inventory',
-      );
-      if (cleanup) {
-        this.#validateArtifactCleanupHost(
-          cleanup,
-          serviceKey,
-          'validate_reference_inventory',
-        );
-      }
-      return Object.freeze({ manual, cleanup });
+      return manual;
     } catch (error) {
       primary.hasPrimary = true; primary.value = error;
       throw error;
@@ -7105,275 +5631,6 @@ class Session {
     }
   }
 
-  #readArtifactCleanupIntents(operation) {
-    const intents = [];
-    const transactions = new Map(
-      this.#namespaceEntries('transaction').map((entry) =>
-        [entry.name, entry]),
-    );
-    const manifests = new Map(
-      this.#namespaceEntries('manifest').map((entry) =>
-        [entry.name, entry]),
-    );
-    for (const entry of this.#namespaceEntries('manual')) {
-      let serviceKey;
-      try {
-        serviceKey = validateServiceKey(entry.name);
-      } catch {
-        throwStore(
-          'SERVICE_MANUAL_CLEANUP',
-          operation,
-          this.#calls.writes,
-          true,
-        );
-      }
-      const directory = this.#openInventoryDirectory(
-        this.#namespaces.manual.handle,
-        entry,
-        operation,
-      );
-      const primary = { hasPrimary: false, value: undefined };
-      try {
-        const listing = this.#list(
-          directory.handle,
-          this.#artifact.handle,
-        );
-        if (listing.entries.some(({ name }) =>
-          !MANUAL_FILE_SET.has(name))) {
-          throwStore(
-            'SERVICE_MANUAL_CLEANUP',
-            operation,
-            this.#calls.writes,
-            true,
-          );
-        }
-        const cleanup = this.#readInventoryRecord(
-          directory.handle,
-          SERVICE_STORE_LAYOUT.artifactCleanup,
-          validateServiceArtifactCleanup,
-          operation,
-        );
-        if (cleanup !== null) {
-          this.#validateArtifactCleanupHost(
-            cleanup,
-            serviceKey,
-            operation,
-          );
-          const transactionEntry = transactions.get(serviceKey);
-          if (!transactionEntry) {
-            throwStore(
-              'SERVICE_MANUAL_CLEANUP',
-              operation,
-              this.#calls.writes,
-              true,
-            );
-          }
-          const journal = this.#readInventoryJournal(
-            transactionEntry,
-            serviceKey,
-            { requireCommitted: false },
-          );
-          const transaction = journal.entries.find((candidate) =>
-            candidate.transactionFingerprint ===
-              cleanup.transactionFingerprint);
-          this.#validateCleanupRecordJournal(
-            cleanup,
-            transaction,
-            operation,
-          );
-          const manifestEntry = manifests.get(serviceKey);
-          if (!manifestEntry) {
-            throwStore(
-              'SERVICE_MANUAL_CLEANUP',
-              operation,
-              this.#calls.writes,
-              true,
-            );
-          }
-          const manifestDirectory = this.#openInventoryDirectory(
-            this.#namespaces.manifest.handle,
-            manifestEntry,
-            operation,
-          );
-          const manifestPrimary = { hasPrimary: false, value: undefined };
-          try {
-            const retainedRecord = this.#readInventoryRecord(
-              manifestDirectory.handle,
-              retainedDeploymentEnvelopeName(
-                cleanup.purpose,
-                cleanup.manifestFingerprint,
-              ),
-              validateRetainedDeploymentEnvelope,
-              operation,
-            );
-            if (!retainedRecord ||
-                retainedRecord.serviceKey !== serviceKey ||
-                retainedRecord.platform !== this.#config.platform ||
-                retainedRecord.architecture !==
-                  this.#config.architecture ||
-                retainedRecord.purpose !== cleanup.purpose ||
-                retainedRecord.manifestFingerprint !==
-                  cleanup.manifestFingerprint ||
-                canonicalJsonHash(retainedRecord) !==
-                  cleanup.retainedEnvelopeRecordSha256) {
-              throwStore(
-                'SERVICE_MANUAL_CLEANUP',
-                operation,
-                this.#calls.writes,
-                true,
-              );
-            }
-            const verified = this.#verifyRetainedDeploymentBytes(
-              cleanup.purpose,
-              decodeCanonicalBase64(
-                retainedRecord.manifestBase64,
-                DEPLOYMENT_ENVELOPE_LIMITS.manifestBytes,
-              ),
-              decodeCanonicalBase64(
-                retainedRecord.signatureBase64,
-                DEPLOYMENT_ENVELOPE_LIMITS.signatureBytes,
-              ),
-              operation,
-              true,
-            );
-            const digest = cleanup.purpose === 'application'
-              ? verified.manifest.archive.sha256
-              : verified.manifest.executable.sha256;
-            const size = cleanup.purpose === 'application'
-              ? verified.manifest.archive.byteLength
-              : verified.manifest.executable.byteLength;
-            let provenanceMismatch = verified.purpose !== cleanup.purpose ||
-              verified.manifestFingerprint !==
-                cleanup.manifestFingerprint ||
-              verified.signingKeyId !== cleanup.signingKeyId ||
-              verified.signingKeyFingerprint !==
-                cleanup.signingKeyFingerprint;
-            if (cleanup.scope === 'published') {
-              const tree = cleanup.purpose === 'application'
-                ? verified.manifest.inventory.treeFingerprint
-                : null;
-              provenanceMismatch = provenanceMismatch ||
-                digest !==
-                  cleanup.artifactBinding.artifactFingerprint ||
-                tree !== cleanup.artifactBinding.treeFingerprint;
-            } else {
-              provenanceMismatch = provenanceMismatch ||
-                digest !== cleanup.assetSha256 ||
-                size !== cleanup.assetSize;
-            }
-            if (provenanceMismatch) {
-              throwStore(
-                'SERVICE_MANUAL_CLEANUP',
-                operation,
-                this.#calls.writes,
-                true,
-              );
-            }
-            if (transaction.phase !== 'committed') {
-              if (cleanup.scope !== 'scratch') {
-                throwStore(
-                  'SERVICE_MANUAL_CLEANUP',
-                  operation,
-                  this.#calls.writes,
-                  true,
-                );
-              }
-              this.#assertFloorAbandonEvidence(
-                cleanup.purpose,
-                transaction,
-                cleanup.releaseSequence,
-                cleanup.manifestFingerprint,
-                operation,
-              );
-            }
-          } catch (error) {
-            manifestPrimary.hasPrimary = true; manifestPrimary.value = error;
-            throw error;
-          } finally {
-            finishCleanup(this.#calls, manifestPrimary, [manifestDirectory.handle]);
-          }
-          intents.push(cleanup);
-        }
-      } catch (error) {
-        primary.hasPrimary = true; primary.value = error;
-        throw error;
-      } finally {
-        finishCleanup(this.#calls, primary, [directory.handle]);
-      }
-    }
-    const targets = new Set();
-    const identities = new Set();
-    for (const cleanup of intents) {
-      if (cleanup.scope !== 'published') continue;
-      const { artifactBinding } = cleanup;
-      const target = `${artifactBinding.rootKind}:` +
-        artifactBinding.artifactFingerprint;
-      if (targets.has(target) ||
-          identities.has(artifactBinding.directoryIdentityFingerprint)) {
-        throwStore(
-          'SERVICE_MANUAL_CLEANUP',
-          operation,
-          this.#calls.writes,
-          true,
-        );
-      }
-      targets.add(target);
-      identities.add(artifactBinding.directoryIdentityFingerprint);
-    }
-    return Object.freeze(intents);
-  }
-
-  #protectedArtifactCleanupIntents(operation) {
-    try {
-      return this.#readArtifactCleanupIntents(operation);
-    } catch (error) {
-      this.#throwArtifactCleanupFailure(error, operation);
-    }
-  }
-
-  #assertNoArtifactCleanupConflict(
-    artifact,
-    operation,
-    allowedCleanupFingerprint = null,
-    intents = null,
-  ) {
-    for (const cleanup of intents ??
-        this.#protectedArtifactCleanupIntents(operation)) {
-      if (cleanup.scope !== 'published') continue;
-      const relation = artifactPhysicalRelation(
-        cleanup.artifactBinding,
-        artifact,
-      );
-      if (relation === 'ambiguous') {
-        throwStore(
-          'SERVICE_MANUAL_CLEANUP',
-          operation,
-          this.#calls.writes,
-          true,
-        );
-      }
-      if (relation === 'same' &&
-          cleanup.cleanupFingerprint !== allowedCleanupFingerprint) {
-        throwStore(
-          'SERVICE_PENDING',
-          operation,
-          this.#calls.writes,
-        );
-      }
-    }
-  }
-
-  #assertNoArtifactCleanupTarget(rootKind, artifactFingerprint, operation) {
-    for (const cleanup of this.#protectedArtifactCleanupIntents(operation)) {
-      if (cleanup.scope !== 'published') continue;
-      if (cleanup.artifactBinding.rootKind === rootKind &&
-          cleanup.artifactBinding.artifactFingerprint ===
-            artifactFingerprint) {
-        throwStore('SERVICE_PENDING', operation, this.#calls.writes);
-      }
-    }
-  }
-
   #readCompleteReferenceInventory() {
     const transactionEntries = this.#namespaceEntries('transaction');
     const manifestEntries = this.#namespaceEntries('manifest');
@@ -7413,53 +5670,23 @@ class Session {
       ...manualMap.keys(),
       ...referenceMap.keys(),
     ]);
-    const cleanups = new Map();
     for (const serviceKey of serviceKeys) {
       const transactionEntry = transactionMap.get(serviceKey);
-      const manualState = this.#readInventoryManual(
+      const manual = this.#readInventoryManual(
         manualMap.get(serviceKey),
         serviceKey,
       );
-      if (!transactionEntry || manualState.manual !== null) {
+      if (!transactionEntry || manual !== null) {
         throwStore(
-          manualState.manual !== null
+          manual !== null
             ? 'SERVICE_PENDING'
             : 'SERVICE_MANUAL_CLEANUP',
           'validate_reference_inventory',
           this.#calls.writes,
-          manualState.manual === null,
+          manual === null,
         );
       }
       const journal = this.#readInventoryJournal(transactionEntry, serviceKey);
-      if (manualState.cleanup !== null) {
-        const cleanup = manualState.cleanup;
-        const transaction = journal.entries.find((candidate) =>
-          candidate.transactionFingerprint ===
-            cleanup.transactionFingerprint);
-        this.#validateCleanupRecordJournal(
-          cleanup,
-          transaction,
-          'validate_reference_inventory',
-        );
-        if (transaction.phase !== 'committed') {
-          if (cleanup.scope !== 'scratch') {
-            throwStore(
-              'SERVICE_MANUAL_CLEANUP',
-              'validate_reference_inventory',
-              this.#calls.writes,
-              true,
-            );
-          }
-          this.#assertFloorAbandonEvidence(
-            cleanup.purpose,
-            transaction,
-            cleanup.releaseSequence,
-            cleanup.manifestFingerprint,
-            'validate_reference_inventory',
-          );
-        }
-        cleanups.set(serviceKey, cleanup);
-      }
       const records = this.#readInventoryManifest(manifestMap.get(serviceKey), serviceKey);
       const tombstone = this.#readInventoryTombstone(
         tombstoneMap.get(serviceKey),
@@ -7476,11 +5703,10 @@ class Session {
     return Object.freeze({
       listing: referenceListing,
       records: referenceMap,
-      cleanups,
     });
   }
 
-  #observeZeroReferences(artifact, allowedCleanupFingerprint = null) {
+  observeZeroReferences(artifact) {
     const operation = 'observe_zero_references';
     this.#ensureOpen(operation);
     artifact = this.#snapshot(
@@ -7492,25 +5718,6 @@ class Session {
       throwStore('SERVICE_INVALID', operation, this.#calls.writes);
     }
     const inventory = this.#readCompleteReferenceInventory();
-    for (const cleanup of inventory.cleanups.values()) {
-      if (cleanup.scope !== 'published') continue;
-      const relation = artifactPhysicalRelation(
-        cleanup.artifactBinding,
-        artifact,
-      );
-      if (relation === 'ambiguous') {
-        throwStore(
-          'SERVICE_MANUAL_CLEANUP',
-          operation,
-          this.#calls.writes,
-          true,
-        );
-      }
-      if (relation === 'same' &&
-          cleanup.cleanupFingerprint !== allowedCleanupFingerprint) {
-        throwStore('SERVICE_PENDING', operation, this.#calls.writes);
-      }
-    }
     const listing = inventory.listing;
     const fingerprints = [];
     for (const entry of listing.entries) {
@@ -7949,9 +6156,9 @@ class Session {
       const manual = this.#readInventoryManual(
         directories.manual.get(serviceKey), serviceKey,
       );
-      if (!transactionEntry || manual.manual !== null) {
-        throwStore(manual.manual !== null ? 'SERVICE_PENDING' : 'SERVICE_MANUAL_CLEANUP',
-          operation, this.#calls.writes, manual.manual === null);
+      if (!transactionEntry || manual !== null) {
+        throwStore(manual !== null ? 'SERVICE_PENDING' : 'SERVICE_MANUAL_CLEANUP',
+          operation, this.#calls.writes, manual === null);
       }
       this.#validateInventoryCommittedState(
         serviceKey,
@@ -8171,7 +6378,7 @@ class Session {
       binding.manifestFingerprint,
       'read_publication_receipt',
     );
-    const manifest = retained.verified.manifest;
+    const manifest = retained.manifest;
     this.#assertPinnedManifest(manifest, input.artifactKind);
     if (!this.#artifactMatchesDeployment(binding, input.artifactKind, manifest)) {
       throwStore('SERVICE_MANUAL_CLEANUP', 'read_publication_receipt', this.#calls.writes, true);
@@ -8204,7 +6411,7 @@ class Session {
       .find(({ artifactKind }) => artifactKind === 'application') ?? null;
     if (binding === null) throwStore('SERVICE_STALE', operation, this.#calls.writes);
     const { manifest } = this.#readVerifiedRetainedDeploymentForArtifact(
-      'application', binding.manifestFingerprint, operation).verified;
+      'application', binding.manifestFingerprint, operation);
     if (!this.#artifactMatchesDeployment(binding, 'application', manifest)) {
       throwStore('SERVICE_MANUAL_CLEANUP', operation, this.#calls.writes, true);
     }
@@ -8287,24 +6494,9 @@ class Session {
     }
   }
 
-  observeZeroReferences(artifact) {
-    return this.#observeZeroReferences(artifact);
-  }
-
   #observePublication(manifest, identity, kind, artifactObservation = null) {
     const operation = `observe_${kind}_publication`;
     this.#ensureOpen(operation);
-    if (this.#artifactCollectionActive) {
-      throwStore('SERVICE_PENDING', operation, this.#calls.writes);
-    }
-    if (this.#artifactCleanupUncertain) {
-      throwStore(
-        'SERVICE_MANUAL_CLEANUP',
-        operation,
-        this.#calls.writes,
-        true,
-      );
-    }
     this.#assertPinnedManifest(manifest, kind);
     const manifestAuthority = manifest;
     manifest = this.#snapshot(
@@ -8379,10 +6571,6 @@ class Session {
         directoryIdentity: cloneJson(directory.identity),
         directoryIdentityFingerprint: canonicalJsonHash(directory.identity),
       }, this.#config.platform);
-      this.#assertNoArtifactCleanupConflict(
-        binding,
-        operation,
-      );
       const locations = this.#resolvePublishedLocations(
         binding,
         manifest,
@@ -9541,7 +7729,7 @@ class Session {
   #settleWithdrawnFloor(kind, scope, latest, operation) {
     const pair = this.#floors.get(scope);
     const manifestFingerprint = latest.candidate[`${kind}ManifestFingerprint`];
-    const retained = () => this.#readVerifiedRetainedDeploymentForArtifact(kind, manifestFingerprint, operation).verified.manifest;
+    const retained = () => this.#readVerifiedRetainedDeploymentForArtifact(kind, manifestFingerprint, operation).manifest;
     let transaction = latest;
     if (pair.historyPhase !== 'stable') {
       const { action, transactionFingerprint } = pair.historyIntent?.value ?? pair.historyDescriptor;

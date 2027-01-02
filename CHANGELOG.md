@@ -219,6 +219,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   disruption-acknowledgment guard or qualify real systemd/SCM recovery.
 - The `recover` that replayed the journal head is removed. No product path used it
   any more: `recover` decides by what the host shows now.
+- The collectors of unused releases and staging folders and their cleanup records are
+  removed. No command used them, so published releases stay on the host as before.
 
 ### Uninstall absent-final generation repair (issue #273)
 

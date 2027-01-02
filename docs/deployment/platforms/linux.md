@@ -60,11 +60,7 @@ planned hand-over points only and refuses everything else.
 The daemon's shared template is immutable and release-independent; each
 instance is pinned by its proof-owned drop-in and derived `HOST_ID` service
 key. A shared-template drift, foreign reference, or deletion is a safe
-refusal. An opaque zero-ref observation (zero-reference observation) is
-protected metadata, not
-deletion authority; without exact physical identity, reference-directory
-identity, artifact-lock identity, and complete reference fingerprints, cleanup
-enters `manual-cleanup` without writes.
+refusal. Published releases stay on the host, also when no service uses them.
 
 Use unit-scoped journald queries and retain the host's existing journald storage, retention, and disk policy. A global journald drop-in is outside this contract and requires separate written approval, baseline/diff, rollback ownership, and evidence.
 

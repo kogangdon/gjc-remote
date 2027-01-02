@@ -1421,9 +1421,9 @@ command, query, credential, environment, prompt, or log content.
   marker intentionally require operator cleanup.
 - External state is byte-preserved; incompatible state or SDK identity blocks
   the operation rather than invoking a migration.
-- Disk retention includes current, predecessor, and proof-owned temporary
-  artifacts plus per-service signed deployment-envelope evidence until exact
-  recovery or a later proven-unreferenced garbage-collection design.
+- No command removes a published release or a staging folder. Older releases,
+  temporary artifacts and the signed deployment envelopes of each service stay on
+  disk until a later design removes what is proven to be unreferenced.
 
 ## Alternatives rejected
 
@@ -1454,9 +1454,8 @@ with the following independently reviewed deployment and evidence gates:
    store;
 2. signed application and Shawl manifests/assets accepted through the
    implemented pinned-only, module-local provenance brand;
-3. safe streaming acquisition, extraction, immutable publication, and exact
-   garbage collection integrated with the retained-envelope store and sequence
-   floors;
+3. safe streaming acquisition, extraction and immutable publication
+   integrated with the retained-envelope store and sequence floors;
 4. native revision-4 primitives and least-privilege service facade;
 5. production-authorized systemd and SCM/Shawl service controller deployments implementing
    every intent/action/observed boundary;
