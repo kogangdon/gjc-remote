@@ -232,7 +232,8 @@ uses the display slug plus the full lower-case SHA-256 of the exact UTF-8
 The six operations do not promise a drain, migration, or automatic state
 repair. Pending invokes or gates may fail during a planned or forced stop.
 Missing, stale, foreign, hybrid, torn, or recreated evidence becomes durable
-`manual-cleanup`; recovery may continue only the exact active transaction and
+`manual-cleanup`. `recover` gives an interrupted install, update or rollback up,
+or only finishes its records, and it finishes an interrupted uninstall. It
 never adopts a resource by service name. External configuration and state are
 byte-preserved. Signed production keys, platform-specific human gates, and
 disposable Linux/Windows host evidence remain release requirements.

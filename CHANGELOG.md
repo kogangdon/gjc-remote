@@ -217,10 +217,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generation remains positive; stable final proofs still match the transaction
   generation. This source repair does not add a new
   disruption-acknowledgment guard or qualify real systemd/SCM recovery.
-- Keep uninstall continuation out of suppressed-resource publication and trial
-  startup while preserving the classifier-required `stop-and-continue` stop.
-  In-memory classifier/session/driver tests exercise orchestration and public
-  receipts, not concrete platform-classifier support for those states.
+- The `recover` that replayed the journal head is removed. No product path used it
+  any more: `recover` decides by what the host shows now.
 
 ### Uninstall absent-final generation repair (issue #273)
 

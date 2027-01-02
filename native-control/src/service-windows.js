@@ -72,7 +72,7 @@ const NATIVE = Object.freeze([
   'set_win32_service_failure_actions_flag', 'start_win32_service',
   'stop_win32_service', 'delete_win32_service', 'terminate_win32_service_tree',
   'read_boot_id', 'read_process_facts', 'enumerate_process_tree',
-  'read_file_facts_no_follow', 'read_win32_boot_clock',
+  'read_file_facts_no_follow',
   'open_win32_service_log_observer', 'read_win32_service_log_observer',
   'close_service_handle',
 ]);
@@ -620,7 +620,6 @@ export function createWindowsServiceController(options) {
     try { validateServiceBootClock(value); } catch { fail('SERVICE_IO_FAILED', operation, serviceControllerWrites, true); }
     return value;
   }
-  function readBootClock(operation) { return bootClock(nativeCall('read_win32_boot_clock'), operation); }
   function boundCursor(cursor, bootFingerprint, operation) {
     try { validateServiceCursorSet(cursor); } catch { fail('SERVICE_STALE', operation, serviceControllerWrites, true, 'log-cursor-invalid'); }
     if (cursor.bootFingerprint !== bootFingerprint || cursor.serviceKey !== serviceKey || cursor.configFingerprint !== launch.effectiveConfigFingerprint) fail('SERVICE_STALE', operation, serviceControllerWrites, true, 'log-cursor-invalid');
@@ -739,16 +738,11 @@ export function createWindowsServiceController(options) {
     if (opened.clock.bootFingerprint !== boundary.bootFingerprint) { closeObserverHandle(opened.handle); fail('SERVICE_TRIAL_NOT_OBSERVED', operation, serviceControllerWrites, true, 'reboot'); }
     if (opened.clock.tickMs > boundary.deadlineTickMs) { closeObserverHandle(opened.handle); fail('SERVICE_STARTUP_TIMEOUT', operation, serviceControllerWrites, false, 'startup-receipt-invalidated'); }
     if (opened.epoch === null) { closeObserverHandle(opened.handle); return null; }
-    if (boundary.phase === 'observed' && (opened.epoch.wrapperEpochFingerprint !== boundary.wrapperEpochFingerprint || opened.epoch.childEpochFingerprint !== boundary.childEpochFingerprint)) {
-      closeObserverHandle(opened.handle); fail('SERVICE_STALE', operation, serviceControllerWrites, true, 'process-epoch-changed');
-    }
     return opened;
   }
-  // Promote a captured boundary to observed with the unique live epochs.  An
-  // already observed boundary is reused unchanged.
+  // Promote a captured boundary to observed with the unique live epochs.
   function observeBoundary(receipt, opened, operation) {
     const boundary = receipt.value;
-    if (boundary.phase === 'observed') return receipt;
     return publishBoundary({
       ...boundaryFields(boundary), revision: boundary.revision + 1,
       previousBoundaryFingerprint: boundary.boundaryFingerprint, phase: 'observed',
@@ -999,46 +993,6 @@ export function createWindowsServiceController(options) {
     if (live.service?.configFingerprint !== after.configFingerprint || live.service?.runtime?.fingerprint !== after.runtime.fingerprint) fail('SERVICE_STARTUP_TIMEOUT', operation, serviceControllerWrites, true, 'activation-drift');
     return live;
   }
-  function reconstructTrial(transaction, observed, operation) {
-    if (!observed || observed.platformPhase !== 'trial' || observed.process.pid <= 0 || observed.process.facts === null || observed.process.tree === null) return null;
-    const binding = deriveReleaseBinding(transaction, observed.service, operation);
-    if (binding === null || observed.resourceFingerprint !== transaction.transition.platformResourceFingerprint) return null;
-    const releaseFingerprint = binding.applicationManifestFingerprint;
-    if (!validHash(releaseFingerprint) || !validHash(observed.resourceFingerprint)) return null;
-    // A fresh controller resumes only the exact protected boundary: same boot,
-    // live deadline, and (once observed) identical wrapper/child epochs.  The
-    // new observer starts at the protected child cursor.
-    const receipt = readBoundary(operation);
-    if (!receipt.present || !boundaryMatches(receipt.value, transaction, releaseFingerprint)) return null;
-    const service = handle('query', operation);
-    if (service === null) return null;
-    let opened;
-    try {
-      try { opened = openLiveObserver(service, receipt.value, operation); } catch { return null; }
-    } finally { close(service); }
-    if (opened === null) return null;
-    let boundary;
-    try { boundary = observeBoundary(receipt, opened, operation).value; } catch (error) { closeObserverHandle(opened.handle); throw error; }
-    bindObserver(opened, boundary);
-    const trial = freeze({
-      serviceName: name,
-      bootId: observed.bootId,
-      boundaryFingerprint: boundary.boundaryFingerprint,
-      binaryPath: observed.resourceDescriptor.binaryPath,
-      resourceFingerprint: observed.resourceFingerprint,
-      resourceDescriptor: observed.resourceDescriptor,
-      configFingerprint: observed.resourceDescriptor.configFingerprint,
-      releaseFingerprint,
-      releaseBinding: binding,
-      transactionFingerprint: transaction.transactionFingerprint,
-      transitionFingerprint: transaction.transition.transitionFingerprint,
-      wrapper: { pid: observed.process.pid, fingerprint: observed.service.runtime.fingerprint },
-      process: observed.process,
-      logFamily,
-    });
-    activeTrial = trial;
-    return trial;
-  }
   function publishCas(input, currentFingerprint) {
     const transaction = assertHead('publish_suppressed_resource', [
       { phase: 'prepared', substep: 'none' }, { phase: 'sequence-reserved' },
@@ -1201,7 +1155,6 @@ export function createWindowsServiceController(options) {
       const transaction = assertHead(operation, [
         { phase: 'resource-published', substep: 'observed' },
         { phase: 'trial-start-intent', substep: 'intent' }, { phase: 'trial-start-intent', substep: 'action' },
-        { phase: 'trial-start-observed', substep: 'observed' }, { phase: 'starting', substep: 'intent' }, { phase: 'starting', substep: 'action' },
       ]);
       const planned = resourcePlan('trial', transaction.candidate.applicationManifestFingerprint, operation);
       const before = probe(operation, transaction); if (!['trial', 'created-protected'].includes(before.platformPhase)) fail('SERVICE_STALE', operation, serviceControllerWrites);
@@ -1213,22 +1166,9 @@ export function createWindowsServiceController(options) {
       if (service === null) fail('SERVICE_NOT_FOUND', operation, serviceControllerWrites, true);
       try {
         const startHead = journal().entries.at(-1);
-        // A fresh controller can recover an already-running wrapper from a
-        // durable observed/starting head.  Do not issue StartService again;
-        // the process epoch and static resource CAS are the replay witness.
-        if (['trial-start-observed', 'starting'].includes(startHead.phase) && before.service.runtime.processId > 0) {
-          const recovered = reconstructTrial(transaction, before, operation);
-          if (recovered === null) fail('SERVICE_PENDING', operation, serviceControllerWrites, true, 'invocation-not-observed');
-          return recovered;
-        }
         const actionAlreadyJournaled = startHead.phase === 'trial-start-intent' && startHead.substep === 'action';
-        const retrialPhase = ['trial-start-observed', 'starting'].includes(startHead.phase);
         const replayStart = actionAlreadyJournaled && before.service.runtime.processId === 0 && before.service.runtime.state === 'stopped';
         if (!actionAlreadyJournaled || replayStart) {
-          // A dead wrapper after a durable observed/starting head needs a new
-          // attempt, which the protected boundary only admits after an
-          // observed quiescent edge.  Never restart it under the old budget.
-          if (retrialPhase) fail('SERVICE_PENDING', operation, serviceControllerWrites, true, 'controller-loss');
           captureBoundary(service, transaction, before.releaseBinding.applicationManifestFingerprint, operation);
           if (!actionAlreadyJournaled && startHead.phase === 'resource-published') {
             if (startHead.phase !== 'trial-start-intent' || substepOrder[startHead.substep] < substepOrder.intent) append('trial-start-intent', 'intent');
@@ -1546,86 +1486,6 @@ export function createWindowsServiceController(options) {
           if (attempt + 1 === WINDOWS_SERVICE_CONTROLLER_LIMITS.startPollAttempts) fail('SERVICE_PENDING', operation, serviceControllerWrites, true, 'deletion-pending');
         }
       } finally { close(service); }
-    },
-    removeSharedTemplate(input) {
-      const operation = 'remove_shared_template';
-      if (!exact(input, ['evidence']) || !plain(input.evidence)) fail('SERVICE_INVALID', operation, serviceControllerWrites);
-      // Windows has no shared unit template.  Keep the Linux-compatible
-      // lifecycle seam explicit: only a proof of no shared object is accepted.
-      if (input.evidence.present === true) fail('SERVICE_MANUAL_CLEANUP', operation, serviceControllerWrites, true, 'resource-drift');
-      return freeze({ removed: true, platform: 'win32' });
-    },
-    recoverTrialState() {
-      const operation = 'recover_trial_state';
-      const transaction = assertHead(operation, [
-        { phase: 'transition-marker-intent' }, { phase: 'stopping' },
-        { phase: 'resource-published' }, { phase: 'trial-start-intent' },
-        { phase: 'trial-start-observed' }, { phase: 'starting' },
-        { phase: 'startup-observed' }, { phase: 'activation-observed' },
-        { phase: 'stopping', substep: 'intent' }, { phase: 'stopping', substep: 'action' }, { phase: 'stopping', substep: 'observed' },
-        { phase: 'quiescent' }, { phase: 'tombstoned' },
-        { phase: 'resource-removed' }, { phase: 'committed' },
-      ]);
-      // Recovery binds the marker/resource pair observed in SCM.  A newer or
-      // undeclared constructor release is never used as an expected path.
-      // Preserve the classified input phase even if recovery promotes the journal.
-      let observed;
-      try { observed = { ...probe(operation, transaction), phase: transaction.phase }; } catch (error) {
-        if (error?.code === 'SERVICE_MANUAL_CLEANUP') return freeze({ phase: transaction.phase, recovery: 'manual-cleanup', reason: error.reason ?? 'resource-drift' });
-        throw error;
-      }
-      if (observed.platformPhase === null) return freeze({ ...observed, recovery: 'manual-cleanup', reason: observed.driftReasons[0] ?? 'resource-drift' });
-      if (observed.platformPhase === 'final') {
-        const markerSet = new Set([transaction.candidate.applicationManifestFingerprint, transaction.old.applicationManifestFingerprint].filter((value) => value !== null).map(marker));
-        if (transaction.phase !== 'committed' || !observed.service || !markerSet.has(observed.service.description) || observed.process.pid <= 0 || observed.process.tree === null) return freeze({ ...observed, recovery: 'pending', reason: 'log-cursor-invalid' });
-        // No authoritative service-scoped log cursor/epoch exists in this ABI;
-        // a final-looking marker is never promoted to stable on that basis.
-        return freeze({ ...observed, recovery: 'pending', reason: 'log-cursor-invalid' });
-      }
-      if (transaction.phase === 'transition-marker-intent') {
-        const oldMarker = transaction.old.applicationManifestFingerprint === null ? null : marker(transaction.old.applicationManifestFingerprint);
-        if (!validHash(transaction.transition.expectedBeforeResourceFingerprint) || observed.resourceFingerprint !== transaction.transition.expectedBeforeResourceFingerprint || !observed.service || observed.service.description !== oldMarker) return freeze({ ...observed, recovery: 'manual-cleanup', reason: 'resource-drift' });
-        if (observed.process.pid === 0) return freeze({ ...observed, recovery: 'pending', reason: 'ambiguous-process-tree' });
-        return freeze({ ...observed, recovery: 'resume', reason: 'controller-loss' });
-      }
-      if (observed.platformPhase !== 'trial') return freeze({ ...observed, recovery: 'pending', reason: 'activation-drift' });
-      if (transaction.phase === 'stopping') {
-        const markers = new Set([transaction.candidate.applicationManifestFingerprint, transaction.old.applicationManifestFingerprint].filter((value) => value !== null).map(marker));
-        if (!observed.service || observed.resourceFingerprint !== transaction.transition.platformResourceFingerprint || !markers.has(observed.service.description)) return freeze({ ...observed, recovery: 'manual-cleanup', reason: 'resource-drift' });
-        if (observed.process.pid === 0) return freeze({ ...observed, recovery: 'pending', reason: 'ambiguous-process-tree' });
-        // stopAndQuiesce performs the final lineage/CAS check and resumes the
-        // exact stop/poll edge; recovery never promotes a stopping head.
-        return freeze({ ...observed, recovery: 'resume', reason: 'controller-loss' });
-      }
-      const proof = session.readStartupProof();
-      const latest = journal().entries.at(-1);
-      const boundaryReceipt = readBoundary(operation);
-      const persistedBoot = proof?.present ? proof.value?.bootFingerprint : (boundaryReceipt.present ? boundaryReceipt.value.bootFingerprint : null);
-      if (persistedBoot !== null && persistedBoot !== readBootClock(operation).bootFingerprint) return freeze({ ...observed, recovery: 'retrial', reason: 'reboot' });
-      if (latest?.phase === 'trial-start-intent') {
-        if (latest.substep === 'action' && observed.process.pid > 0) {
-          // The native start crossed the ABI before the controller was lost.
-          // Promote the durable action to observed only after validating the
-          // current process epoch, then reconstruct a callable trial.
-          append('trial-start-intent', 'observed');
-          const observedTransaction = append('trial-start-observed', 'observed');
-          const trial = reconstructTrial(observedTransaction, observed, operation);
-          if (trial !== null) return freeze({ ...observed, recovery: 'resume', reason: 'controller-loss', trial });
-        }
-        // Intent/action with no validated current wrapper is a callable
-        // StartService replay; never advertise runStartupGate without a
-        // reconstructed activeTrial.
-        return freeze({ ...observed, recovery: 'retrial', reason: 'controller-loss' });
-      }
-      if (latest?.phase === 'trial-start-observed' || latest?.phase === 'starting') {
-        if (observed.process.pid > 0) {
-          const trial = reconstructTrial(transaction, observed, operation);
-          if (trial !== null) return freeze({ ...observed, recovery: 'resume', reason: 'controller-loss', trial });
-        }
-        return freeze({ ...observed, recovery: 'retrial', reason: 'controller-loss' });
-      }
-      if (observed.process.pid === 0) return freeze({ ...observed, recovery: 'retrial', reason: 'controller-loss' });
-      return freeze({ ...observed, recovery: 'retrial', reason: 'process-epoch-changed' });
     },
   };
   return Object.freeze(api);

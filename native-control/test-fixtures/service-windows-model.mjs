@@ -73,7 +73,7 @@ export function launchFor(component = 'bot', serviceKey = 'bot', configuration =
 
 // The fields that the native configuration fingerprint covers. It changes with the
 // start type and the failure actions, not only with the launch.
-export const win32ConfigFingerprint = windowsServiceConfigFingerprint;
+const win32ConfigFingerprint = windowsServiceConfigFingerprint;
 
 export function serviceResourceDescriptor(component, serviceKey, launch, applicationManifestFingerprint, phase = 'trial', configuration = component === 'bot' ? botConfiguration : daemonConfiguration) {
   const name = windowsServiceName(component, serviceKey);

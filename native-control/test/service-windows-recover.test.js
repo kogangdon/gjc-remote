@@ -3,7 +3,7 @@ import { after, test } from 'node:test';
 import { buildServiceTransaction } from '@gjc-remote/shared/service-lifecycle-envelope';
 import { windowsRoles as roles } from '../test-fixtures/service-store-model.mjs';
 import {
-  build, createHost, fingerprint, install, installation, load, next, records, recover, refusal, release as one, rollback, save,
+  base, build, createHost, fingerprint, install, installation, load, next, records, recover, refusal, release as one, rollback, run, save,
   SCM_WRITES, serviceSteps, sha256, slots, status, three, two, uninstall, update,
 } from '../test-fixtures/service-windows-joined-harness.mjs';
 
@@ -53,6 +53,12 @@ function assertRemoved(host, head, tombstone, name) {
     [head, false, false, false, false, tombstone], name);
   assert.deepEqual(slots(left), [null, null, null], name);
   assert.deepEqual([host.scm.service, host.scm.process], [null, null], name);
+}
+// What the store and the service manager have written since this call.
+function counter(host) {
+  const total = () => host.store.totalWrites + host.scm.writes;
+  const before = total();
+  return () => total() - before;
 }
 // A refusal leaves the records and the service as they were.
 async function assertRefused(host, code, change, name = code) {
@@ -405,7 +411,10 @@ test('a recover that ended while it settled both numbers is finished by the next
 test('recover restarts the old Windows service once its stop was recorded, also if it still runs', async () => {
   const host = await endedBefore('update', 'stop_win32_service');
   assert.notEqual(host.scm.process, null);
-  await recover(host);
+  const written = counter(host);
+  const { writes } = await recover(host);
+  assert.ok(writes > 0);
+  assert.equal(writes, written());
   assert.deepEqual(serviceSteps(host), ['set_win32_service_start_type', 'set_win32_service_failure_actions', 'stop_win32_service',
     'start_win32_service', 'set_win32_service_start_type', 'set_win32_service_failure_actions']);
   await assertInstalled(host, FIRST, 'withdrawn/observed');
@@ -420,6 +429,16 @@ test('recover finishes the last records of a Windows update without the service'
     [[], 'committed/observed', [fingerprint(two), fingerprint(one), null]]);
 });
 
+test('a finished Windows recover whose store could not be closed is not reported as a success', async () => {
+  const host = load(failed);
+  const { transactionId, transactionFingerprint } = records(host).entries.at(-1);
+  host.store.closeFailure = { name: 'control', remaining: 1 };
+  const error = await refusal(run(host, 'recover', { ...base(host), acceptServiceDisruption: true,
+    expected: { transactionId, journalFingerprint: transactionFingerprint } }));
+  assert.equal(error.code, 'SERVICE_MANUAL_CLEANUP');
+  await assertInstalled(next(host), FIRST, 'withdrawn/observed');
+});
+
 test('recover does not report an old Windows service that has not ended or not started, and can be repeated', async () => {
   for (const [child, code, steps] of [
     [{ lingers: Number.POSITIVE_INFINITY }, 'SERVICE_TREE_SURVIVOR', ['stop_win32_service']],
@@ -427,8 +446,11 @@ test('recover does not report an old Windows service that has not ended or not s
   ]) {
     const host = load(failed);
     Object.assign(host.scm.child, child);
+    const written = counter(host);
     const error = await refusal(recover(host));
     assert.deepEqual([error.code, error.ambiguous, serviceSteps(host)], [code, true, steps]);
+    assert.ok(error.writes > 0);
+    assert.equal(error.writes, written());
     const { host: later } = await settle(next(host), code);
     await assertInstalled(later, FIRST, 'withdrawn/observed', code);
   }

@@ -344,8 +344,12 @@ The existing uninstall generation/schema defect is tracked separately in
 and is excluded from SDK adoption and tracked-input integration. Changing SDK source does not authorize
 rebuilding, signing, or installing under an immutable old release tag.
 
-Recovery is exact-transaction replay only. Missing, stale, foreign, hybrid,
-torn, or recreated records/resources enter durable `manual-cleanup` and remain
+`recover` does not continue an interrupted install, update or rollback: it gives
+the operation up, or only finishes its records. If an update or rollback is given
+up, the old service runs again. An interrupted uninstall is finished.
+
+Missing, stale, foreign, hybrid, torn, or recreated records/resources enter
+durable `manual-cleanup` and remain
 untouched until the recorded operator action has produced the expected proof.
 Recovery never adopts by name, repairs external state, or claims migration or
 drain. Any pending work may be lost during stop; preserve external bytes and

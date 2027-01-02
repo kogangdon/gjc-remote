@@ -148,6 +148,14 @@ test('recover waits when a process ends during a read, and a stop that timed out
   assert.deepEqual(outcome(next), FINISHED);
 });
 
+test('a finished recover whose store could not be closed is not reported as a success', async () => {
+  const model = at('stop');
+  const request = botRecoverRequest(records(model).entry);
+  model.store.closeFailure = { name: 'control', remaining: 1 };
+  await assert.rejects(run(model, 'recover', request), { code: 'SERVICE_MANUAL_CLEANUP' });
+  assert.deepEqual(outcome(model), FINISHED);
+});
+
 test('a refused opening whose handle could not be closed is ambiguous', async () => {
   const model = createBotModel(release, installed);
   const request = botRecoverRequest(records(model).entry);

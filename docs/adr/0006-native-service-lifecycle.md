@@ -275,8 +275,7 @@ Rules for `update` and `rollback` of the bot:
   `recover` does that, so a failure and an interruption are settled in the same way.
 
 `recover` finishes an interrupted bot uninstall, withdraws an interrupted first install,
-and gives an interrupted update or rollback up. It does not replay the journal head, and
-these rules replace the general ones for the bot:
+and gives an interrupted update or rollback up. These rules apply to the bot:
 
 - An update or rollback is given up as long as both pairs of records are those of the last
   committed transaction. The old unit and its boot link are published again, and the old
@@ -542,9 +541,8 @@ At R1 the active floor reservation of this transaction is the expected
 state, not a pending effect. Everything else is refused: any pending
 entry, an intent or action entry as the head, and every interruption of a
 rollback or uninstall. Such a refusal is decided in a read-only step that
-precedes the recovery session, the classifier and the manual-cleanup
-record, and writes nothing to CONTROL. This is an exception to the general
-rule below that false recovery is not read-only. Between R1 and its
+precedes the recovery session and any manual-cleanup record, and writes
+nothing to CONTROL. Between R1 and its
 recovery the new release has no provisional reference yet. That is safe
 only because this profile admits no garbage collection.
 
@@ -759,51 +757,21 @@ Install supplies source, immutable role-specific external configuration, and
 an absence/sequence-floor CAS. Update reuses persisted configuration, supplies
 a source, and acknowledges disruption. Rollback uses only the retained exact
 predecessor. Uninstall preserves external state and sequence floors. Recover
-continues only the exact active transaction and may perform a disruptive step
-only when its request acknowledges disruption. Status accepts only
+gives an interrupted install, update or rollback up or finishes its records, and
+finishes an interrupted uninstall. Status accepts only
 `schemaVersion`, `target`, and `roles`; it has no source, configuration,
 expected CAS, disruption acknowledgement, or password. It is read-only and
 creates no lock, file, receipt, or platform action.
 
-Recovery captures the validated disruption acknowledgement before callbacks.
-After exact transaction, classifier/original-phase, and continuation-authority
-admission, `acceptServiceDisruption: false` refuses a service-changing route
-with `SERVICE_PENDING` before optional compatibility/acquisition callbacks,
-payload publication, sequence-floor progression, tombstone preparation, or
-pre-activation observer/startup-proof replay. Stop, suppressed-resource
-publication/replacement, trial start, restart-policy arming, final activation,
-and resource removal each retain a caller-side permission backstop, including
-replay-capable calls that might turn out to be no-ops. Acknowledgement never
-substitutes for ownership, CAS, epoch/cursor, readiness, or native proof.
+`recover` always needs `acceptServiceDisruption: true`, also when only records are
+left. Without it `recover` refuses with `SERVICE_PENDING` before it opens the
+store, so nothing is written. The acknowledgement never substitutes for the proof
+that the service is ours. The isolated Linux successor profile follows its own
+section.
 
-False recovery is not read-only. Existing classifier reconciliation can
-resolve pending journal records or promote trial/boundary evidence before
-refusal. Existing manual-cleanup handling remains available. An uninstall
-already at `resource-removed` or `references-released` may finish only its
-existing metadata tail when `continue`/`resume` selects that tail; an earlier
-stop/retrial/activation selector cannot use the later-looking phase as an
-exception. Original admitted phase and branch order remain authoritative,
-not a fresh tail advanced by classification. This does not introduce new
-platform classifier outcomes or establish concrete post-removal reachability.
-
-The isolated Linux successor profile is the exception stated in its own
-section. There both refusals, of an unsupported head and of a request
-without disruption acceptance, are decided before the classifier and the
-manual-cleanup record and write nothing. The manual-cleanup handling
-described above does not apply to that profile.
-
-The Linux bot is a second exception, stated in its own section. Its `recover` always
-needs the acknowledgement, also for the metadata tail, and compares before it writes.
-
-Permission denial and the local returned-result checks (shape, classifier
-names, original phase, not-in-trial, or missing transaction) report actual
-cumulative session plus distinct service controller writes,
-including admitted classifier reconciliation. Unsupported/pending results
-remain refused; genuinely write-free earlier stale checks remain zero.
-Existing continuation-authority helper failures and general thrown-classifier
-error normalization are not changed. Cleanup keeps
-the existing primary error snapshot and separately records cumulative cleanup
-evidence; it does not retroactively rewrite the primary write count.
+Cleanup keeps the existing primary error snapshot and separately records
+cumulative cleanup evidence; it does not retroactively rewrite the primary write
+count.
 
 A Windows password, when required, is optional protected stdin, at most 16 KiB
 UTF-8, with no NUL or unpaired surrogate. It is passed directly to the native
@@ -1220,20 +1188,15 @@ never authorizes removal of a foreign record.
 
 ### Recovery matrix
 
-| Durable boundary | Exact acceptable observation | Recovery |
-|---|---|---|
-| Prepared through source verification | Stable O; no candidate reference | Reverify or abandon without service change |
-| Sequence reserved/acquiring | O plus exact transaction staging and reservation | Replay exact acquisition; delete only exact transaction temporary bytes |
-| Release published | O plus exact immutable C, provisional reference absent/present | Replay or record the exact reference |
-| Transition marker/suppression | Exact O or declared T state | Replay the one pending write/query |
-| Stopping/quiescent | Exact T lineage running, stopping, or empty | Supervisor stop, bounded lineage poll, then exact-tree handling |
-| Candidate resource published | Exact old or C resource under T | Replay C or record exact query |
-| Trial start intent/action | Empty tree or the new exact invocation/child epoch under executable suppression | Start or continue only that exact trial boundary |
-| Starting/startup evidence | Exact current trial epoch and continuous source cursor | Resume while fresh; otherwise stop, quiesce, and retrial |
-| Startup observed/final activation | Fresh same-epoch receipt plus a declared activation substate | Complete one activation action at a time; epoch change resuppresses and retrials |
-| Committed | Stable F and required references | Idempotently finish reference rotation and exact zero-reference GC |
-| Tombstone/removal | Exact T/tombstone resource or exact absence | Continue stop/removal; never remove a recreated resource |
-| Any state outside the declared pair | Foreign, hybrid, torn, ambiguous, overflow, or unsafe survivor | Sanitized manual cleanup; no adoption or inferred deletion |
+`recover` decides by what the host shows now. It never continues a trial and never
+acquires a release.
+
+| Interrupted operation | Recovery |
+|---|---|
+| Install | Given up: the service is removed. Only if the current manifest and resource record are both final, the records are finished |
+| Update or rollback | Given up: the old service is put back and started. Once the rotation of the records has begun, the records are finished |
+| Uninstall | Finished |
+| Anything that is not the recorded service or a recorded step of it | Refused before the first write; no adoption or inferred deletion. The comparison is repeated after the stop, so a later refusal can leave a stopped service and an open journal |
 
 Stopping proves no drain or migration. It acknowledges that pending work may
 fail, asks the selected supervisor to stop first, and then bounds exact-lineage
@@ -1408,15 +1371,9 @@ against a real SCM yet.** Single native functions ran in one disposable Windows 
 
 Controller death does not stop a running trial process and is not a watchdog.
 Automatic platform activation remains suppressed, but Shawl's selected child
-policy may still operate while its wrapper survives. The Windows host and the Linux bot
-never continue a trial: `recover` gives the operation up or finishes its records.
-Elsewhere, same-boot recovery may
-continue only from the persisted exact boundary and current epoch. Otherwise it
-stops the exact tree, proves quiescence, and performs a fresh trial. Reboot while
-suppressed leaves the service stopped and requires a fresh trial. Reboot or an
-epoch change after partial/final activation invalidates the old startup receipt;
-recovery resuppresses and retrials rather than declaring readiness
-retrospectively.
+policy may still operate while its wrapper survives. No trial is continued:
+`recover` gives the operation up or finishes its records. A reboot while
+suppressed leaves the service stopped.
 
 ## Startup evidence and read-only status
 

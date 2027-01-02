@@ -453,7 +453,7 @@ function composeLifecycle({ options, operation, request, platform, architecture 
   if (replacing && typeof options.checkReplacement !== 'function') {
     unavailable('windows service replacement authority is unavailable');
   }
-  // Without it, recover would replay the journal head, which cannot settle a Windows service.
+  // Recover settles a service by what the host shows of it now.
   if (platform === 'win32' && recovery && typeof options.interruptedResource !== 'function') {
     unavailable('windows service recovery authority is unavailable');
   }
@@ -472,17 +472,9 @@ function composeLifecycle({ options, operation, request, platform, architecture 
   } catch {
     unavailable('service store authority is unavailable');
   }
-  // Recovery may replay the acquisition edges of a prepared transaction.
-  // Keep this composition at the executable boundary even though recover is
-  // intentionally absent from SERVICE_MUTATION_OPERATIONS; the lifecycle
-  // decides whether the authority is actually needed after classification.
-  const acquisition = operation === 'install' || operation === 'update' || recovery
+  const acquisition = operation === 'install' || operation === 'update'
     ? ({ session: currentSession, request: currentRequest, native: acquisitionNative }) => {
-      // Recovery requests intentionally carry no source.  Resolve the
-      // retained source first, then derive the native authority from that
-      // source rather than from the request (which would incorrectly make an
-      // online recovery look offline).
-      const source = currentRequest.source ?? options.recoverySource;
+      const { source } = currentRequest;
       return createServiceAcquisition({
       session: currentSession,
       // Online transports authenticate their own native bundle. Offline
@@ -514,7 +506,7 @@ function composeLifecycle({ options, operation, request, platform, architecture 
         invoke: options.invoke, component, serviceKey,
       }),
     } : {}),
-    ...((mutation || recovery) ? { observeApplication: options.observeApplication, compatibility: options.compatibility, ...(acquisition ? { acquisition } : {}) } : {}),
+    ...(mutation ? { observeApplication: options.observeApplication, compatibility: options.compatibility, ...(acquisition ? { acquisition } : {}) } : {}),
     ...(mutation && operation !== 'uninstall' ? { planResource: options.planResource } : {}),
     ...(replacing ? { checkReplacement: options.checkReplacement } : {}),
     ...(platform === 'win32' && recovery ? { interruptedResource: options.interruptedResource } : {}),
