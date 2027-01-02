@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Windows service lifecycle
 
+- A Windows release no longer takes a missing package that its code names literally from a
+  folder above it. Any signed-in account could create `C:\node_modules` and so run code as
+  the bot or the daemon. The release now contains a closed package for each of these names.
+  This needs a new release. The Windows guide has commands that protect the folder itself.
 - The Windows command supports `update` and `rollback` of a running service, and `recover`
   settles an interrupted install, update, rollback or uninstall. A stopped service can need
   a restart of the computer first. The complete commands have not run against a real service

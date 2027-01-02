@@ -1241,10 +1241,9 @@ async function resolveSdkNodes({ manifest, inventoryByPath, packageRoots, readPa
       architecture: manifest.target.architecture, packageRoots, readPackageRoot,
     });
   } catch { refuse('sdk-production-closure'); }
-  const { nodes, admittedRoots } = closure;
-  if (admittedRoots.size !== packageRoots.size ||
-      [...packageRoots].some((root) => !admittedRoots.has(root))) refuse('sdk-package-root-unadmitted');
-  return nodes;
+  const { nodes, admittedRoots, closedRoots } = closure;
+  if (admittedRoots.size + closedRoots.size !== packageRoots.size) refuse('sdk-package-root-unadmitted');
+  return { nodes, closedRoots };
 }
 
 function sdkResolutionFingerprint(nodes, inventoryByPath) {
@@ -1256,10 +1255,11 @@ function sdkResolutionFingerprint(nodes, inventoryByPath) {
   return canonicalJsonHash(resolution, SDK_INVENTORY_LIMITS);
 }
 
-async function deriveSdkSubject({ manifest, inventory, readPackageRoot, readBytes, verifyFile }) {
+/** @internal */
+export async function deriveSdkSubject({ manifest, inventory, readPackageRoot, readBytes, verifyFile }) {
   const inventoryByPath = sdkInventoryEntryMap(inventory);
   const { roots: packageRoots } = inventoryPackageRoots(inventory);
-  const nodes = await resolveSdkNodes({ manifest, inventoryByPath, packageRoots, readPackageRoot, readBytes });
+  const { nodes, closedRoots } = await resolveSdkNodes({ manifest, inventoryByPath, packageRoots, readPackageRoot, readBytes });
   const recordsByOwner = new Map([...nodes.values()].map((node) => {
     const prefix = `${node.root}/`;
     const records = inventory.payloadEntries.filter((entry) => entry.path.startsWith(prefix)).map((entry) => {
@@ -1270,7 +1270,8 @@ async function deriveSdkSubject({ manifest, inventory, readPackageRoot, readByte
     }).filter((entry) => entry !== null);
     return [node.key, Object.freeze(records)];
   }));
-  const ownedPaths = new Set(['package.json', 'bun.lock', APPLICATION_BUNDLE_INVENTORY_PATH]);
+  const ownedPaths = new Set(['package.json', 'bun.lock', APPLICATION_BUNDLE_INVENTORY_PATH,
+    ...[...closedRoots].map((root) => `${root}/package.json`)]);
   for (const records of recordsByOwner.values()) {
     for (const record of records) {
       if (ownedPaths.has(record.path)) refuse('sdk-package-record-duplicate');
@@ -2441,7 +2442,7 @@ async function inspectLinuxPublished(native, binding, expected, publication) {
     { items: [...items.values()] }, rootIdentity);
   const { inventoryByPath } = expected.subject;
   assertLinuxNativeMetadata(manifest, inventoryByPath, captured);
-  const nodes = await resolveSdkNodes({ manifest, inventoryByPath, packageRoots: roots,
+  const { nodes } = await resolveSdkNodes({ manifest, inventoryByPath, packageRoots: roots,
     readPackageRoot: async (root) => roots.has(root) ? {
       realRoot: items.get(root)?.identityFingerprint,
       packageBytes: bytesForEntry(captured, rootEntries.get(root)),

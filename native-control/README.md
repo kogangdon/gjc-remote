@@ -575,6 +575,17 @@ execution. Composition tests use real fixture signatures, archive parsing, and
 offline readers with modeled store/native boundaries; they do not prove real
 store fencing, protected-root publication, TLS, or platform execution.
 
+A win32 release also contains closed packages: `node_modules/<name>/package.json`
+with `"exports": {}` and no other file. The release builder adds one for every
+package that code of the release names literally, or declares as an optional or
+peer dependency, and that the release does not contain. Node and Bun then stop
+there instead of looking in the folders above the release, where an ordinary
+account can create `C:\node_modules`. The build receipt lists them in
+`closedPackages`. The release and install checks accept one only directly below
+the root `node_modules` and only with these exact bytes, and count it as absent,
+so a missing required package still refuses. A name that is computed at run time
+is not closed.
+
 Seal and publication verify the complete descendant tree, not just directory
 profiles. Closure is bounded to 100,001 files, 6,400,064 containing directories,
 64 path segments, 4,096 UTF-8 path bytes, and 2 GiB plus 32 MiB of file content.

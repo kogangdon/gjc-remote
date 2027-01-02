@@ -9,6 +9,7 @@ import {
 } from '../src/service-sdk-contract.js';
 import {
   bunPackageRootForPath,
+  closedPackageBytes,
   parseBunProductionLock,
   resolveBunProductionClosure,
 } from '../src/service-production-closure.js';
@@ -209,7 +210,7 @@ function productionGraphFixture({
     packageRoots: new Set(packageData.keys()),
     readPackageRoot: async (root) => packageData.get(root) ?? null,
   });
-  return { lockBytes, lock, result, packageData, sdk };
+  return { lockBytes, lock, contract, result, packageData, sdk };
 }
 
 test('derives and exactly matches a bounded pinned SDK installation closure', () => {
@@ -477,6 +478,39 @@ test('shared resolver includes an installed optional peer with its lock-authenti
   const sdk = nodes.get(nodes.get('workspace:daemon').edges[0].targetKey);
   assert.ok(sdk.edges.some((edge) =>
     edge.kind === 'optional-peer' && edge.targetIdentity === 'fixture-optional-peer@1.0.0'));
+});
+
+test('a closed package counts as absent, only below the root of a win32 release and only with its own bytes', async () => {
+  const fixture = productionGraphFixture({ optionalPeer: true, installOptionalPeer: false });
+  const resolve = (packages, platform = 'win32') => {
+    const data = new Map(fixture.packageData);
+    for (const [root, packageBytes] of packages) data.set(root, { realRoot: root, packageBytes });
+    return resolveBunProductionClosure({
+      lock: fixture.lock, contract: fixture.contract, platform, architecture: 'x64',
+      packageRoots: new Set(data.keys()), readPackageRoot: async (root) => data.get(root) ?? null,
+    });
+  };
+  const closed = (name, root = `node_modules/${name}`) => [root, closedPackageBytes(name)];
+  const before = await fixture.result;
+  const after = await resolve([closed('fixture-optional-peer'), closed('@scope/undeclared')]);
+  assert.deepEqual([...after.nodes.keys()], [...before.nodes.keys()]);
+  assert.deepEqual([...after.nodes.values()].map(({ edges }) => edges), [...before.nodes.values()].map(({ edges }) => edges));
+  assert.deepEqual([...after.closedRoots], ['node_modules/fixture-optional-peer', 'node_modules/@scope/undeclared']);
+  assert.equal(after.admittedRoots.has('node_modules/fixture-optional-peer'), false);
+  assert.equal(before.closedRoots.size, 0);
+
+  const sdk = 'node_modules/@gajae-code/coding-agent';
+  for (const [label, packages, platform] of [
+    ['a required package', [closed('fixture-sdk-leaf')]],
+    ['nested, hides an installed package', [closed('fixture-sdk-leaf', `${sdk}/node_modules/fixture-sdk-leaf`)]],
+    ['nested, unknown name', [closed('undeclared', `${sdk}/node_modules/undeclared`)]],
+    ['nested, named by its path', [closed('@gajae-code/coding-agent/node_modules/undeclared')]],
+    ['the bytes of another name', [['node_modules/undeclared', closedPackageBytes('another')]]],
+    ['another version', [['node_modules/undeclared', Buffer.from('{"exports":{},"name":"undeclared","private":true,"version":"0.0.1"}')]]],
+    ['an ordinary unknown package', [['node_modules/undeclared', Buffer.from('{"name":"undeclared","version":"0.0.0"}')]]],
+    ['linux, undeclared', [closed('undeclared')], 'linux'],
+    ['linux, optional peer', [closed('fixture-optional-peer')], 'linux'],
+  ]) await assert.rejects(resolve(packages, platform), { code: 'SERVICE_PRODUCTION_CLOSURE_INVALID' }, label);
 });
 
 test('inventory package-root extraction handles workspaces, scoped roots, and nested hoisted roots', () => {

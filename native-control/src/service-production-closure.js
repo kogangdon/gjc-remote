@@ -4,6 +4,7 @@ import semver from 'semver';
 import { DEPLOYMENT_ENVELOPE_LIMITS } from '@gjc-remote/shared/deployment-envelope';
 import {
   assertStrictText,
+  canonicalJsonBytes,
   canonicalJsonHash,
   parseStrictJsonBytes,
   utf8Compare,
@@ -261,6 +262,22 @@ function dependencySegments(name) {
   fail('SERVICE_PRODUCTION_CLOSURE_INVALID');
 }
 
+/**
+ * The manifest of a closed package. Node and Bun look for a package that a release does not contain in
+ * every folder above it, and on Windows an ordinary account can create C:\node_modules. A package of
+ * that name that exports nothing ends the lookup inside the release.
+ */
+export function closedPackageBytes(name) {
+  return canonicalJsonBytes({ name, version: '0.0.0', private: true, exports: {} });
+}
+
+// Only directly below the release. In a nested folder it would hide an installed package.
+function isClosedPackage(root, bytes, platform) {
+  const name = root.startsWith('node_modules/') ? root.slice('node_modules/'.length) : '';
+  return platform === 'win32' && /^(?:@[^/]+\/)?[^/]+$/.test(name) &&
+    Buffer.compare(bytes, closedPackageBytes(name)) === 0;
+}
+
 /** Return the existing production package root encoded by an inventory file path. */
 export function bunPackageRootForPath(path) {
   if (typeof path !== 'string' || path.startsWith('/') || path.includes('\\') ||
@@ -408,7 +425,8 @@ function boundedRootIdentity(value) {
  * Resolve the production package graph using Bun lock metadata and Node's
  * hoisted node_modules search order. `readPackageRoot` is the boundary adapter:
  * return null only for a proved absent candidate, otherwise exact package.json
- * bytes plus the adapter's root identity.
+ * bytes plus the adapter's root identity. A closed package counts as absent and
+ * is returned in `closedRoots`.
  */
 export async function resolveBunProductionClosure(input) {
   const options = ownDataRecord(input, ['lock', 'contract', 'platform', 'architecture', 'readPackageRoot'], [
@@ -482,8 +500,10 @@ export async function resolveBunProductionClosure(input) {
           if (packageRoots?.has(candidate)) fail('SERVICE_PRODUCTION_CLOSURE_INVALID');
           continue;
         }
+        const found = packageFacts(rawFacts);
+        if (isClosedPackage(candidate, found.packageBytes, platform)) continue;
         root = candidate;
-        facts = packageFacts(rawFacts);
+        facts = found;
         break;
       }
       if (root === null) {
@@ -545,10 +565,15 @@ export async function resolveBunProductionClosure(input) {
       node.edges.push(Object.freeze({ kind: edge.kind, name: edge.name, targetKey: target.key, targetIdentity: target.identity }));
     }
   }
-  if (packageRoots !== null && [...packageRoots].some((root) => !admittedRoots.has(root))) {
-    fail('SERVICE_PRODUCTION_CLOSURE_INVALID');
+  const closedRoots = new Set();
+  for (const root of packageRoots ?? []) {
+    if (admittedRoots.has(root)) continue;
+    const rawFacts = await readPackageRoot(root);
+    if (rawFacts === null || rawFacts === undefined ||
+        !isClosedPackage(root, packageFacts(rawFacts).packageBytes, platform)) fail('SERVICE_PRODUCTION_CLOSURE_INVALID');
+    closedRoots.add(root);
   }
-  return Object.freeze({ nodes, admittedRoots });
+  return Object.freeze({ nodes, admittedRoots, closedRoots });
 }
 
 /** Collect a node's reachable package records with the builder's canonical shape. */
