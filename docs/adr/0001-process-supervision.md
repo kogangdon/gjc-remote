@@ -115,10 +115,8 @@ the `gjc-remote-service` CLI: exactly `install`, `status`, `update`,
 `rollback`, `uninstall`, and `recover`. Status separates a bounded startup
 receipt (current epoch, lineage, and continuous log/journal cursor) from live
 health; service state or an old marker is not readiness. Windows log/tree ABI
-gaps, PID-0 ambiguity, overflow, or surviving children refuse safely. Linux
-shared-template drift/reference and opaque zero-reference observations are not
-deletion authority; exact physical/reference/lock identities are required or
-the operation enters `manual-cleanup`.
+gaps, PID-0 ambiguity, overflow, or surviving children refuse safely. So does a
+changed Linux shared template, or a reference record that names another template.
 
 ### Current-run readiness
 

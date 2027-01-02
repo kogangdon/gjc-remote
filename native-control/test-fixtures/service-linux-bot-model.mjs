@@ -339,7 +339,7 @@ function createBotFiles() {
 const STORE_WRITES = Object.freeze([
   'open_service_root', 'open_service_directory', 'acquire_service_lock', 'publish_service_file_atomic',
   'remove_service_object_exact', 'publish_service_directory_no_replace', 'begin_service_artifact_write',
-  'write_service_artifact_chunk', 'finish_service_artifact_write', 'remove_service_artifact_file_exact',
+  'write_service_artifact_chunk', 'finish_service_artifact_write',
   'seal_service_directory',
 ]);
 const UNIT_WRITES = Object.freeze(['publish_linux_service_object', 'remove_linux_service_object', 'terminate_linux_service_cgroup']);

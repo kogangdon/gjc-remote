@@ -11,8 +11,6 @@ import {
 } from '@gjc-remote/shared/deployment-envelope';
 import {
   buildServiceArtifactBinding,
-  buildServiceArtifactCleanup,
-  buildServiceArtifactScratchCleanup,
   buildServiceCandidateProof,
   buildServiceFinalProof,
   buildServiceJournalHead,
@@ -196,90 +194,6 @@ function committedScratchResidue({ admitCurrentMetadata = false, deployment = re
     manifestRecord,
     initialCurrent,
   };
-}
-
-async function stagePartialScratchCandidate(model) {
-  const access = model.session.openArtifactAccess({
-    purpose: 'application',
-    manifest: model.deployment.manifest,
-    transaction: model.reserved,
-  });
-  await access.stageAsset([model.deployment.archive]);
-  access.prepareCandidate(model.deployment.inventoryBytes);
-  await access.writeCandidateFile('lib/data', [model.deployment.payloadBytes]);
-  access.close();
-  const writers = model.fake.ownedHandles.filter((handle) => handle.kind === 'artifact-writer');
-  assert.ok(writers.length > 0);
-  for (const writer of writers) {
-    assert.equal(writer.closed, true, 'successful finalization confirms writer closure');
-    assert.equal(model.fake.closeAttempts.includes(writer), false, 'finalized writers must not receive another native close');
-  }
-}
-
-function commitScratchResidueTransaction(model) {
-  const { session, deployment, reserved, identity, resource } = model;
-  const published = nextJournal(
-    reserved,
-    'release-published',
-    'observed',
-  );
-  session.appendJournal(published);
-  session.commitApplicationSequence({
-    manifest: deployment.manifest,
-    transaction: published,
-    publication: session.observeApplicationPublication(
-      deployment.manifest,
-      identity,
-    ),
-  });
-  session.publishResourceProof(
-    'current',
-    resource,
-    session.readResourceProof('current'),
-  );
-  session.publishManifest(
-    'current',
-    model.manifestRecord,
-    session.readManifest('current'),
-  );
-  const publication = session.observeApplicationPublication(
-    deployment.manifest,
-    identity,
-  );
-  const slot = buildServiceReferenceSlot({
-    serviceGeneration: 1,
-    transactionId: model.prepared.transactionId,
-    transactionNonce: model.prepared.transactionNonce,
-    artifacts: [publication.binding],
-  }, { platform: 'linux', component: 'bot' });
-  let references = session.readReferences();
-  references = session.publishReferences(buildServiceReferenceRecord({
-    serviceKey: 'bot',
-    component: 'bot',
-    platform: 'linux',
-    architecture: 'x64',
-    serviceGeneration: 0,
-    current: null,
-    previous: null,
-    provisional: slot,
-  }), references);
-  session.publishReferences(buildServiceReferenceRecord({
-    serviceKey: 'bot',
-    component: 'bot',
-    platform: 'linux',
-    architecture: 'x64',
-    serviceGeneration: 1,
-    current: slot,
-    previous: null,
-    provisional: null,
-  }), references);
-  const committed = nextJournal(published, 'committed', 'observed');
-  session.appendJournal(committed);
-  return committed;
-}
-
-function scratchEntries(model) {
-  return model.fake.roots.get('staging')?.node.entries ?? new Map();
 }
 
 function shawlManifest({ sequence = 1 } = {}) {
@@ -936,73 +850,6 @@ function committedUpdateModel(installOptions = {}) {
     updateDeployment,
     updateIdentity,
     updated,
-  };
-}
-
-function unreferencedApplicationCollectionModel() {
-  const fake = new FakeServiceNative();
-  const store = bootstrap(fake);
-  const retiredDeployment = applicationManifest({
-    sequence: 1,
-    version: '1.0.0',
-    archiveHash: hash('4'),
-  });
-  const retiredIdentity = fake.seedApplicationPublication(
-    retiredDeployment,
-  );
-  const session = store.openMutation();
-  const installed = publishCommittedInstallation(
-    session,
-    retiredDeployment,
-    retiredIdentity,
-    {
-      retainedEnvelopes: [
-        signedEnvelope('application', retiredDeployment),
-      ],
-    },
-  );
-  const secondDeployment = applicationManifest({
-    sequence: 2,
-    version: '2.0.0',
-    archiveHash: hash('5'),
-  });
-  const second = publishCommittedSuccessor(
-    session,
-    installed,
-    secondDeployment,
-    fake.seedApplicationPublication(secondDeployment),
-    {
-      transactionId: 'tx-update-2',
-      transactionNonce: '2'.repeat(32),
-    },
-  );
-  const thirdDeployment = applicationManifest({
-    sequence: 3,
-    version: '3.0.0',
-    archiveHash: hash('6'),
-  });
-  const third = publishCommittedSuccessor(
-    session,
-    second,
-    thirdDeployment,
-    fake.seedApplicationPublication(thirdDeployment),
-    {
-      transactionId: 'tx-update-3',
-      transactionNonce: '3'.repeat(32),
-    },
-  );
-  const publication = session.observeApplicationPublication(
-    retiredDeployment,
-    retiredIdentity,
-  );
-  return {
-    fake,
-    store,
-    session,
-    retiredDeployment,
-    retiredIdentity,
-    publication,
-    transaction: third.committed,
   };
 }
 
@@ -3061,945 +2908,6 @@ test('model: artifact access accepts an exact committed logical-transaction repl
   session.close();
 });
 
-test('model: published artifact collection requires a live same-session publication and deletes an exact unreferenced target', async () => {
-  const model = unreferencedApplicationCollectionModel();
-  const {
-    fake,
-    store,
-    retiredDeployment,
-    retiredIdentity,
-    publication,
-    transaction,
-  } = model;
-  await assert.rejects(
-    model.session.collectPublishedArtifact({
-      purpose: 'application',
-      manifest: retiredDeployment,
-      transaction,
-      publication: Object.freeze({
-        binding: clone(publication.binding),
-      }),
-    }),
-    (error) => error.code === 'SERVICE_STALE' &&
-      error.operation === 'collect_published_artifact',
-  );
-  model.session.close();
-
-  const readOnly = store.openReadOnly();
-  await assert.rejects(
-    readOnly.collectPublishedArtifact({
-      purpose: 'application',
-      manifest: retiredDeployment,
-      transaction,
-      publication,
-    }),
-    (error) => error.code === 'SERVICE_ACCESS_DENIED' &&
-      error.writes === 0,
-  );
-  readOnly.close();
-
-  const session = store.openMutation();
-  const before = session.writes;
-  await assert.rejects(
-    session.collectPublishedArtifact({
-      purpose: 'application',
-      manifest: retiredDeployment,
-      transaction,
-      publication,
-    }),
-    (error) => error.code === 'SERVICE_STALE' &&
-      error.writes === before,
-  );
-  const livePublication = session.observeApplicationPublication(
-    retiredDeployment,
-    retiredIdentity,
-  );
-  const collecting = session.collectPublishedArtifact({
-    purpose: 'application',
-    manifest: retiredDeployment,
-    transaction,
-    publication: livePublication,
-  });
-  expectCode(() => session.close(), 'SERVICE_PENDING');
-  const overlapWrites = session.writes;
-  await assert.rejects(
-    session.collectPublishedArtifact({
-      purpose: 'application',
-      manifest: retiredDeployment,
-      transaction,
-      publication: livePublication,
-    }),
-    (error) => error.code === 'SERVICE_PENDING' &&
-      error.operation === 'collect_published_artifact' &&
-      error.writes === overlapWrites,
-  );
-  await assert.rejects(
-    session.collectPublishedArtifact(),
-    (error) => error.code === 'SERVICE_PENDING' &&
-      error.operation === 'collect_published_artifact' &&
-      error.writes === overlapWrites,
-  );
-  await assert.rejects(
-    session.recoverPublishedArtifactCollection(),
-    (error) => error.code === 'SERVICE_PENDING' &&
-      error.operation === 'recover_published_artifact_collection' &&
-      error.writes === overlapWrites,
-  );
-  await assert.rejects(
-    session.recoverPublishedArtifactCollection('invalid'),
-    (error) => error.code === 'SERVICE_INVALID' &&
-      error.operation === 'recover_published_artifact_collection' &&
-      error.writes === overlapWrites,
-  );
-  expectCode(
-    () => session.appendJournal(transaction),
-    'SERVICE_PENDING',
-  );
-  expectCode(() => session.close(), 'SERVICE_PENDING');
-  assert.equal(session.writes, overlapWrites);
-  const result = await collecting;
-  assert.equal(result.collected, true);
-  assert.equal(
-    fake.roots.get('releases').node.entries.has(
-      retiredDeployment.archive.sha256,
-    ),
-    false,
-  );
-  assert.equal(
-    fake.serviceDirectory('manual', 'bot', false)
-      ?.entries.has(SERVICE_STORE_LAYOUT.artifactCleanup),
-    false,
-  );
-  assert.ok(session.writes > before);
-  session.close();
-});
-
-test('model: durable published cleanup intent protects authority and converges after a destructive failure', async () => {
-  const model = unreferencedApplicationCollectionModel();
-  const {
-    fake,
-    store,
-    retiredDeployment,
-    retiredIdentity,
-    publication,
-    transaction,
-  } = model;
-  fake.artifactRemoveFault = { kind: 'file', name: 'bot.js' };
-  const before = model.session.writes;
-  await assert.rejects(
-    model.session.collectPublishedArtifact({
-      purpose: 'application',
-      manifest: retiredDeployment,
-      transaction,
-      publication,
-    }),
-    (error) => error.code === 'SERVICE_MANUAL_CLEANUP' &&
-      error.operation === 'collect_published_service_artifact' &&
-      error.ambiguous === true &&
-      error.writes === model.session.writes &&
-      error.writes > before &&
-      error.cause === undefined &&
-      error.message === 'collect_published_service_artifact failed',
-  );
-  const intent = JSON.parse(fake.recordBytes(
-    'manual',
-    'bot',
-    SERVICE_STORE_LAYOUT.artifactCleanup,
-  ));
-  assert.equal(intent.kind, 'service-artifact-cleanup');
-  assert.equal(intent.phase, 'payload-removing');
-  assert.equal(intent.revision, 0);
-  assert.equal(
-    intent.artifactBinding.bindingFingerprint,
-    publication.binding.bindingFingerprint,
-  );
-  assert.equal(Object.hasOwn(intent, 'files'), false);
-  assert.equal(Object.hasOwn(intent, 'fileFacts'), false);
-  model.session.close();
-
-  const competingKey = deriveServiceInstanceKey('cleanup competitor');
-  const competingStore = storeFor(fake, {
-    component: 'daemon',
-    hostId: 'cleanup competitor',
-  });
-  const competing = competingStore.openMutation();
-  expectCode(
-    () => competing.observeApplicationPublication(
-      retiredDeployment,
-      retiredIdentity,
-    ),
-    'SERVICE_PENDING',
-  );
-  const competingSlot = buildServiceReferenceSlot({
-    serviceGeneration: 1,
-    transactionId: 'tx-cleanup-competitor',
-    transactionNonce: '9'.repeat(32),
-    artifacts: [
-      publication.binding,
-      competing.createSharedTemplateBinding(),
-    ],
-  }, { platform: 'linux', component: 'daemon' });
-  expectCode(
-    () => competing.publishReferences(buildServiceReferenceRecord({
-      serviceKey: competingKey,
-      component: 'daemon',
-      platform: 'linux',
-      architecture: 'x64',
-      serviceGeneration: 0,
-      current: null,
-      previous: null,
-      provisional: competingSlot,
-    }), competing.readReferences()),
-    'SERVICE_PENDING',
-  );
-  competing.close();
-
-  const recovery = store.openMutation();
-  expectCode(
-    () => recovery.observeApplicationPublication(
-      retiredDeployment,
-      retiredIdentity,
-    ),
-    'SERVICE_PENDING',
-  );
-  const references = recovery.readReferences();
-  const protectedCurrent = buildServiceReferenceSlot({
-    ...references.value.current,
-    artifacts: [publication.binding],
-  }, { platform: 'linux', component: 'bot' });
-  expectCode(
-    () => recovery.publishReferences(buildServiceReferenceRecord({
-      ...references.value,
-      current: protectedCurrent,
-    }), references),
-    'SERVICE_PENDING',
-  );
-  const recoveryWrites = recovery.writes;
-  const result = await recovery.recoverPublishedArtifactCollection();
-  assert.equal(result.collected, true);
-  assert.ok(recovery.writes > recoveryWrites);
-  assert.equal(
-    fake.roots.get('releases').node.entries.has(
-      retiredDeployment.archive.sha256,
-    ),
-    false,
-  );
-  assert.equal(
-    fake.serviceDirectory('manual', 'bot', false)
-      ?.entries.has(SERVICE_STORE_LAYOUT.artifactCleanup),
-    false,
-  );
-  recovery.close();
-
-  const after = store.openReadOnly();
-  await assert.rejects(
-    after.recoverPublishedArtifactCollection(),
-    (error) => error.code === 'SERVICE_ACCESS_DENIED' &&
-      error.writes === 0,
-  );
-  after.close();
-});
-
-test('model: cleanup intent phase-write failures restart from durable progress', async () => {
-  for (const [occurrence, expectedPhase] of [
-    [1, 'payload-removing'],
-    [2, 'inventory-removing'],
-    [3, 'root-removing'],
-  ]) {
-    const model = unreferencedApplicationCollectionModel();
-    model.fake.failPublish(
-      SERVICE_STORE_LAYOUT.artifactCleanup,
-      'after',
-      occurrence,
-    );
-    const before = model.session.writes;
-    await assert.rejects(
-      model.session.collectPublishedArtifact({
-        purpose: 'application',
-        manifest: model.retiredDeployment,
-        transaction: model.transaction,
-        publication: model.publication,
-      }),
-      (error) => error.code === 'SERVICE_MANUAL_CLEANUP' &&
-        error.ambiguous === true &&
-        error.writes === model.session.writes &&
-        error.writes > before,
-    );
-    const intent = JSON.parse(model.fake.recordBytes(
-      'manual',
-      'bot',
-      SERVICE_STORE_LAYOUT.artifactCleanup,
-    ));
-    assert.equal(intent.phase, expectedPhase);
-    model.session.close();
-    const recovery = model.store.openMutation();
-    const recovered = await recovery
-      .recoverPublishedArtifactCollection();
-    assert.equal(recovered.collected, true);
-    assert.equal(
-      model.fake.roots.get('releases').node.entries.has(
-        model.retiredDeployment.archive.sha256,
-      ),
-      false,
-    );
-    assert.equal(
-      model.fake.serviceDirectory('manual', 'bot', false)
-        ?.entries.has(SERVICE_STORE_LAYOUT.artifactCleanup),
-      false,
-    );
-    recovery.close();
-  }
-});
-
-test('model: final cleanup-intent CAS failure retains recovery authority until exact retry', async () => {
-  const model = unreferencedApplicationCollectionModel();
-  model.fake.recordRemoveFault = {
-    name: SERVICE_STORE_LAYOUT.artifactCleanup,
-    when: 'before',
-  };
-  await assert.rejects(
-    model.session.collectPublishedArtifact({
-      purpose: 'application',
-      manifest: model.retiredDeployment,
-      transaction: model.transaction,
-      publication: model.publication,
-    }),
-    (error) => error.code === 'SERVICE_IO_FAILED' &&
-      error.writes === model.session.writes,
-  );
-  assert.equal(
-    model.fake.roots.get('releases').node.entries.has(
-      model.retiredDeployment.archive.sha256,
-    ),
-    false,
-  );
-  const intent = JSON.parse(model.fake.recordBytes(
-    'manual',
-    'bot',
-    SERVICE_STORE_LAYOUT.artifactCleanup,
-  ));
-  assert.equal(intent.phase, 'root-removing');
-  assert.equal(intent.artifactRootIdentity.owner, linuxRoles.system.value);
-  assert.equal(intent.artifactBinding.directoryIdentity.owner, linuxRoles.system.value);
-  assert.equal(intent.artifactLockIdentity.owner, linuxRoles.management.value);
-  assert.throws(() => buildServiceArtifactCleanup({
-    ...intent,
-    artifactRootIdentity: { ...intent.artifactRootIdentity, owner: linuxRoles.management.value },
-  }), /INVALID/);
-  assert.throws(() => buildServiceArtifactCleanup({
-    ...intent,
-    artifactLockIdentity: { ...intent.artifactLockIdentity, owner: linuxRoles.system.value },
-  }), /INVALID/);
-  model.session.close();
-  const recovery = model.store.openMutation();
-  await recovery.recoverPublishedArtifactCollection();
-  assert.equal(
-    model.fake.serviceDirectory('manual', 'bot', false)
-      ?.entries.has(SERVICE_STORE_LAYOUT.artifactCleanup),
-    false,
-  );
-  recovery.close();
-});
-
-test('model: failed reader, directory, and root closes retain uncertainty without native retries', async () => {
-  for (const name of [
-    'bundle-files.json',
-    'bot',
-    'releases',
-  ]) {
-    const model = unreferencedApplicationCollectionModel();
-    model.fake.closeFailure = { name, remaining: 10 };
-    const before = model.session.writes;
-    await assert.rejects(
-      model.session.collectPublishedArtifact({
-        purpose: 'application',
-        manifest: model.retiredDeployment,
-        transaction: model.transaction,
-        publication: model.publication,
-      }),
-      (error) => {
-        assert.deepEqual({
-          code: error.code,
-          operation: error.operation,
-          writes: error.writes,
-          ambiguous: error.ambiguous,
-          cause: error.cause,
-        }, {
-          code: 'SERVICE_IO_FAILED',
-          operation: name === 'bot'
-            ? 'collect_published_artifact'
-            : 'inspect_published_service_artifact',
-          writes: before,
-          ambiguous: true,
-          cause: undefined,
-        }, `close target ${name}`);
-        return true;
-      },
-    );
-    assert.equal(
-      model.fake.serviceDirectory('manual', 'bot', false)
-        ?.entries.has(SERVICE_STORE_LAYOUT.artifactCleanup) ?? false,
-      false,
-    );
-    const blockedWrites = model.session.writes;
-    expectCode(
-      () => model.session.appendJournal(model.transaction),
-      'SERVICE_PENDING',
-    );
-    expectCode(
-      () => model.session.appendJournal(model.transaction),
-      'SERVICE_PENDING',
-    );
-    assert.equal(model.session.writes, blockedWrites);
-    assert.throws(
-      () => model.session.close(),
-      (error) => error.code === 'SERVICE_IO_FAILED' &&
-        error.writes === before &&
-        error.ambiguous === true,
-    );
-    expectCode(
-      () => model.session.publishReferences(
-        model.session.readReferences().value,
-        model.session.readReferences(),
-      ),
-      'SERVICE_PENDING',
-    );
-    await assert.rejects(
-      model.session.recoverPublishedArtifactCollection(),
-      (error) => error.code === 'SERVICE_PENDING' &&
-        error.operation === 'recover_published_artifact_collection' &&
-        error.writes === before,
-    );
-    const attempts = model.fake.closeAttempts.slice();
-    const evidence = getServiceCleanupEvidenceInternal(model.session).cleanup;
-    assert.ok(evidence.attemptedUnconfirmed > 0);
-    assert.ok(evidence.blockedUnattempted > 0);
-    model.fake.closeFailure.remaining = 0;
-    assert.throws(() => model.session.close(), (error) => error.code === 'SERVICE_IO_FAILED');
-    assert.deepEqual(model.fake.closeAttempts, attempts);
-    assert.deepEqual(getServiceCleanupEvidenceInternal(model.session).cleanup, evidence);
-  }
-});
-
-test('model: invalid reader receipts retain raw children ahead of collector parents without retry', async () => {
-  const model = unreferencedApplicationCollectionModel();
-  model.fake.artifactReaderReceiptFault = 'bundle-files.json';
-  model.fake.closeFailure = {
-    name: 'bundle-files.json',
-    remaining: 10,
-  };
-  const before = model.session.writes;
-  await assert.rejects(
-    model.session.collectPublishedArtifact({
-      purpose: 'application',
-      manifest: model.retiredDeployment,
-      transaction: model.transaction,
-      publication: model.publication,
-    }),
-    (error) => error.code === 'SERVICE_MANUAL_CLEANUP' &&
-      error.operation === 'inspect_published_service_artifact' &&
-      error.writes === before &&
-      error.ambiguous === true &&
-      error.cause === undefined,
-  );
-  assert.equal(model.fake.activeArtifactReaders, 1);
-  expectCode(
-    () => model.session.appendJournal(model.transaction),
-    'SERVICE_PENDING',
-  );
-  assert.throws(
-    () => model.session.close(),
-    (error) => error.code === 'SERVICE_IO_FAILED' &&
-      error.writes === before &&
-      error.ambiguous === true,
-  );
-  assert.equal(model.fake.activeArtifactReaders, 1);
-  await assert.rejects(
-    model.session.recoverPublishedArtifactCollection(),
-    (error) => error.code === 'SERVICE_PENDING' &&
-      error.operation === 'recover_published_artifact_collection' &&
-      error.writes === before,
-  );
-  assert.equal(model.fake.activeArtifactReaders, 1);
-  const attempts = model.fake.closeAttempts.slice();
-  const evidence = getServiceCleanupEvidenceInternal(model.session).cleanup;
-  model.fake.closeFailure.remaining = 0;
-  assert.throws(() => model.session.close(), (error) => error.code === 'SERVICE_IO_FAILED');
-  assert.equal(model.fake.activeArtifactReaders, 1);
-  assert.deepEqual(model.fake.closeAttempts, attempts);
-  assert.deepEqual(getServiceCleanupEvidenceInternal(model.session).cleanup, evidence);
-});
-
-test('model: a sibling cleanup intent blocks digest-alias acquisition before staging while unrelated targets remain admissible', async () => {
-  const prepareBlockedTarget = async (archiveHash, hostId) => {
-    const model = unreferencedApplicationCollectionModel();
-    model.fake.artifactRemoveFault = {
-      kind: 'directory',
-      name: model.retiredDeployment.archive.sha256,
-    };
-    await assert.rejects(
-      model.session.collectPublishedArtifact({
-        purpose: 'application',
-        manifest: model.retiredDeployment,
-        transaction: model.transaction,
-        publication: model.publication,
-      }),
-      (error) => error.code === 'SERVICE_MANUAL_CLEANUP' &&
-        error.ambiguous === true,
-    );
-    assert.equal(
-      model.fake.roots.get('releases').node.entries.has(
-        model.retiredDeployment.archive.sha256,
-      ),
-      false,
-    );
-    model.session.close();
-    const serviceKey = deriveServiceInstanceKey(hostId);
-    const manifest = applicationManifest({
-      sequence: 4,
-      version: '4.0.0',
-      archiveHash,
-    });
-    const transaction = transactionFixture({
-      transactionId: `tx-${hostId.replaceAll(' ', '-')}`,
-      transactionNonce: archiveHash ===
-          model.retiredDeployment.archive.sha256
-        ? '7'.repeat(32)
-        : '8'.repeat(32),
-      candidateManifestFingerprint: manifest.manifestFingerprint,
-      releaseSequence: manifest.releaseSequence,
-      releaseTreeFingerprint: manifest.inventory.treeFingerprint,
-      component: 'daemon',
-      serviceKey,
-    });
-    const siblingStore = storeFor(model.fake, {
-      component: 'daemon',
-      hostId,
-    });
-    const sibling = siblingStore.openMutation();
-    sibling.appendJournal(transaction);
-    sibling.retainDeploymentEnvelope({
-      ...signedEnvelope('application', manifest),
-      transaction,
-    });
-    sibling.reserveApplicationSequence({
-      manifest,
-      transaction,
-      currentSequence: 0,
-    });
-    const reserved = nextJournal(
-      transaction,
-      'sequence-reserved',
-      'observed',
-    );
-    sibling.appendJournal(reserved);
-    return {
-      ...model,
-      sibling,
-      serviceKey,
-      manifest,
-      transaction: reserved,
-    };
-  };
-
-  const blocked = await prepareBlockedTarget(
-    hash('4'),
-    'cleanup blocked sibling',
-  );
-  const blockedWrites = blocked.sibling.writes;
-  const stagingWrites = blocked.fake.totalWrites;
-  expectCode(
-    () => blocked.sibling.openArtifactAccess({
-      purpose: 'application',
-      manifest: blocked.manifest,
-      transaction: blocked.transaction,
-    }),
-    'SERVICE_PENDING',
-  );
-  assert.equal(blocked.sibling.writes, blockedWrites);
-  assert.equal(blocked.fake.totalWrites, stagingWrites);
-  assert.equal(blocked.fake.roots.has('staging'), false);
-  assert.equal(
-    blocked.fake.roots.get('releases').node.entries.has(hash('4')),
-    false,
-  );
-  blocked.sibling.abandonApplicationSequence({
-    transaction: blocked.transaction,
-  });
-  blocked.sibling.close();
-  blocked.fake.namespace('transaction').entries.delete(
-    blocked.serviceKey,
-  );
-  blocked.fake.namespace('manifest').entries.delete(
-    blocked.serviceKey,
-  );
-  const originalRecovery = blocked.store.openMutation();
-  assert.equal(
-    (await originalRecovery.recoverPublishedArtifactCollection())
-      .collected,
-    true,
-  );
-  originalRecovery.close();
-
-  const unrelated = await prepareBlockedTarget(
-    hash('8'),
-    'cleanup unrelated sibling',
-  );
-  const unrelatedWrites = unrelated.sibling.writes;
-  const access = unrelated.sibling.openArtifactAccess({
-    purpose: 'application',
-    manifest: unrelated.manifest,
-    transaction: unrelated.transaction,
-  });
-  assert.ok(unrelated.sibling.writes > unrelatedWrites);
-  assert.equal(unrelated.fake.roots.has('staging'), true);
-  access.close();
-  unrelated.sibling.close();
-});
-
-test('model: committed-residue scratch collection re-inspects the archive, removes in phase order, and recovers after crashes', async () => {
-  for (const failure of [
-    null,
-    { kind: 'file', name: 'data' },
-    { kind: 'phase', occurrence: 2 },
-  ]) {
-    const model = committedScratchResidue();
-    await stagePartialScratchCandidate(model);
-    const committed = commitScratchResidueTransaction(model);
-    const scratchName = [...scratchEntries(model).keys()][0];
-    assert.ok(scratchName.endsWith('-application'));
-
-    if (failure?.kind === 'file') {
-      model.fake.artifactRemoveFault = { kind: 'file', name: 'data' };
-    } else if (failure?.kind === 'phase') {
-      model.fake.failPublish(
-        SERVICE_STORE_LAYOUT.artifactCleanup,
-        'after',
-        failure.occurrence,
-      );
-    }
-    const before = model.session.writes;
-    const collect = model.session.collectScratchArtifacts({
-      purpose: 'application',
-      manifest: model.deployment.manifest,
-      transaction: committed,
-    });
-    if (failure === null) {
-      const result = await collect;
-      assert.equal(result.collected, true);
-      assert.equal(scratchEntries(model).size, 0);
-      assert.equal(
-        model.fake.serviceDirectory('manual', 'bot', false)
-          ?.entries.has(SERVICE_STORE_LAYOUT.artifactCleanup),
-        false,
-      );
-      assert.ok(model.session.writes > before);
-      const removals = model.fake.calls.filter((call) =>
-        call.includes('remove'));
-      const inventoryIndex = removals.findIndex((call) =>
-        call.endsWith('/bundle-files.json'));
-      assert.ok(inventoryIndex > removals.findIndex((call) =>
-        call.endsWith('/data')));
-      assert.ok(
-        removals.findIndex((call) => call.endsWith('/archive')) >
-          removals.findIndex((call) => call.endsWith('/candidate')));
-      assert.ok(
-        removals.findIndex((call) => call.endsWith('/transaction.json')) >
-          removals.findIndex((call) => call.endsWith('/archive')));
-      assert.ok(
-        removals.at(-1).endsWith(`/${SERVICE_STORE_LAYOUT.artifactCleanup}`));
-      const scratchRootIndex = removals.findIndex((call) =>
-        call.endsWith(`/${scratchName}`));
-      assert.ok(
-        scratchRootIndex >
-          removals.findIndex((call) => call.endsWith('/transaction.json')));
-      model.session.close();
-      continue;
-    }
-    await assert.rejects(
-      collect,
-      (error) => error.code === 'SERVICE_MANUAL_CLEANUP' &&
-        error.ambiguous === true &&
-        error.writes === model.session.writes &&
-        error.writes > before,
-    );
-    const intent = JSON.parse(model.fake.recordBytes(
-      'manual',
-      'bot',
-      SERVICE_STORE_LAYOUT.artifactCleanup,
-    ));
-    assert.equal(intent.kind, 'service-artifact-cleanup');
-    assert.equal(intent.scope, 'scratch');
-    assert.equal(intent.scratchName, scratchName);
-    assert.equal(intent.assetName, 'archive');
-    assert.equal(intent.assetSize, model.deployment.archive.length);
-    assert.equal(intent.assetSha256, sha256(model.deployment.archive));
-    assert.equal(typeof intent.markerFingerprint, 'string');
-    assert.equal(intent.artifactLockIdentity.owner, linuxRoles.management.value);
-    for (const field of ['stagingRootIdentity', 'scratchIdentity', 'markerFacts', 'assetFacts', 'candidateIdentity']) {
-      assert.equal(intent[field].owner, linuxRoles.system.value);
-      assert.throws(() => buildServiceArtifactScratchCleanup({
-        ...intent,
-        [field]: { ...intent[field], owner: linuxRoles.management.value },
-      }), /INVALID/);
-    }
-    assert.equal(Object.hasOwn(intent, 'files'), false);
-    assert.equal(Object.hasOwn(intent, 'payloadEntries'), false);
-    assert.equal(Object.hasOwn(intent, 'artifactBinding'), false);
-    assert.equal(
-      intent.phase,
-      failure.kind === 'phase' ? 'candidate-inventory-removing'
-        : 'candidate-payload-removing',
-    );
-    expectCode(
-      () => model.session.appendJournal(committed),
-      'SERVICE_PENDING',
-    );
-    model.session.close();
-    const recovery = model.store.openMutation();
-    const result = await recovery.recoverScratchArtifactCollection();
-    assert.equal(result.collected, true);
-    assert.equal(scratchEntries(model).size, 0);
-    assert.equal(
-      model.fake.serviceDirectory('manual', 'bot', false)
-        ?.entries.has(SERVICE_STORE_LAYOUT.artifactCleanup),
-      false,
-    );
-    recovery.close();
-  }
-});
-
-test('model: scratch collection requires committed or explicitly abandoned lineage and exact scope', async () => {
-  const fake = new FakeServiceNative();
-  const store = bootstrap(fake);
-  const session = store.openMutation();
-  const deployment = realArchiveApplication();
-  const transaction = transactionFixture({
-    transactionId: 'tx-scratch-pending',
-    transactionNonce: '5'.repeat(32),
-    candidateManifestFingerprint: deployment.manifest.manifestFingerprint,
-    releaseSequence: deployment.manifest.releaseSequence,
-    releaseTreeFingerprint: deployment.manifest.inventory.treeFingerprint,
-  });
-  session.appendJournal(transaction);
-  session.retainDeploymentEnvelope({
-    ...signedEnvelope('application', deployment.manifest),
-    transaction,
-  });
-  session.reserveApplicationSequence({
-    manifest: deployment.manifest,
-    transaction,
-    currentSequence: 0,
-  });
-  const reserved = nextJournal(transaction, 'sequence-reserved', 'observed');
-  session.appendJournal(reserved);
-  const access = session.openArtifactAccess({
-    purpose: 'application',
-    manifest: deployment.manifest,
-    transaction: reserved,
-  });
-  await assert.rejects(
-    access.stageAsset([deployment.archive.subarray(0, 16)]),
-    (error) => error.code === 'SERVICE_MANUAL_CLEANUP',
-  );
-  access.close();
-  assert.ok(scratchEntries({ fake }).size === 1);
-
-  const beforePending = session.writes;
-  await assert.rejects(
-    session.collectScratchArtifacts({
-      purpose: 'application',
-      manifest: deployment.manifest,
-      transaction: reserved,
-    }),
-    (error) => error.code === 'SERVICE_PENDING' &&
-      error.operation === 'collect_scratch_artifacts' &&
-      error.writes === beforePending,
-  );
-  await assert.rejects(
-    session.collectScratchArtifacts({
-      purpose: 'application',
-      manifest: deployment.manifest,
-      transaction: transactionFixture({
-        transactionId: 'tx-scratch-foreign',
-        transactionNonce: '7'.repeat(32),
-        candidateManifestFingerprint:
-          deployment.manifest.manifestFingerprint,
-        releaseSequence: deployment.manifest.releaseSequence,
-        releaseTreeFingerprint:
-          deployment.manifest.inventory.treeFingerprint,
-      }),
-    }),
-    (error) => error.code === 'SERVICE_PENDING' &&
-      error.writes === beforePending,
-  );
-  session.abandonApplicationSequence({ transaction: reserved });
-  const result = await session.collectScratchArtifacts({
-    purpose: 'application',
-    manifest: deployment.manifest,
-    transaction: reserved,
-  });
-  assert.equal(result.collected, true);
-  assert.equal(scratchEntries({ fake }).size, 0);
-  session.close();
-
-  const readOnly = store.openReadOnly();
-  await assert.rejects(
-    readOnly.collectScratchArtifacts({
-      purpose: 'application',
-      manifest: deployment.manifest,
-      transaction: reserved,
-    }),
-    (error) => error.code === 'SERVICE_ACCESS_DENIED' &&
-      error.writes === 0,
-  );
-  await assert.rejects(
-    readOnly.recoverScratchArtifactCollection(),
-    (error) => error.code === 'SERVICE_ACCESS_DENIED' &&
-      error.writes === 0,
-  );
-  readOnly.close();
-});
-
-test('model: scratch collection refuses unmarked or foreign-content scratch without cleanup writes', async () => {
-  {
-    const model = committedScratchResidue();
-    await stagePartialScratchCandidate(model);
-    const committed = commitScratchResidueTransaction(model);
-    const scratchName = [...scratchEntries(model).keys()][0];
-    scratchEntries(model).get(scratchName).entries.delete('transaction.json');
-    const before = model.session.writes;
-    await assert.rejects(
-      model.session.collectScratchArtifacts({
-        purpose: 'application',
-        manifest: model.deployment.manifest,
-        transaction: committed,
-      }),
-      (error) => error.code === 'SERVICE_MANUAL_CLEANUP' &&
-        error.writes === before,
-    );
-    assert.equal(
-      model.fake.calls.some((call) => call.includes('remove')),
-      false,
-    );
-    model.session.close();
-  }
-  {
-    const model = committedScratchResidue();
-    await stagePartialScratchCandidate(model);
-    const committed = commitScratchResidueTransaction(model);
-    const scratchName = [...scratchEntries(model).keys()][0];
-    scratchEntries(model).get(scratchName).entries.set(
-      'foreign.txt',
-      model.fake.file(Buffer.from('foreign'), 'service-staging-file'),
-    );
-    const before = model.session.writes;
-    await assert.rejects(
-      model.session.collectScratchArtifacts({
-        purpose: 'application',
-        manifest: model.deployment.manifest,
-        transaction: committed,
-      }),
-      (error) => error.code === 'SERVICE_MANUAL_CLEANUP' &&
-        error.writes === before,
-    );
-    model.session.close();
-  }
-  {
-    const model = committedScratchResidue();
-    await stagePartialScratchCandidate(model);
-    const committed = commitScratchResidueTransaction(model);
-    const before = model.session.writes;
-    await assert.rejects(
-      model.session.collectScratchArtifacts({
-        purpose: 'shawl',
-        manifest: model.deployment.manifest,
-        transaction: committed,
-      }),
-      (error) => error.code === 'DEPLOYMENT_PINNED_PROVENANCE_REQUIRED' &&
-        error.operation === 'verify_deployment_provenance' &&
-        error.writes === before,
-    );
-    model.session.close();
-  }
-});
-
-test('model: a pending scratch cleanup intent never blocks sibling published acquisition and still recovers', async () => {
-  const model = committedScratchResidue();
-  await stagePartialScratchCandidate(model);
-  const committed = commitScratchResidueTransaction(model);
-  model.fake.artifactRemoveFault = { kind: 'file', name: 'data' };
-  await assert.rejects(
-    model.session.collectScratchArtifacts({
-      purpose: 'application',
-      manifest: model.deployment.manifest,
-      transaction: committed,
-    }),
-    (error) => error.code === 'SERVICE_MANUAL_CLEANUP' &&
-      error.ambiguous === true,
-  );
-  const scratchName = [...scratchEntries(model).keys()][0];
-  model.session.close();
-  const siblingKey = deriveServiceInstanceKey('scratch sibling');
-  const siblingDeployment = realArchiveApplication({
-    sequence: 4,
-    version: '4.0.0',
-  });
-  assert.equal(
-    siblingDeployment.manifest.archive.sha256,
-    model.deployment.manifest.archive.sha256,
-  );
-  assert.notEqual(
-    siblingDeployment.manifest.manifestFingerprint,
-    model.deployment.manifest.manifestFingerprint,
-  );
-  const siblingStore = storeFor(model.fake, {
-    component: 'daemon',
-    hostId: 'scratch sibling',
-  });
-  const sibling = siblingStore.openMutation();
-  const transaction = transactionFixture({
-    transactionId: 'tx-scratch-sibling',
-    transactionNonce: '8'.repeat(32),
-    candidateManifestFingerprint:
-      siblingDeployment.manifest.manifestFingerprint,
-    releaseSequence: siblingDeployment.manifest.releaseSequence,
-    releaseTreeFingerprint:
-      siblingDeployment.manifest.inventory.treeFingerprint,
-    component: 'daemon',
-    serviceKey: siblingKey,
-  });
-  sibling.appendJournal(transaction);
-  sibling.retainDeploymentEnvelope({
-    ...signedEnvelope('application', siblingDeployment.manifest),
-    transaction,
-  });
-  sibling.reserveApplicationSequence({
-    manifest: siblingDeployment.manifest,
-    transaction,
-    currentSequence: 0,
-  });
-  const reserved = nextJournal(transaction, 'sequence-reserved', 'observed');
-  sibling.appendJournal(reserved);
-  const siblingWrites = sibling.writes;
-  const access = sibling.openArtifactAccess({
-    purpose: 'application',
-    manifest: siblingDeployment.manifest,
-    transaction: reserved,
-  });
-  assert.ok(sibling.writes > siblingWrites);
-  access.close();
-  sibling.abandonApplicationSequence({ transaction: reserved });
-  sibling.close();
-
-  const recovery = model.store.openMutation();
-  const result = await recovery.recoverScratchArtifactCollection();
-  assert.equal(result.collected, true);
-  assert.equal(scratchEntries(model).has(scratchName), false);
-  assert.equal(scratchEntries(model).size, 1);
-  recovery.close();
-});
-
 test('model: read-only absence and missing service lock perform zero writes', () => {
   const fake = new FakeServiceNative();
   const bot = storeFor(fake);
@@ -5450,6 +4358,23 @@ test('model: Linux positive reuse requires the source reference to remain a comm
   second.close();
 });
 
+// What makes another service unusable as the source of a release. The last value is `ambiguous`.
+const SOURCE_FAULTS = [
+  ['journal of the source service missing', (fake) => { fake.namespace('transaction').entries.delete('bot'); }, 'SERVICE_MANUAL_CLEANUP', true],
+  ['unknown file beside the manual record of the source service', (fake) => {
+    fake.putRaw('manual', 'bot', 'artifact-cleanup.json', Buffer.from('{}'));
+  }, 'SERVICE_MANUAL_CLEANUP', true],
+  ['source service waits for an operator', (fake, _release, { committed }) => {
+    fake.putRaw('manual', 'bot', 'current.json', canonicalJsonBytes(buildServiceManualCleanup({
+      component: 'bot', serviceKey: 'bot', platform: 'linux', architecture: 'x64', serviceGeneration: 1,
+      transactionId: committed.transactionId, journalFingerprint: committed.transactionFingerprint, phase: 'manual-cleanup',
+      reason: 'recreated-resource', operatorAction: 'remove-unmarked-resource',
+      expectedDisposition: 'stable-old', expectedOldProofFingerprint: hash('3'),
+      observedDisposition: 'foreign', observedFingerprint: hash('4'), blockedUntilOperatorAction: true,
+    })));
+  }, 'SERVICE_PENDING', false],
+];
+
 test('model: Linux positive reuse refuses stale source identities, wrong signed trees, and changed publication files', () => {
   const cases = [
     ['release root replaced', (fake, release) => { release.identity = fake.identity('service-release-directory'); }, 'SERVICE_STALE'],
@@ -5458,21 +4383,23 @@ test('model: Linux positive reuse refuses stale source identities, wrong signed 
     }, 'SERVICE_MANUAL_CLEANUP'],
     ['signed file changed', (_fake, release) => { release.entries.get('daemon').entries.get('src').entries.get('daemon.js').bytes = Buffer.from('foreign'); }, 'SERVICE_STALE'],
     ['signed parent replaced', (_fake, release) => { release.entries.get('daemon').entries.get('src').reparse = true; }, 'SERVICE_STALE'],
+    ...SOURCE_FAULTS,
   ];
-  for (const [_name, mutate, code] of cases) {
+  for (const [name, mutate, code, ambiguous] of cases) {
     const fake = new FakeServiceNative();
     const store = bootstrap(fake);
     const manifest = applicationManifest();
     const identity = fake.seedApplicationPublication(manifest);
     const first = store.openMutation();
-    publishCommittedInstallation(first, manifest, identity);
+    const installed = publishCommittedInstallation(first, manifest, identity);
     first.close();
     const second = storeFor(fake, { component: 'daemon', hostId: 'reuse refused daemon' }).openMutation();
     const release = fake.roots.get('releases').node.entries.get(manifest.archive.sha256);
     const beforeWrites = second.writes;
     const beforeNativeWrites = fake.totalWrites;
-    mutate(fake, release);
-    expectCode(() => second.readApplicationPublication({ manifest }), code);
+    mutate(fake, release, installed);
+    assert.throws(() => second.readApplicationPublication({ manifest }),
+      { code, ...(ambiguous === undefined ? {} : { ambiguous }) }, name);
     assert.equal(second.writes, beforeWrites);
     assert.equal(fake.totalWrites, beforeNativeWrites);
     second.close();
@@ -5508,6 +4435,54 @@ test('model: Linux positive reuse refuses stale source identities, wrong signed 
   assert.equal(second.writes, beforeWrites);
   assert.equal(fake.totalWrites, beforeNativeWrites);
   second.close();
+});
+
+test('model: the search for references refuses a service that cannot be read', () => {
+  for (const [name, mutate, code, ambiguous] of SOURCE_FAULTS) {
+    const fake = new FakeServiceNative();
+    const store = bootstrap(fake);
+    const manifest = applicationManifest();
+    const identity = fake.seedApplicationPublication(manifest);
+    const first = store.openMutation();
+    const installed = publishCommittedInstallation(first, manifest, identity);
+    first.close();
+    const second = storeFor(fake, { component: 'daemon', hostId: 'reference scan' }).openMutation();
+    const { binding } = second.observeApplicationPublication(manifest, identity);
+    expectCode(() => second.observeZeroReferences(binding), 'SERVICE_REFERENCED');
+    mutate(fake, null, installed);
+    assert.throws(() => second.observeZeroReferences(binding), { code, ambiguous }, name);
+    second.close();
+  }
+});
+
+test('model: an unknown file beside the manual record closes the store of its service', () => {
+  const fake = new FakeServiceNative();
+  const store = bootstrap(fake);
+  store.openReadOnly().close();
+  fake.putRaw('manual', 'bot', 'artifact-cleanup.json', Buffer.from('{}'));
+  for (const open of ['openReadOnly', 'openMutation', 'openRecovery']) {
+    assert.throws(() => store[open](), { code: 'SERVICE_MANUAL_CLEANUP', operation: 'validate_manual_records' }, open);
+  }
+});
+
+test('model: an invalid reader receipt is refused, and its reader is closed once', async () => {
+  for (const closeFails of [false, true]) {
+    const { fake, session, deployment, reserved } = committedScratchResidue();
+    const access = session.openArtifactAccess({ purpose: 'application', manifest: deployment.manifest, transaction: reserved });
+    await access.stageAsset([deployment.archive]);
+    assert.equal(fake.activeArtifactReaders, 0);
+    fake.artifactReaderReceiptFault = 'archive';
+    if (closeFails) fake.closeFailure = { name: 'archive', remaining: 1 };
+    expectCode(() => access.openStagedAsset(), 'SERVICE_MANUAL_CLEANUP');
+    assert.equal(fake.artifactReaderReceiptFault, null, 'the reader was opened');
+    assert.equal(fake.activeArtifactReaders, closeFails ? 1 : 0);
+    if (!closeFails) { access.close(); session.close(); continue; }
+    // A second attempt would succeed in the model, so the reader that is left shows that there was none.
+    assert.equal(fake.closeFailure.remaining, 0);
+    expectCode(() => access.close(), 'SERVICE_PENDING');
+    expectCode(() => session.close(), 'SERVICE_PENDING');
+    assert.equal(fake.activeArtifactReaders, 1);
+  }
 });
 
 test('model: Linux native location intents reject alternate roots, aliases, traversal, and foreign identities', () => {

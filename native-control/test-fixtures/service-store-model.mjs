@@ -71,8 +71,6 @@ export class FakeServiceNative {
     this.artifactWriteFault = null;
     this.rootCreateFaults = new Map();
     this.unregisteredRootParents = new Set();
-    this.artifactRemoveFault = null;
-    this.recordRemoveFault = null;
     this.closeFailure = null;
     this.artifactReaderReceiptFault = null;
     this.activeArtifactReaders = 0;
@@ -95,7 +93,6 @@ export class FakeServiceNative {
       finish_service_artifact_write: this.finish_service_artifact_write.bind(this),
       open_service_artifact_reader: this.open_service_artifact_reader.bind(this),
       read_service_artifact_chunk: this.read_service_artifact_chunk.bind(this),
-      remove_service_artifact_file_exact: this.remove_service_artifact_file_exact.bind(this),
       seal_service_directory: this.seal_service_directory.bind(this),
       open_service_artifact_source: this.open_service_artifact_source.bind(this),
       plan_service_artifact_location: this.plan_service_artifact_location.bind(this),
@@ -420,52 +417,14 @@ export class FakeServiceNative {
     this.assertHandle(parent);
     this.assertHandle(lock);
     const prior = parent.node.entries.get(name);
-    const directoryRemoval = expected !== null &&
-      typeof expected === 'object' &&
-      Object.keys(expected).length === 1 &&
-      Object.hasOwn(expected, 'identity');
-    if (directoryRemoval) {
-      if (!prior || prior.type !== 'directory' ||
-          prior.entries.size !== 0 ||
-          !same(prior.identity, expected.identity)) {
-        throw nativeError('SERVICE_STALE', 'remove_service_object_exact');
-      }
-    } else if (!prior || prior.type !== 'file' ||
+    if (!prior || prior.type !== 'file' ||
         !same(prior.facts, expected.facts) ||
         !prior.bytes.equals(expected.bytes)) {
       throw nativeError('SERVICE_STALE', 'remove_service_object_exact');
     }
-    if (!directoryRemoval &&
-        this.recordRemoveFault?.name === name &&
-        this.recordRemoveFault.when === 'before') {
-      this.recordRemoveFault = null;
-      throw nativeError('SERVICE_IO_FAILED', 'remove_service_object_exact');
-    }
     parent.node.entries.delete(name);
     const writes = this.recordWrite(2);
     this.calls.push(`remove:${parent.node.name}/${name}`);
-    if (directoryRemoval &&
-        this.artifactRemoveFault?.kind === 'directory' &&
-        this.artifactRemoveFault.name === name) {
-      this.artifactRemoveFault = null;
-      throw nativeError(
-        'SERVICE_MANUAL_CLEANUP',
-        'remove_service_object_exact',
-        writes,
-        true,
-      );
-    }
-    if (!directoryRemoval &&
-        this.recordRemoveFault?.name === name &&
-        this.recordRemoveFault.when === 'after') {
-      this.recordRemoveFault = null;
-      throw nativeError(
-        'SERVICE_MANUAL_CLEANUP',
-        'remove_service_object_exact',
-        writes,
-        true,
-      );
-    }
     return { removed: true, writes };
   }
 
@@ -652,38 +611,6 @@ export class FakeServiceNative {
       eof: reader.offset === reader.node.bytes.length,
       writes: 0,
     };
-  }
-
-  remove_service_artifact_file_exact(parent, name, expected, lock) {
-    if (arguments.length !== 4) {
-      throw nativeError(
-        'SERVICE_INVALID',
-        'remove_service_artifact_file_exact',
-      );
-    }
-    this.assertHandle(parent);
-    this.assertHandle(lock);
-    const node = parent.node.entries.get(name);
-    if (!node || node.type !== 'file' || !same(node.facts, expected)) {
-      throw nativeError(
-        'SERVICE_STALE',
-        'remove_service_artifact_file_exact',
-      );
-    }
-    parent.node.entries.delete(name);
-    const writes = this.recordWrite(2);
-    this.calls.push(`artifact-remove:${parent.node.name}/${name}`);
-    if (this.artifactRemoveFault?.kind === 'file' &&
-        this.artifactRemoveFault.name === name) {
-      this.artifactRemoveFault = null;
-      throw nativeError(
-        'SERVICE_MANUAL_CLEANUP',
-        'remove_service_artifact_file_exact',
-        writes,
-        true,
-      );
-    }
-    return { removed: true, writes };
   }
 
   seal_service_directory(directory, expectedIdentity, artifactLock) {
@@ -1174,7 +1101,6 @@ export function buildArchiveApplication(installation, {
     inventory,
     inventoryBytes,
     manifest,
-    payloadBytes: files.get('lib/data'),
   };
 }
 

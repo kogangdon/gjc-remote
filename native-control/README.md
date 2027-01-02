@@ -478,8 +478,7 @@ authority, and checks physical/security identity and digest through EOF.
 the V1 second archive pass must reopen against those facts. V3 instead
 rewinds the authenticated compressed file on the same descriptor for one
 inventory-first inflate, repeating the complete compressed length and digest
-check through EOF. It never replays an existing candidate. V1 artifact cleanup uses
-exact facts and streaming hashes rather than file-sized expected byte buffers.
+check through EOF. It never replays an existing candidate.
 Directories seal bottom-up after their children have final profiles; publication
 requires a sealed closure and never replaces an existing release. Artifact scans
 allow 100,001 immediate entries, including the inventory; control scans retain
@@ -517,30 +516,7 @@ cancellation, or failure. Root bootstrap retries only a nonambiguous,
 zero-local-write `SERVICE_ALREADY_EXISTS` result from `create-new`; it never
 turns an unregistered external parent into existing-mode adoption.
 
-V1 private session collection uses
-`collectPublishedArtifact({purpose, manifest, transaction, publication})`.
-It requires an installed-branded manifest, same-session publication, committed
-transaction, freshly verified retained signature, and fresh complete
-cross-service reference checks under the existing exclusive artifact fence.
-A zero-reference observation alone is not deletion authority. Protected
-`manual/<service-key>/artifact-cleanup.json` intent retains exact ownership and
-progress through `payload-removing`, `inventory-removing`, and `root-removing`.
-Application inventory is removed after payload files and descendant directories.
-`recoverPublishedArtifactCollection()` takes no target arguments and derives
-authority from that retained intent. Collection never creates or repairs fixed
-roots, and never removes journals, floors, retained signatures, or external state.
-Scratch cleanup uses the same intent record as a scope-discriminated union
-(`scope: 'scratch'`) with phases candidate-payload, candidate-inventory,
-candidate-root, asset, marker, and scratch-root removal, each CAS-published
-before its destructive boundary. Admission requires a committed transaction
-with residue or durable floor-history abandon evidence; an active reservation
-refuses. A partial staged asset without a candidate is removed by exact native
-facts under the artifact fence. A partial candidate is cleaned only when the
-complete staged archive freshly passes the authentic two-pass inspection on
-every restart; unknown entries always refuse. Missing, corrupt, or incomplete
-archive evidence with a nonempty candidate requires manual cleanup. Regression
-evidence for both scopes is modeled, not protected-root or platform deletion
-proof.
+The store does not remove published releases or staging folders.
 
 The private acquisition orchestrator composes these boundaries under one
 ten-minute lifetime. Only the private Linux bot host uses a fixed 30 minutes, for
@@ -656,7 +632,7 @@ Its temporary-file source tests exercise real read/identity behavior under the
 current OS caller. Its empty temporary-directory ACL test exercises repeated
 application and a final-directory profile transition under the actual M/S caller.
 These do not prove cross-account recovery or workload access, protected-root
-bootstrap, artifact writes, sealing, GC, or service operation.
+bootstrap, artifact writes, sealing, or service operation.
 
 ### Explicitly authorized Windows SCM primitive checks
 
